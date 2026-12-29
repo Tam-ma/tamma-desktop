@@ -673,7 +673,7 @@ async fn requirements_question_is_answered_on_the_wait_that_produced_it() {
             step_seq: ask.step_seq,
             stage_id: ask.stage_id,
             receipt: serde_json::from_value(json!({"status":"succeeded","requirements":{
-                "questions":[{"id":"q1","text":"Choose a format","options":["text","csv"]},{"text":"How long?","options":[]}]
+                "questions":[{"id":"q1","text":"q-0123456789abcdef","options":["option 1","option 2"]},{"text":"q-fedcba9876543210","options":[]}]
             }}))
             .unwrap(),
         })
@@ -974,7 +974,7 @@ async fn mock_brain_records_user_skipped_only_when_user_chooses_proceed() {
                 stage_id: ask.stage_id,
                 receipt: serde_json::from_value(json!({
                     "status":"succeeded",
-                    "requirements":{"questions":[{"text":"Format?","options":["CSV","JSON"]}]}
+                    "requirements":{"questions":[{"text":"q-0123456789abcdef","options":["option 1","option 2"]}]}
                 }))
                 .unwrap(),
             })

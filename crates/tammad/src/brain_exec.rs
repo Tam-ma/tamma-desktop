@@ -191,20 +191,52 @@ fn undelivered(
                 ?failed_checks,
                 "the change failed its done checks before delivery"
             );
+            let branch = change
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|b| !b.is_empty());
+            let branch_tail = match branch {
+                Some(b) => format!(
+                    "Your work is safe on branch `{b}`. Answering here only repeats the check."
+                ),
+                None => {
+                    "Your work is safe on its local branch. Answering here only repeats the check."
+                        .to_owned()
+                }
+            };
             if let Some((_, Some(note))) = w.cloud_premerge_failure(wf, change) {
+                let partial_only = failed_checks.len() == 1
+                    && failed_checks[0] == "ask_completed"
+                    && note.contains("The reviewer saw only part of this change.");
+                let full_note = format!("{note}\n\n{branch_tail}");
+                delivery.done_checks = Some(Zeroizing::new(full_note));
+                if partial_only {
+                    // Never trigger a repair turn when partiality is the only pre-merge fault:
+                    // block with `review_partial` so the person sees the unseen files directly.
+                    return CallOutcome {
+                        status: CallStatus::Blocked,
+                        review_approved: None,
+                        note: Some("review_partial".into()),
+                        ..CallOutcome::default()
+                    };
+                }
                 if w.keep_live_evidence(&wf.workflow_id, "checks", &note)
                     .is_none()
                 {
                     tracing::warn!("could not keep what the done checks say in the run's evidence");
                 }
-                delivery.check_output = Zeroizing::new(note.clone());
-                delivery.done_checks = Some(Zeroizing::new(note));
+                delivery.check_output = Zeroizing::new(note);
             } else {
-                // The repair turn then gets no account of what failed.
+                // The repair turn then gets no account of what failed, but the person's card
+                // must still say plainly that the reason is unavailable rather than staying silent.
                 tracing::warn!(
                     ?failed_checks,
                     "the done checks failed before delivery but left no repair note"
                 );
+                delivery.done_checks = Some(Zeroizing::new(format!(
+                    "The check before delivery did not pass, and the specific reason was not recorded.\n\n{branch_tail}"
+                )));
             }
             CallOutcome::failed("git_action.premerge_failed")
         }
@@ -254,6 +286,9 @@ struct Delivery {
     /// `done_checks_failed` question (see [`DaemonExecutor::wait_note`]), which follows that
     /// failed attempt.
     done_checks: Option<Zeroizing<String>>,
+    /// Local-only state for a blocked partial review, scoped to the exact wait so unrelated
+    /// `blocked` waits at other stages never show a stale notice or become person-only.
+    partial_review_block: Option<tamma_workflows::cloud_inputs::PartialReviewBlock>,
     /// Cached passing `verify_gate` result keyed by worktree fingerprint so an unchanged
     /// worktree never runs verify twice.
     verify_cache: Option<tamma_workflows::devruns::worktree_floors::VerifyCache>,
@@ -333,6 +368,7 @@ struct PendingSeatPanel {
     stage_id: String,
     step_seq: u32,
     seats: Vec<SeatOutputRecord>,
+    partial_review: Option<(String, String)>,
 }
 
 pub(crate) struct DaemonExecutor {
@@ -685,15 +721,78 @@ impl DaemonExecutor {
             input.push_str(extra);
         }
         // The change under work, read before an implementing step starts a new one: a review
-        // operation reviews it and the repairer repairs it.
-        let diff = if (is_review || role == Role::Repairer) && delivery.change.is_some() {
-            match self.review_diff(ctx, delivery) {
-                Ok(d) => Some(Zeroizing::new(String::from_utf8_lossy(&d).into_owned())),
-                Err(()) => return CallOutcome::blocked("git_action.failed"),
+        // operation reviews it and the repairer repairs it. When no explicit commit has been
+        // recorded yet (e.g. changes produced by a coding child), fall back to the worktree's
+        // diff against HEAD so the reviewer still sees the actual changes.
+        let mut omitted_oversized_files: Vec<String> = Vec::new();
+        let diff = if is_review || role == Role::Repairer {
+            if delivery.change.is_some() {
+                match self.review_diff(ctx, delivery) {
+                    Ok(d) => Some(Zeroizing::new(String::from_utf8_lossy(&d).into_owned())),
+                    Err(()) => return CallOutcome::blocked("git_action.failed"),
+                }
+            } else if self.worktree.get().is_some() {
+                match self.working_tree_review_diff(ctx) {
+                    Ok((d, omitted)) => {
+                        omitted_oversized_files = omitted;
+                        if !d.is_empty() {
+                            Some(Zeroizing::new(String::from_utf8_lossy(&d).into_owned()))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(()) => return CallOutcome::blocked("git_action.failed"),
+                }
+            } else {
+                None
             }
         } else {
             None
         };
+        let diff_limit = self.review_diff_limit();
+        let bounded_diff = diff.as_deref().filter(|d| !d.trim().is_empty()).map(|d| {
+            tamma_workflows::cloud_inputs::format_bounded_diff_with_omitted(
+                d,
+                diff_limit,
+                &omitted_oversized_files,
+            )
+        });
+        let full_diff_sha256 = diff
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+            .map(|d| tamma_workflows::requirements::stages::sha256_hex(d.as_bytes()));
+        // Retry without changing a diff that was already blocked as too large must not start
+        // another AI turn that can only end the same way.
+        if is_review && !is_triage {
+            if let (Some(bd), Some(full_hash)) = (&bounded_diff, &full_diff_sha256) {
+                if bd.partial && self.is_partial_review_blocked(delivery, full_hash) {
+                    let branch = self.current_worktree_branch();
+                    let notice = tamma_workflows::cloud_inputs::format_partial_review_notice(
+                        bd,
+                        branch.as_deref(),
+                    );
+                    self.record_partial_review_block(
+                        delivery,
+                        tamma_workflows::cloud_inputs::PartialReviewBlock {
+                            hash: full_hash.clone(),
+                            note: notice,
+                            run_id: ctx.run_id.to_owned(),
+                            stage_id: d.stage_id.clone(),
+                            step_seq: d.step_seq,
+                        },
+                    );
+                    return CallOutcome {
+                        status: CallStatus::Blocked,
+                        review_approved: None,
+                        note: Some("review_partial".into()),
+                        ..Default::default()
+                    };
+                }
+            }
+            if bounded_diff.as_ref().is_none_or(|b| !b.partial) {
+                self.clear_partial_review_block(delivery);
+            }
+        }
         // The request, the person's answers, the approved requirements and the earlier steps'
         // outputs never went to the server (it has hashes only): the step reads them here,
         // with the change and Tamma's own check output its role needs.
@@ -723,7 +822,12 @@ impl DaemonExecutor {
                         tamma_workflows::cloud_inputs::PinnedOutput { row, sha256 }
                     }),
                 };
-                match w.cloud_turn_inputs(wf, &step) {
+                match w.cloud_turn_inputs_with_diff_limit_and_omitted(
+                    wf,
+                    &step,
+                    diff_limit,
+                    &omitted_oversized_files,
+                ) {
                     Ok(text) => Some(Zeroizing::new(text)),
                     Err(e) => return turn_inputs_refused(&e),
                 }
@@ -1200,7 +1304,17 @@ Return a JSON object with:
                         .flatten()
                         .map(|(_, open)| open)
                         .unwrap_or_default();
-                    delivery.approved = verdict == Some(Some(true));
+                    let local_over_48k = diff.as_deref().is_some_and(|d| d.len() > 48 * 1024)
+                        && provider
+                            .as_deref()
+                            .is_some_and(|id| hub.is_local_unknown_window_account(id));
+                    let partial_yes = is_review
+                        && !is_triage
+                        && verdict == Some(Some(true))
+                        && (bounded_diff.as_ref().is_some_and(|b| b.partial) || local_over_48k);
+                    // Never mark delivery approved or persist an approval verdict when the
+                    // reviewer only saw part of the diff or used an unknown-window local model.
+                    delivery.approved = !partial_yes && verdict == Some(Some(true));
                     if delivery.approved {
                         delivery.refused = false;
                     }
@@ -1295,7 +1409,7 @@ Return a JSON object with:
                             if is_review && !is_triage {
                                 let _ = w.record_cloud_review(wf, false, &open_issues);
                             }
-                        } else if is_review && !is_triage {
+                        } else if is_review && !is_triage && !partial_yes {
                             let _ = w.record_cloud_review(wf, delivery.approved, &open_issues);
                         } else if role == Role::Repairer {
                             // Items the repairer found already met, with why: the next pre-merge
@@ -1329,7 +1443,44 @@ Return a JSON object with:
                     }
                     let (status, review_approved, note) = if plan_unsaved || output_unsaved {
                         (CallStatus::Failed, None, Some("step.failed".into()))
+                    } else if partial_yes {
+                        // A yes on a partial diff (or from an unknown-window local model) never
+                        // passes at any automation level: send `blocked` with a short code only
+                        // (no filenames to the server) and surface the local notice through
+                        // `wait_note`, scoped strictly to this wait.
+                        let branch = self.current_worktree_branch();
+                        let notice = if bounded_diff.as_ref().is_some_and(|b| b.partial) {
+                            tamma_workflows::cloud_inputs::format_partial_review_notice(
+                                bounded_diff.as_ref().expect("partial diff"),
+                                branch.as_deref(),
+                            )
+                        } else {
+                            let mut m = "This local model can't read the whole change (its active context window is unknown). Use a cloud reviewer or review on your own, then try again.".to_owned();
+                            if let Some(b) = branch.as_deref() {
+                                m.push_str(&format!(
+                                    "\nStopping keeps your work on branch `{b}` (and in the run's folder)."
+                                ));
+                            } else {
+                                m.push_str("\nStopping keeps your work in the run's folder.");
+                            }
+                            m
+                        };
+                        let full_hash = full_diff_sha256.clone().unwrap_or_default();
+                        self.record_partial_review_block(
+                            delivery,
+                            tamma_workflows::cloud_inputs::PartialReviewBlock {
+                                hash: full_hash,
+                                note: notice,
+                                run_id: ctx.run_id.to_owned(),
+                                stage_id: d.stage_id.clone(),
+                                step_seq: d.step_seq,
+                            },
+                        );
+                        (CallStatus::Blocked, None, Some("review_partial".into()))
                     } else if is_review_vote {
+                        if is_review && !is_triage {
+                            self.clear_partial_review_block(delivery);
+                        }
                         // D15-2: on review-vote stages, a valid reject vote reports `succeeded`
                         // with `review_approved: false` (so Brain counts it as a reject vote
                         // rather than a step failure); a malformed/missing verdict returns
@@ -1345,6 +1496,9 @@ Return a JSON object with:
                             None => (CallStatus::Succeeded, None, None),
                         }
                     } else {
+                        if is_review && !is_triage {
+                            self.clear_partial_review_block(delivery);
+                        }
                         (
                             match verdict {
                                 Some(None) => CallStatus::Blocked,
@@ -1372,7 +1526,7 @@ Return a JSON object with:
                     }
                     let mut report = std::collections::BTreeMap::new();
                     let mut result = None;
-                    if is_review && !is_triage && !output_unsaved && !plan_unsaved {
+                    if is_review && !is_triage && !partial_yes && !output_unsaved && !plan_unsaved {
                         if let (Some(Some(approved)), Some(field)) =
                             (verdict, d.expects_review_progress())
                         {
@@ -1873,6 +2027,275 @@ Return a JSON object with:
         Ok(result.stdout)
     }
 
+    fn working_tree_review_diff(
+        &self,
+        ctx: &StepContext<'_>,
+    ) -> Result<(Vec<u8>, Vec<String>), ()> {
+        let root = self.worktree.get().ok_or(())?;
+        let git = tamma_git::Git::system().map_err(|_| ())?;
+        // Verify repository identity first (failing closed on damaged `.git`, including a
+        // damaged nested `.git` inside a healthy parent repository). Plain non-git folders
+        // (e.g. triage runs without a checkout) have no working-tree diff to attach.
+        match crate::workflow_forge::check_is_git_repo(&git, root) {
+            Ok(false) => return Ok((Vec::new(), Vec::new())),
+            Err(_) => return Err(()),
+            Ok(true) => {}
+        }
+        // Managed review worktrees must resolve as their own repository top-level so a
+        // checkout that lost its `.git` entry inside a healthy parent repository can never
+        // pull unrelated parent changes into the review.
+        let toplevel = git
+            .cmd(root)
+            .args(["rev-parse", "--show-toplevel"])
+            .run()
+            .map_err(|_| ())?;
+        if toplevel.code != Some(0) {
+            return Err(());
+        }
+        let top_text = toplevel.text();
+        if !crate::workflow_forge::same_real_path(Path::new(top_text.trim()), root) {
+            return Err(());
+        }
+        // Distinguish a genuinely unborn branch from a corrupt or unreadable HEAD/branch
+        // reference (which must fail closed). A branch is genuinely unborn only when HEAD is a
+        // valid symbolic ref under `refs/heads/`, its loose ref file does not exist on disk,
+        // and `for-each-ref` succeeds with no matching ref (including packed-refs).
+        let is_unborn = match git.cmd(root).args(["rev-parse", "--verify", "HEAD"]).run() {
+            Ok(out) if out.code == Some(0) => false,
+            _ => {
+                let sym = git
+                    .cmd(root)
+                    .args(["symbolic-ref", "-q", "HEAD"])
+                    .run()
+                    .map_err(|_| ())?;
+                let ref_name = sym.text().trim().to_owned();
+                if sym.code != Some(0) || !ref_name.starts_with("refs/heads/") {
+                    return Err(());
+                }
+                let ref_path_out = git
+                    .cmd(root)
+                    .args(["rev-parse", "--git-path", &ref_name])
+                    .run()
+                    .map_err(|_| ())?;
+                if ref_path_out.code != Some(0) {
+                    return Err(());
+                }
+                let ref_path_text = ref_path_out.text();
+                let raw_path = Path::new(ref_path_text.trim());
+                let full_ref_path = if raw_path.is_absolute() {
+                    raw_path.to_path_buf()
+                } else {
+                    root.join(raw_path)
+                };
+                match std::fs::symlink_metadata(&full_ref_path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Err(()),
+                }
+                let refs = git
+                    .cmd(root)
+                    .args(["for-each-ref", "--", &ref_name])
+                    .run()
+                    .map_err(|_| ())?;
+                if refs.code == Some(0) && refs.text().trim().is_empty() {
+                    // Genuinely unborn branch (no commits yet): diff against Git's empty tree
+                    // and include untracked files so pending changes are never silently skipped.
+                    true
+                } else {
+                    return Err(());
+                }
+            }
+        };
+        if !self.allowed(
+            ctx,
+            "tool:git_operations.read",
+            "Read the changes proposed for review?",
+        ) {
+            return Err(());
+        }
+        let git = tamma_git::repo_guard::for_checks(&git, root, false).map_err(|_| ())?;
+        let diff_base = if is_unborn {
+            let fmt = git
+                .cmd(root)
+                .args(["rev-parse", "--show-object-format"])
+                .run()
+                .map_err(|_| ())?;
+            if fmt.code != Some(0) {
+                return Err(());
+            }
+            if fmt.text().trim() == "sha256" {
+                "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+            } else {
+                "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+            }
+        } else {
+            "HEAD"
+        };
+        let diff_out = git
+            .cmd(root)
+            .args(["diff", "--no-ext-diff", "--no-textconv", diff_base, "--"])
+            .run()
+            .map_err(|_| ())?;
+        if diff_out.code != Some(0) {
+            return Err(());
+        }
+        let mut out = diff_out.stdout;
+        let mut omitted_oversized = Vec::new();
+        let untracked = git
+            .cmd(root)
+            .args(["ls-files", "--others", "--exclude-standard", "-z"])
+            .run()
+            .map_err(|_| ())?;
+        if untracked.code != Some(0) {
+            return Err(());
+        }
+        for raw in untracked
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+        {
+            let rel = std::str::from_utf8(raw).map_err(|_| ())?;
+            let comps: Vec<&std::ffi::OsStr> = Path::new(rel)
+                .components()
+                .map(|c| match c {
+                    std::path::Component::Normal(seg) => Ok(seg),
+                    _ => Err(()),
+                })
+                .collect::<Result<Vec<_>, ()>>()?;
+            let Some((leaf, dirs)) = comps.split_last() else {
+                return Err(());
+            };
+            enum UntrackedEntry {
+                Symlink(String),
+                File(std::fs::File),
+                Other,
+            }
+            #[cfg(unix)]
+            let entry = {
+                use rustix::fs::{AtFlags, FileType, Mode, OFlags, CWD};
+                const DIR_FLAGS: OFlags = OFlags::DIRECTORY
+                    .union(OFlags::NOFOLLOW)
+                    .union(OFlags::CLOEXEC)
+                    .union(OFlags::RDONLY);
+                let mut dir_fd =
+                    rustix::fs::openat(CWD, root, DIR_FLAGS, Mode::empty()).map_err(|_| ())?;
+                for d in dirs {
+                    dir_fd = rustix::fs::openat(&dir_fd, *d, DIR_FLAGS, Mode::empty())
+                        .map_err(|_| ())?;
+                }
+                let st = rustix::fs::statat(&dir_fd, *leaf, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|_| ())?;
+                match FileType::from_raw_mode(st.st_mode) {
+                    FileType::Symlink => {
+                        let target =
+                            rustix::fs::readlinkat(&dir_fd, *leaf, Vec::new()).map_err(|_| ())?;
+                        UntrackedEntry::Symlink(target.to_string_lossy().into_owned())
+                    }
+                    FileType::RegularFile => {
+                        let fd = rustix::fs::openat(
+                            &dir_fd,
+                            *leaf,
+                            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                            Mode::empty(),
+                        )
+                        .map_err(|_| ())?;
+                        UntrackedEntry::File(std::fs::File::from(fd))
+                    }
+                    _ => UntrackedEntry::Other,
+                }
+            };
+            #[cfg(not(unix))]
+            let entry = {
+                let mut cur = root.to_path_buf();
+                for d in dirs {
+                    cur.push(d);
+                    let m = std::fs::symlink_metadata(&cur).map_err(|_| ())?;
+                    if m.file_type().is_symlink() || !m.is_dir() {
+                        return Err(());
+                    }
+                }
+                cur.push(leaf);
+                let meta = cur.symlink_metadata().map_err(|_| ())?;
+                if meta.file_type().is_symlink() {
+                    let target = std::fs::read_link(&cur).map_err(|_| ())?;
+                    UntrackedEntry::Symlink(target.to_string_lossy().into_owned())
+                } else if meta.file_type().is_file() {
+                    let f = tamma_core::private_dir::open_regular_nofollow(&cur).map_err(|_| ())?;
+                    UntrackedEntry::File(f)
+                } else {
+                    UntrackedEntry::Other
+                }
+            };
+            match entry {
+                UntrackedEntry::Symlink(link_target) => {
+                    if !out.is_empty() && !out.ends_with(b"\n") {
+                        out.push(b'\n');
+                    }
+                    out.extend_from_slice(
+                        format!(
+                            "diff --git a/{rel} b/{rel}\nnew file mode 120000\n--- /dev/null\n+++ b/{rel}\n+{link_target}\n"
+                        )
+                        .as_bytes(),
+                    );
+                }
+                UntrackedEntry::File(f) => {
+                    use std::io::Read;
+                    const MAX_UNTRACKED_REVIEW_BYTES: u64 = 2 * 1024 * 1024;
+                    if !out.is_empty() && !out.ends_with(b"\n") {
+                        out.push(b'\n');
+                    }
+                    let fd_meta = f.metadata().map_err(|_| ())?;
+                    if !fd_meta.is_file() {
+                        return Err(());
+                    }
+                    if fd_meta.len() > MAX_UNTRACKED_REVIEW_BYTES {
+                        omitted_oversized.push(rel.to_owned());
+                        out.extend_from_slice(
+                            format!(
+                                "diff --git a/{rel} b/{rel}\nnew file mode 100644\n# content not shown: too large to review ({} bytes)\n",
+                                fd_meta.len()
+                            )
+                            .as_bytes(),
+                        );
+                        continue;
+                    }
+                    let mut bytes = Vec::new();
+                    f.take(MAX_UNTRACKED_REVIEW_BYTES + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|_| ())?;
+                    if bytes.len() as u64 > MAX_UNTRACKED_REVIEW_BYTES {
+                        omitted_oversized.push(rel.to_owned());
+                        out.extend_from_slice(
+                            format!(
+                                "diff --git a/{rel} b/{rel}\nnew file mode 100644\n# content not shown: too large to review (>{MAX_UNTRACKED_REVIEW_BYTES} bytes)\n",
+                            )
+                            .as_bytes(),
+                        );
+                        continue;
+                    }
+                    match std::str::from_utf8(&bytes) {
+                        Ok(text) => {
+                            out.extend_from_slice(
+                                format!("diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n").as_bytes(),
+                            );
+                            for line in text.lines() {
+                                out.push(b'+');
+                                out.extend_from_slice(line.as_bytes());
+                                out.push(b'\n');
+                            }
+                        }
+                        Err(_) => {
+                            out.extend_from_slice(
+                                format!("diff --git a/{rel} b/{rel}\nnew file mode 100644\nBinary files /dev/null and b/{rel} differ\n").as_bytes(),
+                            );
+                        }
+                    }
+                }
+                UntrackedEntry::Other => {}
+            }
+        }
+        Ok((out, omitted_oversized))
+    }
+
     fn sync_branch(&self, ctx: &StepContext<'_>, delivery: &mut Delivery) -> CallOutcome {
         if !self.allowed(
             ctx,
@@ -2039,13 +2462,31 @@ merge from it. Push the base branch to have it synced."
         } else {
             tamma_workflows::engine::CloudDelivery::LocalMerge
         };
-        undelivered(
+        let out = undelivered(
             &w,
             wf,
             &change,
             delivery,
             w.cloud_deliver_effects(wf, &change, effects, || ctx.cancel.is_cancelled()),
-        )
+        );
+        if out.status == CallStatus::Blocked && out.note.as_deref() == Some("review_partial") {
+            let note = delivery
+                .done_checks
+                .as_deref()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            self.record_partial_review_block(
+                delivery,
+                tamma_workflows::cloud_inputs::PartialReviewBlock {
+                    hash: String::new(),
+                    note,
+                    run_id: ctx.run_id.to_owned(),
+                    stage_id: ctx.directive.stage_id.clone(),
+                    step_seq: ctx.directive.step_seq,
+                },
+            );
+        }
+        out
     }
 
     /// The verified, reviewed change to deliver. A recorded commit is delivered as it is (the
@@ -2247,7 +2688,7 @@ merge from it. Push the base branch to have it synced."
                     Ok(change) => change,
                     Err(outcome) => return *outcome,
                 };
-                return undelivered(
+                let out = undelivered(
                     &w,
                     wf,
                     &change,
@@ -2259,12 +2700,46 @@ merge from it. Push the base branch to have it synced."
                         || ctx.cancel.is_cancelled(),
                     ),
                 );
+                if out.status == CallStatus::Blocked
+                    && out.note.as_deref() == Some("review_partial")
+                {
+                    let note = delivery
+                        .done_checks
+                        .as_deref()
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    self.record_partial_review_block(
+                        delivery,
+                        tamma_workflows::cloud_inputs::PartialReviewBlock {
+                            hash: String::new(),
+                            note,
+                            run_id: ctx.run_id.to_owned(),
+                            stage_id: ctx.directive.stage_id.clone(),
+                            step_seq: ctx.directive.step_seq,
+                        },
+                    );
+                }
+                return out;
             }
             let turn = format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq);
             if commits_as_its_own_call(ctx.directive) {
                 return self.commit_step(ctx, &w, wf, &turn, delivery);
             }
-            if self.allowed(ctx, COMMIT_ACTION, COMMIT_TITLE) && self.ensure_worktree(ctx) {
+            match w.ask_cloud_action(Some(wf), COMMIT_ACTION, COMMIT_TITLE, None, || {
+                ctx.cancel.is_cancelled()
+            }) {
+                Ok(tamma_workflows::engine::CloudAnswer::Allowed) => {}
+                Ok(tamma_workflows::engine::CloudAnswer::Refused) => {
+                    return CallOutcome {
+                        action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Denied),
+                        ..CallOutcome::blocked("governance.denied")
+                    };
+                }
+                Ok(tamma_workflows::engine::CloudAnswer::NotAsked) | Err(_) => {
+                    return CallOutcome::failed("git_action.failed");
+                }
+            }
+            if self.ensure_worktree(ctx) {
                 delivery.invalidate_verification();
                 // Before the commit, and the commit records exactly the tree that was checked:
                 // an agent's own commit of a weakened test stays behind it in the branch's
@@ -2578,6 +3053,37 @@ impl DaemonExecutor {
             "escalated" => ChildOutcome::Escalated,
             _ => ChildOutcome::Halted,
         };
+        // Propagate every coding child (and debug hand-off) author into the parent cycle's
+        // author list so the parent review enforces author independence across child turns.
+        // Fail closed if child author evidence cannot be loaded.
+        let child_authors = w.devrun_work_authors(&work.workflow_id).map_err(|e| {
+            BrainClientError::Protocol(format!("could not load coding child authors: {e}"))
+        })?;
+        let mut delivery = self
+            .delivery
+            .lock()
+            .map_err(|_| BrainClientError::Protocol("delivery lock poisoned".into()))?;
+        for a in child_authors {
+            let vendor = self
+                .hub
+                .as_ref()
+                .and_then(|hub| hub.account_vendor(&a.provider_instance_id));
+            match vendor {
+                Some(v) => {
+                    delivery.author_vendors.insert(v);
+                    delivery
+                        .captured_author_ids
+                        .insert(a.provider_instance_id.to_ascii_lowercase());
+                }
+                None => {
+                    delivery.unknown_author_vendor = true;
+                }
+            }
+            if !delivery.authors.iter().any(|o| o.same(&a)) {
+                delivery.authors.push(a);
+            }
+        }
+        drop(delivery);
         Ok(tamma_brain_client::ChildRun {
             outcome,
             completion_proof: token,
@@ -2757,18 +3263,141 @@ fn resolve_tracker_matrix_id(action: &str) -> Option<&'static str> {
         .map(|a| a.id.as_str())
 }
 
+impl DaemonExecutor {
+    /// Byte cap for review diffs, shared with the pre-merge check (`ProviderHub::review_diff_limit`).
+    fn review_diff_limit(&self) -> usize {
+        self.hub
+            .as_ref()
+            .map_or(tamma_workflows::cloud_inputs::MAX_REVIEW_DIFF, |h| {
+                h.review_diff_limit()
+            })
+    }
+
+    fn current_worktree_branch(&self) -> Option<String> {
+        let root = self.worktree.get()?;
+        let git = tamma_git::Git::system().ok()?;
+        let out = git
+            .cmd(root)
+            .args(["symbolic-ref", "--short", "-q", "HEAD"])
+            .run()
+            .ok()?;
+        (out.code == Some(0))
+            .then(|| out.text().trim().to_owned())
+            .filter(|b| !b.is_empty())
+    }
+
+    fn is_partial_review_blocked(&self, delivery: &Delivery, full_hash: &str) -> bool {
+        if delivery
+            .partial_review_block
+            .as_ref()
+            .is_some_and(|b| b.hash == full_hash)
+        {
+            return true;
+        }
+        if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+            if let Ok(Some(saved)) = w.load_partial_review_block(&wf.workflow_id) {
+                return saved.hash == full_hash;
+            }
+        }
+        false
+    }
+
+    fn record_partial_review_block(
+        &self,
+        delivery: &mut Delivery,
+        block: tamma_workflows::cloud_inputs::PartialReviewBlock,
+    ) {
+        if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+            if let Err(e) = w.record_partial_review_block(&wf.workflow_id, &block) {
+                tracing::warn!(
+                    workflow_id = %wf.workflow_id,
+                    error = %e,
+                    "could not persist partial-review block state"
+                );
+            }
+        }
+        delivery.partial_review_block = Some(block);
+    }
+
+    fn clear_partial_review_block(&self, delivery: &mut Delivery) {
+        delivery.partial_review_block = None;
+        if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+            if let Err(e) = w.clear_partial_review_block(&wf.workflow_id) {
+                tracing::warn!(
+                    workflow_id = %wf.workflow_id,
+                    error = %e,
+                    "could not clear partial-review block state"
+                );
+            }
+        }
+    }
+
+    fn matching_partial_review_note(
+        &self,
+        wait: &tamma_brain_client::protocol::AwaitHumanDirective,
+    ) -> Option<String> {
+        let saved = self
+            .delivery
+            .lock()
+            .ok()
+            .and_then(|d| d.partial_review_block.clone())
+            .or_else(|| {
+                let (w, wf) = (self.workflows.upgrade()?, self.workflow.as_ref()?);
+                w.load_partial_review_block(&wf.workflow_id).ok().flatten()
+            })?;
+        match wait.reason_code.as_deref() {
+            Some("blocked") => {
+                // The server emits the `blocked` escalation card on the step immediately
+                // following the blocked step (`step_seq + 1`).
+                let stage_matches = !saved.stage_id.is_empty() && wait.stage_id == saved.stage_id;
+                let step_matches =
+                    saved.step_seq > 0 && wait.step_seq == saved.step_seq.saturating_add(1);
+                (stage_matches && step_matches).then_some(saved.note)
+            }
+            Some("child_escalated") => {
+                if wait.stage_id != "implement" || saved.stage_id != "implement" {
+                    return None;
+                }
+                // Confirm the child run's own partial-review block is still active and matches
+                // so a stale parent notice never leaks onto a later unrelated child escalation.
+                let child_active = self.workflows.upgrade().is_some_and(|w| {
+                    w.load_partial_review_block(&saved.run_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|child| child.hash == saved.hash)
+                });
+                child_active.then_some(saved.note)
+            }
+            _ => None,
+        }
+    }
+}
+
 impl ExactCallExecutor for DaemonExecutor {
-    /// Under the Brain's `done_checks_failed` question (it follows a delivery whose done
-    /// checks failed), what failed. No other question gets a note.
+    /// Under the Brain's `done_checks_failed` question (or full-server `step_failed` at a
+    /// delivery stage), what failed. Under `blocked` or `child_escalated` matching the exact
+    /// partial-review wait, the local notice naming unseen/cut files and branch.
     fn wait_note(
         &self,
         wait: &tamma_brain_client::protocol::AwaitHumanDirective,
     ) -> Option<String> {
-        if wait.reason_code.as_deref() != Some(DONE_CHECKS_FAILED_WAIT) {
-            return None;
+        let is_delivery_step_failed = wait.reason_code.as_deref() == Some("step_failed")
+            && matches!(
+                wait.stage_id.as_str(),
+                "push" | "open_pull_request" | "merge" | "deliver" | "pr"
+            );
+        if wait.reason_code.as_deref() == Some(DONE_CHECKS_FAILED_WAIT) || is_delivery_step_failed {
+            let delivery = self.delivery.lock().ok()?;
+            return delivery.done_checks.as_ref().map(|n| n.to_string());
         }
-        let delivery = self.delivery.lock().ok()?;
-        delivery.done_checks.as_ref().map(|n| n.to_string())
+        self.matching_partial_review_note(wait)
+    }
+
+    fn wait_requires_person(
+        &self,
+        wait: &tamma_brain_client::protocol::AwaitHumanDirective,
+    ) -> bool {
+        self.matching_partial_review_note(wait).is_some()
     }
 
     fn wait_plan_evidence(
@@ -2948,6 +3577,10 @@ impl ExactCallExecutor for DaemonExecutor {
         }
     }
 
+    fn owns_local_brief_context(&self) -> bool {
+        self.workflows.upgrade().is_some() && self.workflow.is_some()
+    }
+
     fn takes_child(&self, workflow_id: &str) -> bool {
         workflow_id == tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID
             && self.workflows.upgrade().is_some_and(|w| w.devruns_ready())
@@ -3087,7 +3720,7 @@ impl ExactCallExecutor for DaemonExecutor {
         &self,
         run_id: &str,
         stage_id: &str,
-        _wait_id: &str,
+        wait_id: &str,
         _choice: &str,
         answer: &str,
     ) -> tamma_brain_client::BrainResult<()> {
@@ -3096,7 +3729,7 @@ impl ExactCallExecutor for DaemonExecutor {
                 "cannot persist answer_stays_local without an attached workflow store".into(),
             ));
         };
-        w.keep_cloud_output(wf, run_id, "user", stage_id, 0, answer)
+        w.keep_cloud_user_answer(wf, run_id, stage_id, wait_id, answer)
             .map_err(|e| tamma_brain_client::BrainClientError::Local(e.to_string()))
     }
 
@@ -3504,6 +4137,7 @@ impl DaemonExecutor {
                     stage_id: d.stage_id.clone(),
                     step_seq: d.step_seq,
                     seats: Vec::new(),
+                    partial_review: None,
                 });
             }
         }
@@ -3513,6 +4147,7 @@ impl DaemonExecutor {
             captured_author_ids,
             unknown_author_vendor,
             diff,
+            panel_omitted_oversized,
             check_output,
             change_snapshot,
         ) = {
@@ -3521,9 +4156,26 @@ impl DaemonExecutor {
             };
             delivery.approved = false;
             let authors = tamma_providers::model_kinds::author_lists(&delivery.authors);
+            let mut panel_omitted_oversized: Vec<String> = Vec::new();
             let diff = if delivery.change.is_some() {
                 match self.review_diff(ctx, &delivery) {
                     Ok(bytes) => Some(Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned())),
+                    Err(()) => {
+                        return SeatReviewOutcome::Aborted(CallOutcome::blocked(
+                            "git_action.failed",
+                        ));
+                    }
+                }
+            } else if self.worktree.get().is_some() {
+                match self.working_tree_review_diff(ctx) {
+                    Ok((bytes, omitted)) => {
+                        panel_omitted_oversized = omitted;
+                        if !bytes.is_empty() {
+                            Some(Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned()))
+                        } else {
+                            None
+                        }
+                    }
                     Err(()) => {
                         return SeatReviewOutcome::Aborted(CallOutcome::blocked(
                             "git_action.failed",
@@ -3539,6 +4191,7 @@ impl DaemonExecutor {
                 delivery.captured_author_ids.clone(),
                 delivery.unknown_author_vendor,
                 diff,
+                panel_omitted_oversized,
                 delivery.check_output.clone(),
                 delivery.change.clone(),
             )
@@ -3574,6 +4227,54 @@ impl DaemonExecutor {
         let mut input = Zeroizing::new(String::with_capacity(assembled_brief.len() + 256));
         input.push_str(&assembled_brief);
         input.push_str(&format!("\n\nReview seat role: {routed}."));
+        let diff_limit = self.review_diff_limit();
+        let bounded_diff = diff.as_deref().filter(|d| !d.trim().is_empty()).map(|d| {
+            tamma_workflows::cloud_inputs::format_bounded_diff_with_omitted(
+                d,
+                diff_limit,
+                &panel_omitted_oversized,
+            )
+        });
+        let full_diff_sha256 = diff
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+            .map(|d| tamma_workflows::requirements::stages::sha256_hex(d.as_bytes()));
+        if seat_index == 0 {
+            if let (Some(bd), Some(full_hash)) = (&bounded_diff, &full_diff_sha256) {
+                if bd.partial {
+                    let already_blocked = self
+                        .delivery
+                        .lock()
+                        .ok()
+                        .is_some_and(|d| self.is_partial_review_blocked(&d, full_hash));
+                    if already_blocked {
+                        let branch = self.current_worktree_branch();
+                        let notice = tamma_workflows::cloud_inputs::format_partial_review_notice(
+                            bd,
+                            branch.as_deref(),
+                        );
+                        if let Ok(mut d_guard) = self.delivery.lock() {
+                            self.record_partial_review_block(
+                                &mut d_guard,
+                                tamma_workflows::cloud_inputs::PartialReviewBlock {
+                                    hash: full_hash.clone(),
+                                    note: notice,
+                                    run_id: ctx.run_id.to_owned(),
+                                    stage_id: d.stage_id.clone(),
+                                    step_seq: d.step_seq,
+                                },
+                            );
+                        }
+                        return SeatReviewOutcome::Aborted(CallOutcome {
+                            status: CallStatus::Blocked,
+                            review_approved: None,
+                            note: Some("review_partial".into()),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
         let live_turn_id = uuid::Uuid::now_v7().to_string();
         let local = match (self.workflows.upgrade(), self.workflow.as_ref()) {
             (Some(w), Some(wf)) => {
@@ -3592,7 +4293,12 @@ impl DaemonExecutor {
                     // The driver refuses a seats step that declares a hash before it runs.
                     pinned: None,
                 };
-                match w.cloud_turn_inputs(wf, &step) {
+                match w.cloud_turn_inputs_with_diff_limit_and_omitted(
+                    wf,
+                    &step,
+                    diff_limit,
+                    &panel_omitted_oversized,
+                ) {
                     Ok(text) => Some(Zeroizing::new(text)),
                     Err(e) => {
                         return SeatReviewOutcome::Aborted(CallOutcome::blocked(
@@ -3847,7 +4553,51 @@ Return a JSON object with:
                     bytes: output,
                     summary: format!("{} seat review output", routed),
                 };
+                let seat_local_over_48k = diff.as_deref().is_some_and(|d| d.len() > 48 * 1024)
+                    && v.pointer("/selected/instance_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| hub.is_local_unknown_window_account(id));
                 match verdict {
+                    Some(true)
+                        if bounded_diff.as_ref().is_some_and(|b| b.partial)
+                            || seat_local_over_48k =>
+                    {
+                        let branch = self.current_worktree_branch();
+                        let notice = if bounded_diff.as_ref().is_some_and(|b| b.partial) {
+                            tamma_workflows::cloud_inputs::format_partial_review_notice(
+                                bounded_diff.as_ref().expect("partial diff"),
+                                branch.as_deref(),
+                            )
+                        } else {
+                            let mut m = "This local model can't read the whole change (over 48 KB with an unknown context window). Use a cloud reviewer or review on your own, then try again.".to_owned();
+                            if let Some(b) = branch.as_deref() {
+                                m.push_str(&format!(
+                                    "\nStopping keeps your work on branch `{b}` (and in the run's folder)."
+                                ));
+                            } else {
+                                m.push_str("\nStopping keeps your work in the run's folder.");
+                            }
+                            m
+                        };
+                        let full_hash = full_diff_sha256.clone().unwrap_or_default();
+                        if let Ok(mut pending) = self.pending_seat_outputs.lock() {
+                            if let Some(panel) = pending.as_mut() {
+                                panel.partial_review.get_or_insert((full_hash, notice));
+                            }
+                        }
+                        // Return `Undecided` (not `Aborted`) so remaining seats still run and
+                        // any rejecting seat's `no` is still heard before the panel ends.
+                        SeatReviewOutcome::Undecided {
+                            outcome: CallOutcome {
+                                review_approved: None,
+                                status: CallStatus::Blocked,
+                                note: Some("review_partial".into()),
+                                artifacts: vec![artifact],
+                                executed_role,
+                                ..Default::default()
+                            },
+                        }
+                    }
                     Some(approved) => SeatReviewOutcome::Voted {
                         approved,
                         outcome: CallOutcome {
@@ -3930,7 +4680,9 @@ Return a JSON object with:
             votes.rejected,
             votes.undecided
         ));
+        let mut panel_partial: Option<(String, String)> = None;
         if let Some(panel) = panel {
+            panel_partial = panel.partial_review;
             for seat in panel.seats {
                 let status_label = match seat.approved {
                     Some(true) => "approved",
@@ -3983,6 +4735,24 @@ Return a JSON object with:
         }
         if let Ok(mut delivery) = self.delivery.lock() {
             delivery.approved = passed && !persistence_failed;
+            if !passed && votes.rejected == 0 {
+                if let Some((hash, note)) = panel_partial {
+                    self.record_partial_review_block(
+                        &mut delivery,
+                        tamma_workflows::cloud_inputs::PartialReviewBlock {
+                            hash,
+                            note,
+                            run_id: ctx.run_id.to_owned(),
+                            stage_id: d.stage_id.clone(),
+                            step_seq: d.step_seq,
+                        },
+                    );
+                } else {
+                    self.clear_partial_review_block(&mut delivery);
+                }
+            } else {
+                self.clear_partial_review_block(&mut delivery);
+            }
             if delivery.approved {
                 delivery.refused = false;
             }
@@ -4165,13 +4935,24 @@ Return a JSON object with:
                 }
             }
         }
-        // Any unsuccessful step — including a person's `denied` refusal on push, PR, merge,
-        // commit, or review — invalidates delivery authorization so a later fallback `merge`
-        // stage can never land a change the person refused.
+        // A person's `denied` refusal on push, PR, merge, commit, or review (or any
+        // non-delivery failure) invalidates delivery authorization so a later fallback `merge`
+        // stage can never land a change the person refused. A technical failure during a
+        // delivery step (e.g. a transient push/network error) keeps the review's approval so
+        // retrying delivery does not trap the run in an unrecoverable approval loop.
+        let is_delivery_call = matches!(
+            call,
+            ExactCall::GitAction { action_key, .. }
+                if matches!(action_key.as_str(), "push" | "open_pull_request" | "merge")
+        );
         if !matches!(call, ExactCall::FileIssue(_)) && outcome.status != CallStatus::Succeeded {
-            delivery.approved = false;
-            if outcome.action_outcome == Some(tamma_brain_client::protocol::ActionOutcome::Denied) {
+            let denied =
+                outcome.action_outcome == Some(tamma_brain_client::protocol::ActionOutcome::Denied);
+            if denied {
                 delivery.refused = true;
+                delivery.approved = false;
+            } else if !is_delivery_call {
+                delivery.approved = false;
             }
         }
         outcome
@@ -5119,15 +5900,16 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 });
             }
         }
-        let (title, summary) = if settled {
+        // Scrub the whole request before cutting it, so a key or a home folder that straddles
+        // the 256-character title cut is still removed. `BrainService::run_with_executor` keeps
+        // this title and summary on this computer and sends only `title: "-"` / `summary: ""`
+        // to the server.
+        let (title, summary) = if settled && request.trim().is_empty() {
             (
-                tamma_brain_client::requirements::REQUEST_TITLE.to_owned(),
+                tamma_brain_client::protocol::WIRE_REQUEST_TITLE.to_owned(),
                 String::new(),
             )
         } else {
-            // Scrub the whole request before cutting it, so a key or a home folder that
-            // straddles the 256-character title cut is still removed (each field is scrubbed
-            // again on the wire).
             tamma_brain_client::scrub::split_request(request)
         };
         let params = tamma_brain_client::RunStartParams {
@@ -5171,6 +5953,14 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 Arc::new(move |run_id: &str, started_dc: Option<bool>| {
                     let effective_dc = started_dc.or(cached_dc).unwrap_or(true);
                     if effective_dc {
+                        let repo_ready = w
+                            .cloud_repo_confirm_ready(&wf_clone, None)
+                            .map_err(|e| tamma_brain_client::BrainClientError::Local(e.message))?;
+                        if !repo_ready {
+                            return Err(tamma_brain_client::BrainClientError::Local(
+                                "REPO_CONFIRM.REQUIRED".into(),
+                            ));
+                        }
                         let ready = w
                             .cloud_test_command_ready(&wf_clone)
                             .map_err(|e| tamma_brain_client::BrainClientError::Local(e.message))?;
@@ -5199,6 +5989,13 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 .block_on(self.service.run_from_chat_gated(params, exec, on_started)),
         }
         .map_err(|e| match &e {
+            tamma_brain_client::BrainClientError::Local(msg) if msg == "REPO_CONFIRM.REQUIRED" => {
+                tamma_workflows::WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    "TAMMA_AI.REPO_CONFIRM_REQUIRED",
+                    "Confirm this project's repository before running a delivering playbook.",
+                )
+            }
             tamma_brain_client::BrainClientError::Local(msg) if msg == "TEST_COMMAND.REQUIRED" => {
                 tamma_workflows::WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
@@ -8663,7 +9460,15 @@ mod tests {
         assert_eq!(outcome.status, CallStatus::Failed);
         assert_eq!(outcome.note.as_deref(), Some("git_action.premerge_failed"));
         assert!(delivery.check_output.is_empty());
-        assert!(delivery.done_checks.is_none());
+        assert!(
+            delivery
+                .done_checks
+                .as_deref()
+                .is_some_and(|s| s.contains("specific reason was not recorded")
+                    && s.contains("Answering here only repeats the check.")),
+            "{:?}",
+            delivery.done_checks
+        );
         let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(
             logs.contains("the done checks failed before delivery but left no repair note"),

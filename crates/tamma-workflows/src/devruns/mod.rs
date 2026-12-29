@@ -471,6 +471,36 @@ pub trait DevBackend: Send + Sync + std::fmt::Debug {
     fn active(&self, _thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
         Ok(None)
     }
+
+    /// Advances a run with its stable local `run_id` so remote backends can persist per-run
+    /// opaque finding-id mappings across review rounds and restarts.
+    fn next_step_for_run(
+        &self,
+        _run_id: &str,
+        token: &str,
+        step_seq: u32,
+        stage_id: &str,
+        receipt: &StepReceipt,
+        now: i64,
+    ) -> Result<DevAdvance> {
+        self.next_step(token, step_seq, stage_id, receipt, now)
+    }
+
+    /// Answers an open wait with the stable local `run_id` so remote backends can resolve
+    /// per-run local finding legends on any execute directive returned directly after the wait.
+    #[allow(clippy::too_many_arguments)]
+    fn respond_for_run(
+        &self,
+        _run_id: &str,
+        token: &str,
+        wait_id: &str,
+        choice: &str,
+        answer: Option<&str>,
+        answered_by: Option<&str>,
+        now: i64,
+    ) -> Result<DevAdvance> {
+        self.respond(token, wait_id, choice, answer, answered_by, now)
+    }
 }
 
 /// The policies on this computer. The token is the policy state itself.

@@ -448,6 +448,16 @@ impl RequirementsBackend for BrainRequirements {
                 .requirements_respond(run_id, token, wait_id, choice, by),
         ) {
             Ok(r) => Ok(advance(r)),
+            Err(e)
+                if by == Some(AnsweredBy::Auto)
+                    && matches!(e, BrainClientError::Api { status: 400, .. }) =>
+            {
+                Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    tamma_workflows::devruns::ANSWER_IS_THE_PERSONS,
+                    "Only you can answer this question.",
+                ))
+            }
             Err(e) if e.is_update_required() => Err(remote_error(e)),
             Err(e) if e.code() == Some(ErrorCode::UnknownInstance) => Ok(Advance {
                 token: token.to_owned(),

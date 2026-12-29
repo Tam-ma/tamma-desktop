@@ -12193,3 +12193,316 @@ fn requirements_resume_with_run_id_retries_twice_after_restart() {
         .unwrap();
     assert_eq!(brain.next_calls.lock().unwrap().len(), 3);
 }
+
+/// An automatic answer in `requirements` is staged as pending until the server accepts it:
+/// - If the server refuses `answered_by: auto` (`ANSWER_IS_THE_PERSONS`), the staged answer is
+///   discarded, the wait returns to the person, and the refused guess never reaches the next step.
+/// - If the connection drops before the local save, the staged answer stays pending across a
+///   restart, no second answer is accepted, and once the replayed `respond` succeeds the answer
+///   is promoted and shown as Tamma's assumption (not the person's words).
+/// - A person's answer is never lost across a connection drop.
+#[test]
+fn automatic_answer_is_staged_until_server_accepts_and_discarded_on_refusal() {
+    type RespondCall = (String, String, Option<String>);
+    #[derive(Debug, Clone, Default)]
+    struct RespondScriptBrain {
+        inner: Arc<tamma_workflows::requirements::LocalBackend>,
+        respond_outcomes: Arc<Mutex<VecDeque<Result<()>>>>,
+        respond_calls: Arc<Mutex<Vec<RespondCall>>>,
+    }
+
+    impl RequirementsBackend for RespondScriptBrain {
+        fn workflow_id(&self) -> &'static str {
+            "desktop-requirements"
+        }
+
+        fn engine(&self) -> &'static str {
+            "brain"
+        }
+
+        fn start(
+            &self,
+            run_id: &str,
+            ctx: &RunContext,
+            max_rounds: u32,
+            now_ms: i64,
+        ) -> Result<Advance> {
+            let mut adv = self.inner.start(run_id, ctx, max_rounds, now_ms)?;
+            adv.remote_run_id = Some("srv-stage-1".into());
+            Ok(adv)
+        }
+
+        fn next_step(
+            &self,
+            token: &str,
+            step_seq: u32,
+            stage_id: &str,
+            receipt: &ReqReceipt,
+            now_ms: i64,
+        ) -> Result<Advance> {
+            let mut adv = self
+                .inner
+                .next_step(token, step_seq, stage_id, receipt, now_ms)?;
+            if let ReqDecision::Await(ref mut w) = adv.decision {
+                for opt in &mut w.options {
+                    if opt.id == "answer" {
+                        opt.orchestrator = true;
+                    }
+                }
+            }
+            Ok(adv)
+        }
+
+        fn respond(
+            &self,
+            run_id: &str,
+            token: &str,
+            wait_id: &str,
+            choice: &str,
+            answered_by: Option<&str>,
+            now_ms: i64,
+        ) -> Result<Advance> {
+            self.respond_calls.lock().unwrap().push((
+                wait_id.to_owned(),
+                choice.to_owned(),
+                answered_by.map(str::to_owned),
+            ));
+            if let Some(outcome) = self.respond_outcomes.lock().unwrap().pop_front() {
+                outcome?;
+            }
+            self.inner
+                .respond(run_id, token, wait_id, choice, answered_by, now_ms)
+        }
+
+        fn cancel(&self, token: &str) -> Result<Advance> {
+            self.inner.cancel(token)
+        }
+    }
+
+    // --- Case 1: Server refuses automatic answer -> discarded, wait returns to person ---
+    {
+        let h = Harness::new();
+        let model = Model::new();
+        model.push("assess", vague());
+        let brain = Arc::new(RespondScriptBrain::default());
+        brain
+            .respond_outcomes
+            .lock()
+            .unwrap()
+            .push_back(Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidRequest,
+                tamma_workflows::devruns::ANSWER_IS_THE_PERSONS,
+                "Only you can answer this question.",
+            )));
+        let wf = open(&h, &model, None, 3);
+        wf.set_waker(Arc::new(|_, _| {}));
+        set_dial(&wf, 100);
+        allow_resolve_ambiguity(&wf);
+        wf.set_requirements_brain(brain.clone());
+
+        let (work, run_id) = start(&wf, "Export invoices");
+        let r = get(&wf, &run_id);
+        assert_eq!(r["stage"], "ask");
+        let wait_id = r["wait"]["wait_id"].as_str().unwrap().to_owned();
+        let qid = r["wait"]["questions"][0]["id"].as_str().unwrap().to_owned();
+
+        // Orchestrator submits an automatic answer; server refuses it.
+        let wakes = ask_wakes(&h);
+        let (first_wake, _) = &wakes[0];
+        tamma_says(
+            &h,
+            "Answering.",
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({
+                    "workflow_id": work,
+                    "choice": "answer",
+                    "assumptions": [{"ask_id": qid, "about": "format", "chose": "REFUSED_AUTO_GUESS", "keeps_existing": true, "why": "existing"}],
+                }),
+            }],
+        );
+        tamma_says(&h, "Done.", vec![]);
+        let out = wf.orc_wake("proj", first_wake).unwrap();
+        assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+
+        // Wait must be back in human phase with orchestrator=false, and refused guess must NOT be stored.
+        let after_refusal = get(&wf, &run_id);
+        assert_eq!(after_refusal["waiting_for"], "human", "{after_refusal}");
+        assert!(
+            after_refusal["wait"]["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|o| o["orchestrator"] != json!(true)),
+            "refused wait must no longer allow automatic answers: {after_refusal}"
+        );
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        let answers_json: String = db
+            .query_row(
+                "SELECT answers FROM requirements_data WHERE run_id = ?1",
+                [&run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !answers_json.contains("REFUSED_AUTO_GUESS"),
+            "refused automatic answer must not be stored: {answers_json}"
+        );
+
+        // Now the person answers: the next step receives ONLY the person's answer.
+        wf.requirements_respond(
+            json!({
+                "run_id": run_id,
+                "wait_id": wait_id,
+                "choice": "answer",
+                "answers": [{"question_id": qid, "answer": "PERSON_REAL_CHOICE"}],
+            }),
+            "local:test",
+        )
+        .unwrap();
+        let inc_prompt = model.last_prompt("incorporate");
+        assert!(
+            inc_prompt.contains("Answer: PERSON_REAL_CHOICE"),
+            "{inc_prompt}"
+        );
+        assert!(
+            !inc_prompt.contains("REFUSED_AUTO_GUESS"),
+            "refused automatic guess leaked into incorporate prompt: {inc_prompt}"
+        );
+    }
+
+    // --- Case 2: Connection drops before local save -> staged across restart, promoted on replay ---
+    {
+        let h = Harness::new();
+        let model = Model::new();
+        model.push("assess", vague());
+        let brain = Arc::new(RespondScriptBrain::default());
+        brain
+            .respond_outcomes
+            .lock()
+            .unwrap()
+            .push_back(Err(WorkflowError::internal("transient network drop")));
+        let wf = open(&h, &model, None, 3);
+        wf.set_waker(Arc::new(|_, _| {}));
+        set_dial(&wf, 100);
+        allow_resolve_ambiguity(&wf);
+        wf.set_requirements_brain(brain.clone());
+
+        let (work, run_id) = start(&wf, "Export invoices");
+        let r = get(&wf, &run_id);
+        let wait_id = r["wait"]["wait_id"].as_str().unwrap().to_owned();
+        let qid = r["wait"]["questions"][0]["id"].as_str().unwrap().to_owned();
+
+        let wakes = ask_wakes(&h);
+        let (first_wake, _) = &wakes[0];
+        tamma_says(
+            &h,
+            "Answering.",
+            vec![ToolCall {
+                tool: "workflow.answer".into(),
+                args: json!({
+                    "workflow_id": work,
+                    "choice": "answer",
+                    "assumptions": [{"ask_id": qid, "about": "format", "chose": "STAGED_AUTO_CHOICE", "keeps_existing": true, "why": "existing"}],
+                }),
+            }],
+        );
+        tamma_says(&h, "Done.", vec![]);
+        let out = wf.orc_wake("proj", first_wake).unwrap();
+        assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+
+        // While server acceptance is not yet recorded locally, data.answers must NOT contain it,
+        // and a second answer cannot be submitted while phase == RESPOND.
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        let answers_before: String = db
+            .query_row(
+                "SELECT answers FROM requirements_data WHERE run_id = ?1",
+                [&run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !answers_before.contains("STAGED_AUTO_CHOICE"),
+            "staged answer must not enter data.answers before server acceptance: {answers_before}"
+        );
+        let dup_err = wf
+            .requirements_respond(
+                json!({
+                    "run_id": run_id,
+                    "wait_id": wait_id,
+                    "choice": "answer",
+                    "answers": [{"question_id": qid, "answer": "SECOND_DIFFERENT_CHOICE"}],
+                }),
+                "local:test",
+            )
+            .unwrap_err();
+        assert!(
+            dup_err.message.contains("already answered"),
+            "must not accept a second answer while pending: {dup_err}"
+        );
+
+        // Restart and resume: replayed respond succeeds -> promoted as Tamma's assumption (not person's).
+        drop(wf);
+        let wf2 = open(&h, &model, None, 3);
+        set_dial(&wf2, 100);
+        wf2.set_requirements_brain(brain.clone());
+        wf2.requirements_resume(json!({"project_id": "proj", "run_id": run_id}))
+            .unwrap();
+        let inc_prompt = model.last_prompt("incorporate");
+        assert!(
+            inc_prompt.contains(&format!(
+                "{} STAGED_AUTO_CHOICE",
+                tamma_workflows::requirements::stages::TAMMA_ANSWER
+            )),
+            "{inc_prompt}"
+        );
+        assert!(
+            !inc_prompt.contains("SECOND_DIFFERENT_CHOICE"),
+            "{inc_prompt}"
+        );
+    }
+
+    // --- Case 3: Person's answer survives a connection drop ---
+    {
+        let h = Harness::new();
+        let model = Model::new();
+        model.push("assess", vague());
+        let brain = Arc::new(RespondScriptBrain::default());
+        brain
+            .respond_outcomes
+            .lock()
+            .unwrap()
+            .push_back(Err(WorkflowError::internal("transient network drop")));
+        let wf = open(&h, &model, None, 3);
+        set_dial(&wf, 0);
+        wf.set_requirements_brain(brain.clone());
+
+        let (_work, run_id) = start(&wf, "Export invoices");
+        let r = get(&wf, &run_id);
+        let wait_id = r["wait"]["wait_id"].as_str().unwrap().to_owned();
+        let qid = r["wait"]["questions"][0]["id"].as_str().unwrap().to_owned();
+
+        wf.requirements_respond(
+            json!({
+                "run_id": run_id,
+                "wait_id": wait_id,
+                "choice": "answer",
+                "answers": [{"question_id": qid, "answer": "PERSON_SURVIVES_DROP"}],
+            }),
+            "local:test",
+        )
+        .unwrap();
+
+        drop(wf);
+        let wf2 = open(&h, &model, None, 3);
+        set_dial(&wf2, 0);
+        wf2.set_requirements_brain(brain.clone());
+        wf2.requirements_resume(json!({"project_id": "proj", "run_id": run_id}))
+            .unwrap();
+        let inc_prompt = model.last_prompt("incorporate");
+        assert!(
+            inc_prompt.contains("Answer: PERSON_SURVIVES_DROP"),
+            "{inc_prompt}"
+        );
+    }
+}

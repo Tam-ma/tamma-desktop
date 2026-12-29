@@ -30,8 +30,29 @@ pub const MAX_STEPS: usize = 32;
 pub const MAX_TEXT: usize = 64 * 1024;
 /// The most stage ids a step may list in `reads_stages`.
 pub const MAX_READS_STAGES: usize = 8;
-/// The most of a diff or a check output one step gets.
+/// The most of a check output one step gets. Review diffs use [`crate::inputs::MAX_REVIEW_DIFF`].
 const MAX_LIVE: usize = 48 * 1024;
+pub use crate::inputs::{
+    format_bounded_diff, format_bounded_diff_with_omitted, format_partial_review_notice,
+    BoundedDiff, MAX_REVIEW_DIFF,
+};
+/// Local-only scope for persisted partial-review block state, keyed by workflow or run id so
+/// retry-without-change and `wait_note` survive restarts without leaving this computer.
+const PARTIAL_REVIEW_SCOPE: &str = "partial_review";
+
+/// Persisted local-only state for a blocked partial review, scoped to the exact wait so
+/// unrelated `blocked` waits at other stages never display a stale partial-review notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialReviewBlock {
+    pub hash: String,
+    pub note: String,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub stage_id: String,
+    #[serde(default)]
+    pub step_seq: u32,
+}
 /// Cap on evicted run/stage tombstones kept per workflow row.
 const MAX_EVICTED_RUNS: usize = 64;
 const MAX_EVICTED_STAGES_PER_RUN: usize = 64;
@@ -54,6 +75,11 @@ pub struct KeptStep {
     /// Empty on legacy rows written before plan-hash binding; use [`KeptStep::effective_sha256`].
     #[serde(default)]
     pub sha256: String,
+    /// For `role == "user"` wait answers, the `wait_id` that produced this answer so retries of
+    /// the same wait replace in place while distinct waits on the same stage each keep their own
+    /// monotonic sequence number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_id: Option<String>,
 }
 
 impl KeptStep {
@@ -181,7 +207,7 @@ pub fn format_unavailable_reads_stages(reads_stages: &[String]) -> String {
 /// evicted `(run_id, stage_id)` pairs that no longer have any kept copy.
 fn evict_excess(steps: &mut Vec<KeptStep>, locks: &[HashLock]) -> Vec<(String, String)> {
     let unlocked: Vec<usize> = (0..steps.len())
-        .filter(|&i| !locks.iter().any(|l| l.names(&steps[i])))
+        .filter(|&i| steps[i].role != "user" && !locks.iter().any(|l| l.names(&steps[i])))
         .collect();
     let extra = unlocked.len().saturating_sub(MAX_STEPS);
     if extra == 0 {
@@ -213,7 +239,7 @@ fn evict_excess(steps: &mut Vec<KeptStep>, locks: &[HashLock]) -> Vec<(String, S
     evicted.retain(|(run, stage)| {
         !steps
             .iter()
-            .any(|s| s.run_id == *run && s.stage_id == *stage)
+            .any(|s| s.role != "user" && s.run_id == *run && s.stage_id == *stage)
     });
     evicted
 }
@@ -295,7 +321,9 @@ fn pin(kept: Vec<KeptStep>, run_id: &str, pinned: &PinnedOutput<'_>) -> Result<V
     Ok(kept
         .into_iter()
         .filter(|s| {
-            pinned.row.is(run_id, s) || !(s.run_id == run_id && s.stage_id == pinned.row.stage_id)
+            s.role == "user"
+                || pinned.row.is(run_id, s)
+                || !(s.run_id == run_id && s.stage_id == pinned.row.stage_id)
         })
         .collect())
 }
@@ -311,6 +339,61 @@ fn is_plan(s: &KeptStep) -> bool {
 }
 
 impl Workflows {
+    /// Atomically persists a person's wait answer for `(run_id, stage_id, wait_id)` inside a
+    /// single SQLite transaction. Retrying the same `wait_id` replaces its text in place;
+    /// distinct `wait_id`s on the same stage allocate monotonic `step_seq` values so identical
+    /// text across distinct waits is preserved and concurrent writers cannot overwrite each other.
+    pub fn keep_cloud_user_answer(
+        &self,
+        wf: &WorkflowRow,
+        run_id: &str,
+        stage_id: &str,
+        wait_id: &str,
+        text: &str,
+    ) -> Result<()> {
+        self.tx(|tx| {
+            let mut steps: Vec<KeptStep> = inputs::kept(tx, SCOPE, &wf.workflow_id)?
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let existing_seq = steps
+                .iter()
+                .find(|s| {
+                    s.role == "user" && s.run_id == run_id && s.wait_id.as_deref() == Some(wait_id)
+                })
+                .map(|s| s.step_seq);
+            let step_seq = match existing_seq {
+                Some(seq) => {
+                    steps.retain(|s| {
+                        !(s.role == "user"
+                            && s.run_id == run_id
+                            && s.wait_id.as_deref() == Some(wait_id))
+                    });
+                    seq
+                }
+                None => steps
+                    .iter()
+                    .filter(|s| s.role == "user" && s.run_id == run_id && s.stage_id == stage_id)
+                    .map(|s| s.step_seq)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1),
+            };
+            let truncated = text.len() > MAX_TEXT;
+            let sha256 = crate::requirements::stages::sha256_hex(text.as_bytes());
+            steps.push(KeptStep {
+                run_id: run_id.to_owned(),
+                role: "user".to_owned(),
+                stage_id: stage_id.to_owned(),
+                step_seq,
+                text: cut(text, MAX_TEXT),
+                truncated,
+                sha256,
+                wait_id: Some(wait_id.to_owned()),
+            });
+            inputs::keep(tx, SCOPE, &wf.workflow_id, &serde_json::to_value(&steps)?)
+        })
+    }
+
     /// Keeps one step's output (the text the server only has a hash of) for later steps.
     pub fn keep_cloud_output(
         &self,
@@ -341,6 +424,7 @@ impl Workflows {
                 text: cut(text, MAX_TEXT),
                 truncated,
                 sha256,
+                wait_id: None,
             });
             let evicted = evict_excess(&mut steps, &hash_locks(tx, &wf.workflow_id)?);
             let mut tombstones: std::collections::BTreeMap<String, Vec<String>> =
@@ -585,7 +669,10 @@ impl Workflows {
         let id_of = |s: &KeptStep| format!("tamma-ai:{}:{}:{}", s.role, s.stage_id, s.step_seq);
         for req_stage in step.reads_stages {
             match kept.iter().rev().find(|s| {
-                s.stage_id == *req_stage && !s.run_id.is_empty() && s.run_id == step.run_id
+                s.role != "user"
+                    && s.stage_id == *req_stage
+                    && !s.run_id.is_empty()
+                    && s.run_id == step.run_id
             }) {
                 None => set.mark_missing_stage(req_stage),
                 Some(s) if s.text.trim().is_empty() => set.mark_missing_stage(req_stage),
@@ -636,7 +723,7 @@ impl Workflows {
             .cloud_outputs(workflow_id)?
             .into_iter()
             .rev()
-            .find(|s| !run_id.is_empty() && s.run_id == run_id))
+            .find(|s| !run_id.is_empty() && s.run_id == run_id && s.role != "user"))
     }
 
     /// Appends one successfully filed issue (`{number, url, reused, doc_location}`) to the
@@ -709,7 +796,7 @@ impl Workflows {
         Ok(kept
             .into_iter()
             .rev()
-            .find(|s| s.run_id == run_id && s.stage_id == stage_id))
+            .find(|s| s.run_id == run_id && s.stage_id == stage_id && s.role != "user"))
     }
 
     /// Resolves the local step output to show to the person (and hash-bind) for a human wait in
@@ -735,7 +822,7 @@ impl Workflows {
         let kept: Vec<KeptStep> = self
             .cloud_outputs(workflow_id)?
             .into_iter()
-            .filter(|s| s.run_id == run_id)
+            .filter(|s| s.run_id == run_id && s.role != "user")
             .collect();
         if let Some(bind_key) = binds.filter(|s| !s.is_empty()) {
             if let Some(exact) = kept.iter().rev().find(|s| s.stage_id == bind_key) {
@@ -764,7 +851,58 @@ impl Workflows {
     /// request, the person's answers and the approved requirements, then what the step's role
     /// needs from earlier steps, the change and Tamma's own checks. Fails closed when a needed
     /// input the run has would be left out; records the step's input set.
+    /// Persists the full diff SHA-256, local human notice, and exact wait scope for a blocked
+    /// partial review so retrying an unchanged diff starts no new AI turn and `wait_note`
+    /// survives restarts while matching only that wait. Never leaves this computer.
+    pub fn record_partial_review_block(
+        &self,
+        workflow_id: &str,
+        block: &PartialReviewBlock,
+    ) -> Result<()> {
+        let val = serde_json::to_value(block)?;
+        self.tx(|tx| inputs::keep(tx, PARTIAL_REVIEW_SCOPE, workflow_id, &val))
+    }
+
+    /// Loads the persisted [`PartialReviewBlock`] for `workflow_id`, if any.
+    pub fn load_partial_review_block(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<PartialReviewBlock>> {
+        self.read(|c| {
+            Ok(inputs::kept(c, PARTIAL_REVIEW_SCOPE, workflow_id)?
+                .and_then(|v| serde_json::from_value(v).ok()))
+        })
+    }
+
+    /// Clears any persisted partial-review block once the diff changes or a review completes.
+    pub fn clear_partial_review_block(&self, workflow_id: &str) -> Result<()> {
+        self.tx(|tx| inputs::forget(tx, PARTIAL_REVIEW_SCOPE, workflow_id))
+    }
+
+    /// Builds the local context section for `step` using [`MAX_REVIEW_DIFF`] as the diff cap.
     pub fn cloud_turn_inputs(&self, wf: &WorkflowRow, step: &CloudStep<'_>) -> Result<String> {
+        self.cloud_turn_inputs_with_diff_limit(wf, step, MAX_REVIEW_DIFF)
+    }
+
+    /// Builds the local context section for `step` with an explicit byte limit for `step.diff`
+    /// (allowing argv-based harnesses to enforce platform-safe command-line limits while stdin /
+    /// protocol harnesses use [`MAX_REVIEW_DIFF`]).
+    pub fn cloud_turn_inputs_with_diff_limit(
+        &self,
+        wf: &WorkflowRow,
+        step: &CloudStep<'_>,
+        max_diff_bytes: usize,
+    ) -> Result<String> {
+        self.cloud_turn_inputs_with_diff_limit_and_omitted(wf, step, max_diff_bytes, &[])
+    }
+
+    pub fn cloud_turn_inputs_with_diff_limit_and_omitted(
+        &self,
+        wf: &WorkflowRow,
+        step: &CloudStep<'_>,
+        max_diff_bytes: usize,
+        omitted_files: &[String],
+    ) -> Result<String> {
         let explicit_reads = !step.reads_stages.is_empty();
         let turn_id = format!(
             "{}:{}:{}:{}",
@@ -831,6 +969,29 @@ impl Workflows {
             out.push_str("\n\n");
             out.push_str(a);
         }
+        // Person's typed wait answers and directions saved locally for this run (never sent to
+        // the server; injected whole, newest first, so they reach every subsequent step).
+        let local_user_answers: Vec<&KeptStep> = kept
+            .iter()
+            .rev()
+            .filter(|s| s.role == "user" && s.run_id == step.run_id && !s.text.trim().is_empty())
+            .collect();
+        if !local_user_answers.is_empty() {
+            available.insert(InputKind::Answers);
+            set.add(InputKind::Answers, &format!("wait-answers:{}", step.run_id));
+            let mut body = String::new();
+            for ans in &local_user_answers {
+                if !body.is_empty() {
+                    body.push_str("\n\n");
+                }
+                body.push_str(&format!("[stage: {}]\n{}", ans.stage_id, ans.text));
+            }
+            section(
+                &mut out,
+                "The person's own answers and directions (newest first):",
+                &body,
+            );
+        }
         if let Some(a) = &asked.approved {
             available.insert(InputKind::Requirements);
             set.add(InputKind::Requirements, &a.input_id());
@@ -851,7 +1012,10 @@ impl Workflows {
             let run_evicted = evicted.get(step.run_id);
             for req_stage in step.reads_stages {
                 match kept.iter().rev().find(|s| {
-                    s.stage_id == *req_stage && !s.run_id.is_empty() && s.run_id == step.run_id
+                    s.role != "user"
+                        && s.stage_id == *req_stage
+                        && !s.run_id.is_empty()
+                        && s.run_id == step.run_id
                 }) {
                     None => {
                         set.mark_missing_stage(req_stage);
@@ -904,17 +1068,18 @@ impl Workflows {
             }
             if let Some(diff) = step.diff.filter(|d| !d.trim().is_empty()) {
                 available.insert(InputKind::Diff);
-                set.add(
-                    InputKind::Diff,
-                    &format!(
-                        "diff:{}",
-                        &crate::requirements::stages::sha256_hex(diff.as_bytes())[..16]
-                    ),
-                );
+                let bounded =
+                    inputs::format_bounded_diff_with_omitted(diff, max_diff_bytes, omitted_files);
+                let id = if bounded.partial {
+                    format!("diff:{}:partial", bounded.shown_sha256_prefix())
+                } else {
+                    format!("diff:{}", bounded.shown_sha256_prefix())
+                };
+                set.add(InputKind::Diff, &id);
                 section(
                     &mut out,
                     "Local diff to review (given as data):",
-                    &inputs::fenced("tamma-diff", diff, MAX_LIVE),
+                    &inputs::fenced_verbatim("tamma-diff", &bounded.shown),
                 );
             }
             if let Some(checks) = step.checks.filter(|c| !c.trim().is_empty()) {
@@ -923,7 +1088,12 @@ impl Workflows {
                 section(
                     &mut out,
                     "Local verification output (Tamma ran the checks itself):",
-                    &inputs::fenced("tamma-check-output", checks, MAX_LIVE),
+                    &inputs::fenced_tail_with_notice(
+                        "tamma-check-output",
+                        checks,
+                        MAX_LIVE,
+                        "CHECK OUTPUT",
+                    ),
                 );
             }
         } else {
@@ -987,17 +1157,21 @@ impl Workflows {
             if let Some(diff) = step.diff.filter(|d| !d.trim().is_empty()) {
                 available.insert(InputKind::Diff);
                 if wants(InputKind::Diff) {
-                    set.add(
-                        InputKind::Diff,
-                        &format!(
-                            "diff:{}",
-                            &crate::requirements::stages::sha256_hex(diff.as_bytes())[..16]
-                        ),
+                    let bounded = inputs::format_bounded_diff_with_omitted(
+                        diff,
+                        max_diff_bytes,
+                        omitted_files,
                     );
+                    let id = if bounded.partial {
+                        format!("diff:{}:partial", bounded.shown_sha256_prefix())
+                    } else {
+                        format!("diff:{}", bounded.shown_sha256_prefix())
+                    };
+                    set.add(InputKind::Diff, &id);
                     section(
                         &mut out,
                         "Local diff to review (given as data):",
-                        &inputs::fenced("tamma-diff", diff, MAX_LIVE),
+                        &inputs::fenced_verbatim("tamma-diff", &bounded.shown),
                     );
                 }
             }
@@ -1008,7 +1182,12 @@ impl Workflows {
                     section(
                         &mut out,
                         "Local verification output (Tamma ran the checks itself):",
-                        &inputs::fenced("tamma-check-output", checks, MAX_LIVE),
+                        &inputs::fenced_tail_with_notice(
+                            "tamma-check-output",
+                            checks,
+                            MAX_LIVE,
+                            "CHECK OUTPUT",
+                        ),
                     );
                 }
             }
@@ -1479,6 +1658,7 @@ mod plan_binding_tests {
             text: format!("cut body{CUT_MARKER}"),
             truncated: false,
             sha256: String::new(),
+            wait_id: None,
         };
         assert!(legacy.is_truncated());
         assert_eq!(

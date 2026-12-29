@@ -93,10 +93,20 @@ impl BrainDev {
 /// An `n/a` Tamma did not accept (`na_refused`) is kept locally as a failed item; it goes as
 /// `n/a` with no evidence, which the cell reads as an evidence gap: a refusal, never a measured
 /// failure. An item that really failed (a build Tamma ran included) goes as `failed`.
+#[cfg(test)]
 pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
+    let store = tamma_brain_client::BrainStore::open_in_memory().expect("in-memory brain store");
+    wire_receipt_for_run(r, "local", &store).expect("in-memory finding mapping")
+}
+
+pub(crate) fn wire_receipt_for_run(
+    r: &StepReceipt,
+    run_id: &str,
+    store: &tamma_brain_client::BrainStore,
+) -> Result<WireReceipt> {
     // Whether the turn was stopped is the local policy's business, not the cell's; the names of
     // the new tests that already pass are the project's, and stay on this computer.
-    let r = StepReceipt {
+    let mut r = StepReceipt {
         turn_stopped: false,
         tests_measured: false,
         tests_passed: r.tests_passed.filter(|passed| *passed || r.tests_measured),
@@ -108,6 +118,12 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
                     x.evidence = String::new();
                 }
             }
+            // Normalize any legacy persisted `fail_reason: "other"` into the contract-accepted
+            // `"test_error"` so already-saved pending receipts can be delivered once without
+            // re-running the turn or double-counting.
+            if c.fail_reason.as_deref() == Some("other") {
+                c.fail_reason = Some("test_error".into());
+            }
             tamma_workflows::devruns::receipt::CodingReceipt {
                 already_passing: None,
                 head_red_tests_sha256: None,
@@ -118,9 +134,29 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
         }),
         ..r.clone()
     };
-    serde_json::to_value(&r)
+    // Tracker URL never leaves this computer; only number, reused, and doc_location cross.
+    if let Some(filed) = r.filed_issue.as_mut() {
+        filed.url = None;
+    }
+    // Map model-written finding ids to opaque per-run wire ids (`f-<8 hex>-<n>`) and normalize
+    // severity/category to closed allowlists before sending to the server. Fail closed on
+    // storage failure rather than substituting unstable positional fallback ids.
+    if let Some(issues) = r.review_issues.as_mut() {
+        for issue in issues.iter_mut() {
+            let norm_sev = tamma_brain_client::protocol::normalize_review_severity(&issue.severity);
+            let norm_cat = tamma_brain_client::protocol::normalize_review_category(&issue.category);
+            let wire_id = store
+                .map_finding_id(run_id, &issue.id, norm_sev, norm_cat)
+                .map_err(remote_error)?;
+            issue.id = wire_id;
+            issue.severity = norm_sev.to_owned();
+            issue.category = norm_cat.to_owned();
+            issue.assessment = None;
+        }
+    }
+    Ok(serde_json::to_value(&r)
         .and_then(serde_json::from_value)
-        .expect("the runtime's StepReceipt has the Brain client's StepReceipt shape")
+        .expect("the runtime's StepReceipt has the Brain client's StepReceipt shape"))
 }
 
 /// Parses Engine 12 `tracker_action` (`action: "file_issue"`) parameters for devrun steps.
@@ -371,10 +407,54 @@ pub(crate) fn decision(kind: Kind, d: Decision) -> DevDecision {
     }
 }
 
-fn advance(kind: Kind, r: NextStepResponse) -> DevAdvance {
+/// Appends a local legend (`f-<8 hex>-<n> = <reviewer's local id>`) to any server brief that
+/// mentions opaque wire finding ids belonging to `run_id` so repair/review turns know which
+/// local finding is meant without ever disclosing another run's findings.
+fn append_local_finding_legend(
+    brief: &mut String,
+    run_id: &str,
+    store: &tamma_brain_client::BrainStore,
+) {
+    let mut seen = Vec::new();
+    let mut rest = brief.as_str();
+    while let Some(pos) = rest.find("f-") {
+        let candidate_slice = &rest[pos..];
+        let end = candidate_slice
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .unwrap_or(candidate_slice.len());
+        let token = &candidate_slice[..end];
+        if tamma_brain_client::protocol::is_opaque_finding_id(token)
+            && !seen.iter().any(|s: &String| s == token)
+        {
+            seen.push(token.to_owned());
+        }
+        rest = &candidate_slice[end.max(2)..];
+    }
+    let mut legend = Vec::new();
+    for wire_id in seen {
+        if let Ok(Some(found)) = store.lookup_finding_by_wire_id(run_id, &wire_id) {
+            legend.push(format!("- {wire_id} = {}", found.model_id));
+        }
+    }
+    if !legend.is_empty() {
+        brief.push_str("\n\nLocal finding IDs (wire id = reviewer finding id):\n");
+        brief.push_str(&legend.join("\n"));
+    }
+}
+
+fn advance(
+    kind: Kind,
+    r: NextStepResponse,
+    run_id: Option<&str>,
+    store: &tamma_brain_client::BrainStore,
+) -> DevAdvance {
+    let mut dec = decision(kind, r.decision);
+    if let (Some(rid), DevDecision::Execute { ref mut brief, .. }) = (run_id, &mut dec) {
+        append_local_finding_legend(brief, rid, store);
+    }
     DevAdvance {
         token: r.run_token,
-        decision: decision(kind, r.decision),
+        decision: dec,
         remote_run_id: None,
         stale: false,
     }
@@ -496,22 +576,47 @@ impl DevBackend for BrainDev {
         step_seq: u32,
         stage_id: &str,
         receipt: &StepReceipt,
+        now: i64,
+    ) -> Result<DevAdvance> {
+        self.next_step_for_run("devrun", token, step_seq, stage_id, receipt, now)
+    }
+
+    fn next_step_for_run(
+        &self,
+        run_id: &str,
+        token: &str,
+        step_seq: u32,
+        stage_id: &str,
+        receipt: &StepReceipt,
         _: i64,
     ) -> Result<DevAdvance> {
         let req = NextStepRequest {
             run_token: token.to_owned(),
             step_seq,
             stage_id: stage_id.to_owned(),
-            receipt: wire_receipt(receipt),
+            receipt: wire_receipt_for_run(receipt, run_id, self.service.store())?,
         };
         match self.block(self.service.devrun_next_step(&req)) {
-            Ok(r) => Ok(advance(self.kind, r)),
+            Ok(r) => Ok(advance(self.kind, r, Some(run_id), self.service.store())),
             Err(e) => refused(token, e),
         }
     }
 
     fn respond(
         &self,
+        token: &str,
+        wait_id: &str,
+        choice: &str,
+        answer: Option<&str>,
+        answered_by: Option<&str>,
+        now: i64,
+    ) -> Result<DevAdvance> {
+        self.respond_for_run("devrun", token, wait_id, choice, answer, answered_by, now)
+    }
+
+    fn respond_for_run(
+        &self,
+        run_id: &str,
         token: &str,
         wait_id: &str,
         choice: &str,
@@ -524,7 +629,7 @@ impl DevBackend for BrainDev {
             self.service
                 .devrun_respond(token, wait_id, choice, answer, by),
         ) {
-            Ok(r) => Ok(advance(self.kind, r)),
+            Ok(r) => Ok(advance(self.kind, r, Some(run_id), self.service.store())),
             Err(e) => answer_refused(token, answered_by, e),
         }
     }
@@ -536,7 +641,7 @@ impl DevBackend for BrainDev {
             // Any other answer is an error: the token stays for the next resume.
             Ok(mut r) => {
                 r.decision = cancel_answer(r.decision)?;
-                Ok(advance(self.kind, r))
+                Ok(advance(self.kind, r, None, self.service.store()))
             }
             Err(e) => cancel_refused(token, e),
         }
@@ -959,15 +1064,44 @@ mod tests {
                 serde_json::to_value(&r).unwrap()["status"],
                 serde_json::to_value(&wire).unwrap()["status"]
             );
-            // A `file_issue` step's issue and its `unsupported` note reach the cell.
+            // A `file_issue` step's issue reaches the cell without its tracker URL.
             assert_eq!(wire.filed_issue.as_ref().map(|f| f.number), Some(812));
-            assert_eq!(wire.notes.as_deref(), Some("unsupported"));
-            // The self-review's findings reach the cell as sent.
             assert_eq!(
-                serde_json::to_value(&wire).unwrap()["review_issues"],
-                json!([{"id": "nan-sort", "severity": "major", "category": "edge_case"}])
+                wire.filed_issue.as_ref().and_then(|f| f.url.as_deref()),
+                None
             );
+            assert_eq!(wire.notes.as_deref(), Some("unsupported"));
+            // Self-review findings reach the cell with opaque ids and closed severity/category.
+            let wire_issues = wire.review_issues.as_ref().unwrap();
+            assert_eq!(wire_issues.len(), 1);
+            assert!(
+                tamma_brain_client::protocol::is_opaque_finding_id(&wire_issues[0].id),
+                "{:?}",
+                wire_issues[0]
+            );
+            assert_eq!(wire_issues[0].severity, "major");
+            assert_eq!(wire_issues[0].category, "other");
         }
+        // Server briefs naming an opaque wire finding id get a local legend back to the
+        // reviewer's original finding id.
+        let store = tamma_brain_client::BrainStore::open_in_memory().unwrap();
+        let wire_id = store
+            .map_finding_id("run-legend", "nan-sort", "major", "other")
+            .unwrap();
+        let mut brief = format!("Open findings: {wire_id} (major, other). Please fix.");
+        append_local_finding_legend(&mut brief, "run-legend", &store);
+        assert!(
+            brief.contains(&format!("- {wire_id} = nan-sort")),
+            "expected local finding legend in brief: {brief}"
+        );
+        // A different run's brief referencing the same wire id must never disclose `run-legend`'s
+        // private reviewer finding id.
+        let mut other_brief = format!("Open findings: {wire_id} (major, other). Please fix.");
+        append_local_finding_legend(&mut other_brief, "other-run", &store);
+        assert!(
+            !other_brief.contains("nan-sort"),
+            "cross-run finding id must not be disclosed: {other_brief}"
+        );
     }
 
     #[test]
@@ -1691,5 +1825,35 @@ mod tests {
             matches!(bad_tracker, DevDecision::Halt { ref code, .. } if code == "tracker_action.unsupported"),
             "unsupported tracker_action in devrun must halt closed: {bad_tracker:?}"
         );
+    }
+
+    #[test]
+    fn every_app_fail_reason_and_legacy_other_passes_wire_validation() {
+        // Every fail_reason the app can produce plus legacy persisted `"other"` must normalize
+        // to a wire-valid fail_reason accepted by `tamma_brain_client::devruns`.
+        for (raw, expected) in [
+            ("assertion", "assertion"),
+            ("missing_code", "missing_code"),
+            ("test_error", "test_error"),
+            ("environment", "environment"),
+            ("other", "test_error"),
+        ] {
+            let mut r = StepReceipt::succeeded();
+            r.coding = Some(tamma_workflows::devruns::receipt::CodingReceipt {
+                fail_reason: Some(raw.into()),
+                ..Default::default()
+            });
+            let wire = wire_receipt(&r);
+            let actual = wire
+                .coding
+                .as_ref()
+                .and_then(|c| c.fail_reason.as_deref())
+                .unwrap();
+            assert_eq!(actual, expected, "raw `{raw}`");
+            assert!(
+                ["assertion", "missing_code", "test_error", "environment"].contains(&actual),
+                "wire fail_reason `{actual}` must be in the allowed wire set"
+            );
+        }
     }
 }

@@ -10405,6 +10405,95 @@ impl ProviderHub {
         })
     }
 
+    /// True if an account uses a local HTTP driver whose active context window is unknown and
+    /// may silently drop leading prompt tokens while returning HTTP 200 (`Ollama`, `LmStudio`).
+    pub fn is_local_unknown_window_account(&self, account_id: &str) -> bool {
+        let inner = self.lock();
+        inner.state.registry.get(account_id).is_some_and(|inst| {
+            matches!(
+                inst.driver,
+                crate::ids::DriverKind::Ollama | crate::ids::DriverKind::LmStudio
+            )
+        })
+    }
+
+    /// True if at least one admissible account delivers prompts via stdin/JSON-RPC/HTTP rather
+    /// than command-line `argv`.
+    pub fn has_non_argv_admissible_account(&self) -> bool {
+        let inner = self.lock();
+        inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .any(|inst| inst.admissible() && !Self::is_argv_prompt_driver(inst))
+    }
+
+    /// Account IDs of currently admissible accounts that deliver prompts via command-line
+    /// `argv` (`cursor`, `gemini`, or `opencode` without `serve_bridge`).
+    pub fn argv_prompt_account_ids(&self) -> Vec<String> {
+        let inner = self.lock();
+        inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .filter(|inst| inst.admissible() && Self::is_argv_prompt_driver(inst))
+            .map(|inst| inst.instance_id.as_str().to_owned())
+            .collect()
+    }
+
+    fn is_argv_prompt_driver(inst: &ProviderInstance) -> bool {
+        match inst.driver {
+            crate::ids::DriverKind::Cursor | crate::ids::DriverKind::Gemini => true,
+            crate::ids::DriverKind::OpenCode => {
+                inst.config.get("transport").and_then(Value::as_str) != Some("serve_bridge")
+            }
+            _ => false,
+        }
+    }
+
+    /// True if any currently admissible (enabled, non-removed) account delivers prompts via
+    /// command-line arguments (`argv`) rather than stdin/JSON-RPC/HTTP (`opencode` without
+    /// `serve_bridge`, `cursor`, or `gemini`).
+    pub fn has_argv_prompt_account(&self) -> bool {
+        let inner = self.lock();
+        inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .any(|inst| inst.admissible() && Self::is_argv_prompt_driver(inst))
+    }
+
+    /// Byte cap for review and pre-merge diffs:
+    /// - macOS: always 256 KB (argv handles >600 KB on macOS).
+    /// - Linux / Windows: 256 KB unless an admissible argv-based CLI account (`cursor`,
+    ///   `gemini`, `opencode` CLI) is enabled, in which case 48 KB (Linux) or 12 KB (Windows)
+    ///   so even a quote-heavy JSON-escaped diff plus prompt stays under OS argv limits
+    ///   (Linux 128 KB/arg, Windows 32 KB CreateProcessW).
+    pub fn review_diff_limit(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        {
+            256 * 1024
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if self.has_argv_prompt_account() {
+                #[cfg(windows)]
+                {
+                    12 * 1024
+                }
+                #[cfg(not(windows))]
+                {
+                    48 * 1024
+                }
+            } else {
+                256 * 1024
+            }
+        }
+    }
+
     fn restriction_gate(
         &self,
         spec: &TurnSpec,

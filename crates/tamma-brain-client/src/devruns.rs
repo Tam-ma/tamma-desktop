@@ -19,10 +19,10 @@ use crate::triage::ALLOWED_KINDS;
 pub const DESKTOP_DEBUG_WORKFLOW_ID: &str = "desktop-debug";
 /// The server workflow that writes one task test-first.
 pub const DESKTOP_CODING_WORKFLOW_ID: &str = "desktop-coding";
-/// The issue title a debug start sends (`DesktopDebugPolicy.SafeIssueJson`).
-pub const DEBUG_REQUEST_TITLE: &str = "Desktop bug report";
+/// The issue title a debug start sends (the request itself stays here).
+pub const DEBUG_REQUEST_TITLE: &str = crate::protocol::WIRE_REQUEST_TITLE;
 /// The issue title a coding start sends (the task itself stays here).
-pub const CODING_REQUEST_TITLE: &str = "Desktop task";
+pub const CODING_REQUEST_TITLE: &str = crate::protocol::WIRE_REQUEST_TITLE;
 /// The label of a review fix round.
 pub const REVISION_LABEL: &str = "tamma:revision";
 
@@ -47,6 +47,32 @@ pub fn allowed_labels(labels: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Refuses flow-steering labels that `allowed_labels` no longer forwards to the server, so a
+/// caller passing e.g. `--label plan-approval` gets a clear refusal instead of silent loss.
+pub fn check_unsupported_start_labels(labels: &[String]) -> crate::BrainResult<()> {
+    for raw in labels {
+        let l = raw.trim().to_ascii_lowercase();
+        let is_dropped_control = matches!(
+            l.as_str(),
+            "plan-approval"
+                | "require-plan-approval"
+                | "plan-decision"
+                | "fanout"
+                | "epic"
+                | "tamma:fanout"
+        ) || l
+            .strip_prefix("fanout:")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if is_dropped_control {
+            return Err(crate::BrainClientError::Invalid(format!(
+                "label `{}` is not supported in this release and would be ignored; remove it before starting the run",
+                raw.trim()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The start body of a debug or coding run.
@@ -520,7 +546,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             body["issue"],
-            json!({"title": "Desktop task", "summary": "",
+            json!({"title": "-", "summary": "",
                 "labels": ["tamma:backend-bug", "tamma:revision", "bug"]})
         );
         assert_eq!(body["protocol_version"], "v2");
@@ -532,7 +558,7 @@ mod tests {
         ))
         .unwrap();
         let dbg = start_request(DESKTOP_DEBUG_WORKFLOW_ID, context(), &[], "dbg-1");
-        assert_eq!(dbg.issue.title, "Desktop bug report");
+        assert_eq!(dbg.issue.title, "-");
     }
 
     #[test]

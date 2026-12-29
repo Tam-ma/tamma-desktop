@@ -2981,6 +2981,20 @@ pub struct StaleEditRequest {
     pub edit: StaleEdit,
 }
 
+/// Result of a single-read check of a project's live GitHub `origin` push address against
+/// remembered local-only mode and confirmed project repository bindings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushTargetCheck {
+    /// No GitHub `origin` push URL or no project-bound GitHub account.
+    NoTarget,
+    /// Project has remembered "Work only on this computer" mode enabled.
+    LocalOnly,
+    /// Live `origin` matches the project's confirmed repository (same slug verified).
+    Confirmed(String),
+    /// Live `origin` is not confirmed for this project.
+    Unconfirmed { host: String, repo: String },
+}
+
 /// Remote forge (Git push, pull requests, merges).
 pub trait Forge: Send + Sync + Debug {
     fn skip(&self, _req: &EffectRequest) -> Result<Option<Value>, PortError> {
@@ -3024,6 +3038,30 @@ pub trait Forge: Send + Sync + Debug {
         Err(PortError::fatal(
             "no forge connector here can tell who opened a pull request",
         ))
+    }
+    /// Single-lookup check of the project's live GitHub `origin` push target against
+    /// remembered local-only mode and confirmed project repository bindings.
+    fn check_push_target(
+        &self,
+        project_id: &str,
+        repo: &std::path::Path,
+    ) -> Result<PushTargetCheck, PortError> {
+        if self.is_project_local_only(project_id)? {
+            return Ok(PushTargetCheck::LocalOnly);
+        }
+        match self.unconfirmed_push_target(project_id, repo)? {
+            Some((host, slug)) => Ok(PushTargetCheck::Unconfirmed { host, repo: slug }),
+            None => Ok(PushTargetCheck::NoTarget),
+        }
+    }
+    /// Returns `Some((host, owner_repo))` when the project currently has a GitHub `origin`
+    /// push URL with a project-bound GitHub account (whether confirmed or not).
+    fn live_github_push_target(
+        &self,
+        _project_id: &str,
+        _repo: &std::path::Path,
+    ) -> Result<Option<(String, String)>, PortError> {
+        Ok(None)
     }
     /// Returns `Some((host, owner_repo))` when the project has a GitHub `origin` push URL
     /// with a project-bound GitHub account, is not in remembered local-only mode, and has no
@@ -3348,6 +3386,11 @@ pub trait ChatModel: Send + Sync + Debug {
         None
     }
 
+    /// Byte cap for pre-merge review diffs sent through this chat model.
+    fn max_review_diff_bytes(&self) -> usize {
+        crate::inputs::MAX_REVIEW_DIFF
+    }
+
     /// Runs a reply turn that can also be aborted early via a per-call cancel flag (used by
     /// bounded-timeout callers so a cancel before registration only affects that one call).
     fn reply_cancellable(
@@ -3429,6 +3472,10 @@ impl ChatModel for HubChat {
 
     fn has_approval_gated_program(&self) -> Option<bool> {
         Some(self.hub.has_approval_gated_account())
+    }
+
+    fn max_review_diff_bytes(&self) -> usize {
+        self.hub.review_diff_limit()
     }
 
     fn forget_turn(&self, req: &ChatRequest) {

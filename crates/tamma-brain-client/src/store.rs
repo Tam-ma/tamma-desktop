@@ -83,6 +83,42 @@ CREATE TABLE IF NOT EXISTS github_seat_bindings (
     problem           TEXT,
     PRIMARY KEY (seat_key, project_id)
 );
+CREATE TABLE IF NOT EXISTS brain_local_requests (
+    run_id            TEXT PRIMARY KEY,
+    title             TEXT NOT NULL,
+    summary           TEXT NOT NULL,
+    created_at        TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS brain_local_answers (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id            TEXT NOT NULL,
+    stage_id          TEXT NOT NULL,
+    wait_id           TEXT NOT NULL,
+    choice            TEXT NOT NULL,
+    answer            TEXT NOT NULL,
+    created_at        TEXT NOT NULL,
+    UNIQUE(run_id, wait_id)
+);
+CREATE INDEX IF NOT EXISTS brain_local_answers_run ON brain_local_answers(run_id, id DESC);
+CREATE TABLE IF NOT EXISTS brain_local_findings (
+    run_id            TEXT NOT NULL,
+    run_hex           TEXT NOT NULL,
+    seq               INTEGER NOT NULL,
+    wire_id           TEXT NOT NULL,
+    model_id          TEXT NOT NULL,
+    severity          TEXT NOT NULL,
+    category          TEXT NOT NULL,
+    PRIMARY KEY (run_id, model_id),
+    UNIQUE (run_id, wire_id)
+);
+CREATE INDEX IF NOT EXISTS brain_local_findings_wire ON brain_local_findings(wire_id);
+CREATE TABLE IF NOT EXISTS brain_person_rejected_stages (
+    run_id            TEXT NOT NULL,
+    stage_id          TEXT NOT NULL,
+    wait_kind         TEXT NOT NULL,
+    created_at        TEXT NOT NULL,
+    PRIMARY KEY (run_id, stage_id, wait_kind)
+);
 ";
 
 /// Run lifecycle states.
@@ -150,6 +186,33 @@ impl BrainSettings {
             Engine::Lite => self.lite_device_registered || (free && self.device_registered),
         }
     }
+}
+
+/// Request text kept strictly on this computer for a run (never sent to the server).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalRequest {
+    pub title: String,
+    pub summary: String,
+}
+
+/// One typed wait answer kept strictly on this computer (never sent to the server).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalWaitAnswer {
+    pub run_id: String,
+    pub stage_id: String,
+    pub wait_id: String,
+    pub choice: String,
+    pub answer: String,
+}
+
+/// Mapping between an opaque wire finding id (`f-<8 hex>-<n>`) and the reviewer's local finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalFinding {
+    pub run_id: String,
+    pub wire_id: String,
+    pub model_id: String,
+    pub severity: String,
+    pub category: String,
 }
 
 /// Opaque run metadata row.
@@ -374,8 +437,21 @@ impl BrainStore {
     }
 
     pub fn insert_run(&self, run: &NewRun<'_>) -> BrainResult<bool> {
+        self.insert_run_with_request(run, None)
+    }
+
+    /// Inserts a root run row and, atomically in the same SQLite transaction, its local request
+    /// title and summary when first inserted so a storage failure never strands an active run
+    /// without its local request context.
+    pub fn insert_run_with_request(
+        &self,
+        run: &NewRun<'_>,
+        local_request: Option<(&str, &str)>,
+    ) -> BrainResult<bool> {
         let at = now();
-        let inserted = self.lock()?.execute(
+        let conn = self.lock()?;
+        let tx = conn.unchecked_transaction()?;
+        let inserted = tx.execute(
             "INSERT INTO brain_runs (run_id, parent_run_id, depth, workflow_id, pack_version,
                 workflow_version, status, stage_id, step_seq, run_token, delivers_changes,
                 created_at, updated_at)
@@ -396,6 +472,16 @@ impl BrainStore {
                 at,
             ],
         )?;
+        if inserted == 1 {
+            if let Some((title, summary)) = local_request {
+                tx.execute(
+                    "INSERT OR IGNORE INTO brain_local_requests (run_id, title, summary, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![run.run_id, title, summary, at],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(inserted == 1)
     }
 
@@ -545,6 +631,257 @@ impl BrainStore {
     pub fn clear_catalog(&self) -> BrainResult<()> {
         self.lock()?.execute("DELETE FROM workflow_catalog", [])?;
         Ok(())
+    }
+
+    /// Saves the local request title and summary for `run_id` once (never overwriting an
+    /// existing run's request on a replayed start) so it is injected into step briefs locally
+    /// without leaving this computer.
+    pub fn save_local_request(&self, run_id: &str, title: &str, summary: &str) -> BrainResult<()> {
+        self.lock()?.execute(
+            "INSERT OR IGNORE INTO brain_local_requests (run_id, title, summary, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![run_id, title, summary, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Loads the local request for `run_id`, walking `parent_run_id` ancestors in `brain_runs`
+    /// so child/part runs inherit the root run's local request across restarts.
+    pub fn local_request(&self, run_id: &str) -> BrainResult<Option<LocalRequest>> {
+        let conn = self.lock()?;
+        let mut current = Some(run_id.to_owned());
+        for _ in 0..8 {
+            let Some(id) = current else {
+                break;
+            };
+            if let Some(req) = conn
+                .query_row(
+                    "SELECT title, summary FROM brain_local_requests WHERE run_id = ?1",
+                    params![&id],
+                    |r| {
+                        Ok(LocalRequest {
+                            title: r.get(0)?,
+                            summary: r.get(1)?,
+                        })
+                    },
+                )
+                .optional()?
+            {
+                return Ok(Some(req));
+            }
+            current = conn
+                .query_row(
+                    "SELECT parent_run_id FROM brain_runs WHERE run_id = ?1",
+                    params![&id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+        }
+        Ok(None)
+    }
+
+    /// Saves a person's typed wait answer locally BEFORE sending the closed choice to the server.
+    pub fn save_local_answer(
+        &self,
+        run_id: &str,
+        stage_id: &str,
+        wait_id: &str,
+        choice: &str,
+        answer: &str,
+    ) -> BrainResult<()> {
+        self.lock()?.execute(
+            "INSERT INTO brain_local_answers (run_id, stage_id, wait_id, choice, answer, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(run_id, wait_id) DO UPDATE SET
+                stage_id = excluded.stage_id,
+                choice = excluded.choice,
+                answer = excluded.answer",
+            params![run_id, stage_id, wait_id, choice, answer, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Loads all local wait answers for `run_id` and its ancestor runs, newest first.
+    pub fn local_answers(&self, run_id: &str) -> BrainResult<Vec<LocalWaitAnswer>> {
+        let conn = self.lock()?;
+        let mut run_ids = Vec::new();
+        let mut current = Some(run_id.to_owned());
+        for _ in 0..8 {
+            let Some(id) = current else {
+                break;
+            };
+            run_ids.push(id.clone());
+            current = conn
+                .query_row(
+                    "SELECT parent_run_id FROM brain_runs WHERE run_id = ?1",
+                    params![&id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+        }
+        let mut out = Vec::new();
+        for id in &run_ids {
+            let mut stmt = conn.prepare(
+                "SELECT run_id, stage_id, wait_id, choice, answer
+                 FROM brain_local_answers
+                 WHERE run_id = ?1
+                 ORDER BY id DESC",
+            )?;
+            let rows = stmt
+                .query_map(params![id], |r| {
+                    Ok(LocalWaitAnswer {
+                        run_id: r.get(0)?,
+                        stage_id: r.get(1)?,
+                        wait_id: r.get(2)?,
+                        choice: r.get(3)?,
+                        answer: r.get(4)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            out.extend(rows);
+        }
+        Ok(out)
+    }
+
+    /// Maps a model-written finding id for `run_id` to a persistent opaque wire id
+    /// (`f-<8 lowercase hex>-<n>`). Reuses the exact same `wire_id` across review rounds and
+    /// restarts so repeated findings keep their identity on the server without leaking text.
+    pub fn map_finding_id(
+        &self,
+        run_id: &str,
+        model_id: &str,
+        severity: &str,
+        category: &str,
+    ) -> BrainResult<String> {
+        let conn = self.lock()?;
+        // If the reviewer echoed back an already-assigned wire id for this run, keep it
+        // unchanged so the engine sees the exact same finding across review rounds.
+        if let Some(existing) = conn
+            .query_row(
+                "SELECT wire_id FROM brain_local_findings WHERE run_id = ?1 AND wire_id = ?2",
+                params![run_id, model_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            let _ = conn.execute(
+                "UPDATE brain_local_findings SET severity = ?3, category = ?4
+                 WHERE run_id = ?1 AND wire_id = ?2",
+                params![run_id, model_id, severity, category],
+            );
+            return Ok(existing);
+        }
+        if let Some(existing) = conn
+            .query_row(
+                "SELECT wire_id FROM brain_local_findings WHERE run_id = ?1 AND model_id = ?2",
+                params![run_id, model_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            let _ = conn.execute(
+                "UPDATE brain_local_findings SET severity = ?3, category = ?4
+                 WHERE run_id = ?1 AND model_id = ?2",
+                params![run_id, model_id, severity, category],
+            );
+            return Ok(existing);
+        }
+        let existing_hex: Option<String> = conn
+            .query_row(
+                "SELECT run_hex FROM brain_local_findings WHERE run_id = ?1 LIMIT 1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let run_hex = match existing_hex {
+            Some(hex) => hex,
+            None => {
+                let mut buf = [0u8; 4];
+                getrandom::getrandom(&mut buf).map_err(|e| {
+                    BrainClientError::Local(format!("random bytes unavailable: {e}"))
+                })?;
+                format!("{:02x}{:02x}{:02x}{:02x}", buf[0], buf[1], buf[2], buf[3])
+            }
+        };
+        let next_seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM brain_local_findings WHERE run_id = ?1",
+            params![run_id],
+            |r| r.get(0),
+        )?;
+        let wire_id = format!("f-{run_hex}-{next_seq}");
+        conn.execute(
+            "INSERT INTO brain_local_findings (run_id, run_hex, seq, wire_id, model_id, severity, category)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![run_id, &run_hex, next_seq, &wire_id, model_id, severity, category],
+        )?;
+        Ok(wire_id)
+    }
+
+    /// Resolves an opaque wire finding id (`f-<8 hex>-<n>`) back to the local finding record,
+    /// strictly scoped to `run_id` so one run's brief can never disclose another run's findings.
+    pub fn lookup_finding_by_wire_id(
+        &self,
+        run_id: &str,
+        wire_id: &str,
+    ) -> BrainResult<Option<LocalFinding>> {
+        self.lock()?
+            .query_row(
+                "SELECT run_id, wire_id, model_id, severity, category
+                 FROM brain_local_findings WHERE run_id = ?1 AND wire_id = ?2",
+                params![run_id, wire_id],
+                |r| {
+                    Ok(LocalFinding {
+                        run_id: r.get(0)?,
+                        wire_id: r.get(1)?,
+                        model_id: r.get(2)?,
+                        severity: r.get(3)?,
+                        category: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Records that a person rejected or requested changes on `(run_id, stage_id, wait_kind)` so
+    /// subsequent waits for that stage/kind require a person and cannot be auto-answered.
+    pub fn record_person_rejection(
+        &self,
+        run_id: &str,
+        stage_id: &str,
+        wait_kind: &str,
+    ) -> BrainResult<()> {
+        self.lock()?.execute(
+            "INSERT OR IGNORE INTO brain_person_rejected_stages (run_id, stage_id, wait_kind, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![run_id, stage_id, wait_kind, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a person previously rejected or requested changes on this `run_id` for either the
+    /// same `stage_id` or the same `wait_kind`. Intentionally uses `OR` so a follow-up wait on the
+    /// same stage (with a different kind) or of the same kind (under another stage id) still goes
+    /// to the person.
+    pub fn has_person_rejection(
+        &self,
+        run_id: &str,
+        stage_id: &str,
+        wait_kind: &str,
+    ) -> BrainResult<bool> {
+        let found: Option<i64> = self
+            .lock()?
+            .query_row(
+                "SELECT 1 FROM brain_person_rejected_stages
+                 WHERE run_id = ?1 AND (stage_id = ?2 OR wait_kind = ?3)
+                 LIMIT 1",
+                params![run_id, stage_id, wait_kind],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 }
 

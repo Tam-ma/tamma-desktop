@@ -469,6 +469,13 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         ))
     }
 
+    /// Whether this executor injects local request/answer context into step prompts itself
+    /// (for example `DaemonExecutor` via `Workflows::cloud_turn_inputs`). When `false`, the
+    /// driver appends the run's persisted local request and wait answers to `compiled_brief`.
+    fn owns_local_brief_context(&self) -> bool {
+        false
+    }
+
     /// Whether this executor drives a whole child run of `workflow_id` itself
     /// (`desktop-coding` under an issue cycle: Desktop measures what the flow trusts).
     fn takes_child(&self, _workflow_id: &str) -> bool {
@@ -479,6 +486,12 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
     /// (for example which done checks a delivery failed). Local only: never sent to the Brain.
     fn wait_note(&self, _wait: &AwaitHumanDirective) -> Option<String> {
         None
+    }
+
+    /// True when this wait must be answered by a person only (never by the Orchestrator or an
+    /// automation level), even if the server did not mark it person-only.
+    fn wait_requires_person(&self, _wait: &AwaitHumanDirective) -> bool {
+        false
     }
 
     /// Local-only plan/proposal evidence to display in the approval card for `wait` and bind its
@@ -681,7 +694,16 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
             }
         }
         if o.status == CallStatus::Succeeded {
-            filed_issue = o.filed_issue.clone().or(filed_issue);
+            filed_issue = o
+                .filed_issue
+                .clone()
+                .map(|mut f| {
+                    // The tracker URL stays on this computer; only number, reused, and
+                    // doc_location cross the wire.
+                    f.url = None;
+                    f
+                })
+                .or(filed_issue);
         }
         let s = match o.status {
             CallStatus::Succeeded => ReceiptStatus::Succeeded,
@@ -800,6 +822,49 @@ fn is_plan_rejection_choice(choice: &str) -> bool {
             | "ask-later"
             | "ask_later"
     )
+}
+
+fn is_person_rejection_choice(choice: &str) -> bool {
+    matches!(
+        choice.to_ascii_lowercase().as_str(),
+        "reject" | "revise" | "change" | "request_changes" | "deny" | "no" | "refuse" | "decline"
+    )
+}
+
+fn wait_kind_key(kind: HumanWaitKind) -> &'static str {
+    match kind {
+        HumanWaitKind::Question => "question",
+        HumanWaitKind::PlanDecision => "plan_decision",
+        HumanWaitKind::ActionApproval => "action_approval",
+        HumanWaitKind::Escalation => "escalation",
+    }
+}
+
+fn format_local_brief_context(
+    req: Option<&crate::store::LocalRequest>,
+    answers: &[crate::store::LocalWaitAnswer],
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(r) = req {
+        let mut block = String::from("The request (kept on this computer):\n");
+        block.push_str(&r.title);
+        if !r.summary.trim().is_empty() {
+            block.push_str("\n\n");
+            block.push_str(&r.summary);
+        }
+        parts.push(block);
+    }
+    if !answers.is_empty() {
+        let mut block = String::from("The person's own answers and directions (newest first):\n");
+        for a in answers {
+            block.push_str(&format!(
+                "- [stage: {}, choice: {}] {}\n",
+                a.stage_id, a.choice, a.answer
+            ));
+        }
+        parts.push(block);
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 /// Fills `directive.brief_fill` and every `ExactCall::TrackerAction { params: Some(_) }` in
@@ -1181,6 +1246,16 @@ impl PendingHuman {
         }
     }
 
+    /// Marks this wait as person-only: clears every option's `orchestrator` flag and sets
+    /// `requires_user_answer = true` so `takes_auto` returns `false` at every automation level.
+    pub fn with_person_only(mut self) -> Self {
+        self.requires_user_answer = true;
+        for opt in &mut self.options {
+            opt.orchestrator = false;
+        }
+        self
+    }
+
     /// True when an automatic answer (`answered_by: auto`) may pick `choice`: one of the
     /// wait's options, and either marked `orchestrator` or the `decline` option of an
     /// approval that has a deadline (names compared exactly, as the cell names them). Any
@@ -1515,8 +1590,17 @@ impl RemoteRunDriver {
         &self,
         req: &StartRunRequest,
     ) -> BrainResult<(StartRunResponse, bool, crate::engine::Route)> {
+        self.start_routed_with_request(req, None).await
+    }
+
+    /// [`Self::start_routed`], atomically persisting the local request text with the run row.
+    pub async fn start_routed_with_request(
+        &self,
+        req: &StartRunRequest,
+        local_request: Option<(&str, &str)>,
+    ) -> BrainResult<(StartRunResponse, bool, crate::engine::Route)> {
         let route = self.brain.route().await?;
-        self.start_on(route, req)
+        self.start_on_with_request(route, req, local_request)
             .await
             .map(|(resp, inserted)| (resp, inserted, route))
     }
@@ -1528,21 +1612,34 @@ impl RemoteRunDriver {
         route: crate::engine::Route,
         req: &StartRunRequest,
     ) -> BrainResult<(StartRunResponse, bool)> {
+        self.start_on_with_request(route, req, None).await
+    }
+
+    /// [`Self::start_on`], atomically persisting the local request text with the run row.
+    pub async fn start_on_with_request(
+        &self,
+        route: crate::engine::Route,
+        req: &StartRunRequest,
+        local_request: Option<(&str, &str)>,
+    ) -> BrainResult<(StartRunResponse, bool)> {
         let resp = self
             .with_retries(|| self.brain.start_run_on(route, req))
             .await?;
-        let inserted = self.store.insert_run(&NewRun {
-            run_id: &resp.run_id,
-            parent_run_id: None,
-            depth: 0,
-            workflow_id: &req.workflow_id,
-            pack_version: &resp.pack_version,
-            workflow_version: &resp.workflow_version,
-            stage_id: &resp.directive.stage_id,
-            step_seq: resp.directive.step_seq,
-            run_token: &resp.run_token,
-            delivers_changes: resp.delivers_changes,
-        })?;
+        let inserted = self.store.insert_run_with_request(
+            &NewRun {
+                run_id: &resp.run_id,
+                parent_run_id: None,
+                depth: 0,
+                workflow_id: &req.workflow_id,
+                pack_version: &resp.pack_version,
+                workflow_version: &resp.workflow_version,
+                stage_id: &resp.directive.stage_id,
+                step_seq: resp.directive.step_seq,
+                run_token: &resp.run_token,
+                delivers_changes: resp.delivers_changes,
+            },
+            local_request,
+        )?;
         if !req.inputs.is_empty() {
             self.set_run_inputs(&resp.run_id, req.inputs.clone());
         }
@@ -2044,8 +2141,18 @@ impl RemoteRunDriver {
         let run_id = run_id.to_owned();
         let workflow_id = workflow_id.to_owned();
         let run_inputs = self.inputs_for(&run_id);
+        let local_brief_context = if !exec.owns_local_brief_context() {
+            let req = self.store.local_request(&run_id)?;
+            let answers = self.store.local_answers(&run_id)?;
+            format_local_brief_context(req.as_ref(), &answers)
+        } else {
+            None
+        };
         let task = tokio::task::spawn_blocking(move || {
             let mut directive = directive;
+            if let Some(ctx_text) = local_brief_context.as_deref() {
+                append_to_brief(&mut directive, ctx_text);
+            }
             let stage_id = directive.stage_id.clone();
             let raw_after_calls = directive.after_calls.unwrap_or(0) as usize;
             // Reject `after_calls` on triage stages (whose sanitizer strips `calls`), oversized
@@ -2496,33 +2603,69 @@ impl RemoteRunDriver {
                 }
             }
             drop(directive);
-            let receipt = StepReceipt {
-                status: ReceiptStatus::Succeeded,
-                documents,
-                tests_passed: None,
-                lint_passed: None,
-                review_approved: Some(passed),
-                changed: None,
-                notes: None,
-                child_summaries: Vec::new(),
-                triage: None,
-                action_outcome: None,
-                action_key: None,
-                requirements: None,
-                debug: None,
-                coding: None,
-                review_issues: None,
-                filed_issue: None,
-                executed_role: None,
-                acceptance: None,
-                result: Some(if passed { "approved" } else { "rejected" }.to_owned()),
-                report: BTreeMap::new(),
-                hashes: BTreeMap::new(),
-                items: None,
-                calls: None,
-                reason_code: None,
-                votes: Some(votes),
-                targets: None,
+            let partial_blocked = !passed
+                && votes.rejected == 0
+                && outcomes
+                    .iter()
+                    .any(|o| o.note.as_deref() == Some("review_partial"));
+            let receipt = if partial_blocked {
+                StepReceipt {
+                    status: ReceiptStatus::Blocked,
+                    documents,
+                    tests_passed: None,
+                    lint_passed: None,
+                    review_approved: None,
+                    changed: None,
+                    notes: Some("review_partial".into()),
+                    child_summaries: Vec::new(),
+                    triage: None,
+                    action_outcome: None,
+                    action_key: None,
+                    requirements: None,
+                    debug: None,
+                    coding: None,
+                    review_issues: None,
+                    filed_issue: None,
+                    executed_role: None,
+                    acceptance: None,
+                    result: None,
+                    report: BTreeMap::new(),
+                    hashes: BTreeMap::new(),
+                    items: None,
+                    calls: None,
+                    reason_code: None,
+                    votes: Some(votes),
+                    targets: None,
+                }
+            } else {
+                StepReceipt {
+                    status: ReceiptStatus::Succeeded,
+                    documents,
+                    tests_passed: None,
+                    lint_passed: None,
+                    review_approved: Some(passed),
+                    changed: None,
+                    notes: None,
+                    child_summaries: Vec::new(),
+                    triage: None,
+                    action_outcome: None,
+                    action_key: None,
+                    requirements: None,
+                    debug: None,
+                    coding: None,
+                    review_issues: None,
+                    filed_issue: None,
+                    executed_role: None,
+                    acceptance: None,
+                    result: Some(if passed { "approved" } else { "rejected" }.to_owned()),
+                    report: BTreeMap::new(),
+                    hashes: BTreeMap::new(),
+                    items: None,
+                    calls: None,
+                    reason_code: None,
+                    votes: Some(votes),
+                    targets: None,
+                }
             };
             (receipt, false, false, false, false)
         });
@@ -3106,9 +3249,18 @@ impl RemoteRunDriver {
             (None, None) => None,
         };
         let evidence = self.exec.wait_plan_evidence(run_id, &wait);
-        let pending = PendingHuman::from_directive(run_id, wait)
+        let wait_kind_key = wait_kind_key(wait.kind);
+        let person_rejected_before = self
+            .store
+            .has_person_rejection(run_id, &wait.stage_id, wait_kind_key)
+            .unwrap_or(true);
+        let requires_person = self.exec.wait_requires_person(&wait) || person_rejected_before;
+        let mut pending = PendingHuman::from_directive(run_id, wait)
             .with_local_note(note.as_deref())
             .with_plan_evidence(evidence);
+        if requires_person {
+            pending = pending.with_person_only();
+        }
         let wait_id = pending.wait_id.clone();
         let wait_kind = pending.kind;
         let bind_unapprovable = pending.is_structured_bind_unapprovable();
@@ -3144,9 +3296,19 @@ impl RemoteRunDriver {
                         let _ = delivered.send(Err(err.clone()));
                         return Err(err);
                     }
-                    if answer_stays_local {
-                        if let Some(local_text) = answer.answer.take() {
-                            if !local_text.trim().is_empty() {
+                    if let Some(local_text) = answer.answer.take() {
+                        if !local_text.trim().is_empty() {
+                            if let Err(err) = self.store.save_local_answer(
+                                run_id,
+                                &wait_stage_id,
+                                &wait_id,
+                                &answer.choice,
+                                local_text.as_str(),
+                            ) {
+                                let _ = delivered.send(Err(err.clone()));
+                                return Err(err);
+                            }
+                            if answer_stays_local || self.exec.owns_local_brief_context() {
                                 if let Err(err) = self.exec.on_local_wait_answer(
                                     run_id,
                                     &wait_stage_id,
@@ -3158,6 +3320,18 @@ impl RemoteRunDriver {
                                     return Err(err);
                                 }
                             }
+                        }
+                    }
+                    if answer.answered_by == AnsweredBy::User
+                        && is_person_rejection_choice(&answer.choice)
+                    {
+                        if let Err(err) = self.store.record_person_rejection(
+                            run_id,
+                            &wait_stage_id,
+                            wait_kind_key,
+                        ) {
+                            let _ = delivered.send(Err(err.clone()));
+                            return Err(err);
                         }
                     }
                     let record_approval = matches!(
@@ -3204,7 +3378,8 @@ impl RemoteRunDriver {
         self.with_retries(|| self.brain.respond(&req)).await
     }
 
-    /// `POST /v1/workflows/respond` with the answer; its text is wiped from memory afterwards.
+    /// `POST /v1/workflows/respond` with the closed choice only (the person's typed words stay
+    /// on this computer and are injected locally into subsequent step briefs).
     async fn send_answer(
         &self,
         run_id: &str,
@@ -3213,22 +3388,18 @@ impl RemoteRunDriver {
     ) -> BrainResult<NextStepResponse> {
         // Retries of the same answer replay instead of answering twice.
         let cid = sha256_hex(format!("respond\0{run_id}\0{}", answer.wait_id).as_bytes());
-        let mut req = RespondRequest {
+        let req = RespondRequest {
             run_token: run_token.to_owned(),
             wait_id: Some(answer.wait_id.clone()),
             choice: Some(answer.choice.clone()),
-            answer: answer.answer.as_ref().map(|a| a.as_str().to_owned()),
+            answer: None,
             answered_by: Some(answer.answered_by),
             reason_code: None,
             resume_state: None,
             client_request_id: Some(format!("respond-{}", &cid[..32])),
         };
         drop(answer);
-        let res = self.with_retries(|| self.brain.respond(&req)).await;
-        if let Some(a) = req.answer.as_mut() {
-            zeroize::Zeroize::zeroize(a);
-        }
-        res
+        self.with_retries(|| self.brain.respond(&req)).await
     }
 
     /// Reads the run's new events; `Ok(true)` once the cell closed this wait itself (its timer

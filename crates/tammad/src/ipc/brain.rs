@@ -168,6 +168,12 @@ pub(crate) async fn dispatch(
                 }
             };
             let p: tamma_brain_client::RunStartParams = params(Some(raw.clone()))?;
+            if p.workflow_id.trim() != tamma_brain_client::triage::DESKTOP_TRIAGE_WORKFLOW_ID {
+                if let Some(labels) = p.issue.labels.as_deref() {
+                    tamma_brain_client::devruns::check_unsupported_start_labels(labels)
+                        .map_err(rpc_error)?;
+                }
+            }
             // Until the automation tutorial is finished, nothing is sent to Tamma AI and no run
             // starts: its steps could only be refused one by one. Say so up front instead.
             if !state
@@ -191,51 +197,129 @@ pub(crate) async fn dispatch(
             };
             super::providers::require_ready_for(state, None, &role_refs)?;
             let cached_dc = cached_delivers_changes(&brain, p.workflow_id.trim());
-            // Only delivering playbooks need repository confirmation and a test command before start.
-            if cached_dc != Some(false) {
-                if let Some(early) =
-                    repo_confirm_stage(state, peer, &brain, raw.clone(), person, p.wait).await?
-                {
-                    return Ok(early);
-                }
-                if let Some(early) =
-                    test_command_stage(state, peer, &brain, raw.clone(), person, p.wait).await?
-                {
-                    return Ok(early);
-                }
-            }
             let pinned_project = standalone_project(state);
-            match start_brain_workflow_run(
+            // Only delivering playbooks need repository confirmation and a test command before start.
+            let mut expected_repo: Option<String> = None;
+            let mut run_local_only = false;
+            if cached_dc != Some(false) {
+                match repo_confirm_stage(
+                    state,
+                    peer,
+                    &brain,
+                    raw.clone(),
+                    person,
+                    p.wait,
+                    pinned_project.clone(),
+                )
+                .await?
+                {
+                    RepoConfirmGateOutcome::Early(early) => return Ok(early),
+                    RepoConfirmGateOutcome::Proceed {
+                        expected_repo: er,
+                        local_only: lo,
+                    } => {
+                        expected_repo = er;
+                        run_local_only = lo;
+                    }
+                }
+                if let Some(early) = test_command_stage(
+                    state,
+                    peer,
+                    &brain,
+                    raw.clone(),
+                    person,
+                    p.wait,
+                    pinned_project.clone(),
+                    expected_repo.clone(),
+                    run_local_only,
+                )
+                .await?
+                {
+                    return Ok(early);
+                }
+                revalidate_pinned_start(
+                    state,
+                    &pinned_project,
+                    expected_repo.as_deref(),
+                    run_local_only,
+                )?;
+            }
+            match start_brain_workflow_run_opts(
                 state,
                 &brain,
                 p,
                 person,
                 cached_dc,
                 pinned_project.clone(),
+                expected_repo.clone(),
+                run_local_only,
             )
             .await
             {
                 Ok(v) => Ok(v),
-                Err(BrainClientError::Local(msg)) if msg == "TEST_COMMAND.REQUIRED" => {
+                Err(BrainClientError::Local(msg))
+                    if msg == "TEST_COMMAND.REQUIRED" || msg == "REPO_CONFIRM.REQUIRED" =>
+                {
                     // Server pinned `delivers_changes: true` even though cached catalog said
-                    // `false`; pre-drive gate cancelled the start before directive 1. Enforce
-                    // the test-command gate now (card/wait or unattended refusal).
+                    // `false` (or confirmation became unavailable); pre-drive gate cancelled
+                    // the start before directive 1. Enforce BOTH repository confirmation and
+                    // test-command confirmation on the original pinned project before retrying.
                     let wait_flag = raw["wait"].as_bool().unwrap_or(false);
-                    if let Some(early) =
-                        test_command_stage(state, peer, &brain, raw.clone(), person, wait_flag)
-                            .await?
+                    if expected_repo.is_none() && !run_local_only {
+                        match repo_confirm_stage(
+                            state,
+                            peer,
+                            &brain,
+                            raw.clone(),
+                            person,
+                            wait_flag,
+                            pinned_project.clone(),
+                        )
+                        .await?
+                        {
+                            RepoConfirmGateOutcome::Early(early) => return Ok(early),
+                            RepoConfirmGateOutcome::Proceed {
+                                expected_repo: er,
+                                local_only: lo,
+                            } => {
+                                expected_repo = er;
+                                run_local_only = lo;
+                            }
+                        }
+                    }
+                    if let Some(early) = test_command_stage(
+                        state,
+                        peer,
+                        &brain,
+                        raw.clone(),
+                        person,
+                        wait_flag,
+                        pinned_project.clone(),
+                        expected_repo.clone(),
+                        run_local_only,
+                    )
+                    .await?
                     {
                         return Ok(early);
                     }
-                    // The person confirmed the test command while waiting; retry now.
+                    revalidate_pinned_start(
+                        state,
+                        &pinned_project,
+                        expected_repo.as_deref(),
+                        run_local_only,
+                    )?;
+                    // The person confirmed the test command while waiting; retry with preserved
+                    // pinned project and local-only choice.
                     let retry_p: tamma_brain_client::RunStartParams = params(Some(raw))?;
-                    start_brain_workflow_run(
+                    start_brain_workflow_run_opts(
                         state,
                         &brain,
                         retry_p,
                         person,
                         Some(true),
                         pinned_project,
+                        expected_repo,
+                        run_local_only,
                     )
                     .await
                 }
@@ -353,9 +437,71 @@ fn wf_error(e: tamma_workflows::WorkflowError) -> RpcError {
     RpcError::new(e.code, e.message)
 }
 
+/// Re-validates the pinned project identity and live `origin` immediately before calling
+/// `POST /v1/workflows/start`, preventing a stale start if the active project or `origin`
+/// changed (including a project that initially had no remote acquiring one) while waiting
+/// on confirmation cards.
+fn revalidate_pinned_start(
+    state: &Arc<ServerState>,
+    pinned_project: &Option<(String, PathBuf)>,
+    expected_repo: Option<&str>,
+    run_local_only: bool,
+) -> Result<(), RpcError> {
+    use tamma_workflows::ports::PushTargetCheck;
+    let Some((project, folder)) = pinned_project.as_ref() else {
+        if expected_repo.is_some() || run_local_only {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                "The project context changed while waiting for confirmation. Please start the run again.",
+            )
+            .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"})));
+        }
+        return Ok(());
+    };
+    let current_project = standalone_project(state);
+    if current_project.as_ref() != Some(&(project.clone(), folder.clone())) {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            "The active project changed while waiting for confirmation. Please start the run again.",
+        )
+        .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"})));
+    }
+    if run_local_only {
+        return Ok(());
+    }
+    let Some(workflows) = state.workflows.as_ref() else {
+        return Ok(());
+    };
+    match workflows
+        .check_push_target(project, folder)
+        .map_err(wf_error)?
+    {
+        PushTargetCheck::Confirmed(live_slug)
+            if expected_repo.is_some_and(|exp| live_slug.eq_ignore_ascii_case(exp)) =>
+        {
+            Ok(())
+        }
+        PushTargetCheck::NoTarget if expected_repo.is_none() => Ok(()),
+        _ => Err(RpcError::new(
+            ErrorCode::Conflict,
+            "This project's repository or confirmation changed while waiting. Please start the run again.",
+        )
+        .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"}))),
+    }
+}
+
+enum RepoConfirmGateOutcome {
+    Early(Value),
+    Proceed {
+        expected_repo: Option<String>,
+        local_only: bool,
+    },
+}
+
 /// Pre-start repository confirmation gate for delivering Tamma AI runs: asks BEFORE
 /// calling `POST /v1/workflows/start`, so a pending card, a "no", or a closed window leaves
 /// nothing on the server.
+#[allow(clippy::too_many_arguments)]
 async fn repo_confirm_stage(
     state: &Arc<ServerState>,
     peer: &Peer,
@@ -363,19 +509,45 @@ async fn repo_confirm_stage(
     raw: Value,
     person: bool,
     wait: bool,
-) -> Result<Option<Value>, RpcError> {
+    pinned_project: Option<(String, PathBuf)>,
+) -> Result<RepoConfirmGateOutcome, RpcError> {
     use tamma_workflows::repo_confirm::RepoConfirmState;
     let Some(workflows) = state.workflows.clone() else {
-        return Ok(None);
+        return Ok(RepoConfirmGateOutcome::Proceed {
+            expected_repo: None,
+            local_only: false,
+        });
     };
-    let Some((project, folder)) = standalone_project(state) else {
-        return Ok(None);
+    let Some((project, folder)) = pinned_project else {
+        return Ok(RepoConfirmGateOutcome::Proceed {
+            expected_repo: None,
+            local_only: false,
+        });
     };
+    // Resolve peer agent status BEFORE opening the card so there is no `.await` gap between
+    // card creation and waiter registration.
+    let is_agent = super::governance::peer_is_agent(state, peer).await;
     match workflows
         .repo_confirm_stage(&project, &folder)
         .map_err(wf_error)?
     {
-        RepoConfirmState::Confirmed(_) | RepoConfirmState::LocalOnly => Ok(None),
+        RepoConfirmState::LocalOnly => Ok(RepoConfirmGateOutcome::Proceed {
+            expected_repo: None,
+            local_only: true,
+        }),
+        RepoConfirmState::Confirmed(confirmed_slug) => Ok(RepoConfirmGateOutcome::Proceed {
+            expected_repo: (!confirmed_slug.is_empty()).then_some(confirmed_slug),
+            local_only: false,
+        }),
+        RepoConfirmState::Mismatch { origin, chosen } => Err(RpcError::new(
+            ErrorCode::Conflict,
+            tamma_workflows::repo_confirm::mismatch_message(&origin, &chosen),
+        )
+        .with_data(json!({
+            "code": "REPO_CONFIRM.MISMATCH",
+            "origin": origin,
+            "chosen": chosen,
+        }))),
         RepoConfirmState::Declined => Err(RpcError::new(
             ErrorCode::Conflict,
             "Repository confirmation was declined. Nothing was sent to Tamma AI.",
@@ -387,7 +559,7 @@ async fn repo_confirm_stage(
             repo,
             ..
         } => {
-            if !person || super::governance::peer_is_agent(state, peer).await {
+            if !person || is_agent {
                 return Err(RpcError::new(
                     ErrorCode::Conflict,
                     format!(
@@ -402,10 +574,79 @@ async fn repo_confirm_stage(
                 })));
             }
             if wait {
-                let answer = wait_for_repo_confirm(&workflows, &task_id, None).await?;
+                let waiter = workflows.register_repo_confirm_waiter(&task_id, None);
+                let answer = wait_for_repo_confirm(&workflows, &task_id, &waiter, None).await?;
                 return match answer {
-                    Some(RepoConfirmState::Confirmed(_)) => Ok(None),
+                    Some(RepoConfirmState::Confirmed(answered_repo)) => {
+                        // Require a positive match between the confirmed repository and the live
+                        // `origin` push URL (if `origin` was removed, switched to an unsupported
+                        // host, or switched to another repo while pending, do not start).
+                        let live = workflows
+                            .live_github_push_target(&project, &folder)
+                            .map_err(wf_error)?;
+                        match live {
+                            Some((_, live_slug))
+                                if !answered_repo.is_empty()
+                                    && live_slug.eq_ignore_ascii_case(&answered_repo) =>
+                            {
+                                Ok(RepoConfirmGateOutcome::Proceed {
+                                    expected_repo: Some(live_slug),
+                                    local_only: false,
+                                })
+                            }
+                            Some((_, live_slug)) => Err(RpcError::new(
+                                ErrorCode::Conflict,
+                                format!(
+                                    "The project's push address changed to `{live_slug}` while waiting for confirmation. Confirm `{live_slug}` before starting."
+                                ),
+                            )
+                            .with_data(json!({
+                                "code": "REPO_CONFIRM.MISMATCH",
+                                "origin": live_slug,
+                                "chosen": answered_repo,
+                            }))),
+                            None => Err(RpcError::new(
+                                ErrorCode::Conflict,
+                                "The project's git push address changed while waiting for confirmation. Please start the run again.",
+                            )
+                            .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"}))),
+                        }
+                    }
                     Some(RepoConfirmState::LocalOnly) => {
+                        if standalone_project(state).as_ref()
+                            != Some(&(project.clone(), folder.clone()))
+                        {
+                            return Err(RpcError::new(
+                                ErrorCode::Conflict,
+                                "The active project changed while waiting for confirmation. Please start the run again.",
+                            )
+                            .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"})));
+                        }
+                        // Still require a confirmed test command before calling POST /v1/workflows/start.
+                        if let Some(early) = test_command_stage(
+                            state,
+                            peer,
+                            brain,
+                            raw.clone(),
+                            person,
+                            true,
+                            Some((project.clone(), folder.clone())),
+                            None,
+                            true,
+                        )
+                        .await?
+                        {
+                            return Ok(RepoConfirmGateOutcome::Early(early));
+                        }
+                        if standalone_project(state).as_ref()
+                            != Some(&(project.clone(), folder.clone()))
+                        {
+                            return Err(RpcError::new(
+                                ErrorCode::Conflict,
+                                "The active project changed while waiting for confirmation. Please start the run again.",
+                            )
+                            .with_data(json!({"code": "REPO_CONFIRM.MISMATCH"})));
+                        }
                         // Start the run in local-only mode right here.
                         let p: tamma_brain_client::RunStartParams = params(Some(raw))?;
                         let cached_dc = cached_delivers_changes(brain, p.workflow_id.trim());
@@ -416,12 +657,23 @@ async fn repo_confirm_stage(
                             person,
                             cached_dc,
                             Some((project, folder)),
+                            None,
                             true,
                         )
                         .await
                         .map_err(rpc_error)?;
-                        Ok(Some(started))
+                        Ok(RepoConfirmGateOutcome::Early(started))
                     }
+                    Some(RepoConfirmState::Mismatch { origin, chosen }) => Err(RpcError::new(
+                        ErrorCode::Conflict,
+                        tamma_workflows::repo_confirm::mismatch_message(&origin, &chosen),
+                    )
+                    .with_data(json!({
+                        "code": "REPO_CONFIRM.MISMATCH",
+                        "task_id": task_id,
+                        "origin": origin,
+                        "chosen": chosen,
+                    }))),
                     _ => Err(RpcError::new(
                         ErrorCode::Conflict,
                         "Repository confirmation was declined. Nothing was sent to Tamma AI.",
@@ -434,18 +686,70 @@ async fn repo_confirm_stage(
             let deferred_project = project.clone();
             let deferred_folder = folder.clone();
             let deferred_task_id = task_id.clone();
+            let deadline = std::time::Instant::now() + TEST_COMMAND_DEFERRED_START;
+            // Register BEFORE returning so an immediate click sees the live waiter, using the
+            // exact same `deadline` checked by `wait_for_repo_confirm`.
+            let waiter_guard =
+                deferred_workflows.register_repo_confirm_waiter(&deferred_task_id, Some(deadline));
             tokio::spawn(async move {
+                let waiter_guard = waiter_guard;
                 let answer = wait_for_repo_confirm(
                     &deferred_workflows,
                     &deferred_task_id,
-                    Some(TEST_COMMAND_DEFERRED_START),
+                    &waiter_guard,
+                    Some(deadline),
                 )
                 .await;
-                let local_only = match answer {
-                    Ok(Some(RepoConfirmState::Confirmed(_))) => false,
-                    Ok(Some(RepoConfirmState::LocalOnly)) => true,
+                let (local_only, confirmed_slug) = match answer {
+                    Ok(Some(RepoConfirmState::Confirmed(answered_repo))) => {
+                        match deferred_workflows
+                            .live_github_push_target(&deferred_project, &deferred_folder)
+                        {
+                            Ok(Some((_, live_slug)))
+                                if !answered_repo.is_empty()
+                                    && live_slug.eq_ignore_ascii_case(&answered_repo) =>
+                            {
+                                (false, Some(answered_repo))
+                            }
+                            _ => return,
+                        }
+                    }
+                    Ok(Some(RepoConfirmState::LocalOnly)) => (true, None),
                     _ => return,
                 };
+                // Also chain the pre-start test command gate BEFORE calling POST /v1/workflows/start.
+                if deferred_workflows.has_test_command_store() {
+                    use tamma_workflows::test_command::TestCommandState;
+                    match deferred_workflows.test_command_stage(&deferred_project, &deferred_folder)
+                    {
+                        Ok(TestCommandState::Confirmed(_)) => {}
+                        Ok(TestCommandState::Asked { .. }) => {
+                            let tc = wait_for_answer(
+                                &deferred_workflows,
+                                &deferred_folder,
+                                Some(TEST_COMMAND_DEFERRED_START),
+                            )
+                            .await;
+                            if !matches!(tc, Ok(Some(TestCommandState::Confirmed(_)))) {
+                                return;
+                            }
+                        }
+                        _ => return,
+                    }
+                }
+                // Re-validate pinned project identity, live `origin`, and current repository
+                // consent immediately before starting in case any of them changed while waiting.
+                let pinned = Some((deferred_project.clone(), deferred_folder.clone()));
+                if revalidate_pinned_start(
+                    &deferred_state,
+                    &pinned,
+                    confirmed_slug.as_deref(),
+                    local_only,
+                )
+                .is_err()
+                {
+                    return;
+                }
                 let Ok(p) = serde_json::from_value::<tamma_brain_client::RunStartParams>(raw)
                 else {
                     return;
@@ -458,6 +762,7 @@ async fn repo_confirm_stage(
                     person,
                     cached_dc,
                     Some((deferred_project, deferred_folder)),
+                    confirmed_slug,
                     local_only,
                 )
                 .await
@@ -468,11 +773,11 @@ async fn repo_confirm_stage(
                     );
                 }
             });
-            Ok(Some(json!({
+            Ok(RepoConfirmGateOutcome::Early(json!({
                 "status": "awaiting_repo_confirm",
                 "run_id": Value::Null,
                 "repo_confirm": {"task_id": task_id, "host": host, "repo": repo},
-                "message": format!("Is {repo} this project's repository? The run starts once you confirm."),
+                "message": format!("Is {repo} this project's repository? Confirm within 24 hours to continue this run (it starts once all required repository and test-command confirmations are complete)."),
             })))
         }
     }
@@ -481,20 +786,34 @@ async fn repo_confirm_stage(
 async fn wait_for_repo_confirm(
     workflows: &tamma_workflows::Workflows,
     task_id: &str,
-    limit: Option<Duration>,
+    guard: &tamma_workflows::repo_confirm::RepoConfirmWaiterGuard,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Option<tamma_workflows::repo_confirm::RepoConfirmState>, RpcError> {
-    let started = tokio::time::Instant::now();
+    use tamma_workflows::repo_confirm::RepoConfirmState;
     loop {
-        if let Some(answer) = workflows.repo_confirm_answer(task_id).map_err(wf_error)? {
-            return Ok(Some(answer));
+        if let Some(dl) = deadline {
+            if guard.expire_if_unclaimed(dl) {
+                return Ok(None);
+            }
         }
-        if limit.is_some_and(|l| started.elapsed() >= l) {
-            return Ok(None);
+        if let Some(answer) = workflows.repo_confirm_answer(task_id).map_err(wf_error)? {
+            // Only consume an affirmative answer if the answer transaction explicitly claimed
+            // this waiter (i.e. returned `resumed: true`). If the answer returned `resumed: false`
+            // (expired or answered before registration), do not start a duplicate run.
+            if matches!(
+                answer,
+                RepoConfirmState::Confirmed(_) | RepoConfirmState::LocalOnly
+            ) && !guard.is_claimed()
+            {
+                return Ok(None);
+            }
+            return Ok(Some(answer));
         }
         tokio::time::sleep(TEST_COMMAND_POLL).await;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn test_command_stage(
     state: &Arc<ServerState>,
     peer: &Peer,
@@ -502,6 +821,9 @@ async fn test_command_stage(
     raw: Value,
     person: bool,
     wait: bool,
+    pinned_project: Option<(String, PathBuf)>,
+    expected_repo: Option<String>,
+    local_only: bool,
 ) -> Result<Option<Value>, RpcError> {
     use tamma_workflows::test_command::TestCommandState;
     let Some(workflows) = state.workflows.clone() else {
@@ -510,7 +832,7 @@ async fn test_command_stage(
     if !workflows.has_test_command_store() {
         return Ok(None);
     }
-    let Some((project, folder)) = standalone_project(state) else {
+    let Some((project, folder)) = pinned_project else {
         // No folder to ask about (several projects, none chosen): the run reports that itself,
         // unless nobody could ever confirm a command for it, when it ends not done here.
         if !person || super::governance::peer_is_agent(state, peer).await {
@@ -581,17 +903,37 @@ async fn test_command_stage(
         if !matches!(answer, Ok(Some(TestCommandState::Confirmed(_)))) {
             return;
         }
+        // Re-validate pinned project identity and live `origin` immediately before starting
+        // (including when the project initially had no remote and acquired one while waiting).
+        if standalone_project(&deferred_state).as_ref()
+            != Some(&(deferred_project.clone(), deferred_folder.clone()))
+        {
+            return;
+        }
+        if !local_only {
+            use tamma_workflows::ports::PushTargetCheck;
+            match deferred_workflows.check_push_target(&deferred_project, &deferred_folder) {
+                Ok(PushTargetCheck::Confirmed(live_slug))
+                    if expected_repo
+                        .as_deref()
+                        .is_some_and(|exp| live_slug.eq_ignore_ascii_case(exp)) => {}
+                Ok(PushTargetCheck::NoTarget) if expected_repo.is_none() => {}
+                _ => return,
+            }
+        }
         let Ok(p) = serde_json::from_value::<tamma_brain_client::RunStartParams>(raw) else {
             return;
         };
         let cached_dc = cached_delivers_changes(&brain, p.workflow_id.trim());
-        if let Err(e) = start_brain_workflow_run(
+        if let Err(e) = start_brain_workflow_run_opts(
             &deferred_state,
             &brain,
             p,
             person,
             cached_dc,
             Some((deferred_project, deferred_folder)),
+            expected_repo,
+            local_only,
         )
         .await
         {
@@ -668,17 +1010,7 @@ const RESERVED_GATE_RETRY_PREFIX: &str = "tamma-gate-";
 /// Starts a `brain.run.start` request as a real `tamma-ai.<playbook>` workflow row so every
 /// playbook run gets managed worktree isolation, local step outputs, and standard completion
 /// checks (no standalone workflow-less runs).
-async fn start_brain_workflow_run(
-    state: &Arc<ServerState>,
-    brain: &Arc<BrainService>,
-    p: tamma_brain_client::RunStartParams,
-    person: bool,
-    cached_dc: Option<bool>,
-    pinned_project: Option<(String, PathBuf)>,
-) -> tamma_brain_client::BrainResult<Value> {
-    start_brain_workflow_run_opts(state, brain, p, person, cached_dc, pinned_project, false).await
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn start_brain_workflow_run_opts(
     state: &Arc<ServerState>,
     brain: &Arc<BrainService>,
@@ -686,6 +1018,7 @@ async fn start_brain_workflow_run_opts(
     person: bool,
     cached_dc: Option<bool>,
     pinned_project: Option<(String, PathBuf)>,
+    expected_repo: Option<String>,
     local_only: bool,
 ) -> tamma_brain_client::BrainResult<Value> {
     let Some(workflows) = state.workflows.clone() else {
@@ -719,12 +1052,29 @@ async fn start_brain_workflow_run_opts(
         .iter()
         .map(|l| tamma_brain_client::scrub::scrub_request_text(l))
         .collect();
+    if scrubbed_title.is_empty()
+        || scrubbed_title.chars().count() > tamma_brain_client::protocol::limits::MAX_TITLE_CHARS
+    {
+        return Err(BrainClientError::Invalid(format!(
+            "issue title must be 1-{} characters",
+            tamma_brain_client::protocol::limits::MAX_TITLE_CHARS
+        )));
+    }
+    if scrubbed_summary.chars().count() > tamma_brain_client::protocol::limits::MAX_SUMMARY_CHARS {
+        return Err(BrainClientError::Invalid(format!(
+            "issue summary must be at most {} characters",
+            tamma_brain_client::protocol::limits::MAX_SUMMARY_CHARS
+        )));
+    }
+    if playbook != tamma_brain_client::triage::DESKTOP_TRIAGE_WORKFLOW_ID {
+        tamma_brain_client::devruns::check_unsupported_start_labels(&scrubbed_labels)?;
+    }
     let preview_req = tamma_brain_client::protocol::StartRunRequest {
         workflow_id: playbook.clone(),
         issue: tamma_brain_client::protocol::IssueContext {
-            title: scrubbed_title.clone(),
-            summary: scrubbed_summary.clone(),
-            labels: scrubbed_labels.clone(),
+            title: tamma_brain_client::protocol::WIRE_REQUEST_TITLE.to_owned(),
+            summary: String::new(),
+            labels: tamma_brain_client::devruns::allowed_labels(&scrubbed_labels),
             language: None,
         },
         client_request_id: p.client_request_id.clone(),
@@ -748,7 +1098,7 @@ async fn start_brain_workflow_run_opts(
     let seat_scope = brain
         .signed_in_identity()
         .or_else(|| brain.github_seat_key());
-    let wf = workflows
+    let mut wf = workflows
         .create_cloud_workflow_for_brain_run(tamma_workflows::engine::BrainWorkflowStart {
             playbook: &playbook,
             project_id: &project_id,
@@ -766,6 +1116,9 @@ async fn start_brain_workflow_run_opts(
         workflows
             .set_workflow_local_only(&wf.workflow_id)
             .map_err(|e| BrainClientError::Local(e.message))?;
+        if let Some(obj) = wf.params.as_object_mut() {
+            obj.insert("local_only".into(), json!(true));
+        }
     }
     if let Some(retry_cid) = wf
         .outputs
@@ -787,10 +1140,17 @@ async fn start_brain_workflow_run_opts(
     let wf_clone_start = wf.clone();
     let wf_id_start = wf_id.clone();
     let playbook_start = playbook.clone();
+    let expected_repo_start = expected_repo;
     let on_started: tamma_brain_client::service::RunStartedObserver =
         Arc::new(move |run_id: &str, started_dc: Option<bool>| {
             let effective_dc = started_dc.or(cached_dc).unwrap_or(true);
             if effective_dc {
+                let repo_ready = wf_for_start
+                    .cloud_repo_confirm_ready(&wf_clone_start, expected_repo_start.as_deref())
+                    .map_err(|e| BrainClientError::Local(e.message))?;
+                if !repo_ready {
+                    return Err(BrainClientError::Local("REPO_CONFIRM.REQUIRED".into()));
+                }
                 let ready = wf_for_start
                     .cloud_test_command_ready(&wf_clone_start)
                     .map_err(|e| BrainClientError::Local(e.message))?;
@@ -820,7 +1180,11 @@ async fn start_brain_workflow_run_opts(
     {
         Ok(v) => v,
         Err(e) => {
-            if matches!(&e, BrainClientError::Local(msg) if msg == "TEST_COMMAND.REQUIRED") {
+            if matches!(
+                &e,
+                BrainClientError::Local(msg)
+                    if msg == "TEST_COMMAND.REQUIRED" || msg == "REPO_CONFIRM.REQUIRED"
+            ) {
                 let _ = workflows.bump_cloud_gate_attempt(&wf_id);
             }
             let _ = workflows.fail_unbound_cloud_workflow(&wf_id, &playbook);

@@ -402,6 +402,10 @@ impl std::ops::Deref for Workflows {
     }
 }
 
+/// One registered in-process waiter for a `repo_confirm` card:
+/// `(token, optional deadline, claimed_by_answer)`.
+pub(crate) type RepoConfirmWaiterEntry = (u64, Option<std::time::Instant>, bool);
+
 #[doc(hidden)]
 pub struct WorkflowState {
     store: Arc<WorkflowStore>,
@@ -424,6 +428,15 @@ pub struct WorkflowState {
     pub(crate) dev_file_issues: Mutex<HashMap<String, crate::deferred_issue::DeferredIssue>>,
     /// What Tamma AI steps measured, for the runs' evidence folders: RAM only.
     pub(crate) live_evidence: crate::evidence::LiveEvidence,
+    /// Per-waiter `(token, deadline)` registrations for in-process `brain.run.start` waiters
+    /// on `repo_confirm` cards (RAM only; cleared on restart or when a waiter exits/expires).
+    pub(crate) live_repo_confirm_waiters: Mutex<HashMap<String, Vec<RepoConfirmWaiterEntry>>>,
+    /// Monotonic token generator for `live_repo_confirm_waiters`.
+    pub(crate) next_repo_confirm_waiter_token: std::sync::atomic::AtomicU64,
+    /// RAM-only map from `project_id` to the project folder observed at `repo_confirm_stage`,
+    /// used to re-validate the live git `origin` push URL when the card is answered (never
+    /// persisted or emitted in events).
+    pub(crate) repo_confirm_paths: Mutex<HashMap<String, PathBuf>>,
     /// One optional read per run, shared by diff review and the premerge decision.
     pub(crate) review_asks: Mutex<HashMap<String, Arc<crate::completion::ReviewAsk>>>,
     /// Failed or merged checkout removals, keyed by the reader's driver id under `driving`.
@@ -611,6 +624,9 @@ impl Workflows {
             req_brain_roles: Mutex::new(HashMap::new()),
             dev_file_issues: Mutex::new(HashMap::new()),
             live_evidence: Mutex::new(Vec::new()),
+            live_repo_confirm_waiters: Mutex::new(HashMap::new()),
+            next_repo_confirm_waiter_token: std::sync::atomic::AtomicU64::new(1),
+            repo_confirm_paths: Mutex::new(HashMap::new()),
             review_asks: Mutex::new(HashMap::new()),
             checkout_cleanups: Mutex::new(HashMap::new()),
             live_children: Mutex::new(HashMap::new()),
@@ -1022,6 +1038,16 @@ impl Workflows {
         self.store.tx(f)
     }
 
+    /// Runs `f` in one `BEGIN IMMEDIATE` transaction, invoking `on_rollback` while the SQLite
+    /// writer lock is still held if `f` or commit fails.
+    pub(crate) fn tx_with_rollback<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+        on_rollback: impl FnOnce(),
+    ) -> Result<T> {
+        self.store.tx_with_rollback(f, on_rollback)
+    }
+
     /// Number of active executions for the desktop quit decision.
     ///
     /// Counts distinct active work items across `workflows` (`status = 'running'`),
@@ -1353,6 +1379,36 @@ impl WorkflowStore {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let out = f(&tx)?;
             tx.commit()?;
+            out
+        };
+        self.flush();
+        Ok(out)
+    }
+
+    /// Runs one IMMEDIATE transaction on the writer connection. If `f` or commit fails (or
+    /// panics), `on_rollback` runs while the SQLite writer lock is still held so in-memory
+    /// state rolled back alongside SQLite is never observed stale by a concurrent writer.
+    pub(crate) fn tx_with_rollback<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+        on_rollback: impl FnOnce(),
+    ) -> Result<T> {
+        struct RollbackGuard<F: FnOnce()>(Option<F>);
+        impl<F: FnOnce()> Drop for RollbackGuard<F> {
+            fn drop(&mut self) {
+                if let Some(f) = self.0.take() {
+                    f();
+                }
+            }
+        }
+        let out = {
+            let mut conn = lock(&self.conn);
+            // Declared AFTER `conn` so rollback cleanup runs BEFORE the writer lock drops.
+            let mut guard = RollbackGuard(Some(on_rollback));
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            guard.0.take();
             out
         };
         self.flush();

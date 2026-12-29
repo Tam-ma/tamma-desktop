@@ -91,14 +91,15 @@ pub(crate) fn outcome_of(filing: Filing) -> CallOutcome {
     match filing {
         Filing::Done {
             number,
-            url,
+            url: _,
             reused,
             doc_location,
         } => CallOutcome {
             action_outcome: Some(ActionOutcome::Done),
             filed_issue: Some(FiledIssue {
                 number,
-                url,
+                // The tracker URL stays on this computer; `persist_local_filing` keeps it locally.
+                url: None,
                 reused,
                 doc_location: doc_location.to_owned(),
             }),
@@ -189,7 +190,28 @@ impl DaemonExecutor {
             return CallOutcome::blocked(file_issue::UNSUPPORTED);
         };
         // The card shows the scrubbed call: what the person approves is what is posted.
-        let issue = deferred_issue(call);
+        // Enrich the title locally when the server only had `"-"` so two runs never collide on
+        // the same deferred-issue title. Never automatically append private wait answers to a
+        // public tracker issue body.
+        let mut issue = deferred_issue(call);
+        let local_title = tamma_workflows::engine::work_request_text(&wf.params)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if !local_title.is_empty() && (issue.title.trim() == "-" || issue.title.contains(": -")) {
+            let short_req: String = local_title.chars().take(120).collect();
+            issue.title = if issue.title.trim() == "-" {
+                format!("Deferred findings: {short_req}")
+            } else {
+                issue.title.replace(": -", &format!(": {short_req}"))
+            };
+        }
+        if issue.title.chars().count() > 200 {
+            issue.title = issue.title.chars().take(200).collect();
+        }
+        let issue = issue.scrubbed();
         if !self.allowed(ctx, file_issue::ACTION_KEY, &issue.approval_question()) {
             let denied = serde_json::json!({
                 "status": "blocked",
@@ -257,5 +279,160 @@ mod tests {
             message: format!("token /{}/me/secret", "Users"),
         })]);
         assert_eq!(r.notes.as_deref(), Some("file_issue.no_permission"));
+    }
+
+    #[test]
+    fn private_wait_answers_reach_coding_work_inputs_across_restart_and_never_enter_filed_issue() {
+        use tamma_brain_client::ExactCallExecutor;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let row = {
+            let wf = std::sync::Arc::new(
+                tamma_workflows::Workflows::open(
+                    tamma_workflows::WorkflowsConfig::new(
+                        data_dir.clone(),
+                        tamma_core::agent_pids::AgentPidRegistry::new(),
+                    ),
+                    tamma_workflows::null_sink(),
+                )
+                .unwrap(),
+            );
+            let row = wf
+                .create_cloud_workflow_for_brain_run(tamma_workflows::engine::BrainWorkflowStart {
+                    playbook: "desktop-issue-cycle",
+                    project_id: "proj-1",
+                    repo_path: None,
+                    brief: "Fix invoice rounding bug",
+                    issue_title: "Fix invoice rounding bug",
+                    issue_summary: "",
+                    issue_labels: &[],
+                    seat_scope: None,
+                    person: true,
+                    client_request_id: None,
+                })
+                .unwrap();
+            let exec = DaemonExecutor::new(
+                None,
+                None,
+                std::sync::Arc::downgrade(&wf),
+                Some(row.clone()),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            );
+            // Save all three cases through the real DaemonExecutor::on_local_wait_answer:
+            // (1) final acceptance send-back, (2) refused commit, (3) stopped part (`child_escalated`),
+            // plus a duplicate retry of the same text (must not duplicate) and a second answer on the
+            // same stage (must keep both).
+            exec.on_local_wait_answer(
+                "issue-run-1",
+                "final_acceptance",
+                "w-acc-1",
+                "revise",
+                "PRIVATE-ACCEPTANCE-FIRST-a1b2c3",
+            )
+            .unwrap();
+            exec.on_local_wait_answer(
+                "issue-run-1",
+                "final_acceptance",
+                "w-acc-1",
+                "revise",
+                "PRIVATE-ACCEPTANCE-FIRST-a1b2c3",
+            )
+            .unwrap();
+            exec.on_local_wait_answer(
+                "issue-run-1",
+                "commit",
+                "w-commit-1",
+                "retry",
+                "PRIVATE-COMMIT-DIRECTION-b2c3d4",
+            )
+            .unwrap();
+            // Add >36 KiB of older answers so total user answers exceed 32 KiB; the newest answer
+            // must still survive whole (never truncated by `fenced(..., MAX)` keeping the tail).
+            for i in 0..10 {
+                exec.on_local_wait_answer(
+                    "issue-run-1",
+                    "plan",
+                    &format!("w-bulk-{i}"),
+                    "revise",
+                    &format!("OLDER-BULK-{i}-{}", "x".repeat(4000)),
+                )
+                .unwrap();
+            }
+            exec.on_local_wait_answer(
+                "issue-run-1",
+                "implement",
+                "w-part-1",
+                "retry",
+                "PRIVATE-STOPPED-PART-c3d4e5",
+            )
+            .unwrap();
+            // User wait answers must never be returned as completed step / plan evidence.
+            assert!(wf
+                .cloud_step_output_by_stage(&row.workflow_id, "issue-run-1", "final_acceptance")
+                .unwrap()
+                .is_none());
+            assert!(wf
+                .latest_cloud_output_for_run(&row.workflow_id, "issue-run-1")
+                .unwrap()
+                .is_none());
+            row
+        };
+
+        // Reopen Workflows after simulated restart and call `work_inputs` (the exact function
+        // coding parts and debug hand-offs read to build their prompts).
+        let reopened = tamma_workflows::Workflows::open(
+            tamma_workflows::WorkflowsConfig::new(
+                data_dir,
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            tamma_workflows::null_sink(),
+        )
+        .unwrap();
+        let coding_inputs = reopened.work_inputs(&row, None).unwrap();
+        let joined: String = coding_inputs
+            .iter()
+            .map(|(_, _, heading, body)| format!("{heading}\n{body}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let pos_part = joined
+            .find("PRIVATE-STOPPED-PART-c3d4e5")
+            .expect("stopped-part direction must reach coding part work_inputs");
+        let pos_commit = joined
+            .find("PRIVATE-COMMIT-DIRECTION-b2c3d4")
+            .expect("refused-commit direction must reach coding part work_inputs");
+        let pos_acc = joined
+            .find("PRIVATE-ACCEPTANCE-FIRST-a1b2c3")
+            .expect("final-acceptance direction must reach coding part work_inputs");
+        assert!(
+            pos_part < pos_commit && pos_commit < pos_acc,
+            "newest answers must appear first in work_inputs"
+        );
+        assert_eq!(
+            joined.matches("PRIVATE-ACCEPTANCE-FIRST-a1b2c3").count(),
+            1,
+            "retried identical answer must not duplicate"
+        );
+        assert!(
+            joined.contains("<tamma-user-answers untrusted=\"true\">"),
+            "person answers in work_inputs must be fenced as data: {joined}"
+        );
+
+        // A filed issue call built from a generic server payload never pulls in private answers.
+        let call: FileIssueCall = serde_json::from_value(serde_json::json!({
+            "kind": "tech_debt",
+            "title": "Tech debt: -",
+            "body": "Clean up helper.",
+            "labels": ["tech-debt"],
+            "when": "later",
+            "finding_ids": ["f-01234567-1"],
+            "code_comment": {"prefix": "TODO", "sites": []},
+            "doc_location_hint": "none"
+        }))
+        .unwrap();
+        let built = deferred_issue(&call);
+        assert!(!built.body.contains("PRIVATE-ACCEPTANCE-FIRST-a1b2c3"));
+        assert!(!built.body.contains("PRIVATE-COMMIT-DIRECTION-b2c3d4"));
+        assert!(!built.body.contains("PRIVATE-STOPPED-PART-c3d4e5"));
     }
 }

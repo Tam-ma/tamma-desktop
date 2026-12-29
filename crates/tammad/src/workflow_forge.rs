@@ -80,6 +80,9 @@ impl WorkflowForge {
         repo: &std::path::Path,
         project_id: &str,
     ) -> Result<Option<(Arc<Connectors>, String, String)>, PortError> {
+        if !self.is_git_repo(repo)? {
+            return Ok(None);
+        }
         let git = self.workspace.git();
         let remotes = git.cmd(repo).arg("remote").run().map_err(git_error)?.text();
         if !remotes.lines().any(|r| r.trim() == "origin") {
@@ -124,6 +127,71 @@ impl WorkflowForge {
             .map(str::to_owned);
         Ok(account.map(|id| (svc, slug, id)))
     }
+
+    /// Returns `Ok(true)` if `repo` is a readable git repository, `Ok(false)` ONLY when `repo`
+    /// is an existing directory with no `.git` entry that git explicitly reports is not a git
+    /// repository, and `Err(...)` for any other failure (missing/moved folder, ownership or
+    /// permission refusal, corrupt `.git` directory/file — including a damaged nested `.git`
+    /// inside a healthy parent repository — or git execution failure) so callers fail closed.
+    fn is_git_repo(&self, repo: &std::path::Path) -> Result<bool, PortError> {
+        check_is_git_repo(self.workspace.git(), repo)
+    }
+}
+
+/// Shared fail-closed git repository check used by both `WorkflowForge` and `brain_exec`.
+pub(crate) fn check_is_git_repo(
+    git: &tamma_git::Git,
+    repo: &std::path::Path,
+) -> Result<bool, PortError> {
+    let has_dot_git = repo.join(".git").symlink_metadata().is_ok();
+    match git.cmd(repo).args(["rev-parse", "--git-dir"]).run() {
+        Ok(_) => {
+            if has_dot_git {
+                // When the folder has its own `.git` entry (directory, worktree file, or
+                // submodule file), git must resolve this folder itself as the repository
+                // top-level — never walk past a damaged nested `.git` to a parent repo.
+                let toplevel = git
+                    .cmd(repo)
+                    .args(["rev-parse", "--show-toplevel"])
+                    .run()
+                    .map_err(git_error)?
+                    .text();
+                let top = std::path::Path::new(toplevel.trim());
+                if !same_real_path(top, repo) {
+                    return Err(PortError::fatal(
+                        "this project's .git entry is damaged or resolves to a different repository",
+                    ));
+                }
+            }
+            Ok(true)
+        }
+        Err(e) => {
+            let msg = e.to_string().to_ascii_lowercase();
+            if repo.is_dir() && !has_dot_git && msg.contains("not a git repository") {
+                Ok(false)
+            } else {
+                Err(git_error(e))
+            }
+        }
+    }
+}
+
+pub(crate) fn same_real_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let (Ok(ca), Ok(cb)) = (
+        tamma_core::paths::canonicalize(a),
+        tamma_core::paths::canonicalize(b),
+    ) else {
+        return false;
+    };
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        ca.to_string_lossy()
+            .eq_ignore_ascii_case(&cb.to_string_lossy())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        ca == cb
+    }
 }
 
 impl Forge for WorkflowForge {
@@ -136,7 +204,60 @@ impl Forge for WorkflowForge {
     }
 
     fn try_has_remote(&self, repo: &std::path::Path) -> Result<bool, PortError> {
+        if !self.is_git_repo(repo)? {
+            return Ok(false);
+        }
         has_git_remote(self.workspace.git(), repo).map_err(git_error)
+    }
+
+    fn check_push_target(
+        &self,
+        project_id: &str,
+        repo: &std::path::Path,
+    ) -> Result<tamma_workflows::ports::PushTargetCheck, PortError> {
+        use tamma_workflows::ports::PushTargetCheck;
+        if let Some(svc) = self.connectors.get().and_then(Weak::upgrade) {
+            if svc
+                .is_project_local_only(project_id)
+                .map_err(connector_error)?
+            {
+                return Ok(PushTargetCheck::LocalOnly);
+            }
+        }
+        if !self.is_git_repo(repo)? {
+            return Ok(PushTargetCheck::NoTarget);
+        }
+        let Some((svc, slug, _account)) = self.github_binding(repo, project_id)? else {
+            return Ok(PushTargetCheck::NoTarget);
+        };
+        if let Some(confirmed) = svc
+            .confirmed_project_repo(project_id)
+            .map_err(connector_error)?
+        {
+            if confirmed.host.eq_ignore_ascii_case("github.com")
+                && confirmed.repo.eq_ignore_ascii_case(&slug)
+            {
+                return Ok(PushTargetCheck::Confirmed(slug));
+            }
+        }
+        Ok(PushTargetCheck::Unconfirmed {
+            host: "github.com".to_owned(),
+            repo: slug,
+        })
+    }
+
+    fn live_github_push_target(
+        &self,
+        project_id: &str,
+        repo: &std::path::Path,
+    ) -> Result<Option<(String, String)>, PortError> {
+        if !self.is_git_repo(repo)? {
+            return Ok(None);
+        }
+        let Some((_svc, slug, _account)) = self.github_binding(repo, project_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(("github.com".to_owned(), slug)))
     }
 
     fn unconfirmed_push_target(
@@ -145,14 +266,7 @@ impl Forge for WorkflowForge {
         repo: &std::path::Path,
     ) -> Result<Option<(String, String)>, PortError> {
         // Folders that are not git repositories have no remote to confirm.
-        if self
-            .workspace
-            .git()
-            .cmd(repo)
-            .args(["rev-parse", "--git-dir"])
-            .run()
-            .is_err()
-        {
+        if !self.is_git_repo(repo)? {
             return Ok(None);
         }
         let Some((svc, slug, _account)) = self.github_binding(repo, project_id)? else {
@@ -643,6 +757,21 @@ impl Forge for WorkflowForge {
                         }),
                     )
                     .map_err(connector_error)?;
+                let returned_sha = created
+                    .pointer("/pr/head_sha")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                if returned_sha.is_empty() || !returned_sha.eq_ignore_ascii_case(head) {
+                    return Err(PortError::fatal(format!(
+                        "Pull request head commit ({}) does not match the reviewed commit ({head}). Not marking delivery complete; the remote branch may have been updated by another commit.",
+                        if returned_sha.is_empty() {
+                            "unknown"
+                        } else {
+                            returned_sha
+                        }
+                    )));
+                }
                 if let Some(obj) = created.as_object_mut() {
                     obj.insert("mode".into(), json!("github"));
                     obj.insert("repo".into(), json!(slug));
@@ -1575,5 +1704,57 @@ mod tests {
             .unwrap()
             .text()
             .is_empty());
+    }
+
+    #[test]
+    fn pr_create_rejects_mismatched_remote_head_sha() {
+        let PrModeFixture {
+            _dir,
+            repo,
+            _svc,
+            fake,
+            forge,
+            wt_id,
+            branch,
+            head_oid,
+            ..
+        } = setup_pr_mode();
+
+        // Simulate another writer advancing the remote branch to a different commit B before
+        // `effect:forge.pr.create` runs for reviewed commit A (`head_oid`).
+        let other_commit = "b".repeat(40);
+        fake.gh_set_branch(
+            "acme/app",
+            branch.trim_start_matches("refs/heads/"),
+            &other_commit,
+        );
+
+        let pr_req = EffectRequest {
+            repo_path: Some(repo),
+            project_id: "proj-1".into(),
+            base_branch: Some("refs/heads/main".into()),
+            worktree_id: Some(wt_id),
+            effect_key: "wf-pr-1:pr-mismatch:g1".into(),
+            action_key: "effect:forge.pr.create".into(),
+            workflow_id: "wf-pr-1".into(),
+            branch: Some(branch.clone()),
+            head: Some(head_oid.clone()),
+            title: "Ship feature".into(),
+            previous: Some(json!({
+                "mode": "github",
+                "repo": "acme/app",
+                "account_id": "gh-1",
+                "pushed": branch,
+                "head": head_oid,
+            })),
+            merge_allowed: false,
+        };
+        let err = forge
+            .perform(&pr_req)
+            .expect_err("PR with head_sha != reviewed head must not report delivery success");
+        assert!(
+            err.message.contains(&other_commit) && err.message.contains(&head_oid),
+            "error must name both remote PR head and reviewed commit: {err:?}"
+        );
     }
 }

@@ -992,6 +992,297 @@ pub(crate) fn one_line(text: &str) -> String {
     text.replace("\r\n", "\n").replace(LINE_BREAKS, " ⏎ ")
 }
 
+/// Maximum bytes of unified diff included in a single review or pre-merge check prompt for
+/// stdin/protocol/HTTP harnesses. Argv-based harnesses use a smaller platform-safe limit.
+pub const MAX_REVIEW_DIFF: usize = 256 * 1024;
+
+/// A unified diff prepared for a review or pre-merge check prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedDiff {
+    /// Exact text given to the model (prefix kept up to `max_bytes` on a UTF-8 char boundary,
+    /// with an explicit partial-diff banner and changed-file inventory when cut).
+    pub shown: String,
+    /// True when the trimmed diff exceeded `max_bytes` and was cut.
+    pub partial: bool,
+    /// Bytes of the trimmed diff actually included before the cut.
+    pub shown_bytes: usize,
+    /// Total bytes of the trimmed diff.
+    pub total_bytes: usize,
+    /// All changed file paths parsed from `diff --git` headers in order.
+    pub all_files: Vec<String>,
+    /// Files whose diff hunk was cut mid-file at the byte limit.
+    pub cut_files: Vec<String>,
+    /// Files completely omitted after the byte limit.
+    pub omitted_files: Vec<String>,
+}
+
+impl BoundedDiff {
+    /// First 16 lowercase hex characters of the SHA-256 of the exact escaped text presented
+    /// inside `<tamma-diff>...</tamma-diff>`.
+    pub fn shown_sha256_prefix(&self) -> String {
+        let presented = escape_closing_tags(&self.shown);
+        crate::requirements::stages::sha256_hex(presented.as_bytes())[..16].to_owned()
+    }
+
+    /// Files that were either partially cut or completely omitted.
+    pub fn unseen_files(&self) -> Vec<&str> {
+        self.cut_files
+            .iter()
+            .chain(self.omitted_files.iter())
+            .map(String::as_str)
+            .collect()
+    }
+}
+
+fn parse_diff_git_path(rest: &str) -> String {
+    let trimmed = rest.trim_end_matches(['\r', '\n']);
+    // For symmetric `a/<P> b/<P>` headers (including synthetic untracked headers where `<P>`
+    // itself contains `" b/"`), split at the exact midpoint so embedded `" b/"` never misparses.
+    if let Some(after_a) = trimmed.strip_prefix("a/") {
+        if let Some(mid) = after_a.len().checked_sub(3) {
+            if mid.is_multiple_of(2) {
+                let half = mid / 2;
+                if after_a.is_char_boundary(half)
+                    && after_a.as_bytes().get(half..half + 3) == Some(b" b/")
+                    && after_a[..half] == after_a[half + 3..]
+                {
+                    return after_a[..half].to_owned();
+                }
+            }
+        }
+    }
+    trimmed
+        .split_once(" b/")
+        .map(|(_, b)| b.trim_matches('"').to_owned())
+        .unwrap_or_else(|| trimmed.to_owned())
+}
+
+/// Parses `(byte_offset, path)` for each `diff --git a/<old> b/<new>` header in `text`.
+fn diff_file_sections(text: &str) -> Vec<(usize, String)> {
+    let mut sections = Vec::new();
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some(rest) = trimmed.strip_prefix("diff --git ") {
+            sections.push((offset, parse_diff_git_path(rest)));
+        }
+        offset += line.len();
+    }
+    sections
+}
+
+/// Prepares `diff` for a review or pre-merge prompt with a `max_bytes` cap.
+///
+/// Keeps the **start** of the diff on a valid UTF-8 char boundary (never splitting multi-byte
+/// characters such as Arabic text). When cut, prepends an explicit notice with bytes shown of
+/// total bytes and every changed file marked `(shown)`, `(cut)`, or `(omitted)`.
+pub fn format_bounded_diff(diff: &str, max_bytes: usize) -> BoundedDiff {
+    format_bounded_diff_with_omitted(diff, max_bytes, &[])
+}
+
+/// Like [`format_bounded_diff`], additionally marking any externally omitted files (such as
+/// oversized `>2 MiB` untracked files whose content was replaced by a placeholder) as
+/// `omitted` inside the single unified fixed-point header and inventory loop so `shown.len()
+/// <= max_bytes`, `cut_files`, and `omitted_files` are always mutually consistent.
+pub fn format_bounded_diff_with_omitted(
+    diff: &str,
+    max_bytes: usize,
+    extra_omitted: &[String],
+) -> BoundedDiff {
+    let text = diff.trim_start_matches(['\n', '\r']).trim_end();
+    let total_bytes = text.len();
+    let sections = diff_file_sections(text);
+    let mut all_files: Vec<String> = sections.iter().map(|(_, p)| p.clone()).collect();
+    for f in extra_omitted {
+        if !all_files.contains(f) {
+            all_files.push(f.clone());
+        }
+    }
+    if total_bytes <= max_bytes && extra_omitted.is_empty() {
+        return BoundedDiff {
+            shown: text.to_owned(),
+            partial: false,
+            shown_bytes: total_bytes,
+            total_bytes,
+            all_files,
+            cut_files: Vec::new(),
+            omitted_files: Vec::new(),
+        };
+    }
+    // Reserve room for header, bounded inventory, and footer so `shown.len() <= max_bytes`
+    // holds strictly even with many long file paths.
+    const MAX_INVENTORY_LINES: usize = 128;
+    const OVERFLOW_RESERVE_BYTES: usize = 48;
+    const FOOTER: &str = "\n…[cut]";
+    let max_inventory_bytes = (max_bytes / 4).min(4096);
+    let mut cut = max_bytes.min(total_bytes);
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let extra_only: Vec<&String> = extra_omitted
+        .iter()
+        .filter(|f| !sections.iter().any(|(_, p)| p == *f))
+        .collect();
+    let build_header = |cut_pos: usize| -> (String, Vec<String>, Vec<String>) {
+        let mut cut_files = Vec::new();
+        let mut omitted_files = Vec::new();
+        let mut inventory = String::new();
+        let mut inventory_lines = 0usize;
+        let mut extra_inventory = 0usize;
+        let total_entries = sections.len() + extra_only.len();
+        let mut push_entry = |idx: usize, path: &str, status: &str| {
+            let line = format!("- {path} ({status})\n");
+            let remaining_after = total_entries.saturating_sub(idx + 1);
+            let reserve_lines = usize::from(remaining_after > 0);
+            let reserve_bytes = if remaining_after > 0 {
+                OVERFLOW_RESERVE_BYTES
+            } else {
+                0
+            };
+            if extra_inventory == 0
+                && inventory_lines + 1 + reserve_lines <= MAX_INVENTORY_LINES
+                && inventory
+                    .len()
+                    .saturating_add(line.len())
+                    .saturating_add(reserve_bytes)
+                    <= max_inventory_bytes
+            {
+                inventory.push_str(&line);
+                inventory_lines += 1;
+            } else {
+                extra_inventory += 1;
+            }
+        };
+        for (idx, (start, path)) in sections.iter().enumerate() {
+            let end = sections
+                .get(idx + 1)
+                .map_or(total_bytes, |(next_start, _)| *next_start);
+            let status = if extra_omitted.contains(path) {
+                omitted_files.push(path.clone());
+                "omitted"
+            } else if end <= cut_pos {
+                "shown"
+            } else if *start < cut_pos {
+                cut_files.push(path.clone());
+                "cut"
+            } else {
+                omitted_files.push(path.clone());
+                "omitted"
+            };
+            push_entry(idx, path, status);
+        }
+        for (offset, path) in extra_only.iter().enumerate() {
+            omitted_files.push((*path).clone());
+            push_entry(sections.len() + offset, path, "omitted");
+        }
+        if extra_inventory > 0 {
+            let overflow = format!("- ... and {extra_inventory} more files\n");
+            if inventory_lines < MAX_INVENTORY_LINES
+                && inventory.len().saturating_add(overflow.len()) <= max_inventory_bytes
+            {
+                inventory.push_str(&overflow);
+            }
+        }
+        let missing_bytes = total_bytes.saturating_sub(cut_pos);
+        let mut header = format!(
+            "[PARTIAL DIFF: showing {cut_pos} of {total_bytes} bytes ({missing_bytes} bytes omitted).\n"
+        );
+        if !all_files.is_empty() {
+            header.push_str(&format!("Changed files ({}):\n", all_files.len()));
+            header.push_str(&inventory);
+        }
+        header.push_str("]\n");
+        (header, cut_files, omitted_files)
+    };
+    let (header, cut_files, omitted_files) = loop {
+        let (hdr, cf, of) = build_header(cut);
+        let footer_len = if cut < total_bytes { FOOTER.len() } else { 0 };
+        let body_budget = max_bytes.saturating_sub(hdr.len().saturating_add(footer_len));
+        if cut <= body_budget {
+            break (hdr, cf, of);
+        }
+        cut = body_budget;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+    };
+    let mut shown = header;
+    shown.push_str(&text[..cut]);
+    if cut < total_bytes {
+        shown.push_str(FOOTER);
+    }
+    if shown.len() > max_bytes {
+        let mut clamp = max_bytes;
+        while clamp > 0 && !shown.is_char_boundary(clamp) {
+            clamp -= 1;
+        }
+        shown.truncate(clamp);
+    }
+    BoundedDiff {
+        shown,
+        partial: true,
+        shown_bytes: cut,
+        total_bytes,
+        all_files,
+        cut_files,
+        omitted_files,
+    }
+}
+
+/// Plain-language notice shown to the person when a review or pre-merge check only saw part
+/// of the change. Never sent to the server.
+pub fn format_partial_review_notice(bounded: &BoundedDiff, branch: Option<&str>) -> String {
+    let shown_kb = bounded.shown_bytes / 1024;
+    let total_kb = bounded.total_bytes.div_ceil(1024);
+    let mut msg = format!(
+        "The reviewer saw only part of this change. This change is too large for one review ({shown_kb} of {total_kb} KB shown). Make it smaller or split it, then try again."
+    );
+    let unseen = bounded.unseen_files();
+    if !unseen.is_empty() {
+        msg.push_str("\nFiles not fully reviewed:\n");
+        for f in unseen {
+            msg.push_str(&format!("- {f}\n"));
+        }
+        msg.pop();
+    }
+    if let Some(b) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+        msg.push_str(&format!(
+            "\nStopping keeps your work on branch `{b}` (and in the run's folder)."
+        ));
+    } else {
+        msg.push_str("\nStopping keeps your work in the run's folder.");
+    }
+    msg
+}
+
+/// Wraps `text` in `<tag>...</tag>` after escaping closing `</tamma-...` tags, without
+/// truncating from the start (for pre-bounded text such as [`BoundedDiff::shown`]).
+pub(crate) fn fenced_verbatim(tag: &str, text: &str) -> String {
+    let body = escape_closing_tags(text);
+    format!("<{tag}>\n{body}\n</{tag}>")
+}
+
+/// Wraps `text` in `<tag>...</tag>` keeping the tail within `max` bytes (useful for check
+/// output) and prepending an explicit truncation line when cut.
+pub(crate) fn fenced_tail_with_notice(tag: &str, text: &str, max: usize, label: &str) -> String {
+    let trimmed = text.trim_start_matches(['\n', '\r']).trim_end();
+    let total = trimmed.len();
+    let body = if total > max {
+        let mut start = total - max;
+        while !trimmed.is_char_boundary(start) {
+            start += 1;
+        }
+        let shown = total - start;
+        format!(
+            "[TRUNCATED {label}: showing last {shown} of {total} bytes]\n…{}",
+            &trimmed[start..]
+        )
+    } else {
+        trimmed.to_owned()
+    };
+    fenced_verbatim(tag, &body)
+}
+
 /// `text` without blank lines at its start or whitespace at its end, its end kept within `max`
 /// bytes. A first line's indent is kept: it is part of the data (an indented reply keeps a
 /// `## …` line from reading as a heading of the prompt).
@@ -1438,5 +1729,79 @@ mod tests {
         cycle_implementer: "desktop-issue-cycle", "implementer";
         cycle_repairer: "desktop-issue-cycle", "repairer";
         cycle_reviewer: "desktop-issue-cycle", "reviewer";
+    }
+
+    #[test]
+    fn format_bounded_diff_exact_limit_one_over_single_large_arabic_and_first_file_fault() {
+        // 1. Exactly at the limit: not partial, verbatim content, hash matches shown.
+        let exact = format!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ a/a.rs\n+fault_in_first_file\n+{}\n",
+            "z".repeat(400)
+        );
+        let b_exact = format_bounded_diff(&exact, exact.trim_end().len());
+        assert!(!b_exact.partial);
+        assert_eq!(b_exact.shown, exact.trim_end());
+        assert_eq!(b_exact.all_files, vec!["a.rs"]);
+        assert!(b_exact.unseen_files().is_empty());
+
+        // 2. One byte over the limit: partial, keeps START, strictly <= limit.
+        let over_limit = exact.trim_end().len() - 1;
+        let b_over = format_bounded_diff(&exact, over_limit);
+        assert!(b_over.partial);
+        assert!(b_over.shown.len() <= over_limit);
+        assert!(b_over.shown.contains("[PARTIAL DIFF:"));
+        assert!(b_over.shown.contains("fault_in_first_file"));
+        assert_eq!(b_over.cut_files, vec!["a.rs"]);
+
+        // 3. Multi-file long diff with fault in first file and omitted trailing file.
+        let multi = format!(
+            "diff --git a/first.rs b/first.rs\n+BUG_IN_FIRST_FILE\n{}\ndiff --git a/second.rs b/second.rs\n+{}\n",
+            "x".repeat(250),
+            "y".repeat(400)
+        );
+        let b_multi = format_bounded_diff(&multi, 320);
+        assert!(b_multi.partial);
+        assert!(b_multi.shown.len() <= 320);
+        assert!(
+            b_multi.shown.contains("BUG_IN_FIRST_FILE"),
+            "start of diff must be kept"
+        );
+        assert_eq!(b_multi.all_files, vec!["first.rs", "second.rs"]);
+        assert_eq!(b_multi.cut_files, vec!["first.rs"]);
+        assert_eq!(b_multi.omitted_files, vec!["second.rs"]);
+        assert_eq!(b_multi.unseen_files(), vec!["first.rs", "second.rs"]);
+        let notice = format_partial_review_notice(&b_multi, Some("feat/big"));
+        assert!(notice.contains("The reviewer saw only part of this change."));
+        assert!(notice.contains("Make it smaller or split it, then try again."));
+        assert!(notice.contains("second.rs"));
+        assert!(notice.contains("feat/big"));
+
+        // 4. Arabic (multi-byte UTF-8) text straddling the cut boundary never panics or splits.
+        let arabic = format!(
+            "diff --git a/ar.txt b/ar.txt\n+{}",
+            "مرحبا بالعالم ".repeat(20)
+        );
+        for limit in 33..45 {
+            let b_ar = format_bounded_diff(&arabic, limit);
+            assert!(b_ar.partial);
+            assert!(b_ar.shown_bytes <= limit);
+            assert!(b_ar.shown.is_char_boundary(b_ar.shown.len()));
+        }
+
+        // 5. Oversized file whose name contains `" b/"` is parsed once and marked `omitted`, never `shown`.
+        let tricky_name = "foo b/bar".to_owned();
+        let tricky_diff = format!(
+            "diff --git a/{tricky_name} b/{tricky_name}\nnew file mode 100644\n# content not shown: too large to review (3000000 bytes)\n"
+        );
+        let b_tricky = format_bounded_diff_with_omitted(
+            &tricky_diff,
+            4096,
+            std::slice::from_ref(&tricky_name),
+        );
+        assert!(b_tricky.partial);
+        assert_eq!(b_tricky.all_files, vec![tricky_name.clone()]);
+        assert_eq!(b_tricky.omitted_files, vec![tricky_name]);
+        assert!(b_tricky.shown.contains("- foo b/bar (omitted)\n"));
+        assert!(!b_tricky.shown.contains("(shown)"));
     }
 }

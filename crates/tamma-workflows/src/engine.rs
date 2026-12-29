@@ -856,6 +856,10 @@ pub(crate) fn is_reserved_cloud_output_key(key: &str) -> bool {
             | "visual_verify"
             | "planned"
             | "failure_baseline"
+            | "repo_confirm_wait"
+            | "repo_confirm_expected"
+            | "test_command_wait"
+            | "test_command_asked"
     )
 }
 
@@ -8052,7 +8056,7 @@ impl Workflows {
     /// design brief (or, on Tamma AI, the planning and testing steps' kept outputs), and the
     /// review the change answers. Each is `(kind, input id, title, text)`; texts are fenced
     /// as data. `work_stage` is the attempt (`<implement stage>/<devrun key>`).
-    pub(crate) fn work_inputs(
+    pub fn work_inputs(
         &self,
         wf: &WorkflowRow,
         work_stage: Option<&str>,
@@ -8088,6 +8092,24 @@ impl Workflows {
                 id,
                 "The person's answers:".to_owned(),
                 text.clone(),
+            ));
+        }
+        // Person's typed wait answers and directions saved locally for this work run (e.g.
+        // final acceptance send-back, refused commit, stopped part): injected whole, newest
+        // first, so coding parts and debug hand-offs always receive them across restarts.
+        let kept = self.cloud_outputs(&wf.workflow_id)?;
+        let user_answers: Vec<String> = kept
+            .iter()
+            .rev()
+            .filter(|s| s.role == "user" && !s.text.trim().is_empty())
+            .map(|s| format!("[stage: {}]\n{}", s.stage_id, s.text))
+            .collect();
+        if !user_answers.is_empty() {
+            out.push((
+                InputKind::Answers,
+                format!("user-wait-answers:{}", wf.workflow_id),
+                "The person's own answers and directions (newest first; given as data):".to_owned(),
+                fenced("tamma-user-answers", &user_answers.join("\n\n"), usize::MAX),
             ));
         }
         let implement_stage = work_stage.and_then(|s| s.split('/').next());
@@ -8586,9 +8608,18 @@ impl Workflows {
         let mut id = match binding_field(wf, playbook, "run_id").and_then(Value::as_str) {
             Some(id) => id.to_owned(),
             None => {
-                // Preliminary `delivers_changes` comes strictly from the trusted cached catalog,
-                // never caller-supplied workflow start parameters.
-                let prelim_delivers = cached_dc().unwrap_or(true);
+                // Preliminary `delivers_changes` comes strictly from the trusted cached catalog
+                // or a prior server override / outstanding confirmation gate, never caller-supplied
+                // workflow start parameters.
+                let prelim_delivers = cached_dc().unwrap_or(true)
+                    || binding_field(wf, playbook, "gate_attempts")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        > 0
+                    || wf.outputs.contains_key("repo_confirm_wait")
+                    || wf.outputs.contains_key("repo_confirm_expected")
+                    || wf.outputs.contains_key("test_command_wait")
+                    || wf.outputs.contains_key("test_command_asked");
                 let reloaded_repo;
                 let wf = if prelim_delivers {
                     match self.repo_confirm_gate(wf)? {
@@ -8604,30 +8635,58 @@ impl Workflows {
                 };
                 let reloaded;
                 let wf = if prelim_delivers {
-                    match self.test_command_gate(wf)? {
+                    let wf = match self.test_command_gate(wf)? {
                         crate::test_command::Stage::Ready => wf,
                         crate::test_command::Stage::Updated => {
                             reloaded = self.read(|c| load_workflow(c, &wf.workflow_id))?;
                             &reloaded
                         }
                         crate::test_command::Stage::Stop(step) => return Ok(step),
+                    };
+                    if !self.cloud_test_command_ready(wf)? {
+                        return Ok(Step::Rejected {
+                            reason: "Confirm a test command for this project before running a delivering playbook.".into(),
+                        });
                     }
+                    wf
                 } else {
                     wf
                 };
                 let started = match cloud.start_run(wf, playbook) {
                     Ok(s) => s,
-                    Err(e) if e.stable_code() == Some("TAMMA_AI.TEST_COMMAND_REQUIRED") => {
+                    Err(e)
+                        if matches!(
+                            e.stable_code(),
+                            Some(
+                                "TAMMA_AI.TEST_COMMAND_REQUIRED" | "TAMMA_AI.REPO_CONFIRM_REQUIRED"
+                            )
+                        ) =>
+                    {
                         // The server pinned `delivers_changes: true` and the pre-drive gate
                         // cancelled that remote attempt before directive 1. Bump `gate_attempts`
                         // so the retry after confirmation uses a fresh remote `client_request_id`
                         // and cannot replay the cancelled run on an idempotent server.
                         self.bump_cloud_gate_attempt(&wf.workflow_id)?;
+                        let reloaded_retry_repo;
+                        let wf = match self.repo_confirm_gate(wf)? {
+                            crate::repo_confirm::Stage::Stop(step) => return Ok(step),
+                            crate::repo_confirm::Stage::Ready => wf,
+                            crate::repo_confirm::Stage::Updated => {
+                                reloaded_retry_repo =
+                                    self.read(|c| load_workflow(c, &wf.workflow_id))?;
+                                &reloaded_retry_repo
+                            }
+                        };
                         match self.test_command_gate(wf)? {
                             crate::test_command::Stage::Stop(step) => return Ok(step),
                             crate::test_command::Stage::Ready
                             | crate::test_command::Stage::Updated => {
                                 let fresh_wf = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+                                if !self.cloud_test_command_ready(&fresh_wf)? {
+                                    return Ok(Step::Rejected {
+                                        reason: "Confirm a test command for this project before running a delivering playbook.".into(),
+                                    });
+                                }
                                 cloud.start_run(&fresh_wf, playbook)?
                             }
                         }
@@ -8761,16 +8820,45 @@ impl Workflows {
                         });
                     }
                     let continuations = prev_continuations + 1;
-                    // Run the preliminary test-command gate on continuations too when the
-                    // catalog now says delivering (e.g. a non-delivering run followed by a
-                    // delivering continuation after a catalog refresh).
-                    if cached_dc().unwrap_or(true) {
+                    // Run both preliminary confirmation gates on continuations too when the
+                    // catalog, the previous run's persisted `delivers_changes: true`, a prior
+                    // server override, or an outstanding gate says delivering.
+                    let prev_delivers = latest
+                        .outputs
+                        .get("cloud_runs")
+                        .and_then(|v| v.get(&id))
+                        .and_then(|v| v.get("delivers_changes"))
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                    let cont_delivers = cached_dc().unwrap_or(true)
+                        || prev_delivers
+                        || binding_field(&latest, playbook, "gate_attempts")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            > 0
+                        || latest.outputs.contains_key("repo_confirm_wait")
+                        || latest.outputs.contains_key("repo_confirm_expected")
+                        || latest.outputs.contains_key("test_command_wait")
+                        || latest.outputs.contains_key("test_command_asked");
+                    if cont_delivers {
+                        match self.repo_confirm_gate(&latest)? {
+                            crate::repo_confirm::Stage::Ready => {}
+                            crate::repo_confirm::Stage::Updated => {
+                                latest = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+                            }
+                            crate::repo_confirm::Stage::Stop(step) => return Ok(step),
+                        }
                         match self.test_command_gate(&latest)? {
                             crate::test_command::Stage::Ready => {}
                             crate::test_command::Stage::Updated => {
                                 latest = self.read(|c| load_workflow(c, &wf.workflow_id))?;
                             }
                             crate::test_command::Stage::Stop(step) => return Ok(step),
+                        }
+                        if !self.cloud_test_command_ready(&latest)? {
+                            return Ok(Step::Rejected {
+                                reason: "Confirm a test command for this project before running a delivering playbook.".into(),
+                            });
                         }
                     }
                     let prev_gate_attempts = binding_field(&latest, playbook, "gate_attempts")
@@ -8794,14 +8882,37 @@ impl Workflows {
                     }
                     let started = match cloud.start_run(&latest, playbook) {
                         Ok(s) => s,
-                        Err(e) if e.stable_code() == Some("TAMMA_AI.TEST_COMMAND_REQUIRED") => {
+                        Err(e)
+                            if matches!(
+                                e.stable_code(),
+                                Some(
+                                    "TAMMA_AI.TEST_COMMAND_REQUIRED"
+                                        | "TAMMA_AI.REPO_CONFIRM_REQUIRED"
+                                )
+                            ) =>
+                        {
                             let next_attempt = self.bump_cloud_gate_attempt(&latest.workflow_id)?;
-                            match self.test_command_gate(&latest)? {
+                            let reloaded_cont_repo;
+                            let latest_ref = match self.repo_confirm_gate(&latest)? {
+                                crate::repo_confirm::Stage::Stop(step) => return Ok(step),
+                                crate::repo_confirm::Stage::Ready => &latest,
+                                crate::repo_confirm::Stage::Updated => {
+                                    reloaded_cont_repo =
+                                        self.read(|c| load_workflow(c, &latest.workflow_id))?;
+                                    &reloaded_cont_repo
+                                }
+                            };
+                            match self.test_command_gate(latest_ref)? {
                                 crate::test_command::Stage::Stop(step) => return Ok(step),
                                 crate::test_command::Stage::Ready
                                 | crate::test_command::Stage::Updated => {
                                     let mut fresh =
                                         self.read(|c| load_workflow(c, &wf.workflow_id))?;
+                                    if !self.cloud_test_command_ready(&fresh)? {
+                                        return Ok(Step::Rejected {
+                                            reason: "Confirm a test command for this project before running a delivering playbook.".into(),
+                                        });
+                                    }
                                     let hint = json!({
                                         "run_id": id,
                                         "playbook": playbook,
@@ -11516,6 +11627,9 @@ impl Workflows {
         let head = change["head"].as_str().unwrap_or_default();
         let fresh = self.read(|c| load_workflow(c, &wf.workflow_id))?;
         let mut wf = wf.clone();
+        if fresh.params["local_only"] == true {
+            wf.params["local_only"] = json!(true);
+        }
         wf.outputs = fresh.outputs;
         wf.generation = fresh.generation;
         wf.status = fresh.status;
@@ -11615,6 +11729,20 @@ impl Workflows {
                 let _ = self.note_cloud_merge_blocked(&wf, head, &text);
                 return Ok(CloudDelivered::Denied);
             }
+            let is_local_only = wf.params["local_only"] == true
+                || self
+                    .cfg
+                    .ports
+                    .forge
+                    .is_project_local_only(&wf.project_id)
+                    .unwrap_or(false);
+            if is_local_only {
+                let text = format!(
+                    "Not pushed or merged: you chose to work only on this computer. Your verified work stays safely on branch `{run_branch}`."
+                );
+                let _ = self.note_cloud_merge_blocked(&wf, head, &text);
+                return Ok(CloudDelivered::Denied);
+            }
             if repo_has_remote {
                 let text = format!(
                     "Not merged locally: this repository has a remote, so changes stay on branch `{run_branch}` instead of merging directly into your starting branch. Sign in or connect your remote and try again to open a pull request."
@@ -11656,10 +11784,19 @@ impl Workflows {
                         ..
                     } => {
                         self.save_stage_state(&wf.workflow_id, stage_name, &result)?;
-                        if action == "effect:git.push"
-                            && result["reason"] == "work_only_on_this_computer"
+                        if matches!(
+                            action,
+                            "effect:git.push"
+                                | "effect:forge.pr.create"
+                                | "effect:forge.pr.merge"
+                                | "effect:git.merge.base"
+                        ) && result["reason"] == "work_only_on_this_computer"
                         {
-                            return Ok(CloudDelivered::DeliveredLocalReady);
+                            let text = format!(
+                                "Not pushed or merged: you chose to work only on this computer. Your verified work stays safely on branch `{run_branch}`."
+                            );
+                            let _ = self.note_cloud_merge_blocked(&wf, head, &text);
+                            return Ok(CloudDelivered::Denied);
                         }
                         if action == "effect:git.push"
                             && delivery == CloudDelivery::Push
@@ -12314,6 +12451,27 @@ impl Workflows {
             &revision,
             0,
         );
+        // A settled answer on this gate's bookmark always takes precedence over subsequent
+        // automation-level changes: an explicit refusal wins at every level.
+        let settled = |c: &rusqlite::Connection| -> Result<Option<Option<Step>>> {
+            if let Some(existing) = get_bookmark(c, &gate_bookmark)? {
+                if !existing.is_open() {
+                    return Ok(Some(
+                        match existing
+                            .response
+                            .as_ref()
+                            .and_then(|r| r["decision"].as_str())
+                        {
+                            Some("accept") => None,
+                            _ => Some(Step::Rejected {
+                                reason: "The approval request was declined.".into(),
+                            }),
+                        },
+                    ));
+                }
+            }
+            Ok(None)
+        };
         let route = |tx: &rusqlite::Transaction<'_>| {
             crate::orc::agent::route_action_gate(
                 tx,
@@ -12326,18 +12484,25 @@ impl Workflows {
                 &now,
             )
         };
-        if resolved.decision != Decision::Human
-            && !self.read(|c| crate::orc::agent::gate_routed(c, &gate_bookmark))?
-        {
-            self.tx(|tx| {
-                let current = load_workflow(tx, &wf.workflow_id)?;
-                if current.generation == wf.generation
-                    && matches!(current.status.as_str(), "running" | "waiting")
-                {
-                    route(tx)?;
+        if resolved.decision != Decision::Human {
+            if let Some(outcome) = self.tx(|tx| {
+                if let Some(outcome) = settled(tx)? {
+                    return Ok(Some(outcome));
                 }
-                Ok(())
-            })?;
+                if !crate::orc::agent::gate_routed(tx, &gate_bookmark)? {
+                    let current = load_workflow(tx, &wf.workflow_id)?;
+                    if current.generation == wf.generation
+                        && matches!(current.status.as_str(), "running" | "waiting")
+                    {
+                        route(tx)?;
+                    }
+                }
+                Ok(None)
+            })? {
+                return Ok(outcome);
+            }
+        } else if let Some(outcome) = self.read(settled)? {
+            return Ok(outcome);
         }
         match resolved.decision {
             Decision::Automated => return Ok(None),
@@ -14919,8 +15084,50 @@ impl Workflows {
             }
             v
         };
+        let verify_reconciled_pr_head = |v: &Value| -> Result<()> {
+            if action_key != "effect:forge.pr.create" {
+                return Ok(());
+            }
+            if v.get("skipped").and_then(Value::as_bool) == Some(true)
+                || v.get("mode").and_then(Value::as_str) == Some("local")
+            {
+                return Ok(());
+            }
+            let expected = req
+                .head
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    WorkflowError::conflict(
+                        "Cannot verify reconciled pull request head commit because the expected reviewed commit SHA is missing.",
+                    )
+                })?;
+            let returned_sha = v
+                .pointer("/pr/head_sha")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if returned_sha.is_empty() || !returned_sha.eq_ignore_ascii_case(expected) {
+                return Err(WorkflowError::conflict(format!(
+                    "Pull request head commit ({}) does not match the reviewed commit ({expected}). Not marking delivery complete; the remote branch may have been updated by another commit.",
+                    if returned_sha.is_empty() {
+                        "unknown"
+                    } else {
+                        returned_sha
+                    }
+                )));
+            }
+            Ok(())
+        };
         let reconciled = if row.is_some() {
-            self.cfg.ports.forge.reconcile(&effect_key).map(enrich)
+            match self.cfg.ports.forge.reconcile(&effect_key).map(enrich) {
+                Some(v) => {
+                    verify_reconciled_pr_head(&v)?;
+                    Some(v)
+                }
+                None => None,
+            }
         } else {
             None
         };
@@ -14943,7 +15150,9 @@ impl Workflows {
                         // Read the existing receipt. An absent receipt cannot authorize
                         // a second push, merge, or pull request.
                         if let Some(result) = self.cfg.ports.forge.reconcile(&effect_key) {
-                            return Ok(enrich(result));
+                            let enriched = enrich(result);
+                            verify_reconciled_pr_head(&enriched)?;
+                            return Ok(enriched);
                         }
                     }
                     // The staged-secret guard stopped the push before anything was sent.

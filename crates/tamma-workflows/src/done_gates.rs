@@ -2568,12 +2568,28 @@ pub(crate) fn premerge_repair_note(premerge: &Value, evidence: &Value) -> Option
     if failed.is_empty() {
         return None;
     }
+    if let Some(partial_note) = premerge["partial_review_notice"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if failed.len() == 1 && failed[0] == DoneGate::AskCompleted.id() {
+            return Some(partial_note.to_owned());
+        }
+    }
     let mut out = String::from(
         "Tamma's done checks failed on this change before delivery, so nothing was delivered. Fix only what they need.\nFailed checks:",
     );
     for id in &failed {
         let what = DoneGate::parse(id).map_or("Make this check pass.", |g| g.repair().1);
         out.push_str(&format!("\n- {}: {what}", line(id, 64)));
+    }
+    if let Some(partial_note) = premerge["partial_review_notice"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!("\n{partial_note}"));
     }
     if failed.contains(&DoneGate::Acceptance.id()) {
         let missing: Vec<&str> = evidence["criteria_missing"]

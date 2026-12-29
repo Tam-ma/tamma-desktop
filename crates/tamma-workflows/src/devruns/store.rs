@@ -217,6 +217,17 @@ pub(crate) fn open_for_work(conn: &Connection, work_id: &str) -> Result<Vec<DevR
     Ok(rows)
 }
 
+/// Every run id (active or ended, with no global row cap) linked to `work_id`.
+pub(crate) fn run_ids_for_work(conn: &Connection, work_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT run_id FROM dev_runs WHERE work_workflow_id = ?1 ORDER BY started_at_ms ASC, rowid ASC",
+    )?;
+    let ids = stmt
+        .query_map([work_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
+}
+
 /// The local facts of every coding run a work run started, oldest first, ended ones included.
 pub(crate) fn facts_of_work(conn: &Connection, work_id: &str) -> Result<Vec<Facts>> {
     let mut stmt = conn.prepare(
@@ -581,6 +592,11 @@ pub struct Facts {
     /// `filed_issues`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filed_issues: Vec<super::receipt::FiledIssue>,
+    /// Per-run opaque random 64-hex wire tokens keyed by root-cause document SHA-256, so the
+    /// same root cause sends the same opaque token while neither the text nor its plain hash
+    /// ever leaves this computer.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub root_cause_wire_tokens: std::collections::BTreeMap<String, String>,
     /// The tail of Desktop's last test run (local; the next prompt and a debug hand-off read it).
     #[serde(default)]
     pub last_test_output: Option<String>,
@@ -936,6 +952,10 @@ pub struct RoundCodingSession {
 pub struct BaseVerifyJournal {
     pub worktree: String,
     pub entries: Vec<(String, Option<String>)>,
+    /// SHA-256 hex digest of each file written during the base swap, so restore can detect and
+    /// preserve any intervening edits made while the check ran or after a crash.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub swapped_hashes: std::collections::BTreeMap<String, String>,
 }
 
 /// An edit of the red tests, in words: the files it changed and a few of the lines each
@@ -1009,6 +1029,9 @@ pub struct RedRestore {
     pub restored: Vec<String>,
     #[serde(default)]
     pub left: Vec<String>,
+    /// Directory outside the git worktree where overwritten test edits were preserved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_dir: Option<String>,
 }
 
 /// The local data of a run.

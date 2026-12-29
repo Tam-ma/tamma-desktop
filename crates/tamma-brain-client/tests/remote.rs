@@ -795,7 +795,24 @@ async fn every_endpoint_checks_consent_and_evaluation_receipts_are_sanitized_on_
     assert_eq!(mock.request_count(), 0);
     store.accept_workflow_consent().unwrap();
     client.register_device(None, None).await.unwrap();
-    client.evaluate(&req).await.unwrap();
+    // The central outgoing gate refuses dirty evaluate requests carrying user text/labels.
+    assert!(client.evaluate(&req).await.is_err());
+    assert_eq!(mock.count("/v1/workflows/evaluate"), 0);
+    // A clean evaluate request with closed values is accepted and sent.
+    let clean_req: EvaluateRequest = serde_json::from_value(json!({
+        "run_token": "test",
+        "kind": "gate",
+        "autonomy": "guided",
+        "issue": {"title": "-"},
+        "receipt": {
+            "status": "blocked",
+            "notes": "step.failed",
+            "documents": [{"kind": "plan", "sha256": "a".repeat(64), "byte_len": 1, "summary": "planning result"}],
+            "child_summaries": [{"child_run_id": "child", "outcome": "completed", "completion_proof": "proof"}]
+        }
+    }))
+    .unwrap();
+    client.evaluate(&clean_req).await.unwrap();
     assert_eq!(mock.count("/v1/workflows/evaluate"), 1);
     let bodies = mock.request_bodies();
     assert_eq!(
@@ -891,14 +908,12 @@ async fn the_request_sent_never_carries_credentials_or_home_folders() {
         &[format!("{mac_home}/x")],
     )
     .await;
-    assert_eq!(issue["title"], "Fix ~/acme/src/lib.rs");
-    assert_eq!(
-        issue["summary"],
-        "Fails in ~\\acme\\main.rs with key [REDACTED]"
-    );
-    assert_eq!(issue["labels"], json!(["~/x"]));
+    assert_eq!(issue["title"], "-");
+    assert_eq!(issue["summary"], "");
+    assert_eq!(issue["labels"], json!([]));
     assert!(!wire.contains(user), "{wire}");
     assert!(!wire.contains(&key), "{wire}");
+    assert!(!wire.contains("acme"), "{wire}");
 }
 
 /// Regression: chat and scheduled runs cut one typed request into a title (first 256
@@ -931,15 +946,15 @@ async fn a_key_or_home_folder_straddling_the_title_cut_never_reaches_the_wire() 
     ] {
         let request = format!("{} {secret} and more", "a".repeat(lead));
         let (title, summary) = tamma_brain_client::scrub::split_request(&request);
+        let scrubbed_local = [title.as_str(), summary.as_str()].concat();
+        assert!(
+            scrubbed_local.replace(' ', "").ends_with("andmore"),
+            "{scrubbed_local}"
+        );
         let (issue, wire) = sent_issue(&title, &summary, &[]).await;
         assert!(!wire.contains(needle), "lead {lead}: {wire}");
-        let sent = [
-            issue["title"].as_str().unwrap(),
-            issue["summary"].as_str().unwrap(),
-        ]
-        .concat();
-        // Each field is trimmed, so a space at the cut may go; the words after the secret stay.
-        assert!(sent.replace(' ', "").ends_with("andmore"), "{sent}");
+        assert_eq!(issue["title"], "-");
+        assert_eq!(issue["summary"], "");
     }
 }
 
@@ -1235,8 +1250,13 @@ async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
         summary.push_str(&format!(" ; {home}/proj"));
         want.push_str(" ; ~/proj");
     }
+    assert_eq!(
+        tamma_brain_client::scrub::scrub_request_text(&summary),
+        want.as_str()
+    );
     let (issue, wire) = sent_issue("Check home folders", &summary, &[]).await;
-    assert_eq!(issue["summary"], want.as_str());
+    assert_eq!(issue["title"], "-");
+    assert_eq!(issue["summary"], "");
     for name in [
         "John Doe",
         "alice",
@@ -1745,7 +1765,10 @@ async fn await_human_pauses_the_run_and_the_answer_resumes_it() {
     let body = &responds[0].1;
     assert_eq!(body["wait_id"], "wait-1");
     assert_eq!(body["choice"], "approve");
-    assert_eq!(body["answer"], ANSWER);
+    assert!(
+        body.get("answer").is_none() || body["answer"].is_null(),
+        "person wait answer must stay on this computer: {body}"
+    );
     assert_eq!(body["answered_by"], "user");
     assert!(body["client_request_id"]
         .as_str()
@@ -1803,16 +1826,16 @@ async fn await_human_pauses_the_run_and_the_answer_resumes_it() {
         assert!(!shown.to_string().contains("ANSWER-CANARY"), "{shown}");
     }
     drop(svc);
+    // Server brief IP (`MARKER`) never touches disk; the person's own typed answer stays
+    // strictly on this computer (never sent on `/v1/workflows/respond`).
     for entry in std::fs::read_dir(dir.path().join("brain")).unwrap() {
         let path = entry.unwrap().path();
         let bytes = std::fs::read(&path).unwrap();
-        for needle in ["ANSWER-CANARY", MARKER] {
-            assert!(
-                !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
-                "{needle} in {}",
-                path.display()
-            );
-        }
+        assert!(
+            !bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()),
+            "{MARKER} in {}",
+            path.display()
+        );
     }
 }
 
@@ -2077,15 +2100,14 @@ async fn v2_requests_and_events_never_carry_paths_names_or_emails() {
         .into_iter()
         .map(|(path, mut body)| {
             if path == "/v1/workflows/respond" {
-                let sent = body["answer"].as_str().unwrap();
-                assert!(sent.starts_with(ANSWER), "{sent}");
-                assert!(!sent.contains(user) && !sent.contains("Zq9Zq9"), "{sent}");
-                assert!(sent.contains("~/") && sent.contains("[REDACTED]"), "{sent}");
-                body["answer"] = json!("");
+                assert!(
+                    body.get("answer").is_none() || body["answer"].is_null(),
+                    "person wait answer must stay on this computer: {body}"
+                );
             }
-            // The typed request itself goes out at start (scrubbed; covered above). Everything
-            // after it carries ids and outcomes only.
             if path == "/v1/workflows/start" {
+                assert_eq!(body["issue"]["title"], "-");
+                assert_eq!(body["issue"]["summary"], "");
                 let issue = body["issue"].to_string();
                 assert!(
                     !issue.contains(user) && !issue.contains("Zq9Zq9"),
@@ -2297,8 +2319,7 @@ async fn direct_driver_start_persists_the_directive_cursor_and_device_identity()
         Default::default(),
     );
     let request =
-        serde_json::from_value(json!({"workflow_id":"feature.v1","issue":{"title":"fixture"}}))
-            .unwrap();
+        serde_json::from_value(json!({"workflow_id":"feature.v1","issue":{"title":"-"}})).unwrap();
     let (started, inserted) = driver.start(&request).await.unwrap();
     assert!(inserted);
     let row = store.run(&started.run_id).unwrap().unwrap();

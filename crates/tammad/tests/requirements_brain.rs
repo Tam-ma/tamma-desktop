@@ -358,7 +358,7 @@ async fn a_chat_request_gathers_requirements_on_tamma_ai_then_starts_the_issue_c
     .await
     .unwrap();
     assert_eq!(cycle["protocol_version"], "v2");
-    assert_eq!(cycle["issue"]["title"], "Desktop request");
+    assert_eq!(cycle["issue"]["title"], "-");
     assert_eq!(cycle["run_context"], ctx, "the same run context");
     let done = runs(&mut c).await;
     assert_eq!(done[0]["status"], "completed");

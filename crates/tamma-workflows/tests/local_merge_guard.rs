@@ -34,6 +34,8 @@ enum RemoteState {
 struct TestForge {
     ws: Arc<Workspace>,
     state: Mutex<RemoteState>,
+    push_calls: Mutex<usize>,
+    pr_create_calls: Mutex<usize>,
     pr_merge_calls: Mutex<usize>,
     local_merge_calls: Mutex<usize>,
 }
@@ -43,6 +45,8 @@ impl TestForge {
         Self {
             ws,
             state: Mutex::new(state),
+            push_calls: Mutex::new(0),
+            pr_create_calls: Mutex::new(0),
             pr_merge_calls: Mutex::new(0),
             local_merge_calls: Mutex::new(0),
         }
@@ -71,34 +75,40 @@ impl Forge for TestForge {
         let base = req.base_branch.as_deref().unwrap_or("refs/heads/main");
         let state = &*self.state.lock().unwrap();
         match req.action_key.as_str() {
-            "effect:git.push" => match state {
-                RemoteState::PresentWithPr => Ok(json!({
-                    "mode": "github",
-                    "repo": "acme/app",
-                    "account_id": "gh-1",
-                    "pushed": req.branch,
-                    "head": head,
-                })),
-                _ => Ok(json!({
-                    "mode": "local",
-                    "skipped": "effect:git.push",
-                    "head": head,
-                })),
-            },
-            "effect:forge.pr.create" => match state {
-                RemoteState::PresentWithPr => Ok(json!({
-                    "mode": "github",
-                    "repo": "acme/app",
-                    "account_id": "gh-1",
-                    "head": head,
-                    "pr": { "number": 42, "url": "https://github.com/acme/app/pull/42" },
-                })),
-                _ => Ok(json!({
-                    "mode": "local",
-                    "skipped": "effect:forge.pr.create",
-                    "head": head,
-                })),
-            },
+            "effect:git.push" => {
+                *self.push_calls.lock().unwrap() += 1;
+                match state {
+                    RemoteState::PresentWithPr => Ok(json!({
+                        "mode": "github",
+                        "repo": "acme/app",
+                        "account_id": "gh-1",
+                        "pushed": req.branch,
+                        "head": head,
+                    })),
+                    _ => Ok(json!({
+                        "mode": "local",
+                        "skipped": "effect:git.push",
+                        "head": head,
+                    })),
+                }
+            }
+            "effect:forge.pr.create" => {
+                *self.pr_create_calls.lock().unwrap() += 1;
+                match state {
+                    RemoteState::PresentWithPr => Ok(json!({
+                        "mode": "github",
+                        "repo": "acme/app",
+                        "account_id": "gh-1",
+                        "head": head,
+                        "pr": { "number": 42, "url": "https://github.com/acme/app/pull/42" },
+                    })),
+                    _ => Ok(json!({
+                        "mode": "local",
+                        "skipped": "effect:forge.pr.create",
+                        "head": head,
+                    })),
+                }
+            }
             "effect:git.merge.base" | "effect:forge.pr.merge" => {
                 if req.previous.as_ref().is_some_and(|v| v["mode"] == "github") {
                     *self.pr_merge_calls.lock().unwrap() += 1;
@@ -1230,4 +1240,130 @@ fn dispatched_pr_create_without_result_blocks_local_merge_after_remote_removed()
     assert_eq!(r, CloudDelivered::Denied);
     assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
     fx.assert_main_untouched();
+}
+
+#[test]
+fn local_only_on_remote_repo_returns_denied_on_push_pr_and_merge_with_zero_remote_calls() {
+    let fx = RepoFixture::new();
+    let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::PresentWithPr));
+    let wf = fx.open_workflows(forge.clone(), 100);
+    let row = fx.start_run(&wf);
+    wf.set_workflow_local_only(&row.workflow_id).unwrap();
+    // Deliberately pass the ORIGINAL stale `row` (without reloading) to prove
+    // `cloud_deliver_effects` refreshes `wf.params` from SQLite.
+
+    // Engine sends Push -> must return Denied (never DeliveredLocalReady/done) so the server
+    // does not mark the run as delivered_via_pr.
+    let push_res = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::Push, || false)
+        .unwrap();
+    assert_eq!(push_res, CloudDelivered::Denied);
+
+    // Engine sends PullRequest -> must also return Denied with zero remote calls.
+    let pr_res = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::PullRequest, || false)
+        .unwrap();
+    assert_eq!(pr_res, CloudDelivered::Denied);
+
+    // Engine sends follow-up LocalMerge -> must return Denied with zero local merge calls.
+    let merge_res = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::LocalMerge, || false)
+        .unwrap();
+    assert_eq!(merge_res, CloudDelivered::Denied);
+
+    assert_eq!(*forge.push_calls.lock().unwrap(), 0);
+    assert_eq!(*forge.pr_create_calls.lock().unwrap(), 0);
+    assert_eq!(*forge.pr_merge_calls.lock().unwrap(), 0);
+    assert_eq!(*forge.local_merge_calls.lock().unwrap(), 0);
+    fx.assert_main_untouched();
+
+    let db = rusqlite::Connection::open(fx.h.config().dir.join("workflows.sqlite")).unwrap();
+    let body: String = db
+        .query_row(
+            "SELECT body FROM orc_messages ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        body.contains("work only on this computer"),
+        "expected local-only notice, got: {body}"
+    );
+    let expected_branch = fx.change["branch"]
+        .as_str()
+        .unwrap_or("feat/work")
+        .trim_start_matches("refs/heads/");
+    assert!(
+        body.contains(expected_branch),
+        "local-only notice must name branch `{expected_branch}`, got: {body}"
+    );
+    assert!(
+        !body.contains("Sign in or connect"),
+        "must not tell a local-only user to sign in: {body}"
+    );
+}
+
+#[test]
+fn settled_refusal_wins_after_automation_level_raised() {
+    let fx = RepoFixture::new();
+    let forge = Arc::new(TestForge::new(fx.ws.clone(), RemoteState::PresentWithPr));
+    // Start at dial 25 so push opens a human approval card.
+    let wf = fx.open_workflows(forge.clone(), 25);
+    let row = fx.start_run(&wf);
+
+    // Drive Push in a background thread so it opens the approval card and waits.
+    let wf_bg = wf.clone();
+    let row_bg = row.clone();
+    let change_bg = fx.change.clone();
+    let handle = std::thread::spawn(move || {
+        wf_bg.cloud_deliver_effects(&row_bg, &change_bg, CloudDelivery::Push, || false)
+    });
+
+    // Wait for the pending push action card.
+    let mut task_id = None;
+    for _ in 0..80 {
+        let inbox = wf.task_inbox(json!({})).unwrap();
+        if let Some(t) = inbox["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| t["action_key"] == "effect:git.push" && t["state"] == "pending")
+        {
+            task_id = t["task_id"].as_str().map(str::to_owned);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let task_id = task_id.expect("push approval card must open at dial 25");
+
+    // Raise automation dial to 100 BEFORE rejecting the open card.
+    wf.governance_dial_set(json!({"surface": "settings", "value": 100}), "local:person")
+        .unwrap();
+
+    // Explicitly reject the open push card.
+    wf.task_respond(
+        json!({
+            "task_id": task_id,
+            "expected_revision": 1,
+            "command_id": "cmd-reject-push-raised-dial",
+            "response": "reject",
+        }),
+        "local:person",
+    )
+    .unwrap();
+
+    let first = handle.join().unwrap().unwrap();
+    assert_eq!(first, CloudDelivered::Denied);
+    assert_eq!(
+        *forge.push_calls.lock().unwrap(),
+        0,
+        "raising automation dial must never override an explicit refusal"
+    );
+
+    // Re-checking the same delivery gate at dial 100 must STILL return Denied.
+    let second = wf
+        .cloud_deliver_effects(&row, &fx.change, CloudDelivery::Push, || false)
+        .unwrap();
+    assert_eq!(second, CloudDelivered::Denied);
+    assert_eq!(*forge.push_calls.lock().unwrap(), 0);
 }

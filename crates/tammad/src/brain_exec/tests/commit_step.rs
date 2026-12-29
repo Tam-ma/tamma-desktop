@@ -982,3 +982,772 @@ async fn an_agents_commit_with_autocrlf_is_the_tree_tamma_sees() {
         "after\r\nmore\r\n"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_inline_commit_returns_denied_not_failed() {
+    let run = Run::new().await;
+    run.asks();
+    std::fs::write(run.wt.join("notes.md"), "edited\n").unwrap();
+
+    // Reject the pending commit approval card once it opens.
+    let wf_bg = run.w.wf.clone();
+    let responder = std::thread::spawn(move || {
+        for _ in 0..80 {
+            let inbox = wf_bg.task_inbox(json!({})).unwrap();
+            if let Some(t) = inbox["tasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|t| t["action_key"] == COMMIT_ACTION && t["state"] == "pending")
+            {
+                let tid = t["task_id"].as_str().unwrap().to_owned();
+                wf_bg
+                    .task_respond(
+                        json!({
+                            "task_id": tid,
+                            "expected_revision": 1,
+                            "command_id": "cmd-deny-inline-commit",
+                            "response": "reject",
+                        }),
+                        "local:person",
+                    )
+                    .unwrap();
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        false
+    });
+
+    let out = tokio::task::block_in_place(|| {
+        let exec = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let mut directive = lone_step("implement");
+        directive.step_seq = 3;
+        directive.exact_calls = vec![turn_call(), commit_call()];
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-inline-deny",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        let mut delivery = Delivery::default();
+        exec.git_action(&ctx, "commit", &mut delivery)
+    });
+    assert!(
+        responder.join().unwrap(),
+        "commit card must open at dial 25"
+    );
+    assert_eq!(out.action_outcome, Some(ActionOutcome::Denied), "{out:?}");
+    assert_eq!(out.status, CallStatus::Blocked, "{out:?}");
+    run.assert_no_commit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn technical_push_failure_preserves_review_approval_for_retry() {
+    let run = Run::new().await;
+    tokio::task::block_in_place(|| {
+        let exec = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        {
+            let mut d = exec.delivery.lock().unwrap();
+            d.approved = true;
+        }
+        let push_call = ExactCall::GitAction {
+            action_key: "push".into(),
+            base_ref: None,
+            allow_detached: None,
+        };
+        let mut directive = lone_step("push");
+        directive.step_seq = 5;
+        directive.exact_calls = vec![push_call.clone()];
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-push-tech-fail",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        // No `delivery.change` -> technical failure (`git_action.failed`, NOT `ActionOutcome::Denied`).
+        let out = exec.execute(&ctx, &push_call);
+        assert_ne!(out.status, CallStatus::Succeeded);
+        assert_ne!(out.action_outcome, Some(ActionOutcome::Denied));
+        assert!(
+            exec.delivery.lock().unwrap().approved,
+            "technical delivery failure must preserve review approval for retry"
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn working_tree_review_diff_captures_uncommitted_changes_when_no_commit_recorded() {
+    let run = Run::new().await;
+    std::fs::write(run.wt.join("notes.md"), "updated-by-child\n").unwrap();
+    std::fs::write(run.wt.join("new_feature.txt"), "brand new file\n").unwrap();
+
+    let diff = tokio::task::block_in_place(|| {
+        let exec = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let _ = exec.worktree.set(run.wt.clone());
+        let mut directive = lone_step("review");
+        directive.step_seq = 6;
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-wt-diff",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        String::from_utf8(exec.working_tree_review_diff(&ctx).unwrap().0).unwrap()
+    });
+    assert!(
+        diff.contains("updated-by-child"),
+        "working-tree review diff must include modified tracked files: {diff}"
+    );
+    assert!(
+        diff.contains("brand new file"),
+        "working-tree review diff must include new untracked files: {diff}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn working_tree_review_diff_fails_closed_on_damaged_nested_git_and_corrupt_head_ref() {
+    let run = Run::new().await;
+    // 1. Damaged nested `.git` directory inside a healthy parent repository must fail closed
+    // instead of walking up to the parent repository.
+    let nested = run.wt.join("nested-damaged");
+    std::fs::create_dir_all(nested.join(".git")).unwrap();
+
+    // 2. Corrupt branch ref in a standalone repository must fail closed instead of looking
+    // like an unborn branch.
+    let corrupt_dir = tempfile::tempdir().unwrap();
+    git(corrupt_dir.path(), &["init", "-q", "-b", "main"]);
+    git(corrupt_dir.path(), &["config", "user.email", "t@e.com"]);
+    git(corrupt_dir.path(), &["config", "user.name", "T"]);
+    std::fs::write(corrupt_dir.path().join("a.txt"), "one\n").unwrap();
+    git(corrupt_dir.path(), &["add", "."]);
+    git(
+        corrupt_dir.path(),
+        &["commit", "-q", "--no-verify", "-m", "init"],
+    );
+    std::fs::write(
+        corrupt_dir.path().join(".git/refs/heads/main"),
+        "not-a-valid-sha\n",
+    )
+    .unwrap();
+
+    tokio::task::block_in_place(|| {
+        let mut directive = lone_step("review");
+        directive.step_seq = 7;
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-wt-diff-damaged",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+
+        let exec_nested = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let _ = exec_nested.worktree.set(nested.clone());
+        assert!(
+            exec_nested.working_tree_review_diff(&ctx).is_err(),
+            "damaged nested .git inside healthy parent must fail closed"
+        );
+
+        let exec_corrupt = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let _ = exec_corrupt.worktree.set(corrupt_dir.path().to_path_buf());
+        assert!(
+            exec_corrupt.working_tree_review_diff(&ctx).is_err(),
+            "corrupt branch ref must fail closed instead of returning empty diff"
+        );
+
+        // 3. A nested checkout that lost its `.git` entry inside a healthy parent repository
+        // must fail closed rather than reviewing unrelated parent changes.
+        let lost_git = run.wt.join("nested-lost-git");
+        std::fs::create_dir_all(&lost_git).unwrap();
+        let exec_lost = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let _ = exec_lost.worktree.set(lost_git);
+        assert!(
+            exec_lost.working_tree_review_diff(&ctx).is_err(),
+            "nested checkout without .git inside a parent repo must fail closed"
+        );
+
+        // 4. A genuinely unborn branch in a standalone repo returns an empty diff cleanly.
+        let unborn_dir = tempfile::tempdir().unwrap();
+        git(unborn_dir.path(), &["init", "-q", "-b", "main"]);
+        let exec_unborn = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let _ = exec_unborn.worktree.set(unborn_dir.path().to_path_buf());
+        assert_eq!(
+            exec_unborn.working_tree_review_diff(&ctx).unwrap().0,
+            Vec::<u8>::new(),
+            "genuine unborn branch with no pending files must return empty diff cleanly"
+        );
+        // Pending staged and untracked files on an unborn branch MUST be included in review diff.
+        std::fs::write(unborn_dir.path().join("staged.txt"), "staged hello\n").unwrap();
+        std::fs::write(unborn_dir.path().join("untracked.txt"), "untracked hello\n").unwrap();
+        let add_ok = std::process::Command::new("git")
+            .current_dir(unborn_dir.path())
+            .args(["add", "staged.txt"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(add_ok);
+        let unborn_diff =
+            String::from_utf8_lossy(&exec_unborn.working_tree_review_diff(&ctx).unwrap().0)
+                .into_owned();
+        assert!(
+            unborn_diff.contains("staged hello") && unborn_diff.contains("untracked hello"),
+            "unborn branch must include both staged and untracked files: {unborn_diff}"
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_review_blocks_yes_allows_no_skips_unchanged_retry_and_refuses_auto_answer() {
+    use tamma_brain_client::driver::PendingHuman;
+    use tamma_brain_client::protocol::{AwaitHumanDirective, HumanWaitKind, WaitOption};
+
+    let run = Run::new().await;
+    // Write a >256 KB uncommitted diff across two files so `format_bounded_diff` cuts it.
+    std::fs::write(
+        run.wt.join("big_first.txt"),
+        format!("{}\n", "a".repeat(200 * 1024)),
+    )
+    .unwrap();
+    std::fs::write(
+        run.wt.join("big_second.txt"),
+        format!("{}\n", "b".repeat(120 * 1024)),
+    )
+    .unwrap();
+
+    let turns_started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let exec = DaemonExecutor::new(
+        Some(run.w.hub.clone()),
+        Some(run.repo.clone()),
+        Arc::downgrade(&run.w.wf),
+        Some(run.row.clone()),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let _ = exec.worktree.set(run.wt.clone());
+    // Default hub only has stdin/scripted accounts -> full 256 KB review diff limit.
+    assert_eq!(
+        exec.review_diff_limit(),
+        tamma_workflows::cloud_inputs::MAX_REVIEW_DIFF
+    );
+
+    let review_dir = |seq: u32| {
+        let mut d = lone_step("review");
+        d.step_seq = seq;
+        d.role = Role::Reviewer;
+        d.exact_calls = vec![ExactCall::ProviderTurn {
+            role: Role::Reviewer,
+            tier: ModelTier::Balanced,
+            allowed_tools: vec!["read".into()],
+            max_turns: Some(2),
+            skill: None,
+            timeout_ms: None,
+        }];
+        d
+    };
+
+    // 1. A NO on a partial review still counts as a normal NO (`NeedsRevision`, `Some(false)`).
+    let cnt = turns_started.clone();
+    run.w.account.next_turn_from(move |_| {
+        cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        super::triage_run::reply(
+            json!({"verdict": "request_changes", "issues": [{"id": "F1", "severity": "major", "description": "fix first file"}]}).to_string(),
+        )
+    });
+    let no_out = tokio::task::block_in_place(|| {
+        let d = review_dir(10);
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-partial-1",
+            depth: 0,
+            directive: &d,
+            cancel: &cancel,
+        };
+        exec.execute(&ctx, &d.exact_calls[0])
+    });
+    assert_eq!(no_out.status, CallStatus::NeedsRevision);
+    assert_eq!(no_out.review_approved, Some(false));
+    assert_eq!(turns_started.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 2. A YES on a partial review NEVER passes: returns `Blocked`, `review_approved: None`,
+    // short code `review_partial` (no filenames in wire note!), local `wait_note` names unseen
+    // files, and `wait_requires_person` blocks auto-answer at every level.
+    let cnt = turns_started.clone();
+    run.w.account.next_turn_from(move |_| {
+        cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        super::triage_run::reply(json!({"verdict": "approve", "issues": []}).to_string())
+    });
+    let yes_out = tokio::task::block_in_place(|| {
+        let d = review_dir(11);
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-partial-1",
+            depth: 0,
+            directive: &d,
+            cancel: &cancel,
+        };
+        exec.execute(&ctx, &d.exact_calls[0])
+    });
+    assert_eq!(yes_out.status, CallStatus::Blocked);
+    assert_eq!(yes_out.review_approved, None);
+    assert_eq!(yes_out.note.as_deref(), Some("review_partial"));
+    assert_eq!(turns_started.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // The server emits the `blocked` escalation card on `step_seq + 1` (review step 11 -> card 12).
+    let blocked_wait = AwaitHumanDirective {
+        wait_id: "w-partial".into(),
+        step_seq: 12,
+        stage_id: "review".into(),
+        kind: HumanWaitKind::Escalation,
+        reason_code: Some("blocked".into()),
+        question: "Step blocked".into(),
+        options: vec![
+            WaitOption {
+                id: "retry".into(),
+                label: "Retry".into(),
+                orchestrator: true,
+                action_key: None,
+            },
+            WaitOption {
+                id: "abort".into(),
+                label: "Abort".into(),
+                orchestrator: false,
+                action_key: None,
+            },
+        ],
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms: 0,
+        questions: Vec::new(),
+        binds: None,
+        question_fill: None,
+        questions_from: None,
+        reads_stages: Vec::new(),
+        answer_stays_local: Some(false),
+    };
+    let local_note = exec.wait_note(&blocked_wait).expect("local wait_note");
+    assert!(local_note.contains("The reviewer saw only part of this change."));
+    assert!(local_note.contains("big_second.txt"));
+    assert!(exec.wait_requires_person(&blocked_wait));
+    let pending =
+        PendingHuman::from_directive("run-partial-1", blocked_wait.clone()).with_person_only();
+    assert!(!pending.takes_auto("retry"));
+    assert!(!pending.takes_auto("abort"));
+
+    // A later `blocked` wait in the same `review` stage (step 14 != 11 + 1) must NOT inherit it.
+    let mut later_same_stage = blocked_wait.clone();
+    later_same_stage.step_seq = 14;
+    assert_eq!(
+        exec.wait_note(&later_same_stage),
+        None,
+        "later blocked wait in same stage must not inherit old partial-review note"
+    );
+    assert!(!exec.wait_requires_person(&later_same_stage));
+
+    // An unrelated `blocked` wait on another stage (e.g. `sync`) must NOT inherit the
+    // partial-review note or become person-only!
+    let mut unrelated_sync = blocked_wait;
+    unrelated_sync.stage_id = "sync".into();
+    unrelated_sync.step_seq = 99;
+    assert_eq!(
+        exec.wait_note(&unrelated_sync),
+        None,
+        "unrelated blocked wait on sync must not show partial-review note"
+    );
+    assert!(
+        !exec.wait_requires_person(&unrelated_sync),
+        "unrelated blocked wait on sync must not be locked person-only by partial review"
+    );
+
+    // A child-workflow partial review records its block under both the child run id and the
+    // parent workflow (`stage_id = "implement"`); `child_escalated` at `implement` surfaces it
+    // ONLY while the child's own block is still active, and never after the child clears it.
+    {
+        let child_run_id = "devrun-child-1";
+        let child_own_block = tamma_workflows::cloud_inputs::PartialReviewBlock {
+            hash: "child-hash".into(),
+            note: "The reviewer saw only part of this change. Unseen: sub.rs".into(),
+            run_id: child_run_id.into(),
+            stage_id: "review".into(),
+            step_seq: 4,
+        };
+        let parent_child_block = tamma_workflows::cloud_inputs::PartialReviewBlock {
+            hash: "child-hash".into(),
+            note: "The reviewer saw only part of this change. Unseen: sub.rs".into(),
+            run_id: child_run_id.into(),
+            stage_id: "implement".into(),
+            step_seq: 0,
+        };
+        run.w
+            .wf
+            .record_partial_review_block(child_run_id, &child_own_block)
+            .unwrap();
+        run.w
+            .wf
+            .record_partial_review_block(&run.row.workflow_id, &parent_child_block)
+            .unwrap();
+        let child_exec = DaemonExecutor::new(
+            Some(run.w.hub.clone()),
+            Some(run.repo.clone()),
+            Arc::downgrade(&run.w.wf),
+            Some(run.row.clone()),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let child_esc = AwaitHumanDirective {
+            wait_id: "w-child-esc".into(),
+            step_seq: 5,
+            stage_id: "implement".into(),
+            kind: HumanWaitKind::Escalation,
+            reason_code: Some("child_escalated".into()),
+            question: "Subtask escalated".into(),
+            options: Vec::new(),
+            action_key: None,
+            assumed: None,
+            assumption_reason: None,
+            expires_at_ms: 0,
+            questions: Vec::new(),
+            binds: None,
+            question_fill: None,
+            questions_from: None,
+            reads_stages: Vec::new(),
+            answer_stays_local: None,
+        };
+        let child_note = child_exec
+            .wait_note(&child_esc)
+            .expect("child_escalated at implement must surface partial-review note");
+        assert!(child_note.contains("sub.rs"), "{child_note}");
+        assert!(child_exec.wait_requires_person(&child_esc));
+
+        let mut other_child_esc = child_esc.clone();
+        other_child_esc.stage_id = "plan".into();
+        assert_eq!(child_exec.wait_note(&other_child_esc), None);
+        assert!(!child_exec.wait_requires_person(&other_child_esc));
+
+        // Once the child clears its own block, even an implement `child_escalated` stops matching.
+        run.w.wf.clear_partial_review_block(child_run_id).unwrap();
+        assert_eq!(child_exec.wait_note(&child_esc), None);
+        assert!(!child_exec.wait_requires_person(&child_esc));
+
+        // Restore the original partial-review block for step 3 below.
+        let _ = run.w.wf.clear_partial_review_block(&run.row.workflow_id);
+        if let Some(orig) = exec.delivery.lock().unwrap().partial_review_block.clone() {
+            let _ = run
+                .w
+                .wf
+                .record_partial_review_block(&run.row.workflow_id, &orig);
+        }
+    }
+
+    // Also verify full-server `step_failed` at `push` surfaces `done_checks` local note.
+    exec.delivery.lock().unwrap().done_checks = Some(Zeroizing::new(
+        "Missing item X. Your work is safe on branch `feat/x`. Answering here only repeats the check."
+            .into(),
+    ));
+    let push_failed_wait = AwaitHumanDirective {
+        wait_id: "w-push-failed".into(),
+        step_seq: 13,
+        stage_id: "push".into(),
+        kind: HumanWaitKind::Escalation,
+        reason_code: Some("step_failed".into()),
+        question: "The push stage is still not done".into(),
+        options: Vec::new(),
+        action_key: None,
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms: 0,
+        questions: Vec::new(),
+        binds: None,
+        question_fill: None,
+        questions_from: None,
+        reads_stages: Vec::new(),
+        answer_stays_local: None,
+    };
+    let push_note = exec
+        .wait_note(&push_failed_wait)
+        .expect("push step_failed must show done_checks local note");
+    assert!(push_note.contains("Missing item X"));
+    assert!(push_note.contains("feat/x"));
+
+    // 3. Retry with the same unchanged diff (even on a fresh executor simulating restart)
+    // must NOT start another AI turn.
+    let exec_restarted = DaemonExecutor::new(
+        Some(run.w.hub.clone()),
+        Some(run.repo.clone()),
+        Arc::downgrade(&run.w.wf),
+        Some(run.row.clone()),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let _ = exec_restarted.worktree.set(run.wt.clone());
+    let retry_out = tokio::task::block_in_place(|| {
+        let d = review_dir(12);
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-partial-1",
+            depth: 0,
+            directive: &d,
+            cancel: &cancel,
+        };
+        exec_restarted.execute(&ctx, &d.exact_calls[0])
+    });
+    assert_eq!(retry_out.status, CallStatus::Blocked);
+    assert_eq!(retry_out.review_approved, None);
+    assert_eq!(retry_out.note.as_deref(), Some("review_partial"));
+    assert_eq!(
+        turns_started.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "retrying an unchanged partial diff must not start another AI turn"
+    );
+
+    // 4. Multi-seat panel: seat 0 partial yes must NOT abort seat 1; seat 1 `no` still runs
+    // and wins, clearing the partial-review block at `finish_seat_review`.
+    let _ = run.w.wf.clear_partial_review_block(&run.row.workflow_id);
+    exec.delivery.lock().unwrap().partial_review_block = None;
+    let panel_turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pc1 = panel_turns.clone();
+    run.w.account.next_turn_from(move |_| {
+        pc1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        super::triage_run::reply(json!({"verdict": "approve", "issues": []}).to_string())
+    });
+    let pc2 = panel_turns.clone();
+    run.w.account.next_turn_from(move |_| {
+        pc2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        super::triage_run::reply(
+            json!({"verdict": "request_changes", "issues": [{"id": "P1", "severity": "blocking", "description": "real bug"}]}).to_string(),
+        )
+    });
+    let panel_dir = review_dir(20);
+    let cancel = CancellationToken::new();
+    let panel_ctx = StepContext {
+        run_id: "run-partial-panel",
+        depth: 0,
+        directive: &panel_dir,
+        cancel: &cancel,
+    };
+    let seat0 = tokio::task::block_in_place(|| {
+        exec.execute_seat_review(
+            &panel_ctx,
+            CanonicalRole::Reviewer,
+            0,
+            &panel_dir.exact_calls[0],
+        )
+    });
+    assert!(
+        matches!(
+            seat0,
+            tamma_brain_client::SeatReviewOutcome::Undecided { ref outcome }
+                if outcome.note.as_deref() == Some("review_partial")
+        ),
+        "seat 0 partial yes must be Undecided(review_partial), not Aborted"
+    );
+    let seat1 = tokio::task::block_in_place(|| {
+        exec.execute_seat_review(
+            &panel_ctx,
+            CanonicalRole::Reviewer,
+            1,
+            &panel_dir.exact_calls[0],
+        )
+    });
+    assert!(
+        matches!(
+            seat1,
+            tamma_brain_client::SeatReviewOutcome::Voted {
+                approved: false,
+                ..
+            }
+        ),
+        "seat 1 must still run and its rejection must be heard"
+    );
+    assert_eq!(panel_turns.load(std::sync::atomic::Ordering::SeqCst), 2);
+    exec.finish_seat_review(
+        &panel_ctx,
+        false,
+        tamma_brain_client::protocol::ReviewVotes {
+            approved: 0,
+            rejected: 1,
+            undecided: 1,
+        },
+    )
+    .unwrap();
+    assert!(
+        exec.delivery.lock().unwrap().partial_review_block.is_none(),
+        "a rejecting seat must clear any pending partial-review block"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_review_played_through_mock_brain_matches_real_step_seq_and_blocks_auto() {
+    use super::triage_run::reply;
+    use tamma_brain_client::mock::CatalogStage;
+    use tamma_brain_client::protocol::{ExactCall, ModelTier, Role, StepDirective};
+
+    let run = Run::new().await;
+    let big = "y".repeat(300 * 1024);
+    std::fs::write(run.wt.join("first_big.txt"), format!("{big}\n")).unwrap();
+    std::fs::write(run.wt.join("second_unseen.txt"), "second unseen file\n").unwrap();
+
+    let dir = StepDirective {
+        step_id: "step-review".into(),
+        step_seq: 0,
+        stage_id: "review".into(),
+        pack_version: "test@1.0.0".into(),
+        workflow_version: "1".into(),
+        role: Role::Reviewer,
+        recommended_tier: ModelTier::Balanced,
+        compiled_brief: "## Review\nReview this change.".into(),
+        acceptance_checks: Vec::new(),
+        exact_calls: vec![ExactCall::ProviderTurn {
+            role: Role::Reviewer,
+            tier: ModelTier::Balanced,
+            allowed_tools: vec!["read".into()],
+            max_turns: Some(2),
+            skill: None,
+            timeout_ms: None,
+        }],
+        max_retries: 0,
+        directive_hash: "0".repeat(64),
+        expires_at_ms: 0,
+        watermark_id: "wm-partial".into(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
+        reads_stages: Vec::new(),
+        output: None,
+        hash: None,
+        for_each: None,
+        brief_fill: None,
+        prompt: None,
+        seats: Vec::new(),
+        after_calls: None,
+        pass: None,
+        count_targets: None,
+    };
+    run.w.mock.set_catalog_flow(
+        "partial-review-flow",
+        vec![CatalogStage::Step(Box::new(dir))],
+    );
+    run.w
+        .account
+        .next_turn_from(|_| reply(json!({"verdict": "approve", "issues": []}).to_string()));
+
+    let exec = Arc::new(DaemonExecutor::new(
+        Some(run.w.hub.clone()),
+        Some(run.repo.clone()),
+        Arc::downgrade(&run.w.wf),
+        Some(run.row.clone()),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    ));
+    let _ = exec.worktree.set(run.wt.clone());
+
+    let start_params: tamma_brain_client::RunStartParams = serde_json::from_value(json!({
+        "workflow_id": "partial-review-flow",
+        "issue": {"title": "Partial review"},
+        "wait": true,
+    }))
+    .unwrap();
+
+    let drive_fut = run.w.svc.run_from_chat(start_params, exec);
+    let check_fut = async {
+        let mut found = None;
+        for _ in 0..400 {
+            let pending = run
+                .w
+                .svc
+                .run_pending(serde_json::from_value(json!({})).unwrap())
+                .unwrap();
+            if pending["count"] == 1 {
+                found = Some(pending["pending"][0].clone());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let wait = found.expect("real MockBrain never emitted blocked card");
+        assert_eq!(wait["stage_id"], "review", "{wait}");
+        assert_eq!(wait["reason_code"], "blocked", "{wait}");
+        let note = wait["question"]
+            .as_str()
+            .expect("real MockBrain blocked card must carry the local partial-review note");
+        assert!(
+            note.contains("The reviewer saw only part of this change."),
+            "{note}"
+        );
+        assert!(note.contains("second_unseen.txt"), "{note}");
+
+        // An automatic answer MUST be refused on this real card (person-only at every level).
+        let auto_err = run
+            .w
+            .svc
+            .run_respond(
+                serde_json::from_value(json!({
+                    "run_id": wait["run_id"],
+                    "wait_id": wait["wait_id"],
+                    "choice": "retry",
+                    "answered_by": "auto",
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            auto_err.to_string().contains("person") || auto_err.to_string().contains("auto"),
+            "expected auto-answer refusal, got: {auto_err}"
+        );
+
+        // Cancel cleanly so the run ends.
+        let _ = run
+            .w
+            .svc
+            .run_cancel(serde_json::from_value(json!({"run_id": wait["run_id"]})).unwrap());
+    };
+    let (_res, ()) = tokio::join!(drive_fut, check_fut);
+}

@@ -248,7 +248,7 @@ async fn cancelled_halt_propagates_as_cancelled_across_child_and_parent_while_ot
     let req = StartRunRequest {
         workflow_id: "sample-parent".into(),
         issue: IssueContext {
-            title: "Cancel propagation test".into(),
+            title: "-".into(),
             summary: String::new(),
             labels: Vec::new(),
             language: None,
@@ -454,7 +454,7 @@ async fn trailing_tracker_file_issue_after_calls_preserve_done_and_denied_action
         let req = StartRunRequest {
             workflow_id: "sample-flow".into(),
             issue: IssueContext {
-                title: "Trailing file_issue".into(),
+                title: "-".into(),
                 summary: String::new(),
                 labels: Vec::new(),
                 language: None,

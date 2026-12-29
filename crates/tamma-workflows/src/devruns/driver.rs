@@ -1580,6 +1580,21 @@ impl Workflows {
         self.devrun_cancel_run(run_id, "tamma", false, false)
     }
 
+    /// Authors of every coding/debug child run (and its debug hand-offs) linked to `workflow_id`.
+    pub fn devrun_work_authors(&self, workflow_id: &str) -> Result<Vec<crate::ports::TurnAuthor>> {
+        self.read(|c| {
+            let mut out = Vec::new();
+            for run_id in store::run_ids_for_work(c, workflow_id)? {
+                for a in super::authors(c, &run_id)? {
+                    if !out.iter().any(|o: &crate::ports::TurnAuthor| o.same(&a)) {
+                        out.push(a);
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Whether implement stages hand changes to debug and coding runs.
     pub(crate) fn devruns_enabled(&self) -> bool {
         self.cfg.devruns.enabled && self.cfg.ports.dev_agent.is_some()
@@ -2122,7 +2137,14 @@ impl Workflows {
                         .pending_work_ms;
                     self.keep_review_critical(&row, &receipt)?;
                     let token = backend.charge_work(&token, 0, work_ms)?;
-                    backend.next_step(&token, row.step_seq, &row.stage, &receipt, now_ms)
+                    backend.next_step_for_run(
+                        &row.run_id,
+                        &token,
+                        row.step_seq,
+                        &row.stage,
+                        &receipt,
+                        now_ms,
+                    )
                 }
                 phase::RESPOND => {
                     if !self.devrun_answer_still_allowed(&row)? {
@@ -2169,7 +2191,8 @@ impl Workflows {
                     } else {
                         self.answer_for_server(&row)?
                     };
-                    backend.respond(
+                    backend.respond_for_run(
+                        &row.run_id,
                         &token,
                         &wait_id,
                         &choice,
@@ -2562,8 +2585,14 @@ impl Workflows {
                 if child_tests.is_some() {
                     d.facts.last_test_output.clone_from(&child_tests);
                 }
+                let wire_token = d
+                    .facts
+                    .root_cause_wire_tokens
+                    .entry(doc.sha256.clone())
+                    .or_insert_with(Self::random_wire_token_64_hex)
+                    .clone();
                 store::save_facts(tx, &r.run_id, &d.facts)?;
-                r.pending_answer = Some(format!("{ROOT_CAUSE_REF}{}", doc.sha256));
+                r.pending_answer = Some(format!("{ROOT_CAUSE_REF}{wire_token}"));
             } else if let Some(d) = direction {
                 r.pending_answer = Some(if sent_back { sent_back_note(&d) } else { d });
             } else {
@@ -2711,11 +2740,26 @@ impl Workflows {
             remaining_left.push(path);
         }
         plan.left = remaining_left;
-        // One file back: a symlink in its place is removed (never written through), and `None`
-        // (missing at red) removes the file. The path is checked again right here.
-        let restore_one = |path: &str, bytes: Option<&[u8]>| -> std::io::Result<()> {
+        // One file back: preserve any differing on-disk contents outside the git worktree first
+        // so intervening edits are never lost or committed, remove symlinks (never write through),
+        // and `None` (missing at red) removes the file.
+        let backup_root = self
+            .cfg
+            .dir
+            .join("preserved-edits")
+            .join(&row.run_id)
+            .join(format!("step-{}", row.step_seq));
+        let mut preserved_any = false;
+        let mut restore_one = |path: &str, bytes: Option<&[u8]>| -> std::io::Result<()> {
             let outside = || std::io::Error::other("the path leaves the worktree");
             let target = trusted::contained_file(root, path).ok_or_else(outside)?;
+            if !trusted::is_symlink(&target) && target.is_file() {
+                let current = std::fs::read(&target)?;
+                if Some(current.as_slice()) != bytes {
+                    backup_before_overwrite(&backup_root, path, &current)?;
+                    preserved_any = true;
+                }
+            }
             if trusted::is_symlink(&target) {
                 std::fs::remove_file(&target)?;
             }
@@ -2746,14 +2790,26 @@ impl Workflows {
         if restored.is_empty() && left.is_empty() {
             return None;
         }
+        let backup_dir = preserved_any.then(|| backup_root.to_string_lossy().into_owned());
         // Tamma changed the worktree itself: recorded, with counts only (no paths).
         let recorded = self.tx(|tx| {
             let r = store::load(tx, &row.run_id)?;
+            if let Some(dir) = &backup_dir {
+                let mut data = store::data(tx, &row.run_id)?;
+                let note = format!(
+                    "Previous test file edits were kept outside the repository at {dir} before restoring the saved red tests."
+                );
+                data.facts.notes = Some(match data.facts.notes.take() {
+                    Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
+                    _ => note,
+                });
+                store::save_facts(tx, &row.run_id, &data.facts)?;
+            }
             devrun_event(
                 tx,
                 "DEVRUN.RED.RESTORED",
                 &r,
-                json!({"restored": restored.len(), "left": left.len()}),
+                json!({"restored": restored.len(), "left": left.len(), "preserved": preserved_any}),
             )
         });
         if let Err(e) = recorded {
@@ -2763,6 +2819,7 @@ impl Workflows {
             step_seq: row.step_seq,
             restored,
             left,
+            backup_dir,
         })
     }
 
@@ -3508,14 +3565,54 @@ impl Workflows {
                     "git is unavailable to replay pending base-verification restore journal",
                 )
             })?;
-        restore_base_verify_journal(&git, &journal).map_err(|why| {
-            WorkflowError::internal(format!(
+        let backup_root = self
+            .cfg
+            .dir
+            .join("preserved-edits")
+            .join(run_id)
+            .join(format!("base-verify-{}", uuid::Uuid::now_v7()));
+        let mut preserved_any = false;
+        let restore_res =
+            restore_base_verify_journal(&git, &journal, Some((&backup_root, &mut preserved_any)));
+        if let Err(why) = restore_res {
+            if preserved_any {
+                let note = format!(
+                    "Intervening edits made while files were swapped were kept outside the repository at {}.",
+                    backup_root.display()
+                );
+                if let Err(e) = self.tx(|tx| {
+                    let mut data = store::data(tx, run_id)?;
+                    data.facts.notes = Some(match data.facts.notes.take() {
+                        Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
+                        _ => note.clone(),
+                    });
+                    store::save_facts(tx, run_id, &data.facts)
+                }) {
+                    tracing::warn!(
+                        run_id,
+                        backup_root = %backup_root.display(),
+                        error = %e,
+                        "could not persist preserved-edits note after partial journal replay failure"
+                    );
+                }
+            }
+            return Err(WorkflowError::internal(format!(
                 "could not replay pending base-verification restore journal: {why}"
-            ))
-        })?;
+            )));
+        }
         self.tx(|tx| {
             let mut data = store::data(tx, run_id)?;
             data.facts.base_verify_journal = None;
+            if preserved_any {
+                let note = format!(
+                    "Intervening edits made while files were swapped were kept outside the repository at {}.",
+                    backup_root.display()
+                );
+                data.facts.notes = Some(match data.facts.notes.take() {
+                    Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
+                    _ => note,
+                });
+            }
             store::save_facts(tx, run_id, &data.facts)
         })?;
         Ok(())
@@ -3631,10 +3728,16 @@ impl Workflows {
             }
         }
 
+        // Record hashes of the base-swapped files so restoration preserves any intervening edits.
+        let swapped_hashes: std::collections::BTreeMap<String, String> = base_blobs
+            .iter()
+            .map(|(rel, bytes)| (rel.clone(), crate::requirements::stages::sha256_hex(bytes)))
+            .collect();
         // Persist the restore journal to the run store BEFORE modifying any file in `root`.
         let journal = store::BaseVerifyJournal {
             worktree: root.to_string_lossy().into_owned(),
             entries: journal_entries.clone(),
+            swapped_hashes: swapped_hashes.clone(),
         };
         if let Err(e) = self.tx(|tx| {
             let mut data = store::data(tx, run_id)?;
@@ -3646,48 +3749,108 @@ impl Workflows {
             ));
         }
 
-        // Drop guard ALWAYS restores the exact pre-swap working tree and clears the journal.
+        // Guard restores the exact pre-swap working tree and clears the journal. Normal exit
+        // calls `finish()` so restoration failures propagate instead of silently succeeding;
+        // `Drop` remains as an unwind safety net.
         struct JournalRestoreGuard<'a> {
             wf: &'a Workflows,
             run_id: &'a str,
             root: &'a Path,
             entries: Vec<(String, Option<String>)>,
             saved_blobs: std::collections::BTreeMap<String, Vec<u8>>,
+            swapped_hashes: std::collections::BTreeMap<String, String>,
+            restored: bool,
         }
-        impl Drop for JournalRestoreGuard<'_> {
-            fn drop(&mut self) {
-                if let Err(why) = write_working_tree_entries(
+        impl JournalRestoreGuard<'_> {
+            fn restore_now(&mut self) -> std::result::Result<(), String> {
+                if self.restored {
+                    return Ok(());
+                }
+                let backup_root = self
+                    .wf
+                    .cfg
+                    .dir
+                    .join("preserved-edits")
+                    .join(self.run_id)
+                    .join(format!("base-verify-{}", uuid::Uuid::now_v7()));
+                let mut preserved_any = false;
+                let restore_res = write_working_tree_entries_preserving(
                     self.root,
                     &self.entries,
                     &self.saved_blobs,
                     "base_verify_restore",
-                ) {
-                    tracing::error!(
-                        run_id = self.run_id,
-                        error = %why,
-                        "failed to restore working tree after in-place base verification"
-                    );
-                    return;
+                    Some((&backup_root, &self.swapped_hashes, &mut preserved_any)),
+                );
+                if let Err(why) = restore_res {
+                    if preserved_any {
+                        let note = format!(
+                            "Intervening edits made while files were swapped were kept outside the repository at {}.",
+                            backup_root.display()
+                        );
+                        if let Err(e) = self.wf.tx(|tx| {
+                            let mut data = store::data(tx, self.run_id)?;
+                            data.facts.notes = Some(match data.facts.notes.take() {
+                                Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
+                                _ => note.clone(),
+                            });
+                            store::save_facts(tx, self.run_id, &data.facts)
+                        }) {
+                            tracing::warn!(
+                                run_id = self.run_id,
+                                backup_root = %backup_root.display(),
+                                error = %e,
+                                "could not persist preserved-edits note after partial restore failure"
+                            );
+                        }
+                    }
+                    return Err(why);
                 }
-                if let Err(e) = self.wf.tx(|tx| {
-                    let mut data = store::data(tx, self.run_id)?;
-                    data.facts.base_verify_journal = None;
-                    store::save_facts(tx, self.run_id, &data.facts)
-                }) {
-                    tracing::warn!(
-                        run_id = self.run_id,
-                        error = %e,
-                        "could not clear base_verify_journal after restore"
-                    );
+                self.wf
+                    .tx(|tx| {
+                        let mut data = store::data(tx, self.run_id)?;
+                        data.facts.base_verify_journal = None;
+                        if preserved_any {
+                            let note = format!(
+                                "Intervening edits made while files were swapped were kept outside the repository at {}.",
+                                backup_root.display()
+                            );
+                            data.facts.notes = Some(match data.facts.notes.take() {
+                                Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
+                                _ => note,
+                            });
+                        }
+                        store::save_facts(tx, self.run_id, &data.facts)
+                    })
+                    .map_err(|e| format!("could not clear base_verify_journal after restore: {e}"))?;
+                self.restored = true;
+                Ok(())
+            }
+
+            fn finish(mut self) -> std::result::Result<(), String> {
+                self.restore_now()
+            }
+        }
+        impl Drop for JournalRestoreGuard<'_> {
+            fn drop(&mut self) {
+                if !self.restored {
+                    if let Err(why) = self.restore_now() {
+                        tracing::error!(
+                            run_id = self.run_id,
+                            error = %why,
+                            "failed to restore working tree after in-place base verification"
+                        );
+                    }
                 }
             }
         }
-        let _restore_guard = JournalRestoreGuard {
+        let mut restore_guard = JournalRestoreGuard {
             wf: self,
             run_id,
             root,
             entries: journal_entries,
             saved_blobs: saved_blobs.clone(),
+            swapped_hashes,
+            restored: false,
         };
 
         // Set when the load gate turned a run away because Tamma is shutting down.
@@ -3745,14 +3908,28 @@ impl Workflows {
 
         let base_entry_map: std::collections::BTreeMap<&str, &Option<String>> =
             base_entries.iter().map(|(p, s)| (p.as_str(), s)).collect();
+        let mut isolated_swapped_hashes: std::collections::BTreeMap<String, String> = base_blobs
+            .iter()
+            .map(|(rel, bytes)| (rel.clone(), crate::requirements::stages::sha256_hex(bytes)))
+            .collect();
+        let isolated_backup_root = self
+            .cfg
+            .dir
+            .join("preserved-edits")
+            .join(run_id)
+            .join(format!("base-verify-iso-{}", uuid::Uuid::now_v7()));
+        let mut isolated_preserved_any = false;
 
-        let reset_single_to_base = |rel: &str| -> std::result::Result<(), String> {
+        let mut reset_single_to_base = |rel: &str,
+                                        swapped: &std::collections::BTreeMap<String, String>|
+         -> std::result::Result<(), String> {
             let state = base_entry_map.get(rel).copied().cloned().unwrap_or(None);
-            write_working_tree_entries(
+            write_working_tree_entries_preserving(
                 root,
                 &[(rel.to_owned(), state)],
                 &base_blobs,
                 "base_verify_reset_target",
+                Some((&isolated_backup_root, swapped, &mut isolated_preserved_any)),
             )
         };
 
@@ -3764,17 +3941,24 @@ impl Workflows {
 
         if any_isolated {
             for target in &validated.altered_tests_needing_base_fail {
-                if let Err(why) = reset_single_to_base(&target.path) {
+                if let Err(why) = reset_single_to_base(&target.path, &isolated_swapped_hashes) {
                     res = BaseVerify::Unavailable(format!(
                         "Could not reset `{}` to base to verify `{}` ({why}).",
                         target.path, target.name
                     ));
                     break;
                 }
-                if let Err(e) = apply_single_test_overlay(root, target) {
-                    res = BaseVerify::Unavailable(e);
-                    break;
-                }
+                let overlaid = match apply_single_test_overlay(root, target) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        res = BaseVerify::Unavailable(e);
+                        break;
+                    }
+                };
+                isolated_swapped_hashes.insert(
+                    target.path.clone(),
+                    crate::requirements::stages::sha256_hex(&overlaid),
+                );
                 let base_out = match run_one(root) {
                     Ok(o) => o,
                     Err(why) => {
@@ -3805,16 +3989,36 @@ impl Workflows {
                     ));
                     break;
                 }
-                let _ = reset_single_to_base(&target.path);
+                if let Err(why) = reset_single_to_base(&target.path, &isolated_swapped_hashes) {
+                    res = BaseVerify::Unavailable(format!(
+                        "Could not restore `{}` after isolated verification ({why}).",
+                        target.path
+                    ));
+                    break;
+                }
+                if let Some(base_bytes) = base_blobs.get(&target.path) {
+                    isolated_swapped_hashes.insert(
+                        target.path.clone(),
+                        crate::requirements::stages::sha256_hex(base_bytes),
+                    );
+                } else {
+                    isolated_swapped_hashes.remove(&target.path);
+                }
             }
         }
-
         if matches!(res, BaseVerify::Confirmed)
             && (!any_isolated || validated.helper_or_shared_needs_base_fail)
         {
-            if let Err(why) =
-                apply_guarded_overlay_from_blobs(root, &validated.changed_files, &saved_blobs)
-            {
+            if let Err(why) = apply_guarded_overlay_from_blobs(
+                root,
+                &validated.changed_files,
+                &saved_blobs,
+                Some((
+                    &isolated_backup_root,
+                    &mut isolated_swapped_hashes,
+                    &mut isolated_preserved_any,
+                )),
+            ) {
                 res = BaseVerify::Unavailable(format!(
                     "Could not overlay guarded test/helper files onto base ({why})."
                 ));
@@ -3862,6 +4066,35 @@ impl Workflows {
                     }
                 }
             }
+        }
+
+        if isolated_preserved_any {
+            let note = format!(
+                "Intervening edits made during base verification were kept outside the repository at {}.",
+                isolated_backup_root.display()
+            );
+            if let Err(e) = self.tx(|tx| {
+                let mut data = store::data(tx, run_id)?;
+                data.facts.notes = Some(match data.facts.notes.take() {
+                    Some(prev) if !prev.is_empty() => format!("{prev}\n{note}"),
+                    _ => note.clone(),
+                });
+                store::save_facts(tx, run_id, &data.facts)
+            }) {
+                tracing::warn!(
+                    run_id,
+                    backup_root = %isolated_backup_root.display(),
+                    error = %e,
+                    "could not persist preserved-edits note after isolated base verification"
+                );
+            }
+        }
+
+        restore_guard.swapped_hashes.extend(isolated_swapped_hashes);
+        if let Err(why) = restore_guard.finish() {
+            return BaseVerify::Unavailable(format!(
+                "Could not restore the working tree after base verification ({why})."
+            ));
         }
 
         // A run the shutdown turned away decides nothing: the step runs after the restart.
@@ -4146,6 +4379,16 @@ impl Workflows {
         })
     }
 
+    /// 32 fresh CSPRNG bytes formatted as 64 lowercase hex characters for opaque wire references
+    /// (`root cause document sha256:<hex>` and `direction document sha256:<hex>`).
+    fn random_wire_token_64_hex() -> String {
+        format!(
+            "{:x}{:x}",
+            uuid::Uuid::new_v4().as_simple(),
+            uuid::Uuid::new_v4().as_simple()
+        )
+    }
+
     /// What goes to Tamma AI with a choice: a document's hash, never words. Words stay on this
     /// computer, for the next prompt to read (a debug prompt reads every answer anyway).
     fn answer_for_server(&self, row: &DevRunRow) -> Result<Option<String>> {
@@ -4156,15 +4399,12 @@ impl Workflows {
             return Ok(Some(answer));
         }
         // Tamma AI goes on with an automatic "try again" only when it carries a direction.
+        // Use 32 fresh random bytes per direction (never the plain SHA-256 of the words), and
+        // persist it in `pending_answer` before sending so retries send the exact same value.
         let reference = (answered_by_orchestrator(row)
             && row.pending_choice.as_deref() == Some(coding::CHOICE_RETRY)
             && row.wait.as_ref().is_some_and(coding::asks_about_review))
-        .then(|| {
-            format!(
-                "{DIRECTION_REF}{}",
-                DocSummary::of(DocKind::Summary, &answer).sha256
-            )
-        });
+        .then(|| format!("{DIRECTION_REF}{}", Self::random_wire_token_64_hex()));
         self.tx(|tx| {
             let mut r = store::load(tx, &row.run_id)?;
             // Taken once: a call that failed is sent again without them.
@@ -4705,24 +4945,77 @@ impl Workflows {
         }
 
         // Review steps always receive the list of changed files and the diff against base.
+        // An unreadable checkout/diff fails closed without asking any reviewer; a truly empty
+        // diff is stated explicitly; a cut diff uses the shared partial-diff helper so a yes
+        // on a partial view never counts as approved.
+        let mut partial_review_bounded: Option<(crate::inputs::BoundedDiff, String)> = None;
         if meta.is_review {
-            if let Some(g) = git.as_ref() {
-                let (changed, diff) =
-                    super::worktree_floors::review_diff_context(g, &root, &base_ref);
-                // File names and the diff are the project's text: given as data.
-                if !changed.is_empty() {
-                    prompt.push_str("\n\nChanged files (given as data):\n");
-                    prompt.push_str(&crate::inputs::fenced(
-                        "tamma-changed-files",
-                        &changed.join("\n"),
-                        MAX_DIFF,
-                    ));
+            let diff_ctx = git
+                .as_ref()
+                .and_then(|g| super::worktree_floors::review_diff_context(g, &root, &base_ref));
+            let Some((changed, diff)) = diff_ctx else {
+                let mut receipt = StepReceipt::with_status(Status::Failed);
+                receipt.notes = Some("review_diff_unreadable".into());
+                receipt.review_approved = None;
+                let now_ms = self.now_ms();
+                facts.notes =
+                    Some("The change could not be read for review. No reviewer was asked.".into());
+                self.tx(|tx| {
+                    let mut r = store::load(tx, &row.run_id)?;
+                    r.pending_receipt = Some(serde_json::to_string(&receipt)?);
+                    r.updated_at_ms = now_ms;
+                    store::save(tx, &r)?;
+                    store::save_facts(tx, &row.run_id, &facts)
+                })?;
+                return Ok(Some(receipt));
+            };
+            // File names and the diff are the project's text: given as data.
+            if !changed.is_empty() {
+                prompt.push_str("\n\nChanged files (given as data):\n");
+                prompt.push_str(&crate::inputs::fenced(
+                    "tamma-changed-files",
+                    &changed.join("\n"),
+                    crate::inputs::MAX_REVIEW_DIFF,
+                ));
+            }
+            if !diff.trim().is_empty() {
+                let bounded =
+                    crate::inputs::format_bounded_diff(&diff, crate::inputs::MAX_REVIEW_DIFF);
+                let full_hash = crate::requirements::stages::sha256_hex(diff.as_bytes());
+                if bounded.partial {
+                    if self
+                        .load_partial_review_block(&row.run_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|b| b.hash == full_hash)
+                    {
+                        let notice = crate::inputs::format_partial_review_notice(&bounded, None);
+                        let mut receipt = StepReceipt::with_status(Status::Blocked);
+                        receipt.notes = Some("review_partial".into());
+                        receipt.review_approved = None;
+                        let now_ms = self.now_ms();
+                        facts.notes = Some(clip(&notice, coding::MAX_NOTES_CHARS));
+                        self.tx(|tx| {
+                            let mut r = store::load(tx, &row.run_id)?;
+                            r.pending_receipt = Some(serde_json::to_string(&receipt)?);
+                            r.updated_at_ms = now_ms;
+                            store::save(tx, &r)?;
+                            store::save_facts(tx, &row.run_id, &facts)
+                        })?;
+                        return Ok(Some(receipt));
+                    }
+                    partial_review_bounded = Some((bounded.clone(), full_hash));
+                } else {
+                    self.clear_devrun_partial_review_block(row);
                 }
-                if !diff.trim().is_empty() {
-                    prompt.push_str("\n\nDiff against base (given as data):\n");
-                    let diff = head(&diff, MAX_DIFF);
-                    prompt.push_str(&crate::inputs::fenced("tamma-diff", &diff, diff.len()));
-                }
+                prompt.push_str("\n\nDiff against base (given as data):\n");
+                prompt.push_str(&crate::inputs::fenced_verbatim(
+                    "tamma-diff",
+                    &bounded.shown,
+                ));
+            } else if changed.is_empty() {
+                self.clear_devrun_partial_review_block(row);
+                prompt.push_str("\n\nThere are no changes against base.");
             }
             prompt.push_str(
                 "\n\nReturn a JSON object with:\n\
@@ -5034,8 +5327,41 @@ impl Workflows {
                             receipt.review_approved = approved;
                             receipt.review_issues = issues;
                             if approved == Some(true) && !has_blocking {
-                                receipt.status = Status::Succeeded;
+                                if let Some((bd, full_hash)) = partial_review_bounded.as_ref() {
+                                    let notice =
+                                        crate::inputs::format_partial_review_notice(bd, None);
+                                    let _ = self.record_partial_review_block(
+                                        &row.run_id,
+                                        &crate::cloud_inputs::PartialReviewBlock {
+                                            hash: full_hash.clone(),
+                                            note: notice.clone(),
+                                            run_id: row.run_id.clone(),
+                                            stage_id: stage.clone(),
+                                            step_seq: row.step_seq,
+                                        },
+                                    );
+                                    if let Some(work_id) = row.work_workflow_id.as_deref() {
+                                        let _ = self.record_partial_review_block(
+                                            work_id,
+                                            &crate::cloud_inputs::PartialReviewBlock {
+                                                hash: full_hash.clone(),
+                                                note: notice.clone(),
+                                                run_id: row.run_id.clone(),
+                                                stage_id: "implement".into(),
+                                                step_seq: 0,
+                                            },
+                                        );
+                                    }
+                                    receipt.status = Status::Blocked;
+                                    receipt.review_approved = None;
+                                    receipt.notes = Some("review_partial".into());
+                                    facts.notes = Some(clip(&notice, coding::MAX_NOTES_CHARS));
+                                } else {
+                                    self.clear_devrun_partial_review_block(row);
+                                    receipt.status = Status::Succeeded;
+                                }
                             } else {
+                                self.clear_devrun_partial_review_block(row);
                                 receipt.status = Status::NeedsRevision;
                             }
                         } else {
@@ -6078,6 +6404,24 @@ impl Workflows {
                 thread_note(tx, &r, note, &now)?;
             }
             facts.pending_work_ms = now_ms.saturating_sub(turn_started_ms).max(0);
+            if let Ok(live) = store::data(tx, &row.run_id) {
+                if live.facts.base_verify_journal.is_some() {
+                    facts.base_verify_journal = live.facts.base_verify_journal;
+                }
+                if let Some(live_notes) = live.facts.notes {
+                    if !live_notes.is_empty()
+                        && facts
+                            .notes
+                            .as_deref()
+                            .is_none_or(|n| !n.contains(&live_notes))
+                    {
+                        facts.notes = Some(match facts.notes.take() {
+                            Some(prev) if !prev.is_empty() => format!("{prev}\n{live_notes}"),
+                            _ => live_notes,
+                        });
+                    }
+                }
+            }
             store::save_facts(tx, &row.run_id, &facts)?;
             Ok(Some(receipt))
         })
@@ -6914,7 +7258,7 @@ impl Workflows {
                         "Refused in `red`: pre-existing tracked test/helper file(s) were modified relative to base ({detail}). Leave existing tracked tests and test helpers unchanged during `red` (only add new failing tests; when requirements explicitly ask to change existing behaviour, update the superseded existing test in `green` with a `red_change_reason` citing that requirement). Restored to base."
                     );
                     let c = receipt.coding.get_or_insert_with(Default::default);
-                    c.fail_reason = Some("other".into());
+                    c.fail_reason = Some("test_error".into());
                     c.red_tests_sha256 = None;
                     c.tests_written = None;
                     c.tests_failed = None;
@@ -10224,8 +10568,21 @@ impl Workflows {
             "person"
         };
         self.devrun_cancel_run(&p.run_id, by, p.reason.is_some(), true)?;
-        let _ = self.recover_base_verify_journal(&p.run_id);
         self.read(|c| view(c, &store::load(c, &p.run_id)?))
+    }
+
+    /// Clears this devrun's partial-review block and, if the parent workflow holds a matching
+    /// child block written by this exact devrun (`run_id == row.run_id`), clears that too so
+    /// unrelated later child escalations cannot inherit a stale notice.
+    fn clear_devrun_partial_review_block(&self, row: &DevRunRow) {
+        let _ = self.clear_partial_review_block(&row.run_id);
+        if let Some(work_id) = row.work_workflow_id.as_deref() {
+            if let Ok(Some(parent_block)) = self.load_partial_review_block(work_id) {
+                if parent_block.run_id == row.run_id {
+                    let _ = self.clear_partial_review_block(work_id);
+                }
+            }
+        }
     }
 
     fn devrun_cancel_run(
@@ -10305,6 +10662,50 @@ impl Workflows {
         }
         if let (Some((workflow, kind)), Some(agent)) = (turns, self.cfg.ports.dev_agent.as_ref()) {
             agent.cancel_turns(&workflow, kind);
+        }
+        // Reserve exclusive ownership in `self.driving` while replaying a pending
+        // base-verification restore journal so neither a concurrent driver nor another cancel
+        // can overlap with recovery. When a live driver is already registered, its own
+        // `JournalRestoreGuard` owns restoration on exit.
+        let acquired_recovery = {
+            let mut driving = lock(&self.driving);
+            if driving.contains_key(run_id) {
+                false
+            } else {
+                driving.insert(run_id.to_owned(), false);
+                true
+            }
+        };
+        if acquired_recovery {
+            struct RecoverySlot<'a>(&'a Workflows, &'a str);
+            impl Drop for RecoverySlot<'_> {
+                fn drop(&mut self) {
+                    let (wake, deferred) = {
+                        let mut driving = lock(&self.0.driving);
+                        driving.remove(self.1);
+                        let wake = lock(&self.0.devrun_wake_on_exit).remove(self.1);
+                        let deferred = lock(&self.0.deferred_cleanups)
+                            .remove(self.1)
+                            .unwrap_or_default();
+                        self.0.drive_done.notify_all();
+                        (wake, deferred)
+                    };
+                    for (wf_id, full_cancel) in deferred {
+                        if full_cancel {
+                            self.0.cancel_cleanup(&wf_id);
+                        } else {
+                            let _ = self.0.cleanup_or_defer_run_temp(&wf_id);
+                        }
+                    }
+                    if let Some((work, parent)) = wake {
+                        self.0.devrun_after(After::Wake { work, parent });
+                    }
+                }
+            }
+            let _slot = RecoverySlot(self, run_id);
+            if let Err(e) = self.recover_base_verify_journal(run_id) {
+                tracing::warn!(run_id, error = %e, "could not replay pending restore journal during cancel");
+            }
         }
         let _ = self.cleanup_or_defer_run_temp(run_id);
         for child in &children {
@@ -12610,11 +13011,274 @@ fn write_working_tree_entries(
     Ok(())
 }
 
+/// Preserves `current` bytes outside the git worktree (under `backup_root/rel`) before a
+/// restore overwrites or removes a file, so intervening edits are never lost or committed.
+fn backup_before_overwrite(
+    backup_root: &Path,
+    rel: &str,
+    current: &[u8],
+) -> std::io::Result<PathBuf> {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || !Path::new(rel)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(std::io::Error::other("unsafe backup path"));
+    }
+    let base_dst = backup_root.join(rel);
+    if let Some(parent) = base_dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut attempt = 0u64;
+    loop {
+        let dst = if attempt == 0 {
+            base_dst.clone()
+        } else {
+            let mut os = base_dst.as_os_str().to_os_string();
+            os.push(format!(".v{}", attempt + 1));
+            PathBuf::from(os)
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                f.write_all(current)?;
+                let mut body = serde_json::Map::new();
+                body.insert("files".into(), json!([{"path": rel, "kind": "created"}]));
+                body.insert("count".into(), json!(1));
+                body.insert("more".into(), json!(0));
+                body.insert("truncated".into(), json!(false));
+                tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+                    event_type: tamma_core::act_events::FILES_CHANGED,
+                    action_id: "fs.write",
+                    key: format!("preserved_edit:{}:{rel}", backup_root.display()),
+                    body,
+                    fold: true,
+                });
+                return Ok(dst);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempt = attempt.saturating_add(1);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Recursively preserves every regular file under an intervening directory `dir` (whose
+/// worktree-relative path is `rel_prefix`) into `backup_root` without following symlinks.
+fn backup_dir_before_overwrite(
+    backup_root: &Path,
+    rel_prefix: &str,
+    dir: &Path,
+    preserved_any: &mut bool,
+) -> std::io::Result<()> {
+    let mut stack = vec![(rel_prefix.to_owned(), dir.to_path_buf())];
+    while let Some((cur_rel, cur_dir)) = stack.pop() {
+        for entry in std::fs::read_dir(&cur_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                return Err(std::io::Error::other(format!(
+                    "non-UTF-8 entry under `{cur_rel}` cannot be safely backed up"
+                )));
+            };
+            let child_rel = format!("{cur_rel}/{name_str}");
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                let link_target = std::fs::read_link(&path)?;
+                let note = format!("symlink -> {}\n", link_target.to_string_lossy());
+                backup_before_overwrite(
+                    backup_root,
+                    &format!("{child_rel}.symlink"),
+                    note.as_bytes(),
+                )?;
+                *preserved_any = true;
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push((child_rel, path));
+            } else if meta.is_file() {
+                let bytes = std::fs::read(&path)?;
+                backup_before_overwrite(backup_root, &child_rel, &bytes)?;
+                *preserved_any = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes `entries` into `root` from `blobs`. When `preserve` is `Some((backup_root,
+/// swapped_hashes))`, any existing regular file whose bytes differ from both the target and the
+/// recorded swapped-in hash (or any regular files inside an intervening directory being removed)
+/// is backed up under `backup_root` (outside the git worktree) first; restoration aborts if
+/// preservation fails.
+fn write_working_tree_entries_preserving(
+    root: &Path,
+    entries: &[(String, Option<String>)],
+    blobs: &std::collections::BTreeMap<String, Vec<u8>>,
+    key_prefix: &str,
+    mut preserve: Option<(
+        &Path,
+        &std::collections::BTreeMap<String, String>,
+        &mut bool,
+    )>,
+) -> std::result::Result<(), String> {
+    let mut touched = Vec::new();
+    for (rel, state) in entries {
+        if rel.is_empty()
+            || rel.contains('\0')
+            || rel.contains('\\')
+            || !Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("refused unsafe journal path `{rel}`"));
+        }
+        let target = trusted::contained_file(root, rel)
+            .ok_or_else(|| format!("refused path outside worktree `{rel}`"))?;
+        if let Some((backup_root, swapped_hashes, ref mut preserved_any)) = preserve {
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                    let cur = std::fs::read(&target)
+                        .map_err(|e| format!("could not read `{rel}` before restore: {e}"))?;
+                    let target_bytes = match state.as_deref() {
+                        Some(s) if !s.starts_with(tracked_guard::SYMLINK_SNAPSHOT_PREFIX) => {
+                            blobs.get(rel).map(Vec::as_slice)
+                        }
+                        _ => None,
+                    };
+                    if Some(cur.as_slice()) != target_bytes {
+                        let cur_hash = crate::requirements::stages::sha256_hex(&cur);
+                        let matches_swapped =
+                            swapped_hashes.get(rel).is_some_and(|h| h == &cur_hash);
+                        if !matches_swapped {
+                            backup_before_overwrite(backup_root, rel, &cur).map_err(|e| {
+                                format!("could not preserve intervening edit for `{rel}`: {e}")
+                            })?;
+                            **preserved_any = true;
+                        }
+                    }
+                }
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                    backup_dir_before_overwrite(backup_root, rel, &target, preserved_any).map_err(
+                        |e| format!("could not preserve intervening directory `{rel}`: {e}"),
+                    )?;
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let link_target = std::fs::read_link(&target).map_err(|e| {
+                        format!("could not read intervening symlink `{rel}` before restore: {e}")
+                    })?;
+                    let link_str = link_target.to_string_lossy();
+                    let expected_link = state
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix(tracked_guard::SYMLINK_SNAPSHOT_PREFIX));
+                    if expected_link != Some(link_str.as_ref()) {
+                        let note = format!("symlink -> {link_str}\n");
+                        backup_before_overwrite(
+                            backup_root,
+                            &format!("{rel}.symlink"),
+                            note.as_bytes(),
+                        )
+                        .map_err(|e| {
+                            format!("could not preserve intervening symlink `{rel}`: {e}")
+                        })?;
+                        **preserved_any = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!("could not inspect `{rel}` before restore: {e}"));
+                }
+            }
+        }
+        match state.as_deref() {
+            None => {
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    if target.is_dir() && !trusted::is_symlink(&target) {
+                        std::fs::remove_dir_all(&target)
+                            .map_err(|e| format!("could not remove `{rel}`: {e}"))?;
+                    } else {
+                        std::fs::remove_file(&target)
+                            .map_err(|e| format!("could not remove `{rel}`: {e}"))?;
+                    }
+                    touched.push(rel.clone());
+                }
+            }
+            Some(s) if s.starts_with(tracked_guard::SYMLINK_SNAPSHOT_PREFIX) => {
+                let link_target = s
+                    .strip_prefix(tracked_guard::SYMLINK_SNAPSHOT_PREFIX)
+                    .unwrap_or_default();
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    let _ = std::fs::remove_file(&target);
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("could not create parent for `{rel}`: {e}"))?;
+                }
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(link_target, &target)
+                    .map_err(|e| format!("could not restore symlink `{rel}`: {e}"))?;
+                #[cfg(not(unix))]
+                std::os::windows::fs::symlink_file(link_target, &target)
+                    .map_err(|e| format!("could not restore symlink `{rel}`: {e}"))?;
+                touched.push(rel.clone());
+            }
+            Some(_) => {
+                let bytes = blobs
+                    .get(rel)
+                    .ok_or_else(|| format!("missing saved blob for `{rel}`"))?;
+                if trusted::is_symlink(&target) {
+                    std::fs::remove_file(&target)
+                        .map_err(|e| format!("could not replace symlink `{rel}`: {e}"))?;
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("could not create parent for `{rel}`: {e}"))?;
+                }
+                let target = trusted::contained_file(root, rel)
+                    .ok_or_else(|| format!("refused path outside worktree `{rel}`"))?;
+                std::fs::write(&target, bytes)
+                    .map_err(|e| format!("could not write `{rel}`: {e}"))?;
+                touched.push(rel.clone());
+            }
+        }
+    }
+    if !touched.is_empty() {
+        let mut body = serde_json::Map::new();
+        let files: Vec<Value> = touched
+            .iter()
+            .map(|p| json!({"path": p, "kind": "modified"}))
+            .collect();
+        body.insert("files".into(), Value::Array(files));
+        body.insert("count".into(), json!(touched.len()));
+        body.insert("more".into(), json!(0));
+        body.insert("truncated".into(), json!(false));
+        tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+            event_type: tamma_core::act_events::FILES_CHANGED,
+            action_id: "fs.write",
+            key: format!("{key_prefix}:{}", root.display()),
+            body,
+            fold: true,
+        });
+    }
+    Ok(())
+}
+
 /// Replays a persisted [`store::BaseVerifyJournal`] from git's object database after a crash or
-/// cancellation.
+/// cancellation. Sets the `preserve` flag to `true` as soon as any intervening edit is backed up,
+/// even if a later entry fails.
 fn restore_base_verify_journal(
     git: &tamma_git::Git,
     journal: &store::BaseVerifyJournal,
+    preserve: Option<(&Path, &mut bool)>,
 ) -> std::result::Result<(), String> {
     let root = Path::new(&journal.worktree);
     let mut specs = Vec::new();
@@ -12626,7 +13290,14 @@ fn restore_base_verify_journal(
         }
     }
     let blobs = tracked_guard::git_batch_read_blobs(git, root, &specs)?;
-    write_working_tree_entries(root, &journal.entries, &blobs, "base_verify_journal_replay")
+    let preserve = preserve.map(|(dir, flag)| (dir, &journal.swapped_hashes, flag));
+    write_working_tree_entries_preserving(
+        root,
+        &journal.entries,
+        &blobs,
+        "base_verify_journal_replay",
+        preserve,
+    )
 }
 
 /// Overlays modified guarded test/helper files from pre-swap `saved_blobs` onto `root` (currently
@@ -12636,6 +13307,11 @@ fn apply_guarded_overlay_from_blobs(
     root: &Path,
     paths: &[String],
     saved_blobs: &std::collections::BTreeMap<String, Vec<u8>>,
+    mut preserve: Option<(
+        &Path,
+        &mut std::collections::BTreeMap<String, String>,
+        &mut bool,
+    )>,
 ) -> std::result::Result<(), String> {
     let mut applied = Vec::new();
     for rel in paths {
@@ -12676,6 +13352,28 @@ fn apply_guarded_overlay_from_blobs(
             .ok_or_else(|| format!("refused overlay target outside worktree: {rel}"))?;
         if trusted::is_symlink(&dst) {
             return Err(format!("refused symlink target in worktree: {rel}"));
+        }
+        if let Some((backup_root, ref mut swapped_hashes, ref mut preserved_any)) = preserve {
+            match std::fs::symlink_metadata(&dst) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                    let cur = std::fs::read(&dst)
+                        .map_err(|e| format!("could not read `{rel}` before overlay: {e}"))?;
+                    let cur_hash = crate::requirements::stages::sha256_hex(&cur);
+                    let matches_swapped = swapped_hashes.get(rel).is_some_and(|h| h == &cur_hash);
+                    if !matches_swapped && cur != bytes {
+                        backup_before_overwrite(backup_root, rel, &cur).map_err(|e| {
+                            format!("could not preserve intervening edit for `{rel}`: {e}")
+                        })?;
+                        **preserved_any = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!("could not inspect `{rel}` before overlay: {e}"));
+                }
+            }
+            swapped_hashes.insert(rel.clone(), crate::requirements::stages::sha256_hex(&bytes));
         }
         std::fs::write(&dst, bytes)
             .map_err(|e| format!("could not write guarded overlay file {rel}: {e}"))?;
@@ -12760,7 +13458,7 @@ fn base_outcome_fails_target(
 fn apply_single_test_overlay(
     scratch: &Path,
     target: &tracked_guard::AlteredTestTarget,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Vec<u8>, String> {
     let rel = &target.path;
     if rel.is_empty()
         || rel.contains('\0')
@@ -12785,7 +13483,7 @@ fn apply_single_test_overlay(
                 target.name
             )
         })?;
-    std::fs::write(&dst, overlaid)
+    std::fs::write(&dst, &overlaid)
         .map_err(|e| format!("could not write isolated overlay file {rel}: {e}"))?;
     let mut body = serde_json::Map::new();
     body.insert("files".into(), json!([{"path": rel, "kind": "modified"}]));
@@ -12799,7 +13497,7 @@ fn apply_single_test_overlay(
         body,
         fold: true,
     });
-    Ok(())
+    Ok(overlaid)
 }
 
 #[cfg(test)]
@@ -15381,5 +16079,81 @@ diff --git a/src/greet.rs b/src/greet.rs
                 assert!(note.contains("Tamma put 8 files back"), "{note}");
             }
         }
+    }
+
+    #[test]
+    fn backup_preserves_repeated_versions_and_intervening_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup_root = dir.path().join("preserved");
+        let worktree = dir.path().join("repo");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        // Repeated backups to the same relative path must never overwrite earlier copies.
+        let p1 = backup_before_overwrite(&backup_root, "src/app.rs", b"first edit").unwrap();
+        let p2 = backup_before_overwrite(&backup_root, "src/app.rs", b"second edit").unwrap();
+        assert_ne!(p1, p2);
+        assert_eq!(std::fs::read(&p1).unwrap(), b"first edit");
+        assert_eq!(std::fs::read(&p2).unwrap(), b"second edit");
+
+        // An intervening directory scheduled for removal must have its files preserved first.
+        let nested = worktree.join("src/extra/sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("notes.txt"), b"my notes").unwrap();
+        let dir_backup = dir.path().join("dir-preserved");
+        let mut preserved = false;
+        write_working_tree_entries_preserving(
+            &worktree,
+            &[("src/extra".to_owned(), None)],
+            &std::collections::BTreeMap::new(),
+            "test_restore",
+            Some((
+                &dir_backup,
+                &std::collections::BTreeMap::new(),
+                &mut preserved,
+            )),
+        )
+        .unwrap();
+        assert!(preserved);
+        assert!(!worktree.join("src/extra").exists());
+        assert_eq!(
+            std::fs::read(dir_backup.join("src/extra/sub/notes.txt")).unwrap(),
+            b"my notes"
+        );
+    }
+
+    #[test]
+    fn apply_guarded_overlay_reports_preserved_edits_even_on_partial_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let backup_root = dir.path().join("preserved");
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/a.test.js"), b"user edit").unwrap();
+
+        let mut saved_blobs = std::collections::BTreeMap::new();
+        saved_blobs.insert("tests/a.test.js".to_owned(), b"overlay a".to_vec());
+        saved_blobs.insert("../escape.js".to_owned(), b"bad".to_vec());
+
+        let mut swapped_hashes = std::collections::BTreeMap::new();
+        swapped_hashes.insert(
+            "tests/a.test.js".to_owned(),
+            crate::requirements::stages::sha256_hex(b"base a"),
+        );
+        let mut preserved_any = false;
+        let err = apply_guarded_overlay_from_blobs(
+            &root,
+            &["tests/a.test.js".to_owned(), "../escape.js".to_owned()],
+            &saved_blobs,
+            Some((&backup_root, &mut swapped_hashes, &mut preserved_any)),
+        )
+        .unwrap_err();
+        assert!(err.contains("unsafe overlay path"), "{err}");
+        assert!(
+            preserved_any,
+            "preservation flag must remain true when a later file fails"
+        );
+        assert_eq!(
+            std::fs::read(backup_root.join("tests/a.test.js")).unwrap(),
+            b"user edit"
+        );
     }
 }
