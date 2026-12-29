@@ -2,12 +2,11 @@
 //! gating (`Capabilities::disables_builtin_web_tools` / `Capabilities::satisfies_request`).
 #![allow(clippy::disallowed_types, clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeMap;
-
 use serde_json::json;
 
+use tamma_core::agent_pids::AgentPidRegistry;
 use tamma_providers::driver::{
-    AmbientEnv, Capabilities, DriverContext, DriverKind, ProviderDriver, ProviderInstance,
+    Capabilities, DriverContext, DriverKind, LaunchEnv, ProviderDriver, ProviderInstance,
     SessionInventory,
 };
 use tamma_providers::drivers::{
@@ -22,11 +21,12 @@ fn ctx_for(kind: DriverKind, config: serde_json::Value) -> (tempfile::TempDir, D
         instance: inst,
         profile_root: dir.path().to_path_buf(),
         cwd: Some(dir.path().to_path_buf()),
-        env: AmbientEnv::Fixed(BTreeMap::new()),
+        env: LaunchEnv::default(),
         mcp_servers: Vec::new(),
-        agent_pids: None,
+        agent_pids: AgentPidRegistry::default(),
         sandbox_write_roots: Vec::new(),
-        sandbox: None,
+        read_roots: Vec::new(),
+        dial: None,
     };
     (dir, ctx)
 }

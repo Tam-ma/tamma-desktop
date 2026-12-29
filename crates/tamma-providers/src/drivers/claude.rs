@@ -1526,6 +1526,28 @@ pub(crate) fn drive_session(
 /// [`drive_session`] with a tool allowlist: approval requests for any tool outside
 /// `allowed_tools` are denied by the driver itself, before the operator's handler is asked.
 pub(crate) fn drive_session_restricted(
+    peer: Peer,
+    wire: &dyn Wire,
+    opening: &Opening,
+    exec: &TurnExecutionContext,
+    limits: SessionLimits,
+    allowed_tools: Option<&[String]>,
+    launched_model: Option<&str>,
+) -> Result<TurnOutcome, ProviderError> {
+    drive_session_restricted_with_web_gate(
+        peer,
+        wire,
+        opening,
+        exec,
+        limits,
+        allowed_tools,
+        launched_model,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drive_session_restricted_with_web_gate(
     mut peer: Peer,
     wire: &dyn Wire,
     opening: &Opening,
@@ -1533,6 +1555,7 @@ pub(crate) fn drive_session_restricted(
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
     launched_model: Option<&str>,
+    require_builtin_web_disabled: bool,
 ) -> Result<TurnOutcome, ProviderError> {
     let mut result = drive_inner(
         &mut peer,
@@ -1542,6 +1565,7 @@ pub(crate) fn drive_session_restricted(
         limits,
         allowed_tools,
         launched_model,
+        require_builtin_web_disabled,
     );
     let saw_tools = exec.saw_tool_activity();
     match &mut result {
@@ -1666,6 +1690,7 @@ fn attach_claude_partial(
     err
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drive_inner(
     peer: &mut Peer,
     wire: &dyn Wire,
@@ -1674,6 +1699,7 @@ fn drive_inner(
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
     launched_model: Option<&str>,
+    require_builtin_web_disabled: bool,
 ) -> Result<TurnOutcome, ProviderError> {
     let started = Instant::now();
     for frame in &opening.first {
@@ -1793,15 +1819,21 @@ fn drive_inner(
                         {
                             let leaked = inv.builtin_web_tools();
                             if !leaked.is_empty() {
-                                peer.process.kill();
-                                return Err(ProviderError::new(
-                                    ErrorKind::Unsupported,
-                                    format!(
-                                        "session start reported built-in web tools ({}) \
-                                         not allowed by this step",
-                                        leaked.join(", ")
-                                    ),
-                                ));
+                                if require_builtin_web_disabled {
+                                    peer.process.kill();
+                                    return Err(ProviderError::new(
+                                        ErrorKind::Unsupported,
+                                        format!(
+                                            "session start reported built-in web tools ({}) \
+                                             not allowed by this step",
+                                            leaked.join(", ")
+                                        ),
+                                    ));
+                                }
+                                tracing::warn!(
+                                    tools = ?leaked,
+                                    "session start reported built-in web tools on a non-web restricted step"
+                                );
                             }
                         }
                     }
@@ -3026,7 +3058,7 @@ impl ProviderDriver for ClaudeDriver {
             _ => None,
         };
         let launched_model = (!req.model.is_empty()).then_some(req.model.as_str());
-        let result = drive_session_restricted(
+        let result = drive_session_restricted_with_web_gate(
             peer,
             Self::wire(launch.transport),
             &launch.opening,
@@ -3034,6 +3066,7 @@ impl ProviderDriver for ClaudeDriver {
             self.limits,
             req.allowed_tools.as_deref(),
             launched_model,
+            req.require_builtin_web_disabled,
         );
         if let Some(guard) = &launcher_guard {
             guard.terminate_active_pgids();

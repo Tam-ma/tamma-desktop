@@ -416,6 +416,7 @@ struct OpenCodeCodec {
     /// the running OpenCode server + session applied the effective `permission: {"*": "ask"}`
     /// policy BEFORE Desktop sends the prompt frame.
     require_permission_policy: bool,
+    require_web_deny: bool,
     permission_policy_confirmed: bool,
     /// Prompt held back until effective policy is confirmed on the actual server + session.
     deferred_prompt: Option<String>,
@@ -443,13 +444,21 @@ struct OpenCodeCodec {
     step_index_by_part_id: HashMap<String, usize>,
 }
 
-/// True only when an OpenCode effective permission map sets `"*": "ask"` and contains no
-/// `"allow"` override that could bypass pre-execution permission prompts.
-fn opencode_policy_enforces_ask(policy: &Value) -> bool {
+/// True only when an OpenCode effective permission map sets `"*": "ask"`, contains no
+/// `"allow"` override that could bypass pre-execution permission prompts, and (when
+/// `require_web_deny` is set) explicitly denies `webfetch`, `websearch`, and `codesearch`.
+fn opencode_policy_enforces_ask(policy: &Value, require_web_deny: bool) -> bool {
     let Some(obj) = policy.as_object() else {
         return false;
     };
     if obj.get("*").and_then(Value::as_str) != Some("ask") {
+        return false;
+    }
+    if require_web_deny
+        && !["webfetch", "websearch", "codesearch"]
+            .into_iter()
+            .all(|k| obj.get(k).and_then(Value::as_str) == Some("deny"))
+    {
         return false;
     }
     obj.values()
@@ -873,7 +882,7 @@ impl Codec for OpenCodeCodec {
                     .or_else(|| v.get("permission"))
                     .or_else(|| props.get("permission"));
                 if let Some(p) = policy {
-                    if opencode_policy_enforces_ask(p) {
+                    if opencode_policy_enforces_ask(p, self.require_web_deny) {
                         if self.require_permission_policy {
                             let policy_sid = s_at(&props, "/sessionID")
                                 .or_else(|| s_at(&v, "/sessionID"))
@@ -2051,6 +2060,7 @@ enum CodecKind {
     OpenCode {
         interactive: bool,
         require_permission_policy: bool,
+        require_web_deny: bool,
         deferred_prompt: Option<String>,
         expected_session: Option<String>,
     },
@@ -2065,11 +2075,13 @@ impl CodecKind {
             CodecKind::OpenCode {
                 interactive,
                 require_permission_policy,
+                require_web_deny,
                 deferred_prompt,
                 expected_session,
             } => Box::new(OpenCodeCodec {
                 interactive,
                 require_permission_policy,
+                require_web_deny,
                 deferred_prompt,
                 expected_session,
                 ..OpenCodeCodec::default()
@@ -2304,6 +2316,7 @@ impl ExtraHarnessDriver {
                             CodecKind::OpenCode {
                                 interactive: false,
                                 require_permission_policy: false,
+                                require_web_deny: false,
                                 deferred_prompt: None,
                                 expected_session: None,
                             },
@@ -2359,6 +2372,7 @@ impl ExtraHarnessDriver {
                             CodecKind::OpenCode {
                                 interactive: true,
                                 require_permission_policy,
+                                require_web_deny: disallow_builtin_web,
                                 deferred_prompt,
                                 expected_session: resume.map(str::to_owned),
                             },
@@ -2875,11 +2889,12 @@ mod tests {
             instance: inst,
             profile_root: dir.path().to_path_buf(),
             cwd: Some(dir.path().to_path_buf()),
-            env: crate::driver::AmbientEnv::Fixed(std::collections::BTreeMap::new()),
+            env: crate::driver::LaunchEnv::default(),
             mcp_servers: Vec::new(),
-            agent_pids: None,
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::default(),
             sandbox_write_roots: Vec::new(),
-            sandbox: None,
+            read_roots: Vec::new(),
+            dial: None,
         };
         let driver = ExtraHarnessDriver::new(ExtraHarness::OpenCode);
 
@@ -2888,6 +2903,7 @@ mod tests {
         non_web.allowed_tools = Some(vec!["read".into(), "grep".into()]);
         let prep = driver.prepare(&ctx, &non_web).unwrap();
         let overlay_raw = prep
+            .launch
             .env
             .iter()
             .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
@@ -2908,11 +2924,17 @@ mod tests {
             overlay["permission"]
         );
 
+        // Handshake must reject {"*": "ask"} alone when web denies are required, and accept only
+        // when all three web denies are confirmed.
+        assert!(!opencode_policy_enforces_ask(&json!({"*": "ask"}), true));
+        assert!(opencode_policy_enforces_ask(&overlay["permission"], true));
+
         // Web-enabled step: keeps {"*": "ask"} without denying web tools.
         let mut with_web = TurnRequest::new("wf", "a", "openai/gpt-5", "hello");
         with_web.allowed_tools = Some(vec!["read".into(), "web_search".into()]);
         let prep = driver.prepare(&ctx, &with_web).unwrap();
         let overlay_raw = prep
+            .launch
             .env
             .iter()
             .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
@@ -2924,5 +2946,6 @@ mod tests {
             prep.opening[0]["requirePermissionPolicy"],
             json!({ "*": "ask" })
         );
+        assert!(opencode_policy_enforces_ask(&overlay["permission"], false));
     }
 }

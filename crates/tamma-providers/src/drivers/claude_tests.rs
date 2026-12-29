@@ -1142,6 +1142,58 @@ fn non_web_restricted_turn_disallows_builtin_web_tools_and_checks_init_inventory
         leaked_init.builtin_web_tools(),
         vec!["WebSearch", "WebFetch"]
     );
+
+    // End-to-end session start gate: when `require_builtin_web_disabled == false` (existing flows),
+    // a leaked web tool in `system/init` logs a warning and completes; when `true`, the peer is
+    // killed immediately and `ErrorKind::Unsupported` is returned.
+    let non_web_tools = vec!["read".to_owned(), "grep".to_owned()];
+    let run_with_gate = |strict: bool| {
+        let (peer, killed) = mock(|m| {
+            let _ = m.recv();
+            m.emit(json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": "s-web-gate",
+                "tools": ["Read", "WebSearch"],
+                "mcp_servers": []
+            }));
+            m.emit(json!({
+                "type": "result",
+                "subtype": "success",
+                "session_id": "s-web-gate",
+                "result": "ok",
+                "is_error": false
+            }));
+        });
+        let opening = Opening {
+            first: vec![StreamJsonWire.user_frame("hi")],
+            ..Opening::default()
+        };
+        let (_, exec) = collecting();
+        let res = drive_session_restricted_with_web_gate(
+            peer,
+            &StreamJsonWire,
+            &opening,
+            &exec,
+            limits(),
+            Some(&non_web_tools),
+            None,
+            strict,
+        );
+        (res, killed.load(Ordering::SeqCst))
+    };
+
+    let (non_strict_res, non_strict_killed) = run_with_gate(false);
+    assert!(
+        non_strict_res.is_ok(),
+        "existing flows must not fail on leaked init web tool: {non_strict_res:?}"
+    );
+    assert!(!non_strict_killed);
+
+    let (strict_res, strict_killed) = run_with_gate(true);
+    let err = strict_res.expect_err("strict non-web step must fail closed on leaked init web tool");
+    assert_eq!(err.kind, ErrorKind::Unsupported);
+    assert!(strict_killed, "strict non-web step must terminate peer");
 }
 
 #[test]
