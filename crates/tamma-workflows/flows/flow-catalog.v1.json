@@ -1893,7 +1893,7 @@
       "id": "test.run.unsandboxed_modified",
       "level": 101,
       "mutating": true,
-      "title": null
+      "title": "Run modified tests without a sandbox"
     },
     {
       "callable": false,
