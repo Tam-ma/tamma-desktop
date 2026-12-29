@@ -243,8 +243,28 @@ fn a_cloud_operation_reads_the_answer_to_its_own_approval() {
     assert!(!wf
         .authorize_cloud_action(Some(&stale), action, "Stale", || false)
         .unwrap());
+    // After the person's rejection on `action` in this workflow, raising the dial to 100
+    // still asks the person until they explicitly opt back into settings.
+    let handled_after_reject = std::cell::Cell::new(false);
     assert!(wf
-        .authorize_cloud_action(Some(&row), action, "Current", || false)
+        .authorize_cloud_action(Some(&row), action, "Current", || {
+            let card = common::pending_task(&wf, &row.workflow_id);
+            if !card.is_null() {
+                assert_eq!(card["action_key"], action);
+                common::respond(
+                    &wf,
+                    &card,
+                    "accept",
+                    json!({"decide_by_settings_again": true}),
+                );
+                assert!(!handled_after_reject.replace(true));
+            }
+            false
+        })
+        .unwrap());
+    assert!(handled_after_reject.get());
+    assert!(wf
+        .authorize_cloud_action(Some(&row), action, "After opt-in", || false)
         .unwrap());
     assert!(!wf
         .authorize_cloud_action(Some(&row), action, "Cancelled", || true)
