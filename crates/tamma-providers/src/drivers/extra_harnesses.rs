@@ -2876,22 +2876,33 @@ mod tests {
     #[test]
     fn opencode_prepare_denies_builtin_web_tools_on_non_web_restricted_steps() {
         let dir = tempfile::tempdir().unwrap();
-        let inst = crate::driver::ProviderInstance::new(
-            "oc-1",
-            crate::driver::DriverKind::OpenCode,
-            "OpenCode",
-            json!({
-                "transport": "serve_bridge",
-                "bridge_command": "/bin/true",
-            }),
-        );
+        let layout = crate::profile::ProfileLayout::new(dir.path().join("providers")).unwrap();
+        let mut reg = crate::registry::Registry::default();
+        let inst = reg
+            .create(
+                crate::registry::InstanceSpec {
+                    account_home: crate::registry::AccountHome::Isolated,
+                    instance_id: "oc-1".into(),
+                    driver: "opencode".into(),
+                    config: Some(json!({
+                        "transport": "serve_bridge",
+                        "bridge_command": "/bin/true",
+                    })),
+                    ..crate::registry::InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let env = crate::profile::LaunchEnv::build(&inst, &profile, &[], None);
         let ctx = DriverContext {
             instance: inst,
-            profile_root: dir.path().to_path_buf(),
+            profile_root: profile.root,
             cwd: Some(dir.path().to_path_buf()),
-            env: crate::driver::LaunchEnv::default(),
+            env,
             mcp_servers: Vec::new(),
-            agent_pids: tamma_core::agent_pids::AgentPidRegistry::default(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
             sandbox_write_roots: Vec::new(),
             read_roots: Vec::new(),
             dial: None,

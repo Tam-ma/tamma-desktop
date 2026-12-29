@@ -5,25 +5,41 @@
 use serde_json::json;
 
 use tamma_core::agent_pids::AgentPidRegistry;
-use tamma_providers::driver::{
-    Capabilities, DriverContext, DriverKind, LaunchEnv, ProviderDriver, ProviderInstance,
-    SessionInventory,
-};
+use tamma_providers::driver::{Capabilities, DriverContext, ProviderDriver, SessionInventory};
 use tamma_providers::drivers::{
     AcpDriver, ClaudeDriver, CodexDriver, ExtraHarness, ExtraHarnessDriver,
 };
+use tamma_providers::ids::DriverKind;
+use tamma_providers::profile::{LaunchEnv, ProfileLayout};
+use tamma_providers::registry::{AccountHome, InstanceSpec, Registry};
 use tamma_providers::tool_allowlist::{allows_web_tools, is_builtin_web_tool_name};
 
-fn ctx_for(kind: DriverKind, config: serde_json::Value) -> (tempfile::TempDir, DriverContext) {
+fn ctx_for(driver: &str, config: serde_json::Value) -> (tempfile::TempDir, DriverContext) {
     let dir = tempfile::tempdir().unwrap();
-    let inst = ProviderInstance::new("inst-1", kind, "Test", config);
+    let layout = ProfileLayout::new(dir.path().join("providers")).unwrap();
+    let mut reg = Registry::default();
+    let inst = reg
+        .create(
+            InstanceSpec {
+                account_home: AccountHome::Isolated,
+                instance_id: format!("{driver}-test"),
+                driver: driver.into(),
+                config: Some(config),
+                ..InstanceSpec::default()
+            },
+            1,
+        )
+        .unwrap()
+        .clone();
+    let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+    let env = LaunchEnv::build(&inst, &profile, &[], None);
     let ctx = DriverContext {
         instance: inst,
-        profile_root: dir.path().to_path_buf(),
+        profile_root: profile.root,
         cwd: Some(dir.path().to_path_buf()),
-        env: LaunchEnv::default(),
+        env,
         mcp_servers: Vec::new(),
-        agent_pids: AgentPidRegistry::default(),
+        agent_pids: AgentPidRegistry::new(),
         sandbox_write_roots: Vec::new(),
         read_roots: Vec::new(),
         dial: None,
@@ -57,19 +73,19 @@ fn capabilities_satisfies_request_keeps_existing_flows_and_gates_strict_non_web_
     let with_web = vec!["read".to_owned(), "web_search".to_owned()];
 
     // Claude, Codex app-server, and OpenCode serve_bridge report disables_builtin_web_tools = true.
-    let (_d1, claude_ctx) = ctx_for(DriverKind::ClaudeAgent, json!({}));
+    let (_d1, claude_ctx) = ctx_for("claude", json!({}));
     let claude_caps = ClaudeDriver::new().capabilities(&claude_ctx);
     assert!(claude_caps.disables_builtin_web_tools);
     assert!(claude_caps.satisfies_request(Some(&non_web), false));
     assert!(claude_caps.satisfies_request(Some(&non_web), true));
 
-    let (_d2, codex_ctx) = ctx_for(DriverKind::Codex, json!({"transport": "app_server"}));
+    let (_d2, codex_ctx) = ctx_for("codex", json!({"transport": "app_server"}));
     let codex_caps = CodexDriver::new().capabilities(&codex_ctx);
     assert!(codex_caps.disables_builtin_web_tools);
     assert!(codex_caps.satisfies_request(Some(&non_web), true));
 
     let (_d3, oc_ctx) = ctx_for(
-        DriverKind::OpenCode,
+        "opencode",
         json!({"transport": "serve_bridge", "bridge_command": "/bin/true"}),
     );
     let oc_caps = ExtraHarnessDriver::new(ExtraHarness::OpenCode).capabilities(&oc_ctx);
@@ -88,7 +104,7 @@ fn capabilities_satisfies_request_keeps_existing_flows_and_gates_strict_non_web_
     assert!(acp_caps.satisfies_request(Some(&with_web), true));
 
     // Real AcpDriver reports disables_builtin_web_tools = false.
-    let (_d4, agy_ctx) = ctx_for(DriverKind::Antigravity, json!({"binary": "/bin/true"}));
+    let (_d4, agy_ctx) = ctx_for("antigravity", json!({"binary": "/bin/true"}));
     let agy_caps = AcpDriver::new(DriverKind::Antigravity).capabilities(&agy_ctx);
     assert!(!agy_caps.disables_builtin_web_tools);
     assert!(agy_caps
