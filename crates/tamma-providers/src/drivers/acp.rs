@@ -2030,7 +2030,7 @@ impl AcpDriver {
             }
         };
         if cancelled_at.is_some() || exec.cancel.is_cancelled() {
-            conn.kill();
+            conn.cleanup_live_descendants();
         }
         let outcome = result
             .map(|()| {

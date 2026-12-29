@@ -196,6 +196,49 @@ impl ManagedChild {
         self.reaped = true;
     }
 
+    /// Terminates any surviving descendants of a still-running persistent peer (such as
+    /// `codex app-server` or an ACP server) after a graceful protocol interrupt.
+    ///
+    /// Returns `true` if the peer itself had to be terminated (or was already reaped) and must
+    /// not be returned to the idle pool; returns `false` when the peer remains alive and reusable.
+    pub fn cleanup_live_descendants(&mut self) -> bool {
+        #[cfg(unix)]
+        {
+            self.cancel_pending = false;
+            if self.reaped {
+                let _ = self.cleanup_descendants();
+                return true;
+            }
+            if let Ok(leader) = i32::try_from(self.child.id()) {
+                unix_tree::snapshot_all_descendants(leader, self.pgid, &mut self.tracked_detached);
+            }
+            let tracked = std::mem::take(&mut self.tracked_detached);
+            if !tracked.is_empty() {
+                let _ = unix_tree::kill_detached_only(self.child.id(), tracked);
+            }
+            false
+        }
+        #[cfg(windows)]
+        {
+            if self.reaped {
+                return true;
+            }
+            if self
+                .job
+                .as_ref()
+                .is_some_and(|job| job.has_other_processes(self.child.id()))
+            {
+                let _ = self.kill_tree();
+                return true;
+            }
+            false
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            self.reaped
+        }
+    }
+
     /// Terminates any surviving descendants after the direct child already exited cleanly in
     /// response to a graceful protocol interrupt.
     pub fn cleanup_descendants(&mut self) -> Vec<u32> {
@@ -435,6 +478,26 @@ mod unix_tree {
         pgid: Option<i32>,
         tracked: &mut HashMap<i32, ProcIdentity>,
     ) {
+        snapshot_descendants_inner(leader, pgid, tracked, false);
+    }
+
+    /// Discovers all live descendants of `leader` (both in-group and detached, never `leader`
+    /// itself) so a persistent server that acknowledged a graceful interrupt can stay pooled
+    /// while any surviving child processes are terminated.
+    pub(super) fn snapshot_all_descendants(
+        leader: i32,
+        pgid: Option<i32>,
+        tracked: &mut HashMap<i32, ProcIdentity>,
+    ) {
+        snapshot_descendants_inner(leader, pgid, tracked, true);
+    }
+
+    fn snapshot_descendants_inner(
+        leader: i32,
+        pgid: Option<i32>,
+        tracked: &mut HashMap<i32, ProcIdentity>,
+        include_in_group: bool,
+    ) {
         // Validate previously tracked roots BEFORE traversing their children so a recycled PID
         // can never pull an unrelated process's descendants into `tracked`.
         tracked.retain(|&pid, expected| process_identity(pid).is_some_and(|cur| cur == *expected));
@@ -491,9 +554,10 @@ mod unix_tree {
             if entry.zombie {
                 continue;
             }
-            // Only track processes outside `pgid` (detached / setsid) or when `pgid` is absent.
-            let detached = pgid.is_none_or(|pg| entry.pgid != pg);
-            if detached && !tracked.contains_key(&pid) {
+            // Only track processes outside `pgid` (detached / setsid) unless `include_in_group`
+            // is requested (persistent server cleanup without signaling `leader`'s group).
+            let should_track = include_in_group || pgid.is_none_or(|pg| entry.pgid != pg);
+            if should_track && !tracked.contains_key(&pid) {
                 if let Some(id) = process_identity(pid) {
                     tracked.insert(pid, id);
                 }
@@ -657,7 +721,8 @@ mod win_job {
         CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
+        QueryInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
     };
     use windows_sys::Win32::System::Threading::{
         OpenThread, ResumeThread, CREATE_SUSPENDED as WIN_CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
@@ -698,6 +763,35 @@ mod win_job {
             let job_handle: HANDLE = self.0.as_raw_handle();
             // SAFETY: valid job handle owned by `self`.
             unsafe { TerminateJobObject(job_handle, 1) };
+        }
+
+        pub(super) fn has_other_processes(&self, leader_pid: u32) -> bool {
+            let mut buf = [0u64; 8];
+            let mut returned: u32 = 0;
+            // SAFETY: `self.0` is a valid Job handle and `buf` is aligned for
+            // `JOBOBJECT_BASIC_PROCESS_ID_LIST`.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0.as_raw_handle(),
+                    JobObjectBasicProcessIdList,
+                    buf.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&buf) as u32,
+                    &mut returned,
+                )
+            };
+            if ok == 0 {
+                // ERROR_MORE_DATA (234) means more processes than fit in `buf`.
+                return io::Error::last_os_error().raw_os_error() == Some(234);
+            }
+            // SAFETY: `ok != 0` initialized the `JOBOBJECT_BASIC_PROCESS_ID_LIST` header.
+            let header = unsafe { &*(buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+            if header.NumberOfAssignedProcesses > 1 {
+                return true;
+            }
+            if header.NumberOfProcessIdsInList == 0 {
+                return false;
+            }
+            header.ProcessIdList[0] != leader_pid as usize
         }
     }
 

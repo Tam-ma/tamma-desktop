@@ -78,6 +78,11 @@ pub trait RpcProcess: Send {
     }
     /// Snapshots live descendants before a graceful protocol interrupt.
     fn snapshot_descendants(&mut self) {}
+    /// Terminates surviving descendants of a still-running persistent peer after a graceful
+    /// protocol interrupt; returns `true` if the peer itself had to be terminated.
+    fn cleanup_live_descendants(&mut self) -> bool {
+        false
+    }
     /// Waits up to `timeout` for exit; `true` when the peer has exited.
     fn wait_for(&mut self, timeout: Duration) -> bool;
     /// The operating system's process id, when the peer is a real process.
@@ -398,6 +403,10 @@ impl RpcProcess for ChildProcess {
 
     fn snapshot_descendants(&mut self) {
         self.0.snapshot_descendants();
+    }
+
+    fn cleanup_live_descendants(&mut self) -> bool {
+        self.0.cleanup_live_descendants()
     }
 
     fn pid(&self) -> Option<u32> {
@@ -813,6 +822,15 @@ impl RpcConn {
 
     pub fn snapshot_descendants(&mut self) {
         self.chan.process.snapshot_descendants();
+    }
+
+    /// Terminates surviving descendants after a graceful protocol interrupt without killing a
+    /// reusable persistent server unless it had to be retired.
+    pub fn cleanup_live_descendants(&mut self) {
+        if self.chan.process.cleanup_live_descendants() {
+            self.dead = true;
+            self.chan.writer = None;
+        }
     }
 
     pub fn kill(&mut self) {
@@ -2593,7 +2611,7 @@ impl CodexDriver {
             }
         };
         if interrupted_at.is_some() || exec.cancel.is_cancelled() {
-            conn.kill();
+            conn.cleanup_live_descendants();
         }
         let result = done
             .map(|()| st.build_outcome(model))
