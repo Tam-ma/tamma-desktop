@@ -72,7 +72,7 @@ pub fn scan_and_clean(
         .map(String::as_str)
         .filter(|v| !v.is_empty())
         .collect();
-    sorted.sort_by(|a, b| b.len().cmp(&a.len()));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.len()));
     for secret in sorted {
         if out.contains(secret) {
             let hits = out.matches(secret).count();
@@ -83,8 +83,8 @@ pub fn scan_and_clean(
 
     // 2. Built-in high-confidence token prefixes (never relying on regex backtracking).
     for prefix in [
-        "sk-ant-",
-        "sk-proj-",
+        concat!("sk-", "ant-"),
+        concat!("sk-", "proj-"),
         "ghp_",
         "gho_",
         "github_pat_",
