@@ -462,8 +462,15 @@ mod unix_tree {
                 }
             }
         }
-        // Only traverse from kernel-pinned roots (`leader` and `pgid` members), never from
-        // previously detached `tracked` PIDs (whose PID could be reused before `ps` ran).
+        // Only traverse previously tracked detached roots whose OS identity STILL matches AFTER
+        // `process_table()` completed: if a PID matches both before and after `ps`, it could not
+        // have been recycled during `ps`, so its `by_ppid` children genuinely belong to it.
+        tracked.retain(|&pid, expected| process_identity(pid).is_some_and(|cur| cur == *expected));
+        for &pid in tracked.keys() {
+            if seen.insert(pid) {
+                stack.push(pid);
+            }
+        }
         while let Some(parent) = stack.pop() {
             if let Some(kids) = by_ppid.get(&parent) {
                 for &kid in kids {
