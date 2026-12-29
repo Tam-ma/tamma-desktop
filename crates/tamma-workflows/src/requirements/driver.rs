@@ -644,6 +644,7 @@ pub(crate) fn release_held(
     }) else {
         return Ok(false);
     };
+    crate::inputs::keep(tx, PERSON_ONLY_WAIT_SCOPE, run_id, &json!(wait.wait_id))?;
     event(
         tx,
         "REQUIREMENTS.RUN.WAITING",
@@ -2595,6 +2596,15 @@ impl Workflows {
                         event(tx, "REQUIREMENTS.RUN.WAITING", &row, payload)?;
                         if !held {
                             if !automated && !late {
+                                // Once this question is shown to the person, it stays the
+                                // person's across automation-level raises and restarts; nothing
+                                // about "shown" is sent to the server.
+                                crate::inputs::keep(
+                                    tx,
+                                    PERSON_ONLY_WAIT_SCOPE,
+                                    &row.run_id,
+                                    &json!(wait_id),
+                                )?;
                                 let chat_note = if row.stage == APPROVE {
                                     note.clone()
                                 } else if let Some(wait_ref) = row.wait.as_ref() {
@@ -3215,10 +3225,7 @@ impl Workflows {
             if !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
-            if by != crate::orc::asks::PERSON
-                && (is_person_only_wait(tx, run_id, wait_id)?
-                    || !super::auto_answer_allowed(&wait, &choice))
-            {
+            if by != crate::orc::asks::PERSON && !super::auto_answer_allowed(&wait, &choice) {
                 return Err(WorkflowError::invalid(
                     "Only the person can give this answer: Tamma AI marked other choices for the Orchestrator.",
                 ));
@@ -3301,12 +3308,6 @@ impl Workflows {
                     }
                 }
             }
-            if automated_only
-                && row.stage == ASK
-                && (choice == policy::CHOICE_ANSWER || choice == policy::CHOICE_PROCEED)
-            {
-                crate::orc::asks::person_only(tx, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
-            }
             if choice == policy::CHOICE_ANSWER
                 && answers.is_empty()
                 && tamma_answers.is_empty()
@@ -3324,6 +3325,20 @@ impl Workflows {
                 return Err(WorkflowError::invalid(
                     "An answer names an unknown question.",
                 ));
+            }
+            if by != crate::orc::asks::PERSON
+                && person_message_id.is_none()
+                && is_person_only_wait(tx, run_id, wait_id)?
+            {
+                return Err(WorkflowError::invalid(
+                    "Only the person can give this answer: this question was already shown to the person.",
+                ));
+            }
+            if automated_only
+                && row.stage == ASK
+                && (choice == policy::CHOICE_ANSWER || choice == policy::CHOICE_PROCEED)
+            {
+                crate::orc::asks::person_only(tx, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
             }
             let mut person_words = None;
             let mut person_receipt = None;
