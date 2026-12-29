@@ -23,6 +23,14 @@ fn main() {
         return;
     }
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--list") {
+        if !args.iter().any(|a| a == "--ignored") {
+            println!("process_tree_stop: test");
+        }
+        return;
+    }
+
     stop_ends_parent_child_and_grandchild_within_10s();
     stop_ends_grandchild_even_after_intermediate_child_exits();
     normal_turn_exit_leaves_background_server_alive();
