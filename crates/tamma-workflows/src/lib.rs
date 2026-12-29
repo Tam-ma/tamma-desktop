@@ -65,6 +65,7 @@ pub mod net_hosts;
 pub mod open_points;
 pub mod orc;
 pub mod orch_tools;
+pub mod person_refusals;
 pub mod policy;
 pub mod ports;
 pub mod processes;

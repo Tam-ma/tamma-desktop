@@ -1334,6 +1334,43 @@ fn local_coding_state(row: &DevRunRow) -> Option<coding::State> {
     serde_json::from_str(row.bookmark_token.as_deref()?).ok()
 }
 
+/// Maps a coding/debug wait onto its daemon refusal-store subject so a person's rejection or
+/// direction locks subsequent decisions on that subject across parts and restarts.
+fn wait_refusal_subject(
+    row: &DevRunRow,
+    wait: &crate::requirements::ReqWait,
+) -> Option<crate::person_refusals::RefusalSubject> {
+    use crate::person_refusals::RefusalSubject;
+    if coding::is_red_edit_decision(wait.reason_code.as_deref()) {
+        return Some(RefusalSubject::ChangedTests);
+    }
+    if coding::asks_about_review(wait) {
+        return Some(RefusalSubject::StuckReview);
+    }
+    let stage = wait.stage_id.to_ascii_lowercase();
+    if row.kind == "debug" || stage.contains("diagnos") {
+        return Some(RefusalSubject::Diagnosis);
+    }
+    if stage.contains("test") {
+        return Some(RefusalSubject::ChangedTests);
+    }
+    if stage.contains("commit")
+        || wait
+            .action_key
+            .as_deref()
+            .is_some_and(|k| k.contains("commit"))
+    {
+        return Some(RefusalSubject::Commit);
+    }
+    if stage.contains("plan") {
+        return Some(RefusalSubject::Plan);
+    }
+    if stage.contains("accept") {
+        return Some(RefusalSubject::Acceptance);
+    }
+    None
+}
+
 /// The closed-value summary of a run the list and the thread card show.
 fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
     match kind_of(row) {
@@ -10141,6 +10178,63 @@ impl Workflows {
                     "Only the person can give this answer: this question was already shown to the person or is marked for them.",
                 ));
             }
+            let refusal_subject = wait_refusal_subject(&row, &wait);
+            let refusal_scope = row
+                .work_workflow_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&row.run_id);
+            if by != crate::orc::asks::PERSON {
+                if let Some(subject) = refusal_subject {
+                    if crate::person_refusals::has_subject_refusal(tx, refusal_scope, subject) {
+                        return Err(WorkflowError::invalid(
+                            "Only the person can decide this after a prior refusal or direction.",
+                        ));
+                    }
+                }
+            } else if let Some(subject) = refusal_subject {
+                let lower = choice.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "approve" | "accept" | "yes" | coding::CHOICE_APPROVE_RED_EDIT
+                ) {
+                    crate::person_refusals::clear_subject_refusal(tx, refusal_scope, subject)?;
+                } else if matches!(
+                    lower.as_str(),
+                    "reject"
+                        | "decline"
+                        | "deny"
+                        | "no"
+                        | "refuse"
+                        | "revise"
+                        | "change"
+                        | "request_changes"
+                        | "left"
+                        | "not_now"
+                        | "ask_later"
+                        | "ask-later"
+                        | "defer"
+                        | "skip"
+                        | "cancel"
+                        | "abort"
+                        | "stop"
+                        | "send_back"
+                        | "send-back"
+                        | "revert"
+                        | "restore"
+                        | "edit"
+                        | coding::CHOICE_RESTORE_RED_TESTS
+                        | coding::CHOICE_BACK_TO_CODING
+                ) {
+                    let recorded_at = self.now();
+                    crate::person_refusals::record_subject_refusal(
+                        tx,
+                        refusal_scope,
+                        subject,
+                        &recorded_at,
+                    )?;
+                }
+            }
             if by_orchestrator
                 && !local
                 && review_decision
@@ -10436,6 +10530,16 @@ impl Workflows {
         let card_only = super::file_issue::is_approval_wait_for(wait, step_is_file_issue);
         if is_devrun_person_only_wait(tx, &row.run_id, &wait.wait_id)? {
             return Ok(false);
+        }
+        let refusal_scope = row
+            .work_workflow_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&row.run_id);
+        if let Some(subject) = wait_refusal_subject(row, wait) {
+            if crate::person_refusals::has_subject_refusal(tx, refusal_scope, subject) {
+                return Ok(false);
+            }
         }
         // A question of Tamma AI's the Orchestrator may not answer goes to the person at once.
         if row.engine != "local" && !card_only {

@@ -3928,7 +3928,19 @@ impl Workflows {
                 _ => fresh_rules,
             };
             crate::decision::emit_decision_audit(tx, &audit)?;
-            let automated = !governed.escalate
+            let acc_scope = doc
+                .envelope
+                .issue_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&bm.workflow_id);
+            let acceptance_refused_before = crate::person_refusals::has_subject_refusal(
+                tx,
+                acc_scope,
+                crate::person_refusals::RefusalSubject::Acceptance,
+            );
+            let automated = !acceptance_refused_before
+                && !governed.escalate
                 && governed.choice.as_ref() == Some(&crate::decision::ChoiceId::accept());
             let decision = if automated {
                 "self_accept"

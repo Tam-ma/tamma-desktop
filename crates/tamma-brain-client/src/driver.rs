@@ -827,7 +827,28 @@ fn is_plan_rejection_choice(choice: &str) -> bool {
 fn is_person_rejection_choice(choice: &str) -> bool {
     matches!(
         choice.to_ascii_lowercase().as_str(),
-        "reject" | "revise" | "change" | "request_changes" | "deny" | "no" | "refuse" | "decline"
+        "reject"
+            | "revise"
+            | "change"
+            | "request_changes"
+            | "deny"
+            | "no"
+            | "refuse"
+            | "decline"
+            | "left"
+            | "not_now"
+            | "ask_later"
+            | "ask-later"
+            | "defer"
+            | "skip"
+            | "cancel"
+            | "abort"
+            | "stop"
+            | "edit"
+            | "send_back"
+            | "send-back"
+            | "revert"
+            | "restore"
     )
 }
 
@@ -3296,8 +3317,10 @@ impl RemoteRunDriver {
                         let _ = delivered.send(Err(err.clone()));
                         return Err(err);
                     }
+                    let mut had_local_text = false;
                     if let Some(local_text) = answer.answer.take() {
                         if !local_text.trim().is_empty() {
+                            had_local_text = true;
                             if let Err(err) = self.store.save_local_answer(
                                 run_id,
                                 &wait_stage_id,
@@ -3322,8 +3345,10 @@ impl RemoteRunDriver {
                             }
                         }
                     }
+                    let gave_direction = had_local_text
+                        && !answer.choice.eq_ignore_ascii_case("approve");
                     if answer.answered_by == AnsweredBy::User
-                        && is_person_rejection_choice(&answer.choice)
+                        && (is_person_rejection_choice(&answer.choice) || gave_direction)
                     {
                         if let Err(err) = self.store.record_person_rejection(
                             run_id,

@@ -1792,7 +1792,14 @@ fn sending_a_gated_accept_back_keeps_the_open_issues() {
         "request_revision",
         json!({"feedback": "Fix the clock-change rule first."}),
     );
-    common::assert_ended(&status(&wf, r["workflow"]["workflow_id"].as_str().unwrap()));
+    let wf_id = r["workflow"]["workflow_id"].as_str().unwrap();
+    let next_acc = pending_task(&wf, wf_id);
+    assert_eq!(
+        next_acc["kind"], "acceptance",
+        "revised plan acceptance must go to the person after a revision request"
+    );
+    respond(&wf, &next_acc, "accept", json!({}));
+    common::assert_ended(&status(&wf, wf_id));
     let fourth = calls_of(&h, K::Plan)[3].render_prompt();
     assert!(
         fourth.contains("move-overnight-conflict-across-clock-change [major]"),

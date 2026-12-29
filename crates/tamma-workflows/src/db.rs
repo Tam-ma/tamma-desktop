@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 24;
+pub const SCHEMA_VERSION: i64 = 25;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -826,6 +826,41 @@ fn migrate_24(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     held_flow_starts(tx)
 }
 
+/// Unified daemon persistence for person refusals across runs, checkouts, and parts.
+fn migrate_25(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    person_refusal_tables(tx)
+}
+
+fn person_refusal_tables(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS checkout_action_refusals (
+            checkout_key TEXT NOT NULL,
+            action_key TEXT NOT NULL,
+            target TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('no', 'left')),
+            recorded_at TEXT NOT NULL,
+            PRIMARY KEY (checkout_key, action_key, target, content_hash)
+        );
+        CREATE INDEX IF NOT EXISTS checkout_action_refusals_lookup
+            ON checkout_action_refusals (checkout_key, action_key);
+        CREATE TABLE IF NOT EXISTS run_action_kind_refusals (
+            scope_key TEXT NOT NULL,
+            action_key TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('no', 'left')),
+            recorded_at TEXT NOT NULL,
+            PRIMARY KEY (scope_key, action_key)
+        );
+        CREATE TABLE IF NOT EXISTS run_subject_refusals (
+            scope_key TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            recorded_at TEXT NOT NULL,
+            PRIMARY KEY (scope_key, subject)
+        );",
+    )?;
+    Ok(())
+}
+
 /// Makes the table of kept store flow starts if it is not there. Run by its migration and again
 /// on every open, so it does not hang on its migration's number: a file another build stamped
 /// with that number for something else still gets it. One start is kept per flow, project,
@@ -874,6 +909,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (22, migrate_22),
     (23, migrate_23),
     (24, migrate_24),
+    (25, migrate_25),
 ];
 
 /// Opens (creating if needed) and migrates the database.
@@ -913,6 +949,7 @@ pub fn open(path: &Path, now: &str) -> Result<Connection> {
         tx.commit()?;
     }
     held_flow_starts(&conn)?;
+    person_refusal_tables(&conn)?;
     Ok(conn)
 }
 
@@ -1434,6 +1471,35 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state, "proceed");
+    }
+
+    #[test]
+    fn schema_24_gains_the_person_refusal_tables() {
+        let now = "2026-12-29T00:00:00Z";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            for (target, migrate) in MIGRATIONS.iter().filter(|(v, _)| *v <= 24) {
+                let tx = conn.transaction().unwrap();
+                migrate(&tx, now).unwrap();
+                set_version(&tx, *target).unwrap();
+                tx.commit().unwrap();
+            }
+            assert!(!has(&conn, "checkout_action_refusals"));
+            assert!(!has(&conn, "run_action_kind_refusals"));
+            assert!(!has(&conn, "run_subject_refusals"));
+        }
+        let conn = open(&path, now).unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        for name in [
+            "checkout_action_refusals",
+            "checkout_action_refusals_lookup",
+            "run_action_kind_refusals",
+            "run_subject_refusals",
+        ] {
+            assert!(has(&conn, name), "missing migrated object {name}");
+        }
     }
 
     #[test]
