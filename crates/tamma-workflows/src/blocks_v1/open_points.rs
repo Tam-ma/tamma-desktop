@@ -434,11 +434,10 @@ pub fn extract_sections(
 
 fn extract_heading_body(text: &str, target_heading: &str) -> Option<String> {
     let needle = target_heading.trim().to_ascii_lowercase();
-    let mut lines = text.lines().peekable();
     let mut capturing = false;
     let mut cap_level = 0usize;
     let mut buf = Vec::new();
-    while let Some(line) = lines.next() {
+    for line in text.lines() {
         let trimmed = line.trim_start();
         let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
         if hashes > 0 && trimmed.as_bytes().get(hashes) == Some(&b' ') {
