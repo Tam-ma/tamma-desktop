@@ -168,7 +168,10 @@ impl ManagedChild {
                         std::thread::sleep(Duration::from_millis(10));
                         continue;
                     }
-                    None => {}
+                    // Never fall through to `try_wait()` while `cancel_pending`: reaping here
+                    // would release the PGID before `kill_tree()` signals the group. Returning
+                    // `false` lets the caller run `kill()` / `kill_tree()` while unreaped.
+                    None => return false,
                 }
             }
             match self.child.try_wait() {
@@ -459,11 +462,8 @@ mod unix_tree {
                 }
             }
         }
-        for &pid in tracked.keys() {
-            if seen.insert(pid) {
-                stack.push(pid);
-            }
-        }
+        // Only traverse from kernel-pinned roots (`leader` and `pgid` members), never from
+        // previously detached `tracked` PIDs (whose PID could be reused before `ps` ran).
         while let Some(parent) = stack.pop() {
             if let Some(kids) = by_ppid.get(&parent) {
                 for &kid in kids {
