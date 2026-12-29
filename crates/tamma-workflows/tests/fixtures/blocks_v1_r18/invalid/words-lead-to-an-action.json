@@ -1,0 +1,317 @@
+{
+ "about": "Made up. The words would be a yes.",
+ "expect": [
+  "bad_words"
+ ],
+ "held_by": [
+  "open-points"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "about": "Made up. The action needs a saved check of exactly this command. A setting that is a word decides where, and one choice takes words of the person.",
+  "settings": {
+   "looks": {
+    "default": 2
+   },
+   "where": {
+    "type": "word",
+    "values": [
+     "on_this_computer",
+     "at_the_server",
+     "not_known"
+    ],
+    "default": "not_known",
+    "from_project": "test_place"
+   }
+  },
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "your_message",
+  "parts": {
+   "your_message": {
+    "about": "Reads what the person wrote. Never does anything itself.",
+    "loops": {},
+    "stages": [
+     {
+      "stage_id": "read_it",
+      "kind": "task",
+      "brief": "What does the person want? A question is answered.",
+      "allowed_tools": [
+       "read"
+      ],
+      "options": [
+       "nothing_changes",
+       "something_changes",
+       "stop_the_run",
+       "not_allowed"
+      ],
+      "routes": {
+       "nothing_changes": {
+        "end": "go_on",
+        "because": "read_it_said_so"
+       },
+       "something_changes": {
+        "end": "it_changes_the_work",
+        "because": "read_it_said_so"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "read_it_said_so"
+       },
+       "not_allowed": {
+        "goto": "not_read"
+       }
+      },
+      "work": "read_message"
+     },
+     {
+      "stage_id": "not_read",
+      "kind": "ask",
+      "who": "person",
+      "question": "not_read",
+      "no": "stop_the_run",
+      "options": [
+       "try_again",
+       "it_changes_nothing",
+       "it_changes_the_work",
+       "stop_the_run"
+      ],
+      "routes": {
+       "try_again": {
+        "goto": "read_it"
+       },
+       "it_changes_nothing": {
+        "end": "go_on",
+        "because": "the_person_said_so"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "the_person_said_so"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "the_person_said_so"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "on_message": {
+      "it_changes_the_work": "stopped"
+     },
+     "loops": {
+      "looks": {
+       "max": {
+        "setting": "looks"
+       }
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "what_is_there",
+       "kind": "look",
+       "brief": "Does it run already?",
+       "options": [
+        "nothing",
+        "it_runs"
+       ],
+       "routes": {
+        "nothing": "next",
+        "it_runs": {
+         "end": "done",
+         "because": "it_runs_already"
+        }
+       }
+      },
+      {
+       "stage_id": "find_command",
+       "kind": "task",
+       "work": "read_project",
+       "brief": "Which command starts the test server?",
+       "allowed_tools": [
+        "read"
+       ],
+       "options": [
+        "found",
+        "cannot",
+        "not_allowed"
+       ],
+       "routes": {
+        "found": {
+         "goto": "is_it_safe"
+        },
+        "cannot": {
+         "goto": "ask_person"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "find_command_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "is_it_safe",
+       "kind": "look",
+       "brief": "Is it a command the project itself names?",
+       "options": [
+        "it_is_safe",
+        "not_sure"
+       ],
+       "routes": {
+        "it_is_safe": {
+         "if": {
+          "setting": "where",
+          "is": "on_this_computer"
+         },
+         "then": {
+          "goto": "start"
+         },
+         "else": {
+          "end": "done",
+          "because": "the_server_does_it"
+         }
+        },
+        "not_sure": {
+         "goto": "ask_person"
+        }
+       },
+       "check": {
+        "good": "it_is_safe",
+        "not_good": "not_sure"
+       }
+      },
+      {
+       "stage_id": "start",
+       "kind": "do",
+       "actions": [
+        "start_test_server"
+       ],
+       "needs": {
+        "is_it_safe": "it_is_safe"
+       },
+       "options": [
+        "done",
+        "refused",
+        "check_failed",
+        "changed",
+        "unknown"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "started"
+        },
+        "refused": {
+         "end": "stopped",
+         "because": "refused"
+        },
+        "check_failed": {
+         "goto": "ask_person"
+        },
+        "changed": {
+         "goto": "ask_person"
+        },
+        "unknown": {
+         "goto": "look_after"
+        }
+       }
+      },
+      {
+       "stage_id": "look_after",
+       "kind": "look",
+       "brief": "Does it run?",
+       "options": [
+        "settled",
+        "cannot_tell"
+       ],
+       "routes": {
+        "settled": {
+         "goto": "is_it_safe",
+         "loop": "looks",
+         "else": {
+          "goto": "ask_person"
+         }
+        },
+        "cannot_tell": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "stuck",
+       "no": "stop",
+       "takes_words": {
+        "another_way": "may_stay_empty"
+       },
+       "options": [
+        "another_way",
+        "stop"
+       ],
+       "routes": {
+        "another_way": {
+         "goto": "start",
+         "reset": [
+          "looks"
+         ]
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_by_the_person"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "stuck": {
+    "text": "(the test server does not run)",
+    "options": {
+     "another_way": "Try it another way",
+     "stop": "Stop here"
+    },
+    "words": {
+     "another_way": "What should Tamma try?"
+    }
+   },
+   "not_read": {
+    "text": "No AI may read what you wrote. What does it mean for this work?",
+    "options": {
+     "try_again": "Let an AI read it after all",
+     "it_changes_nothing": "It changes nothing",
+     "it_changes_the_work": "It changes the work",
+     "stop_the_run": "End the run"
+    }
+   }
+  },
+  "form_version": "4.0",
+  "workflow_id": "saved-check-before-the-action"
+ }
+}

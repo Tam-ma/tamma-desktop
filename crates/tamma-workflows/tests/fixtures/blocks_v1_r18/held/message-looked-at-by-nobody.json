@@ -1,0 +1,236 @@
+{
+ "about": "Made up. A look decides what the person meant.",
+ "expect": [],
+ "held_by": [
+  "open-wish"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "about": "Made up. A message is taken apart. Every part is saved as a wish, and only the empty list says how it goes on.",
+  "settings": {},
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "your_message",
+  "parts": {
+   "your_message": {
+    "about": "Reads what the person wrote. Never does anything itself.",
+    "stages": [
+     {
+      "stage_id": "sense",
+      "kind": "look",
+      "options": [
+       "a",
+       "b",
+       "c"
+      ],
+      "routes": {
+       "a": {
+        "end": "go_on"
+       },
+       "b": {
+        "end": "it_changes_the_work"
+       },
+       "c": {
+        "end": "stop"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "work",
+    "title": "Plan and write",
+    "options": [
+     "written",
+     "stopped"
+    ],
+    "routes": {
+     "written": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "on_message": {
+      "it_changes_the_work": {
+       "goto": "write_plan"
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "write_plan",
+       "kind": "task",
+       "brief": "Write the plan.",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "look"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_plan_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "look",
+       "kind": "look",
+       "brief": "Is it done already?",
+       "options": [
+        "not_there",
+        "is_there",
+        "cannot_tell"
+       ],
+       "routes": {
+        "not_there": "next",
+        "is_there": {
+         "end": "written",
+         "because": "was_there"
+        },
+        "cannot_tell": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "change_files",
+       "kind": "task",
+       "brief": "Change the files.",
+       "actions": [
+        "commit"
+       ],
+       "options": [
+        "ready",
+        "cannot",
+        "unknown",
+        "not_allowed"
+       ],
+       "routes": {
+        "ready": {
+         "end": "written",
+         "because": "now_done"
+        },
+        "cannot": {
+         "goto": "ask_person"
+        },
+        "unknown": {
+         "goto": "look_after"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "not_allowed_here"
+        }
+       },
+       "work": "change_files",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": []
+      },
+      {
+       "stage_id": "look_after",
+       "kind": "look",
+       "brief": "Is it there?",
+       "options": [
+        "seen",
+        "cannot_tell"
+       ],
+       "routes": {
+        "seen": {
+         "end": "written",
+         "because": "seen"
+        },
+        "cannot_tell": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "stuck",
+       "no": "end_it",
+       "options": [
+        "go_on",
+        "end_it"
+       ],
+       "routes": {
+        "go_on": {
+         "goto": "look"
+        },
+        "end_it": {
+         "end": "stopped",
+         "because": "end_it_here"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "tell",
+    "title": "Tell what was made",
+    "options": [
+     "shown",
+     "stopped"
+    ],
+    "routes": {
+     "shown": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "on_message": "beside",
+     "stages": [
+      {
+       "stage_id": "show",
+       "kind": "record",
+       "brief": "Writes down what was made.",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "shown"
+        }
+       },
+       "on_failed": "none"
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "stuck": {
+    "text": "(it doesn't go on by itself)",
+    "options": {
+     "go_on": "Go on",
+     "end_it": "End the run"
+    }
+   }
+  },
+  "form_version": "4.0",
+  "workflow_id": "message-in-parts"
+ }
+}

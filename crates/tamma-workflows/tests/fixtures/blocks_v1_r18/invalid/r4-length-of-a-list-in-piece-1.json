@@ -1,0 +1,123 @@
+{
+ "about": "Made up. The length of a list comes with piece 3.",
+ "expect": [
+  "not_built_yet"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "n": {
+      "type": "number",
+      "min": 0,
+      "max": 9,
+      "default": 0,
+      "used_by": [
+       "last"
+      ],
+      "why": "x"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "t",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "brief": "x",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "a",
+         "set": {
+          "n": {
+           "count": "t"
+          }
+         },
+         "outside": {
+          "end": "done",
+          "because": "b"
+         }
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "t_na"
+        }
+       },
+       "partly": []
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "s",
+       "kind": "look",
+       "allowed_tools": [
+        "read"
+       ],
+       "options": [
+        "x"
+       ],
+       "routes": {
+        "x": {
+         "end": "done",
+         "because": "r1"
+        }
+       },
+       "reads_state": [
+        "n"
+       ]
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

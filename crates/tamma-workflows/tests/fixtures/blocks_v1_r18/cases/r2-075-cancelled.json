@@ -1,0 +1,86 @@
+{
+ "about": "Made up. Case 75 of the second review: the word of the server for a run that was ended.",
+ "expect": [
+  "bad_name"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "toy",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "read",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "ok"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "cancelled"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "end_it",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "cancelled",
+   "stopped"
+  ],
+  "says_done": [
+   "cancelled"
+  ],
+  "on_message": "beside",
+  "texts": {}
+ }
+}

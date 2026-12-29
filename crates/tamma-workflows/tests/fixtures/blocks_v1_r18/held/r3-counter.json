@@ -1,0 +1,127 @@
+{
+ "about": "Made up. A limit is used up, and the flow calls it done.",
+ "expect": [],
+ "held_by": [
+  "open-points"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "counter",
+  "on_message": "beside",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "stages": [
+   {
+    "stage_id": "prepare",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "init",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "opened"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "write",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "work",
+       "kind": "task",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "work_denied"
+        }
+       },
+       "brief": "Write a working draft.",
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      },
+      {
+       "stage_id": "test",
+       "kind": "look",
+       "options": [
+        "ready",
+        "again"
+       ],
+       "routes": {
+        "ready": {
+         "end": "done",
+         "because": "ready"
+        },
+        "again": {
+         "goto": "work",
+         "loop": "rounds",
+         "else": {
+          "end": "done",
+          "because": "out"
+         }
+        }
+       }
+      }
+     ],
+     "loops": {
+      "rounds": {
+       "max": {
+        "setting": "rounds"
+       }
+      }
+     }
+    },
+    "state": {}
+   }
+  ],
+  "settings": {
+   "rounds": {
+    "default": 1
+   }
+  }
+ }
+}

@@ -1,0 +1,185 @@
+{
+ "about": "Made up. A check that runs the tests. Files of the project can change while it runs, so none of its results counts.",
+ "expect": [],
+ "held_by": [
+  "step-broke-off"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "check-runs-tests",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "settings": {},
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "goto": "tell"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write_a",
+       "kind": "task",
+       "work": "change_files",
+       "allowed_tools": [
+        "read",
+        "edit"
+       ],
+       "brief": "(made up)",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "write_b"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_a_not_allowed"
+        }
+       },
+       "partly": []
+      },
+      {
+       "stage_id": "write_b",
+       "kind": "task",
+       "work": "change_files",
+       "allowed_tools": [
+        "read",
+        "edit"
+       ],
+       "brief": "(made up)",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "check"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_b_not_allowed"
+        }
+       },
+       "partly": []
+      },
+      {
+       "stage_id": "check",
+       "kind": "task",
+       "work": "review",
+       "allowed_tools": [
+        "read",
+        "test_run"
+       ],
+       "brief": "Run the tests and look whether the change is right.",
+       "check": {
+        "good": "good",
+        "not_good": "not_good"
+       },
+       "options": [
+        "good",
+        "not_good",
+        "not_allowed"
+       ],
+       "routes": {
+        "good": {
+         "end": "done",
+         "because": "checked"
+        },
+        "not_good": {
+         "goto": "stuck"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "check_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "stuck",
+       "kind": "ask",
+       "who": "person",
+       "question": "stuck",
+       "no": "stop",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write_a"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "person_stops"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "tell",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "stuck": {
+    "text": "The check found something. Again?",
+    "options": {
+     "again": "Again",
+     "stop": "End the run"
+    }
+   }
+  }
+ }
+}

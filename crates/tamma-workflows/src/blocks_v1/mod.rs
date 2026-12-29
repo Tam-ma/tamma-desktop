@@ -5,6 +5,9 @@
 
 pub mod approvals;
 pub mod one_move;
+pub mod open_points;
+pub mod pre_start;
+pub mod project_areas;
 pub mod refusals;
 pub mod safety;
 pub mod validator;

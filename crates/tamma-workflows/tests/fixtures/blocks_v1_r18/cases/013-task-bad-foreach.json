@@ -1,0 +1,104 @@
+{
+ "about": "Made up. Case 13 of the first review: task bad foreach.",
+ "expect": [
+  "unknown_field"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {},
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed",
+        "nobody_there"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "specific"
+        },
+        "nobody_there": {
+         "end": "stopped",
+         "because": "write_nobody_there"
+        }
+       },
+       "allowed_tools": [],
+       "work": "write_text",
+       "partly": [],
+       "for_each": {
+        "result": "missing"
+       },
+       "empty": "nobody_there"
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "end": "done"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "verify",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {},
+  "form_version": "4.0"
+ }
+}

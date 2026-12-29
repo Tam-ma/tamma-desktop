@@ -1,0 +1,185 @@
+{
+ "about": "Made up. Case 120 of the second review: the block comes up again after a yes.",
+ "expect": [
+  "box_that_asks"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "toy",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "other",
+     "stopped"
+    ],
+    "routes": {
+     "ready": {
+      "goto": "first",
+      "loop": "n",
+      "else": {
+       "goto": "last"
+      }
+     },
+     "other": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "pick",
+       "kind": "look",
+       "options": [
+        "x",
+        "y"
+       ],
+       "routes": {
+        "x": {
+         "if": {
+          "field": "flag",
+          "is": true
+         },
+         "then": {
+          "if": {
+           "field": "flag",
+           "is": true
+          },
+          "then": {
+           "goto": "decision"
+          },
+          "else": {
+           "end": "ready",
+           "because": "ok"
+          }
+         },
+         "else": {
+          "goto": "decision"
+         }
+        },
+        "y": {
+         "end": "other"
+        }
+       }
+      },
+      {
+       "stage_id": "decision",
+       "kind": "ask",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "goto": "again"
+        },
+        "no": {
+         "end": "stopped",
+         "because": "no"
+        }
+       },
+       "question": "decision",
+       "no": "no",
+       "who": "person"
+      },
+      {
+       "stage_id": "again",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "yes"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "finish",
+       "kind": "task",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done"
+        },
+        "not_allowed": {
+         "end": "stopped"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {
+   "decision": {
+    "text": "Decide?",
+    "options": {
+     "yes": "yes",
+     "no": "no"
+    }
+   }
+  },
+  "inputs": {
+   "flag": {
+    "type": "bool",
+    "used_by": [
+     "first"
+    ],
+    "why": "select"
+   }
+  },
+  "loops": {
+   "n": {
+    "max": {
+     "setting": "n"
+    }
+   }
+  },
+  "settings": {
+   "n": {
+    "default": 2
+   }
+  }
+ }
+}

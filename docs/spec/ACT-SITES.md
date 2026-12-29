@@ -57,11 +57,11 @@ acts **Tamma itself** performs outside a turn.
 
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
-| spawn | 3 | 0 |
+| spawn | 4 | 1 |
 | fs_write | 569 | 452 |
 | network | 126 | 113 |
-| durable_state | 826 | 344 |
-| **all** | **1524** | **909** |
+| durable_state | 836 | 354 |
+| **all** | **1535** | **920** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -213,6 +213,9 @@ acts **Tamma itself** performs outside a turn.
 | `approval_memory.rs` | `governance_memory_remove`: 1 durable_state; `open`: 1 durable_state; `remember`: 2 durable_state | (event via helper), APPROVAL.MEMORY.REMEMBERED [APPROVAL.MEMORY.REMOVED] |
 | `blocks_v1/approvals.rs` | `ensure_tables`: 1 durable_state; `validate_and_record_answer`: 1 durable_state | none |
 | `blocks_v1/one_move.rs` | `apply_late_no`: 1 durable_state; `ensure_tables`: 1 durable_state; `save_state`: 1 durable_state | none |
+| `blocks_v1/open_points.rs` | `ensure_tables`: 1 durable_state; `save_step_work_and_points`: 3 durable_state; `settle_points`: 2 durable_state | none |
+| `blocks_v1/pre_start.rs` | `check_and_record_ai_start`: 1 durable_state; `ensure_tables`: 1 durable_state; `grant_local_reads`: 1 durable_state; `mark_ai_start_finished`: 1 durable_state | none |
+| `blocks_v1/project_areas.rs` | `build_project_areas_list`: 1 spawn | none |
 | `blocks_v1/refusals.rs` | `clear_text_refusal_by_person_yes`: 1 durable_state; `consume_single_start_yes`: 1 durable_state; `ensure_tables`: 1 durable_state; `grant_single_start_yes`: 1 durable_state; `record_no_to_action`: 1 durable_state; `record_no_to_ai_start`: 1 durable_state; `record_no_to_text`: 1 durable_state; `restore_settings_for_work_kind`: 1 durable_state; `void_unused_yes`: 1 durable_state | none |
 | `blocks_v1/safety.rs` | `ensure_tables`: 1 durable_state; `save_cleaned_version`: 1 durable_state | none |
 | `cloud_inputs.rs` | `record_cloud_filed_issue`: 1 durable_state | none |

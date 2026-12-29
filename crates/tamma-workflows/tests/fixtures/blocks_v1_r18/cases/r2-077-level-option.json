@@ -1,0 +1,84 @@
+{
+ "about": "Made up. Case 77 of the second review: `level` as an ordinary choice.",
+ "expect": [],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "toy",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "normal",
+       "kind": "look",
+       "options": [
+        "level"
+       ],
+       "routes": {
+        "level": {
+         "end": "ready",
+         "because": "ok"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "end_it",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {}
+ }
+}

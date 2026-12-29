@@ -1,0 +1,172 @@
+{
+ "about": "Made up. An inner count decides a field. A yes on a card of the app must not set it back, or the field shows that somebody answered.",
+ "expect": [],
+ "held_by": [
+  "before-an-ai-starts",
+  "step-broke-off"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "extra": {
+      "type": "bool",
+      "default": false,
+      "used_by": [
+       "finish"
+      ],
+      "why": "A separate local pass completed."
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "one",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "draft",
+         "loop": "tries",
+         "else": {
+          "end": "stopped",
+          "because": "no_budget"
+         }
+        }
+       }
+      },
+      {
+       "stage_id": "draft",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "extra_pass",
+         "loop": "tries",
+         "else": {
+          "goto": "standard"
+         }
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "not_allowed"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      },
+      {
+       "stage_id": "extra_pass",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "extra",
+         "set": {
+          "extra": true
+         }
+        }
+       }
+      },
+      {
+       "stage_id": "standard",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "normal",
+         "set": {
+          "extra": false
+         }
+        }
+       }
+      }
+     ],
+     "loops": {
+      "tries": {
+       "max": {
+        "setting": "limit"
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "finish",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "review",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready"
+        }
+       },
+       "reads_state": [
+        "extra"
+       ]
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "settings": {
+   "limit": {
+    "default": 1,
+    "max": 1
+   }
+  }
+ }
+}

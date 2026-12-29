@@ -1,0 +1,240 @@
+{
+ "about": "Made up. Every run is asked one of two questions in this block, and there is one way to go on. The block is opened only once.",
+ "expect": [
+  "box_that_asks",
+  "same_way_twice"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "look",
+    "options": [
+     "small",
+     "large",
+     "stopped"
+    ],
+    "routes": {
+     "small": {
+      "goto": "work"
+     },
+     "large": {
+      "goto": "work"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "look",
+       "kind": "look",
+       "options": [
+        "small",
+        "large"
+       ],
+       "routes": {
+        "small": {
+         "end": "small",
+         "because": "look_small"
+        },
+        "large": {
+         "end": "large",
+         "because": "look_large"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "goto": "two"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "target": {
+      "type": "word",
+      "default": "not_known",
+      "values": [
+       "not_known",
+       "there"
+      ],
+      "used_by": [
+       "two"
+      ],
+      "why": "a later step needs it"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "look",
+       "kind": "look",
+       "options": [
+        "one_target",
+        "several"
+       ],
+       "routes": {
+        "one_target": {
+         "goto": "ask_one"
+        },
+        "several": {
+         "goto": "ask_which"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_one",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_one",
+       "no": "no",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "goto": "write"
+        },
+        "no": {
+         "end": "stopped",
+         "because": "ask_one_no"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_which",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_which",
+       "no": "no",
+       "options": [
+        "these",
+        "no"
+       ],
+       "routes": {
+        "these": {
+         "goto": "write"
+        },
+        "no": {
+         "end": "stopped",
+         "because": "ask_which_no"
+        }
+       }
+      },
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "write_done",
+         "set": {
+          "target": "there"
+         }
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "reads_state": [
+        "target"
+       ],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "write_done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "ask_one": {
+    "text": "What now?",
+    "options": {
+     "no": "No",
+     "yes": "Yes"
+    }
+   },
+   "ask_which": {
+    "text": "What now?",
+    "options": {
+     "no": "No",
+     "these": "These"
+    }
+   }
+  }
+ }
+}

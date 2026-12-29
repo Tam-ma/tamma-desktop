@@ -1,0 +1,429 @@
+{
+ "about": "Made up. Twelve parts, each calls the next one twice.",
+ "expect": [
+  "too_big"
+ ],
+ "piece": 3,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "use",
+       "part": "p0",
+       "options": [
+        "ready"
+       ],
+       "routes": {
+        "ready": {
+         "end": "ready",
+         "because": "r1"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "finish",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "r2"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "parts": {
+   "p0": {
+    "stages": [
+     {
+      "stage_id": "a",
+      "part": "p1",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": "next"
+      }
+     },
+     {
+      "stage_id": "b",
+      "part": "p1",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r3"
+       }
+      }
+     }
+    ]
+   },
+   "p1": {
+    "stages": [
+     {
+      "stage_id": "a",
+      "part": "p2",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": "next"
+      }
+     },
+     {
+      "stage_id": "b",
+      "part": "p2",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r4"
+       }
+      }
+     }
+    ]
+   },
+   "p2": {
+    "stages": [
+     {
+      "stage_id": "a",
+      "part": "p3",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": "next"
+      }
+     },
+     {
+      "stage_id": "b",
+      "part": "p3",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r5"
+       }
+      }
+     }
+    ]
+   },
+   "p3": {
+    "stages": [
+     {
+      "stage_id": "a",
+      "part": "p4",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": "next"
+      }
+     },
+     {
+      "stage_id": "b",
+      "part": "p4",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r6"
+       }
+      }
+     }
+    ]
+   },
+   "p4": {
+    "stages": [
+     {
+      "stage_id": "a",
+      "part": "p5",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": "next"
+      }
+     },
+     {
+      "stage_id": "b",
+      "part": "p5",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r7"
+       }
+      }
+     }
+    ]
+   },
+   "p5": {
+    "stages": [
+     {
+      "stage_id": "a",
+      "part": "p6",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": "next"
+      }
+     },
+     {
+      "stage_id": "b",
+      "part": "p6",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r8"
+       }
+      }
+     }
+    ]
+   },
+   "p6": {
+    "stages": [
+     {
+      "stage_id": "a",
+      "part": "p7",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": "next"
+      }
+     },
+     {
+      "stage_id": "b",
+      "part": "p7",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r9"
+       }
+      }
+     }
+    ]
+   },
+   "p7": {
+    "stages": [
+     {
+      "stage_id": "a",
+      "part": "p8",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": "next"
+      }
+     },
+     {
+      "stage_id": "b",
+      "part": "p8",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r10"
+       }
+      }
+     }
+    ]
+   },
+   "p8": {
+    "stages": [
+     {
+      "stage_id": "a",
+      "part": "p9",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": "next"
+      }
+     },
+     {
+      "stage_id": "b",
+      "part": "p9",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r11"
+       }
+      }
+     }
+    ]
+   },
+   "p9": {
+    "stages": [
+     {
+      "stage_id": "a",
+      "part": "p10",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": "next"
+      }
+     },
+     {
+      "stage_id": "b",
+      "part": "p10",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r12"
+       }
+      }
+     }
+    ]
+   },
+   "p10": {
+    "stages": [
+     {
+      "stage_id": "a",
+      "part": "p11",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": "next"
+      }
+     },
+     {
+      "stage_id": "b",
+      "part": "p11",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r13"
+       }
+      }
+     }
+    ]
+   },
+   "p11": {
+    "stages": [
+     {
+      "stage_id": "a",
+      "part": "p12",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": "next"
+      }
+     },
+     {
+      "stage_id": "b",
+      "part": "p12",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r14"
+       }
+      }
+     }
+    ]
+   },
+   "p12": {
+    "stages": [
+     {
+      "stage_id": "read",
+      "kind": "look",
+      "options": [
+       "ok"
+      ],
+      "routes": {
+       "ok": {
+        "end": "ready",
+        "because": "r15"
+       }
+      }
+     }
+    ]
+   }
+  }
+ }
+}

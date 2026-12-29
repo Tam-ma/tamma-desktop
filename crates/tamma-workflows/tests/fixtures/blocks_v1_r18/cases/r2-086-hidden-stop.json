@@ -1,0 +1,112 @@
+{
+ "about": "Made up. Case 86 of the second review: a second result that only ends as stopped, by a test.",
+ "expect": [
+  "one_word_for_an_end"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "toy",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "other",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "other": {
+      "if": {
+       "field": "flag",
+       "is": true
+      },
+      "then": {
+       "end": "stopped"
+      },
+      "else": {
+       "end": "stopped"
+      }
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "read",
+       "kind": "look",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "end": "ready",
+         "because": "ok"
+        },
+        "no": {
+         "end": "other"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "end_it",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {},
+  "inputs": {
+   "flag": {
+    "type": "bool",
+    "used_by": [
+     "first"
+    ],
+    "why": "select"
+   }
+  }
+ }
+}

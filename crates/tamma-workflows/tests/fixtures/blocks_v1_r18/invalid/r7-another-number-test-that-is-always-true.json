@@ -1,0 +1,148 @@
+{
+ "about": "Made up. Two results. One tests a number against its smallest value, so the test can only be true.",
+ "expect": [
+  "same_way_twice"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "same-way-taut-if",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "settings": {},
+  "texts": {},
+  "stages": [
+   {
+    "stage_id": "b1",
+    "options": [
+     "opt_a",
+     "opt_b",
+     "stopped"
+    ],
+    "routes": {
+     "opt_a": {
+      "goto": "b2"
+     },
+     "opt_b": {
+      "if": {
+       "field": "n",
+       "at_least": 0
+      },
+      "then": {
+       "goto": "b2"
+      },
+      "else": {
+       "goto": "b3"
+      }
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "s1",
+       "kind": "look",
+       "options": [
+        "a",
+        "b"
+       ],
+       "routes": {
+        "a": {
+         "end": "opt_a"
+        },
+        "b": {
+         "end": "opt_b"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "b2",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "s2",
+       "kind": "record",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "b3",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "s3",
+       "kind": "record",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "inputs": {
+   "n": {
+    "type": "number",
+    "min": 0,
+    "max": 5,
+    "used_by": [
+     "b1"
+    ],
+    "why": "branch"
+   }
+  }
+ }
+}

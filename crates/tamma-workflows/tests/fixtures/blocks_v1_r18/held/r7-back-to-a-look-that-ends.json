@@ -1,0 +1,195 @@
+{
+ "about": "Made up. `means` says \"goes back\". The way leads to an earlier look, and each answer of it ends the block.",
+ "expect": [],
+ "held_by": [
+  "what-the-orchestrator-gets"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "on_message": "beside",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "open",
+       "kind": "look",
+       "brief": "Is there anything?",
+       "routes": {
+        "nothing": {
+         "goto": "seen"
+        },
+        "something": {
+         "goto": "write_a"
+        }
+       },
+       "options": [
+        "nothing",
+        "something"
+       ]
+      },
+      {
+       "stage_id": "seen",
+       "kind": "look",
+       "brief": "Was it here before?",
+       "routes": {
+        "yes": {
+         "end": "done",
+         "because": "was_here"
+        },
+        "no": {
+         "end": "done",
+         "because": "was_not"
+        }
+       },
+       "options": [
+        "yes",
+        "no"
+       ]
+      },
+      {
+       "stage_id": "write_a",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "brief": "Write the text.",
+       "routes": {
+        "done": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       },
+       "options": [
+        "done",
+        "not_allowed"
+       ]
+      },
+      {
+       "stage_id": "robot",
+       "kind": "ask",
+       "who": "orchestrator",
+       "question": "robot",
+       "reads": [
+        "write_a"
+       ],
+       "handover": "ask_person",
+       "means": {
+        "again": "goes_back"
+       },
+       "routes": {
+        "again": {
+         "goto": "seen"
+        },
+        "ask_person": {
+         "goto": "last"
+        }
+       },
+       "options": [
+        "again",
+        "ask_person"
+       ]
+      },
+      {
+       "stage_id": "last",
+       "kind": "ask",
+       "who": "person",
+       "question": "last",
+       "no": "stop",
+       "reads": [
+        "write_a"
+       ],
+       "routes": {
+        "take": {
+         "end": "done",
+         "because": "person_took_it"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "person_stops"
+        }
+       },
+       "options": [
+        "take",
+        "stop"
+       ]
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "tell",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "routes": {
+        "saved": {
+         "end": "done"
+        }
+       },
+       "options": [
+        "saved"
+       ]
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "robot": {
+    "text": "What now?",
+    "options": {
+     "again": "Again",
+     "ask_person": "Ask the person"
+    }
+   },
+   "last": {
+    "text": "What now?",
+    "options": {
+     "take": "Take it",
+     "stop": "End the run"
+    }
+   }
+  }
+ }
+}

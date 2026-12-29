@@ -1,0 +1,186 @@
+{
+ "about": "Made up. Case 110 of the first review: beside repair action.",
+ "expect": [
+  "bad_on_message"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {},
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "beside",
+  "parts": {
+   "repair": {
+    "stages": [
+     {
+      "stage_id": "start",
+      "kind": "look",
+      "options": [
+       "go"
+      ],
+      "routes": {
+       "go": {
+        "goto": "do_it"
+       }
+      }
+     },
+     {
+      "stage_id": "do_it",
+      "kind": "do",
+      "options": [
+       "done",
+       "refused",
+       "check_failed",
+       "changed",
+       "unknown"
+      ],
+      "routes": {
+       "done": {
+        "goto": "person"
+       },
+       "refused": {
+        "goto": "person"
+       },
+       "check_failed": {
+        "goto": "person"
+       },
+       "changed": {
+        "goto": "person"
+       },
+       "unknown": {
+        "goto": "look_after"
+       }
+      },
+      "actions": [
+       "push"
+      ]
+     },
+     {
+      "stage_id": "look_after",
+      "kind": "look",
+      "options": [
+       "ok"
+      ],
+      "routes": {
+       "ok": {
+        "goto": "person"
+       }
+      }
+     },
+     {
+      "stage_id": "person",
+      "kind": "ask",
+      "options": [
+       "ok",
+       "skip"
+      ],
+      "routes": {
+       "ok": {
+        "end": "again",
+        "because": "specific"
+       },
+       "skip": {
+        "end": "stop",
+        "because": "specific"
+       }
+      },
+      "question": "person",
+      "no": "skip",
+      "who": "person"
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "allowed_tools": [],
+       "work": "write_text",
+       "partly": []
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "end": "done"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "verify",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {
+   "person": {
+    "text": "Proceed?",
+    "options": {
+     "ok": "Proceed",
+     "skip": "No"
+    }
+   }
+  },
+  "on_failed": "repair",
+  "form_version": "4.0"
+ }
+}

@@ -1,0 +1,249 @@
+{
+ "expect": [
+  "message_is_an_interruption"
+ ],
+ "about": "Made up. In a part a step for a note leads back to itself, and an option has the reserved word.",
+ "flow": {
+  "form": "blocks.v1",
+  "settings": {
+   "reviewers": {
+    "default": [
+     "r1",
+     "r2",
+     "r3"
+    ]
+   },
+   "fix_rounds": {
+    "default": 2
+   }
+  },
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "parts": {
+   "one_review": {
+    "stages": [
+     {
+      "stage_id": "read",
+      "kind": "task",
+      "brief": "(made up)",
+      "options": [
+       "good",
+       "changes",
+       "stopped",
+       "not_allowed"
+      ],
+      "routes": {
+       "good": {
+        "end": "good"
+       },
+       "changes": {
+        "end": "changes",
+        "because": "findings"
+       },
+       "stopped": {
+        "goto": "extra_note"
+       },
+       "not_allowed": {
+        "end": "not_allowed",
+        "because": "read_not_allowed"
+       }
+      },
+      "work": "review",
+      "allowed_tools": [
+       "read"
+      ],
+      "check": {
+       "good": "good",
+       "not_good": "changes"
+      }
+     },
+     {
+      "stage_id": "extra_note",
+      "kind": "look",
+      "options": [
+       "a",
+       "message"
+      ],
+      "routes": {
+       "a": {
+        "end": "stopped",
+        "because": "review_failed"
+       },
+       "message": {
+        "goto": "extra_note"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "good",
+     "stopped"
+    ],
+    "routes": {
+     "good": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "loops": {
+      "fix_rounds": {
+       "max": {
+        "setting": "fix_rounds"
+       }
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "brief": "(made up)",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": []
+      },
+      {
+       "stage_id": "check_facts",
+       "kind": "task",
+       "work": "review",
+       "allowed_tools": [
+        "read"
+       ],
+       "brief": "Are the facts in the text right? A check that was not done is named in the review.",
+       "options": [
+        "they_hold",
+        "they_do_not",
+        "not_allowed"
+       ],
+       "routes": {
+        "they_hold": "next",
+        "they_do_not": "next",
+        "not_allowed": "next"
+       },
+       "check": {
+        "good": "they_hold",
+        "not_good": "they_do_not"
+       }
+      },
+      {
+       "stage_id": "reviewers",
+       "part": "one_review",
+       "for_each": {
+        "setting": "reviewers"
+       },
+       "join": [
+        "not_allowed",
+        "stopped",
+        "changes",
+        "good"
+       ],
+       "options": [
+        "good",
+        "changes",
+        "stopped",
+        "not_allowed",
+        "nobody_there"
+       ],
+       "routes": {
+        "good": "next",
+        "changes": {
+         "goto": "write",
+         "loop": "fix_rounds",
+         "else": {
+          "goto": "ask_person"
+         }
+        },
+        "stopped": {
+         "end": "stopped",
+         "because": "reviewers_stopped"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "reviewers_not_allowed"
+        },
+        "nobody_there": {
+         "goto": "ask_person"
+        }
+       },
+       "empty": "nobody_there"
+      },
+      {
+       "stage_id": "note",
+       "kind": "record",
+       "options": [
+        "done"
+       ],
+       "routes": {
+        "done": {
+         "end": "good",
+         "because": "all_reviewers_agree"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "rounds_used_up",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write",
+         "reset": [
+          "fix_rounds"
+         ]
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_by_person"
+        }
+       },
+       "no": "stop"
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "rounds_used_up": {
+    "text": "(rounds used up?)",
+    "options": {
+     "again": "Again",
+     "stop": "Stop"
+    }
+   }
+  },
+  "form_version": "4.0",
+  "workflow_id": "goes-on-without-a-check"
+ }
+}

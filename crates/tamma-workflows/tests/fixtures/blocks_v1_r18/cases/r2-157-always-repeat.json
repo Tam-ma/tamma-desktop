@@ -1,0 +1,150 @@
+{
+ "about": "Made up. Case 157 of the second review: a count after a yes, over a note.",
+ "expect": [
+  "box_that_asks"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "toy",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": {
+      "goto": "first",
+      "loop": "n",
+      "else": {
+       "goto": "last"
+      }
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "read",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "gate"
+        }
+       }
+      },
+      {
+       "stage_id": "gate",
+       "kind": "ask",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "goto": "note"
+        },
+        "no": {
+         "end": "stopped",
+         "because": "no"
+        }
+       },
+       "question": "gate",
+       "no": "no",
+       "who": "person"
+      },
+      {
+       "stage_id": "note",
+       "kind": "record",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "work",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        },
+        "not_allowed": {
+         "end": "stopped"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {
+   "gate": {
+    "text": "ask",
+    "options": {
+     "yes": "yes",
+     "no": "no"
+    }
+   }
+  },
+  "settings": {
+   "n": {
+    "default": 2
+   }
+  },
+  "loops": {
+   "n": {
+    "max": {
+     "setting": "n"
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,749 @@
+{
+ "about": "Made up. Each part calls the next one, 40 deep.",
+ "expect": [],
+ "piece": 3,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "use",
+       "part": "p0",
+       "options": [
+        "ready"
+       ],
+       "routes": {
+        "ready": {
+         "end": "ready",
+         "because": "r1"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "finish",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "r2"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "parts": {
+   "p0": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p1",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r3"
+       }
+      }
+     }
+    ]
+   },
+   "p1": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p2",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r4"
+       }
+      }
+     }
+    ]
+   },
+   "p2": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p3",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r5"
+       }
+      }
+     }
+    ]
+   },
+   "p3": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p4",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r6"
+       }
+      }
+     }
+    ]
+   },
+   "p4": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p5",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r7"
+       }
+      }
+     }
+    ]
+   },
+   "p5": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p6",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r8"
+       }
+      }
+     }
+    ]
+   },
+   "p6": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p7",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r9"
+       }
+      }
+     }
+    ]
+   },
+   "p7": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p8",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r10"
+       }
+      }
+     }
+    ]
+   },
+   "p8": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p9",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r11"
+       }
+      }
+     }
+    ]
+   },
+   "p9": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p10",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r12"
+       }
+      }
+     }
+    ]
+   },
+   "p10": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p11",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r13"
+       }
+      }
+     }
+    ]
+   },
+   "p11": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p12",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r14"
+       }
+      }
+     }
+    ]
+   },
+   "p12": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p13",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r15"
+       }
+      }
+     }
+    ]
+   },
+   "p13": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p14",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r16"
+       }
+      }
+     }
+    ]
+   },
+   "p14": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p15",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r17"
+       }
+      }
+     }
+    ]
+   },
+   "p15": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p16",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r18"
+       }
+      }
+     }
+    ]
+   },
+   "p16": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p17",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r19"
+       }
+      }
+     }
+    ]
+   },
+   "p17": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p18",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r20"
+       }
+      }
+     }
+    ]
+   },
+   "p18": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p19",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r21"
+       }
+      }
+     }
+    ]
+   },
+   "p19": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p20",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r22"
+       }
+      }
+     }
+    ]
+   },
+   "p20": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p21",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r23"
+       }
+      }
+     }
+    ]
+   },
+   "p21": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p22",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r24"
+       }
+      }
+     }
+    ]
+   },
+   "p22": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p23",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r25"
+       }
+      }
+     }
+    ]
+   },
+   "p23": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p24",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r26"
+       }
+      }
+     }
+    ]
+   },
+   "p24": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p25",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r27"
+       }
+      }
+     }
+    ]
+   },
+   "p25": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p26",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r28"
+       }
+      }
+     }
+    ]
+   },
+   "p26": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p27",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r29"
+       }
+      }
+     }
+    ]
+   },
+   "p27": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p28",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r30"
+       }
+      }
+     }
+    ]
+   },
+   "p28": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p29",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r31"
+       }
+      }
+     }
+    ]
+   },
+   "p29": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p30",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r32"
+       }
+      }
+     }
+    ]
+   },
+   "p30": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p31",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r33"
+       }
+      }
+     }
+    ]
+   },
+   "p31": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p32",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r34"
+       }
+      }
+     }
+    ]
+   },
+   "p32": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p33",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r35"
+       }
+      }
+     }
+    ]
+   },
+   "p33": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p34",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r36"
+       }
+      }
+     }
+    ]
+   },
+   "p34": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p35",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r37"
+       }
+      }
+     }
+    ]
+   },
+   "p35": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p36",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r38"
+       }
+      }
+     }
+    ]
+   },
+   "p36": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p37",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r39"
+       }
+      }
+     }
+    ]
+   },
+   "p37": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p38",
+      "options": [
+       "ready"
+      ],
+      "routes": {
+       "ready": {
+        "end": "ready",
+        "because": "r40"
+       }
+      }
+     }
+    ]
+   },
+   "p38": {
+    "stages": [
+     {
+      "stage_id": "read",
+      "kind": "look",
+      "options": [
+       "ok"
+      ],
+      "routes": {
+       "ok": {
+        "end": "ready",
+        "because": "r41"
+       }
+      }
+     }
+    ]
+   }
+  }
+ }
+}

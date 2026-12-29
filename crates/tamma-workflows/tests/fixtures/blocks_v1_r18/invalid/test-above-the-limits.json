@@ -1,0 +1,201 @@
+{
+ "expect": [
+  "bad_test"
+ ],
+ "about": "Made up. The count never gets there.",
+ "flow": {
+  "form": "blocks.v1",
+  "about": "Made up. The number of parts. The server gets the length of the saved list, never the parts.",
+  "settings": {},
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "split",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "if": {
+       "field": "parts",
+       "at_least": 1000000
+      },
+      "then": {
+       "goto": "together"
+      },
+      "else": {
+       "end": "completed"
+      }
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "parts": {
+      "type": "number",
+      "min": 1,
+      "max": 8,
+      "default": 1,
+      "used_by": [
+       "split"
+      ],
+      "why": "only an issue with several parts needs the check of all together"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "plan_parts",
+       "kind": "task",
+       "brief": "(made up)",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "set": {
+          "parts": {
+           "count": "plan_parts"
+          }
+         },
+         "outside": {
+          "goto": "too_many"
+         }
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "plan_parts_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": []
+      },
+      {
+       "stage_id": "too_many",
+       "kind": "ask",
+       "who": "person",
+       "question": "too_many_parts",
+       "no": "stop",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "plan_parts"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "too_many_stop"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "together",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "check_all",
+       "kind": "task",
+       "brief": "(made up)",
+       "options": [
+        "good",
+        "not_good",
+        "not_allowed"
+       ],
+       "routes": {
+        "good": {
+         "end": "done"
+        },
+        "not_good": {
+         "goto": "put_right"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "check_all_not_allowed"
+        }
+       },
+       "work": "review",
+       "allowed_tools": [
+        "read"
+       ],
+       "check": {
+        "good": "good",
+        "not_good": "not_good"
+       }
+      },
+      {
+       "stage_id": "put_right",
+       "kind": "ask",
+       "who": "person",
+       "question": "put_right",
+       "no": "stop",
+       "title": "The parts do not fit together",
+       "options": [
+        "look_again",
+        "stop"
+       ],
+       "routes": {
+        "look_again": {
+         "goto": "check_all"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_by_the_person"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "too_many_parts": {
+    "text": "This issue has too many or no parts. Split it again?",
+    "options": {
+     "again": "Split again",
+     "stop": "End the run"
+    }
+   },
+   "put_right": {
+    "text": "The parts don't fit together: {open_points}",
+    "options": {
+     "look_again": "I changed it, look again",
+     "stop": "End the run"
+    }
+   }
+  },
+  "form_version": "4.0",
+  "workflow_id": "number-of-parts"
+ }
+}

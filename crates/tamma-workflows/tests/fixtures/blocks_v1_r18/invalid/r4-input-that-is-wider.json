@@ -1,0 +1,124 @@
+{
+ "about": "Made up. The input has a word the field does not have.",
+ "expect": [
+  "bad_value"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "input-to-state-subset",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "settings": {},
+  "texts": {},
+  "stages": [
+   {
+    "stage_id": "b1",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "saved_mode": {
+      "type": "word",
+      "values": [
+       "not_known",
+       "a",
+       "b"
+      ],
+      "default": "not_known",
+      "used_by": [
+       "b2"
+      ],
+      "why": "use"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "s1",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done",
+         "set": {
+          "saved_mode": {
+           "input": "mode"
+          }
+         },
+         "because": "r1"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "b2",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "s2",
+       "kind": "look",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "r2"
+        }
+       },
+       "reads_state": [
+        "saved_mode"
+       ]
+      }
+     ]
+    }
+   }
+  ],
+  "inputs": {
+   "mode": {
+    "type": "word",
+    "values": [
+     "a",
+     "b",
+     "c"
+    ],
+    "used_by": [
+     "b1"
+    ],
+    "why": "choose"
+   }
+  }
+ }
+}

@@ -1,0 +1,200 @@
+{
+ "about": "Made up. Case 67 of the second review: a level sends not allowed to the Orchestrator.",
+ "expect": [],
+ "piece": 1,
+ "held_by": [
+  "before-an-ai-starts"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "toy",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "ready",
+         "because": "ok"
+        },
+        "not_allowed": {
+         "goto": "gate"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      },
+      {
+       "stage_id": "gate",
+       "kind": "ask",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "goto": "robot"
+        },
+        "no": {
+         "end": "stopped",
+         "because": "no"
+        }
+       },
+       "who": "by_level",
+       "action_key": "ai.work",
+       "no": "no",
+       "question": "gate"
+      },
+      {
+       "stage_id": "robot",
+       "kind": "ask",
+       "options": [
+        "ok",
+        "over"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "work"
+        },
+        "over": {
+         "goto": "help"
+        }
+       },
+       "who": "orchestrator",
+       "question": "robot",
+       "handover": "over",
+       "means": {
+        "ok": "goes_on"
+       }
+      },
+      {
+       "stage_id": "help",
+       "kind": "ask",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "goto": "work"
+        },
+        "no": {
+         "end": "stopped",
+         "because": "decline"
+        }
+       },
+       "question": "help",
+       "no": "no",
+       "who": "person"
+      },
+      {
+       "stage_id": "work",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "worked"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "workna"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "end_it",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {
+   "gate": {
+    "text": "Decide?",
+    "options": {
+     "yes": "yes",
+     "no": "no"
+    }
+   },
+   "robot": {
+    "text": "Decide?",
+    "options": {
+     "ok": "ok",
+     "over": "over"
+    }
+   },
+   "help": {
+    "text": "Decide?",
+    "options": {
+     "yes": "yes",
+     "no": "no"
+    }
+   }
+  }
+ }
+}

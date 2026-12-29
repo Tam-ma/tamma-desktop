@@ -1,0 +1,128 @@
+{
+ "expect": [
+  "bad_way"
+ ],
+ "about": "Made up. The way is a word, and not `next`.",
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {},
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "clear",
+       "kind": "ask",
+       "options": [
+        "ok",
+        "skip"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "write"
+        },
+        "skip": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "question": "clear",
+       "no": "skip",
+       "who": "person",
+       "action_key": "ai.work",
+       "takes_words": {
+        "ok": "may_stay_empty"
+       }
+      },
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "allowed_tools": [],
+       "work": "write_text",
+       "partly": []
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "end": "done"
+     },
+     "stopped": "a"
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "verify",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {
+   "clear": {
+    "text": "Proceed?",
+    "options": {
+     "ok": "Proceed",
+     "skip": "No"
+    },
+    "words": {
+     "ok": "why"
+    }
+   }
+  },
+  "form_version": "4.0"
+ }
+}

@@ -1,0 +1,120 @@
+{
+ "about": "Made up. The result and a field show the answer. Without the checker the app refuses the block itself.",
+ "expect": [
+  "state_from_a_question"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "adv-server-leak",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {
+   "q": {
+    "text": "Approve?",
+    "options": {
+     "yes": "Yes",
+     "no": "No"
+    }
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "ask_and_leak",
+    "options": [
+     "person_yes",
+     "person_no",
+     "stopped"
+    ],
+    "routes": {
+     "person_yes": "next",
+     "person_no": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "decided_yes": {
+      "type": "bool",
+      "default": false,
+      "used_by": [
+       "after"
+      ],
+      "why": "branch"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "ask_it",
+       "kind": "ask",
+       "who": "person",
+       "question": "q",
+       "no": "no",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "end": "person_yes",
+         "set": {
+          "decided_yes": true
+         }
+        },
+        "no": {
+         "end": "person_no",
+         "set": {
+          "decided_yes": false
+         }
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "after",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "finish",
+       "kind": "look",
+       "reads_state": [
+        "decided_yes"
+       ],
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

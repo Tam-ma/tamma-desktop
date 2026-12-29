@@ -1,0 +1,162 @@
+{
+ "about": "Made up. Case 85 of the second review: a counter that cannot begin at zero.",
+ "expect": [
+  "count_not_declared",
+  "use_differs"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "toy",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "counter": {
+      "type": "number",
+      "min": 2,
+      "max": 3,
+      "default": 2,
+      "used_by": [
+       "first"
+      ],
+      "why": "count"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "choose",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "read",
+         "loop": "n",
+         "else": {
+          "goto": "help"
+         }
+        }
+       }
+      },
+      {
+       "stage_id": "read",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "ok"
+        }
+       }
+      },
+      {
+       "stage_id": "help",
+       "kind": "ask",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "goto": "read"
+        },
+        "no": {
+         "end": "stopped",
+         "because": "no"
+        }
+       },
+       "question": "help",
+       "no": "no",
+       "who": "person"
+      }
+     ],
+     "loops": {
+      "n": {
+       "max": {
+        "setting": "r"
+       },
+       "state": "counter"
+      },
+      "m": {
+       "max": {
+        "setting": "r"
+       },
+       "state": "counter"
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "end_it",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {
+   "help": {
+    "text": "Decide?",
+    "options": {
+     "yes": "yes",
+     "no": "no"
+    }
+   }
+  },
+  "settings": {
+   "r": {
+    "default": 3,
+    "max": 3
+   }
+  }
+ }
+}

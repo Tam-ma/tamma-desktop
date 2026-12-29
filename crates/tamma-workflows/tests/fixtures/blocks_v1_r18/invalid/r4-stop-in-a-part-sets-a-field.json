@@ -1,0 +1,135 @@
+{
+ "about": "Made up. A part sets a field on its way to `stopped`.",
+ "expect": [
+  "stopped_carries_state"
+ ],
+ "piece": 3,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "stopped-carries-state-part",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "settings": {},
+  "texts": {},
+  "stages": [
+   {
+    "stage_id": "b1",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "flag": {
+      "type": "bool",
+      "default": false,
+      "used_by": [
+       "b2"
+      ],
+      "why": "carry"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "call",
+       "part": "my_part",
+       "options": [
+        "ok",
+        "stopped"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done",
+         "because": "r1"
+        },
+        "stopped": {
+         "end": "stopped",
+         "because": "r2"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "b2",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "s2",
+       "kind": "look",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "r3"
+        }
+       },
+       "reads_state": [
+        "flag"
+       ]
+      }
+     ]
+    }
+   }
+  ],
+  "parts": {
+   "my_part": {
+    "stages": [
+     {
+      "stage_id": "ps",
+      "kind": "look",
+      "options": [
+       "go",
+       "halt"
+      ],
+      "routes": {
+       "go": {
+        "end": "ok",
+        "set": {
+         "flag": true
+        },
+        "because": "r4"
+       },
+       "halt": {
+        "end": "stopped",
+        "set": {
+         "flag": false
+        },
+        "because": "r5"
+       }
+      }
+     }
+    ]
+   }
+  }
+ }
+}

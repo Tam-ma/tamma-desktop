@@ -1,0 +1,144 @@
+{
+ "expect": [
+  "nothing_inside"
+ ],
+ "about": "Made up. The steps of a block are the word true.",
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "outer-limit",
+  "settings": {
+   "rounds": {
+    "default": 3
+   }
+  },
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "loops": {
+   "rounds": {
+    "max": {
+     "setting": "rounds"
+    }
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "write",
+    "options": [
+     "written",
+     "stopped"
+    ],
+    "routes": {
+     "written": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "brief": "Write the long text.",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "written"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "check",
+    "options": [
+     "good",
+     "not_good",
+     "stopped"
+    ],
+    "routes": {
+     "good": {
+      "end": "completed"
+     },
+     "not_good": {
+      "goto": "write",
+      "loop": "rounds",
+      "else": {
+       "goto": "short"
+      }
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": true
+    }
+   },
+   {
+    "stage_id": "short",
+    "options": [
+     "written",
+     "stopped"
+    ],
+    "routes": {
+     "written": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "short",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "brief": "Write the short text instead.",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "written"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "short_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

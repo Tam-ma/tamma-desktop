@@ -1,0 +1,138 @@
+{
+ "about": "Made up. Options called `setting` and `question`. The first block needs neither setting nor text.",
+ "expect": [],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "handed-option-collision",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "settings": {
+   "next": {
+    "default": 2
+   }
+  },
+  "texts": {
+   "next": {
+    "text": "Block 2 question",
+    "options": {
+     "ok": "OK",
+     "stop": "Stop"
+    }
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "b1",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "s1",
+       "kind": "look",
+       "options": [
+        "setting",
+        "question"
+       ],
+       "routes": {
+        "setting": "next",
+        "question": "next"
+       }
+      },
+      {
+       "stage_id": "s2",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "b2",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "a",
+       "kind": "look",
+       "options": [
+        "again",
+        "done"
+       ],
+       "routes": {
+        "again": {
+         "goto": "a",
+         "loop": "l",
+         "else": "next"
+        },
+        "done": "next"
+       }
+      },
+      {
+       "stage_id": "q",
+       "kind": "ask",
+       "who": "person",
+       "question": "next",
+       "no": "stop",
+       "options": [
+        "ok",
+        "stop"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        },
+        "stop": {
+         "end": "stopped"
+        }
+       }
+      }
+     ],
+     "loops": {
+      "l": {
+       "max": {
+        "setting": "next"
+       }
+      }
+     }
+    }
+   }
+  ]
+ }
+}

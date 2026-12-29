@@ -1,0 +1,132 @@
+{
+ "about": "Made up. Case 31 of the first review: missing key.",
+ "expect": [
+  "unknown_field"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {},
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "allowed_tools": [],
+       "work": "write_text",
+       "partly": []
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "end": "done"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "verify",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {
+   "allow": {
+    "text": "Proceed?",
+    "options": {
+     "ok": "Proceed",
+     "skip": "No"
+    }
+   }
+  },
+  "form_version": "4.0",
+  "before_ai": "guard",
+  "parts": {
+   "guard": {
+    "stages": [
+     {
+      "stage_id": "allow",
+      "kind": "ask",
+      "options": [
+       "ok",
+       "skip"
+      ],
+      "routes": {
+       "ok": {
+        "end": "allowed",
+        "because": "specific"
+       },
+       "skip": {
+        "end": "not_allowed",
+        "because": "specific"
+       }
+      },
+      "question": "allow",
+      "no": "skip",
+      "who": "by_level",
+      "action_key": "missing"
+     }
+    ]
+   }
+  }
+ }
+}

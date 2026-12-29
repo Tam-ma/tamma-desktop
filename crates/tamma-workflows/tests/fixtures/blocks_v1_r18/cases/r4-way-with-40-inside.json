@@ -1,0 +1,453 @@
+{
+ "about": "Made up. 40 ways inside the way of a result.",
+ "expect": [],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": {
+      "if": {
+       "field": "flag",
+       "is": true
+      },
+      "then": {
+       "if": {
+        "field": "flag",
+        "is": true
+       },
+       "then": {
+        "if": {
+         "field": "flag",
+         "is": true
+        },
+        "then": {
+         "if": {
+          "field": "flag",
+          "is": true
+         },
+         "then": {
+          "if": {
+           "field": "flag",
+           "is": true
+          },
+          "then": {
+           "if": {
+            "field": "flag",
+            "is": true
+           },
+           "then": {
+            "if": {
+             "field": "flag",
+             "is": true
+            },
+            "then": {
+             "if": {
+              "field": "flag",
+              "is": true
+             },
+             "then": {
+              "if": {
+               "field": "flag",
+               "is": true
+              },
+              "then": {
+               "if": {
+                "field": "flag",
+                "is": true
+               },
+               "then": {
+                "if": {
+                 "field": "flag",
+                 "is": true
+                },
+                "then": {
+                 "if": {
+                  "field": "flag",
+                  "is": true
+                 },
+                 "then": {
+                  "if": {
+                   "field": "flag",
+                   "is": true
+                  },
+                  "then": {
+                   "if": {
+                    "field": "flag",
+                    "is": true
+                   },
+                   "then": {
+                    "if": {
+                     "field": "flag",
+                     "is": true
+                    },
+                    "then": {
+                     "if": {
+                      "field": "flag",
+                      "is": true
+                     },
+                     "then": {
+                      "if": {
+                       "field": "flag",
+                       "is": true
+                      },
+                      "then": {
+                       "if": {
+                        "field": "flag",
+                        "is": true
+                       },
+                       "then": {
+                        "if": {
+                         "field": "flag",
+                         "is": true
+                        },
+                        "then": {
+                         "if": {
+                          "field": "flag",
+                          "is": true
+                         },
+                         "then": {
+                          "if": {
+                           "field": "flag",
+                           "is": true
+                          },
+                          "then": {
+                           "if": {
+                            "field": "flag",
+                            "is": true
+                           },
+                           "then": {
+                            "if": {
+                             "field": "flag",
+                             "is": true
+                            },
+                            "then": {
+                             "if": {
+                              "field": "flag",
+                              "is": true
+                             },
+                             "then": {
+                              "if": {
+                               "field": "flag",
+                               "is": true
+                              },
+                              "then": {
+                               "if": {
+                                "field": "flag",
+                                "is": true
+                               },
+                               "then": {
+                                "if": {
+                                 "field": "flag",
+                                 "is": true
+                                },
+                                "then": {
+                                 "if": {
+                                  "field": "flag",
+                                  "is": true
+                                 },
+                                 "then": {
+                                  "if": {
+                                   "field": "flag",
+                                   "is": true
+                                  },
+                                  "then": {
+                                   "if": {
+                                    "field": "flag",
+                                    "is": true
+                                   },
+                                   "then": {
+                                    "if": {
+                                     "field": "flag",
+                                     "is": true
+                                    },
+                                    "then": {
+                                     "if": {
+                                      "field": "flag",
+                                      "is": true
+                                     },
+                                     "then": {
+                                      "if": {
+                                       "field": "flag",
+                                       "is": true
+                                      },
+                                      "then": {
+                                       "if": {
+                                        "field": "flag",
+                                        "is": true
+                                       },
+                                       "then": {
+                                        "if": {
+                                         "field": "flag",
+                                         "is": true
+                                        },
+                                        "then": {
+                                         "if": {
+                                          "field": "flag",
+                                          "is": true
+                                         },
+                                         "then": {
+                                          "if": {
+                                           "field": "flag",
+                                           "is": true
+                                          },
+                                          "then": {
+                                           "if": {
+                                            "field": "flag",
+                                            "is": true
+                                           },
+                                           "then": {
+                                            "if": {
+                                             "field": "flag",
+                                             "is": true
+                                            },
+                                            "then": {
+                                             "if": {
+                                              "field": "flag",
+                                              "is": true
+                                             },
+                                             "then": "next",
+                                             "else": {
+                                              "end": "completed"
+                                             }
+                                            },
+                                            "else": {
+                                             "end": "completed"
+                                            }
+                                           },
+                                           "else": {
+                                            "end": "completed"
+                                           }
+                                          },
+                                          "else": {
+                                           "end": "completed"
+                                          }
+                                         },
+                                         "else": {
+                                          "end": "completed"
+                                         }
+                                        },
+                                        "else": {
+                                         "end": "completed"
+                                        }
+                                       },
+                                       "else": {
+                                        "end": "completed"
+                                       }
+                                      },
+                                      "else": {
+                                       "end": "completed"
+                                      }
+                                     },
+                                     "else": {
+                                      "end": "completed"
+                                     }
+                                    },
+                                    "else": {
+                                     "end": "completed"
+                                    }
+                                   },
+                                   "else": {
+                                    "end": "completed"
+                                   }
+                                  },
+                                  "else": {
+                                   "end": "completed"
+                                  }
+                                 },
+                                 "else": {
+                                  "end": "completed"
+                                 }
+                                },
+                                "else": {
+                                 "end": "completed"
+                                }
+                               },
+                               "else": {
+                                "end": "completed"
+                               }
+                              },
+                              "else": {
+                               "end": "completed"
+                              }
+                             },
+                             "else": {
+                              "end": "completed"
+                             }
+                            },
+                            "else": {
+                             "end": "completed"
+                            }
+                           },
+                           "else": {
+                            "end": "completed"
+                           }
+                          },
+                          "else": {
+                           "end": "completed"
+                          }
+                         },
+                         "else": {
+                          "end": "completed"
+                         }
+                        },
+                        "else": {
+                         "end": "completed"
+                        }
+                       },
+                       "else": {
+                        "end": "completed"
+                       }
+                      },
+                      "else": {
+                       "end": "completed"
+                      }
+                     },
+                     "else": {
+                      "end": "completed"
+                     }
+                    },
+                    "else": {
+                     "end": "completed"
+                    }
+                   },
+                   "else": {
+                    "end": "completed"
+                   }
+                  },
+                  "else": {
+                   "end": "completed"
+                  }
+                 },
+                 "else": {
+                  "end": "completed"
+                 }
+                },
+                "else": {
+                 "end": "completed"
+                }
+               },
+               "else": {
+                "end": "completed"
+               }
+              },
+              "else": {
+               "end": "completed"
+              }
+             },
+             "else": {
+              "end": "completed"
+             }
+            },
+            "else": {
+             "end": "completed"
+            }
+           },
+           "else": {
+            "end": "completed"
+           }
+          },
+          "else": {
+           "end": "completed"
+          }
+         },
+         "else": {
+          "end": "completed"
+         }
+        },
+        "else": {
+         "end": "completed"
+        }
+       },
+       "else": {
+        "end": "completed"
+       }
+      },
+      "else": {
+       "end": "completed"
+      }
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "read",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "r1"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "finish",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "r2"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "inputs": {
+   "flag": {
+    "type": "bool",
+    "why": "Which way",
+    "used_by": [
+     "first"
+    ]
+   }
+  }
+ }
+}

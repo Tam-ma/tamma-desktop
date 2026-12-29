@@ -1,0 +1,101 @@
+{
+ "about": "Made up. The work isn't allowed and comes straight back; without it the block goes on.",
+ "expect": [
+  "circle_without_count",
+  "not_allowed_leads_on",
+  "option_never_given"
+ ],
+ "held_by": [
+  "before-an-ai-starts"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {},
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        },
+        "not_allowed": {
+         "goto": "write"
+        }
+       },
+       "allowed_tools": [],
+       "work": "write_text",
+       "partly": [],
+       "without_it": {
+        "end": "ok",
+        "because": "for_this_reason"
+       }
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "end": "done"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "verify",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "verify"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "form_version": "4.0"
+ }
+}

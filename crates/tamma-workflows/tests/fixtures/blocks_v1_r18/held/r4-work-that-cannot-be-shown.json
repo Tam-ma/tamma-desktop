@@ -1,0 +1,200 @@
+{
+ "about": "Made up. If the first piece of work can't be shown, nobody but the person gets past the question, and not with \"goes on\".",
+ "expect": [],
+ "held_by": [
+  "yes-to-what-was-shown"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "adv12-unshown-plan-goes-on",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {
+   "q1": {
+    "text": "Plan OK?",
+    "options": {
+     "ok": "OK",
+     "no": "Stop"
+    }
+   },
+   "q2": {
+    "text": "Final OK?",
+    "options": {
+     "ok": "OK",
+     "no": "Stop"
+    }
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "plan",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "write"
+       ],
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "p_na"
+        }
+       },
+       "partly": []
+      },
+      {
+       "stage_id": "rev_plan",
+       "kind": "task",
+       "work": "review",
+       "allowed_tools": [
+        "read"
+       ],
+       "check": {
+        "good": "ok",
+        "not_good": "bad"
+       },
+       "options": [
+        "ok",
+        "bad",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": "next",
+        "bad": {
+         "end": "stopped",
+         "because": "rp_bad"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "rp_na"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_plan",
+       "kind": "ask",
+       "who": "by_level",
+       "action_key": "ai.work",
+       "reads": [
+        "plan"
+       ],
+       "question": "q1",
+       "no": "no",
+       "options": [
+        "ok",
+        "no"
+       ],
+       "routes": {
+        "ok": "next",
+        "no": {
+         "end": "stopped",
+         "because": "q1_no"
+        }
+       }
+      },
+      {
+       "stage_id": "code",
+       "kind": "task",
+       "work": "change_files",
+       "allowed_tools": [
+        "edit",
+        "write"
+       ],
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "c_na"
+        }
+       },
+       "partly": []
+      },
+      {
+       "stage_id": "ask_final",
+       "kind": "ask",
+       "who": "person",
+       "question": "q2",
+       "no": "no",
+       "options": [
+        "ok",
+        "no"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        },
+        "no": {
+         "end": "stopped",
+         "because": "q2_no"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "fin",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "f",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

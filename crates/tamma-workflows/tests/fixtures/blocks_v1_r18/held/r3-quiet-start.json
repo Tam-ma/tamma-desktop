@@ -1,0 +1,95 @@
+{
+ "about": "Made up. The first block has no work, the second starts an AI.",
+ "expect": [],
+ "held_by": [
+  "before-an-ai-starts"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "quiet-start",
+  "on_message": "beside",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "stages": [
+   {
+    "stage_id": "opening",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "begin",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "opened"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "draft",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "draft",
+       "kind": "task",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "draft_denied"
+        }
+       },
+       "brief": "Write the draft.",
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      }
+     ]
+    },
+    "state": {}
+   }
+  ]
+ }
+}

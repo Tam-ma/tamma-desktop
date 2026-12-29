@@ -1,0 +1,124 @@
+{
+ "about": "Made up. A task that reads messages. Its results and its field would show what the person wrote.",
+ "expect": [
+  "not_built_yet"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "bypass-read-message",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "settings": {},
+  "texts": {},
+  "stages": [
+   {
+    "stage_id": "b1",
+    "options": [
+     "wants_a",
+     "wants_b",
+     "stopped"
+    ],
+    "routes": {
+     "wants_a": "next",
+     "wants_b": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "reply": {
+      "type": "word",
+      "values": [
+       "a",
+       "b"
+      ],
+      "default": "a",
+      "used_by": [
+       "b2"
+      ],
+      "why": "branch on message"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "read_it",
+       "kind": "task",
+       "work": "read_message",
+       "allowed_tools": [
+        "read"
+       ],
+       "options": [
+        "a",
+        "b",
+        "not_allowed"
+       ],
+       "routes": {
+        "a": {
+         "end": "wants_a",
+         "set": {
+          "reply": "a"
+         }
+        },
+        "b": {
+         "end": "wants_b",
+         "set": {
+          "reply": "b"
+         }
+        },
+        "not_allowed": {
+         "end": "stopped"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "b2",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "s2",
+       "kind": "look",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done"
+        }
+       },
+       "reads_state": [
+        "reply"
+       ]
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

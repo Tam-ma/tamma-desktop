@@ -1,0 +1,177 @@
+{
+ "expect": [
+  "limit_not_a_setting",
+  "never_set",
+  "use_differs"
+ ],
+ "about": "Made up. The length of a list is no setting, so its counter can't be kept in the state.",
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "count": {
+      "type": "number",
+      "default": 0,
+      "min": 0,
+      "max": 5,
+      "used_by": [
+       "x"
+      ],
+      "why": "a later step needs it"
+     }
+    },
+    "inside": {
+     "loops": {
+      "things": {
+       "max": {
+        "list": "comments"
+       },
+       "state": "count"
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "next_one",
+       "kind": "next",
+       "list": "comments",
+       "options": [
+        "one",
+        "none"
+       ],
+       "routes": {
+        "one": {
+         "goto": "write",
+         "loop": "things",
+         "else": {
+          "goto": "ask_person"
+         }
+        },
+        "none": {
+         "end": "done",
+         "because": "next_one_none"
+        }
+       }
+      },
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "next_one"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_person",
+       "no": "stop",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "next_one"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "ask_person_stop"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "write_done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "ask_person": {
+    "text": "What now?",
+    "options": {
+     "again": "Again",
+     "stop": "Stop"
+    }
+   }
+  }
+ }
+}

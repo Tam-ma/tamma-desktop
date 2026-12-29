@@ -1,0 +1,124 @@
+{
+ "about": "Made up. A field that is a counter begins at 0.",
+ "expect": [
+  "count_not_declared"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "stateful-counter-nonzero-default",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "settings": {
+   "lim": {
+    "default": 3,
+    "max": 3
+   }
+  },
+  "texts": {},
+  "stages": [
+   {
+    "stage_id": "b1",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "tries": {
+      "type": "number",
+      "min": 0,
+      "max": 3,
+      "default": 3,
+      "used_by": [
+       "b1"
+      ],
+      "why": "count"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "s1",
+       "kind": "look",
+       "options": [
+        "again",
+        "ok"
+       ],
+       "routes": {
+        "again": {
+         "goto": "s1",
+         "loop": "c",
+         "else": {
+          "end": "done",
+          "because": "at_max"
+         }
+        },
+        "ok": {
+         "end": "done",
+         "because": "ok"
+        }
+       },
+       "reads_state": [
+        "tries"
+       ]
+      }
+     ],
+     "loops": {
+      "c": {
+       "max": {
+        "setting": "lim"
+       },
+       "state": "tries"
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "b2",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "s2",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "r1"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

@@ -1,0 +1,138 @@
+{
+ "about": "Made up. A step chooses between two ways and no person is asked. The person can still say something before it: what the server can guess from that is a named limit.",
+ "expect": [],
+ "held_by": [
+  "safety-floor"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "prior-refusal",
+  "on_message": "beside",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "stages": [
+   {
+    "stage_id": "draft",
+    "options": [
+     "a",
+     "b",
+     "stopped"
+    ],
+    "routes": {
+     "a": {
+      "goto": "large"
+     },
+     "b": {
+      "goto": "small"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "style",
+       "kind": "task",
+       "options": [
+        "a",
+        "b",
+        "not_allowed"
+       ],
+       "routes": {
+        "a": {
+         "end": "a"
+        },
+        "b": {
+         "end": "b"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "style_denied"
+        }
+       },
+       "brief": "Write a short local plan. If the app lists a refusal of action X kept with this checkout, return b for the offline plan. Otherwise return a for the usual plan.",
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "large",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "wide",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "wide_layout"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "small",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "narrow",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "narrow_layout"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ]
+ }
+}

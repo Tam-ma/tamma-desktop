@@ -1,0 +1,128 @@
+{
+ "form": "blocks.v1",
+ "form_version": "4.0",
+ "workflow_id": "part-or-whole",
+ "about": "Made up. A step may give only a part of a list. The app asks for the rest, and only the Orchestrator at its level or the person can take the part as it is. The check then learns from the app what was taken as missing.",
+ "outcomes": [
+  "completed",
+  "stopped"
+ ],
+ "says_done": [
+  "completed"
+ ],
+ "on_message": "beside",
+ "settings": {},
+ "stages": [
+  {
+   "stage_id": "make",
+   "options": [
+    "ready",
+    "stopped"
+   ],
+   "routes": {
+    "ready": "next",
+    "stopped": {
+     "end": "stopped"
+    }
+   },
+   "state": {},
+   "inside": {
+    "stages": [
+     {
+      "stage_id": "write_list",
+      "kind": "task",
+      "title": "Write the list",
+      "work": "write_text",
+      "allowed_tools": [],
+      "brief": "Write the whole list. Say `some_of_it` if you could still write a line and didn't, and name it under \"Left out\". Name what nobody can know yet under \"Still open\".",
+      "options": [
+       "all_of_it",
+       "some_of_it",
+       "not_allowed"
+      ],
+      "partly": [
+       "some_of_it"
+      ],
+      "routes": {
+       "all_of_it": "next",
+       "some_of_it": "next",
+       "not_allowed": {
+        "end": "stopped",
+        "because": "not_allowed"
+       }
+      }
+     },
+     {
+      "stage_id": "read_list",
+      "kind": "task",
+      "title": "Check the list",
+      "work": "review",
+      "allowed_tools": [],
+      "reads": [
+       "write_list"
+      ],
+      "brief": "Is every line right that is there? If the app says that a part was taken: is anything missing besides what is named there? If not: is any line missing besides what is named under \"Still open\"?",
+      "check": {
+       "good": "right",
+       "not_good": "wrong"
+      },
+      "options": [
+       "right",
+       "wrong",
+       "not_allowed"
+      ],
+      "routes": {
+       "right": {
+        "end": "ready"
+       },
+       "wrong": {
+        "end": "stopped",
+        "because": "wrong"
+       },
+       "not_allowed": {
+        "end": "stopped",
+        "because": "not_allowed"
+       }
+      }
+     }
+    ]
+   },
+   "title": "Make the list"
+  },
+  {
+   "stage_id": "keep",
+   "options": [
+    "kept",
+    "stopped"
+   ],
+   "routes": {
+    "kept": {
+     "end": "completed"
+    },
+    "stopped": {
+     "end": "stopped"
+    }
+   },
+   "state": {},
+   "inside": {
+    "stages": [
+     {
+      "stage_id": "note",
+      "kind": "record",
+      "title": "Keep it",
+      "options": [
+       "ok"
+      ],
+      "routes": {
+       "ok": {
+        "end": "kept"
+       }
+      },
+      "brief": "Keep the list and what is named under \"Left out\" and \"Still open\"."
+     }
+    ]
+   },
+   "title": "Keep the list"
+  }
+ ]
+}

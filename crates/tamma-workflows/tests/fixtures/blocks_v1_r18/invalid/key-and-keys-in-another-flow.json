@@ -1,0 +1,349 @@
+{
+ "expect": [
+  "bad_action_keys"
+ ],
+ "about": "Made up. The same at another question.",
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "by-level-and-one-entry",
+  "about": "Made up. A question by level with three choices names the one that a level takes. A card about one entry of a saved result, whose answer has to be filled. A step with its tools for each part of its work. A choice of the Orchestrator that stands for an action.",
+  "settings": {},
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "your_message",
+  "parts": {
+   "your_message": {
+    "about": "Reads what the person wrote. Never does anything itself.",
+    "loops": {},
+    "stages": [
+     {
+      "stage_id": "read_it",
+      "kind": "task",
+      "brief": "What does the person want? A question is answered.",
+      "allowed_tools": [
+       "read"
+      ],
+      "options": [
+       "nothing_changes",
+       "something_changes",
+       "stop_the_run",
+       "not_allowed"
+      ],
+      "routes": {
+       "nothing_changes": {
+        "end": "go_on",
+        "because": "read_it_said_so"
+       },
+       "something_changes": {
+        "end": "it_changes_the_work",
+        "because": "read_it_said_so"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "read_it_said_so"
+       },
+       "not_allowed": {
+        "goto": "not_read"
+       }
+      },
+      "work": "read_message"
+     },
+     {
+      "stage_id": "not_read",
+      "kind": "ask",
+      "who": "person",
+      "question": "not_read",
+      "no": "stop_the_run",
+      "options": [
+       "try_again",
+       "it_changes_nothing",
+       "it_changes_the_work",
+       "stop_the_run"
+      ],
+      "routes": {
+       "try_again": {
+        "goto": "read_it"
+       },
+       "it_changes_nothing": {
+        "end": "go_on",
+        "because": "the_person_said_so"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "the_person_said_so"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "the_person_said_so"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "answer",
+    "options": [
+     "answered",
+     "stopped"
+    ],
+    "routes": {
+     "answered": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "on_message": {
+      "it_changes_the_work": {
+       "goto": "prepare"
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "prepare",
+       "kind": "task",
+       "work": "read_project",
+       "allowed_tools": {
+        "read_the_code": [
+         "read",
+         "grep"
+        ],
+        "read_the_issue": [
+         "tracker_read"
+        ]
+       },
+       "brief": "First reads the code, then the issue.",
+       "options": [
+        "a_question",
+        "ready",
+        "unclear",
+        "not_allowed"
+       ],
+       "routes": {
+        "a_question": {
+         "goto": "ask_one"
+        },
+        "ready": {
+         "goto": "allow"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "prepare_not_allowed"
+        },
+        "unclear": {
+         "goto": "stuck"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_one",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_one",
+       "no": "stop",
+       "entry_of": "prepare",
+       "takes_words": {
+        "answer": "must_be_filled"
+       },
+       "options": [
+        "answer",
+        "stop"
+       ],
+       "routes": {
+        "answer": {
+         "goto": "prepare"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_at_the_question"
+        }
+       }
+      },
+      {
+       "stage_id": "allow",
+       "kind": "ask",
+       "who": "by_level",
+       "question": "allow",
+       "action_key": "tracker.issue.comment",
+       "yes": "send",
+       "no": "no",
+       "options": [
+        "send",
+        "other_words",
+        "no"
+       ],
+       "routes": {
+        "send": {
+         "goto": "send"
+        },
+        "other_words": {
+         "goto": "prepare"
+        },
+        "no": {
+         "end": "stopped",
+         "because": "declined"
+        }
+       },
+       "action_keys": [
+        "a.b",
+        "c.d"
+       ]
+      },
+      {
+       "stage_id": "stuck",
+       "kind": "ask",
+       "who": "orchestrator",
+       "question": "stuck",
+       "handover": "ask_the_person",
+       "means": {
+        "send_it": {
+         "action_key": "tracker.issue.comment"
+        }
+       },
+       "options": [
+        "send_it",
+        "ask_the_person"
+       ],
+       "routes": {
+        "send_it": {
+         "goto": "send"
+        },
+        "ask_the_person": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "send",
+       "kind": "do",
+       "actions": [
+        "comment_on_issue"
+       ],
+       "options": [
+        "done",
+        "refused",
+        "check_failed",
+        "changed",
+        "unknown"
+       ],
+       "routes": {
+        "done": {
+         "end": "answered",
+         "because": "sent"
+        },
+        "refused": {
+         "end": "stopped",
+         "because": "refused"
+        },
+        "check_failed": {
+         "goto": "ask_person"
+        },
+        "changed": {
+         "goto": "ask_person"
+        },
+        "unknown": {
+         "goto": "look"
+        }
+       }
+      },
+      {
+       "stage_id": "look",
+       "kind": "look",
+       "brief": "Is the comment there?",
+       "allowed_tools": [
+        "tracker_read"
+       ],
+       "options": [
+        "it_is_there",
+        "cannot_tell"
+       ],
+       "routes": {
+        "it_is_there": {
+         "end": "answered",
+         "because": "found"
+        },
+        "cannot_tell": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_person",
+       "no": "stop",
+       "options": [
+        "look_again",
+        "stop"
+       ],
+       "routes": {
+        "look_again": {
+         "goto": "look"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "not_confirmed"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "not_read": {
+    "text": "No AI may read what you wrote. What does it mean for this work?",
+    "options": {
+     "try_again": "Let an AI read it after all",
+     "it_changes_nothing": "It changes nothing",
+     "it_changes_the_work": "It changes the work",
+     "stop_the_run": "End the run"
+    }
+   },
+   "ask_one": {
+    "text": "{the_question}",
+    "options": {
+     "answer": "Answer",
+     "stop": "End the run"
+    },
+    "words": {
+     "answer": "Your answer"
+    }
+   },
+   "allow": {
+    "text": "Send this comment?",
+    "options": {
+     "send": "Send it",
+     "other_words": "Write it in other words",
+     "no": "No"
+    }
+   },
+   "ask_person": {
+    "text": "It isn't sure whether the comment is there.",
+    "options": {
+     "look_again": "Look again",
+     "stop": "End the run"
+    }
+   },
+   "stuck": {
+    "text": "The comment could be read in two ways. Send it?",
+    "options": {
+     "send_it": "Send it",
+     "ask_the_person": "Ask the person"
+    }
+   }
+  }
+ }
+}

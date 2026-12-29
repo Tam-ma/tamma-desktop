@@ -1,0 +1,110 @@
+{
+ "about": "Made up. A block with two results comes after a question. The app refuses it by the form, whether or not the person was asked.",
+ "expect": [
+  "box_that_asks",
+  "same_way_twice"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "adv11-bylevel-leak",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {
+   "q": {
+    "text": "Continue?",
+    "options": {
+     "yes": "Yes",
+     "no": "No"
+    }
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "b1_ask",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "q1",
+       "kind": "ask",
+       "who": "by_level",
+       "action_key": "ai.work",
+       "question": "q",
+       "no": "no",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "end": "ready"
+        },
+        "no": {
+         "end": "stopped"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "b2_branch",
+    "options": [
+     "path_a",
+     "path_b",
+     "stopped"
+    ],
+    "routes": {
+     "path_a": {
+      "end": "completed"
+     },
+     "path_b": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "check_x",
+       "kind": "look",
+       "options": [
+        "a",
+        "b"
+       ],
+       "routes": {
+        "a": {
+         "end": "path_a"
+        },
+        "b": {
+         "end": "path_b"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

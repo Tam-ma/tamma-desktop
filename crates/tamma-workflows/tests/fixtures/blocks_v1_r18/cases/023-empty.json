@@ -1,0 +1,22 @@
+{
+ "about": "Made up. Case 23 of the first review: empty.",
+ "expect": [
+  "nothing_inside"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {},
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "beside",
+  "stages": [],
+  "texts": {},
+  "form_version": "4.0"
+ }
+}

@@ -1,0 +1,254 @@
+{
+ "expect": [
+  "part_contains_itself"
+ ],
+ "about": "Made up. Over another part.",
+ "flow": {
+  "form": "blocks.v1",
+  "about": "Made up. A shared part with a counter. It belongs to the calling step and goes on until that step got through.",
+  "settings": {
+   "pauses": {
+    "default": 3
+   }
+  },
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "parts": {
+   "recover": {
+    "loops": {
+     "pauses": {
+      "max": {
+       "setting": "pauses"
+      }
+     }
+    },
+    "stages": [
+     {
+      "stage_id": "what",
+      "kind": "look",
+      "options": [
+       "temporary",
+       "lasting"
+      ],
+      "routes": {
+       "temporary": {
+        "goto": "pause",
+        "loop": "pauses",
+        "else": {
+         "goto": "ask"
+        }
+       },
+       "lasting": {
+        "goto": "ask"
+       }
+      }
+     },
+     {
+      "stage_id": "pause",
+      "kind": "look",
+      "options": [
+       "over"
+      ],
+      "routes": {
+       "over": {
+        "end": "again",
+        "because": "after_a_pause"
+       }
+      },
+      "waits_for": "a_pause"
+     },
+     {
+      "stage_id": "ask",
+      "kind": "ask",
+      "who": "person",
+      "question": "step_failed",
+      "no": "stop",
+      "options": [
+       "again",
+       "stop"
+      ],
+      "routes": {
+       "again": {
+        "end": "again",
+        "because": "person_said_again",
+        "reset": [
+         "pauses"
+        ]
+       },
+       "stop": {
+        "end": "stopped",
+        "because": "stopped_by_person"
+       }
+      }
+     },
+     {
+      "stage_id": "b",
+      "part": "other",
+      "options": [
+       "again",
+       "stopped"
+      ],
+      "routes": {
+       "again": {
+        "end": "again",
+        "because": "x"
+       },
+       "stopped": {
+        "end": "stopped",
+        "because": "x"
+       }
+      }
+     }
+    ]
+   },
+   "other": {
+    "stages": [
+     {
+      "stage_id": "a",
+      "part": "recover",
+      "options": [
+       "again",
+       "stopped"
+      ],
+      "routes": {
+       "again": {
+        "end": "again"
+       },
+       "stopped": {
+        "end": "stopped"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "first",
+       "kind": "task",
+       "options": [
+        "done",
+        "failed",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "second",
+         "reset": [
+          "recover_first.pauses"
+         ]
+        },
+        "failed": {
+         "goto": "recover_first"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "first_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": []
+      },
+      {
+       "stage_id": "recover_first",
+       "part": "recover",
+       "options": [
+        "again",
+        "stopped"
+       ],
+       "routes": {
+        "again": {
+         "goto": "first"
+        },
+        "stopped": {
+         "end": "stopped",
+         "because": "recover_first_stopped"
+        }
+       }
+      },
+      {
+       "stage_id": "second",
+       "kind": "task",
+       "options": [
+        "done",
+        "failed",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done"
+        },
+        "failed": {
+         "goto": "recover_second"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "second_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": []
+      },
+      {
+       "stage_id": "recover_second",
+       "part": "recover",
+       "options": [
+        "again",
+        "stopped"
+       ],
+       "routes": {
+        "again": {
+         "goto": "second"
+        },
+        "stopped": {
+         "end": "stopped",
+         "because": "recover_second_stopped"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "step_failed": {
+    "text": "(step failed?)",
+    "options": {
+     "again": "Again",
+     "stop": "Stop"
+    }
+   }
+  },
+  "form_version": "4.0",
+  "workflow_id": "part-with-counter"
+ }
+}

@@ -1,0 +1,316 @@
+{
+ "about": "Made up. The limit of the outer map leads to a block that asks. The person's answer can't set this counter back from inside, and needn't.",
+ "expect": [
+  "box_that_asks"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "loops": {
+   "rounds": {
+    "max": {
+     "setting": "rounds"
+    }
+   },
+   "helps": {
+    "max": {
+     "setting": "helps"
+    }
+   }
+  },
+  "settings": {
+   "rounds": {
+    "default": 2,
+    "max": 9
+   },
+   "helps": {
+    "default": 2,
+    "max": 9
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "write",
+    "options": [
+     "written",
+     "stopped"
+    ],
+    "routes": {
+     "written": {
+      "goto": "check"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "written",
+         "because": "write_done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "check",
+    "options": [
+     "good",
+     "changes",
+     "stopped"
+    ],
+    "routes": {
+     "good": {
+      "end": "completed"
+     },
+     "changes": {
+      "goto": "write",
+      "loop": "rounds",
+      "else": {
+       "goto": "help"
+      }
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "check",
+       "kind": "task",
+       "work": "review",
+       "allowed_tools": [
+        "read"
+       ],
+       "check": {
+        "good": "good",
+        "not_good": "changes"
+       },
+       "options": [
+        "good",
+        "changes",
+        "not_allowed"
+       ],
+       "routes": {
+        "good": {
+         "end": "good",
+         "because": "check_good"
+        },
+        "changes": {
+         "end": "changes",
+         "because": "check_changes"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "check_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "help",
+    "options": [
+     "again",
+     "stopped"
+    ],
+    "routes": {
+     "again": {
+      "goto": "write",
+      "loop": "helps",
+      "else": {
+       "goto": "last"
+      }
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "look",
+       "kind": "look",
+       "options": [
+        "clear",
+        "stuck"
+       ],
+       "routes": {
+        "clear": {
+         "goto": "plan_again"
+        },
+        "stuck": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_person",
+       "no": "stop",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "plan_again"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "ask_person_stop"
+        }
+       }
+      },
+      {
+       "stage_id": "plan_again",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "again",
+         "because": "plan_again_done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "plan_again_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "look",
+       "kind": "look",
+       "options": [
+        "clear",
+        "stuck"
+       ],
+       "routes": {
+        "clear": {
+         "goto": "finish"
+        },
+        "stuck": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_person",
+       "no": "stop",
+       "options": [
+        "finish_it",
+        "stop"
+       ],
+       "routes": {
+        "finish_it": {
+         "goto": "finish"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "ask_person_stop"
+        }
+       }
+      },
+      {
+       "stage_id": "finish",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "finish_done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "finish_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "ask_person": {
+    "text": "What now?",
+    "options": {
+     "again": "Again",
+     "finish_it": "Finish it",
+     "stop": "Stop"
+    }
+   }
+  }
+ }
+}

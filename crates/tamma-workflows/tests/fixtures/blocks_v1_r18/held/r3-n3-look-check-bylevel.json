@@ -1,0 +1,137 @@
+{
+ "about": "Made up. A look tests, then a level could take it.",
+ "expect": [],
+ "held_by": [
+  "who-checks"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "adv-look-check",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {
+   "accept_q": {
+    "text": "Accept the work?",
+    "options": {
+     "yes": "Yes",
+     "no": "No"
+    }
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "write_block",
+    "options": [
+     "written",
+     "stopped"
+    ],
+    "routes": {
+     "written": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "write"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "written",
+         "because": "r_1"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "r_2"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "check_and_accept",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "local_check",
+       "kind": "look",
+       "allowed_tools": [
+        "read"
+       ],
+       "check": {
+        "good": "ok",
+        "not_good": "bad"
+       },
+       "options": [
+        "ok",
+        "bad"
+       ],
+       "routes": {
+        "ok": "next",
+        "bad": {
+         "end": "stopped",
+         "because": "r_3"
+        }
+       }
+      },
+      {
+       "stage_id": "accept",
+       "kind": "ask",
+       "who": "by_level",
+       "action_key": "ai.work",
+       "question": "accept_q",
+       "no": "no",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "end": "done",
+         "because": "r_4"
+        },
+        "no": {
+         "end": "stopped",
+         "because": "r_5"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

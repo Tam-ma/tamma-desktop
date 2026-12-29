@@ -1,0 +1,392 @@
+{
+ "expect": [
+  "wrong_type"
+ ],
+ "about": "Made up. A step that is a number.",
+ "flow": {
+  "form": "blocks.v1",
+  "settings": {},
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "your_message",
+  "parts": {
+   "your_message": {
+    "about": "Reads what the person wrote. Never does anything itself.",
+    "loops": {
+     "parts": {
+      "max": {
+       "list": "message_parts"
+      }
+     }
+    },
+    "stages": [
+     {
+      "stage_id": "read_it",
+      "kind": "task",
+      "brief": "What does the person want? A question is answered.",
+      "allowed_tools": [
+       "read"
+      ],
+      "options": [
+       "read",
+       "not_allowed"
+      ],
+      "routes": {
+       "read": {
+        "goto": "next_part"
+       },
+       "not_allowed": {
+        "goto": "not_read"
+       }
+      },
+      "work": "read_message"
+     },
+     {
+      "stage_id": "next_part",
+      "kind": "next",
+      "list": "message_parts",
+      "options": [
+       "one",
+       "none"
+      ],
+      "routes": {
+       "one": {
+        "goto": "what_is_it",
+        "loop": "parts",
+        "else": {
+         "goto": "ask_parts"
+        }
+       },
+       "none": {
+        "goto": "what_follows"
+       }
+      }
+     },
+     {
+      "stage_id": "what_is_it",
+      "kind": "look",
+      "brief": "Which kind of part is it?",
+      "options": [
+       "a_stop",
+       "could_mean_stop",
+       "a_wish_or_nothing"
+      ],
+      "routes": {
+       "a_stop": {
+        "end": "stop",
+        "because": "the_person_wrote_it"
+       },
+       "could_mean_stop": {
+        "goto": "ask_stop"
+       },
+       "a_wish_or_nothing": {
+        "goto": "save_wish"
+       }
+      },
+      "on_failed": "none"
+     },
+     {
+      "stage_id": "save_wish",
+      "kind": "record",
+      "brief": "Saves the wish; it stays open until it is done, left or refused.",
+      "options": [
+       "saved"
+      ],
+      "routes": {
+       "saved": {
+        "goto": "next_part"
+       }
+      }
+     },
+     {
+      "stage_id": "ask_stop",
+      "kind": "ask",
+      "who": "person",
+      "question": "did_you_mean_stop",
+      "no": "stop_the_run",
+      "options": [
+       "go_on",
+       "stop_the_run"
+      ],
+      "routes": {
+       "go_on": {
+        "goto": "next_part"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "the_person_said_so"
+       }
+      }
+     },
+     {
+      "stage_id": "what_follows",
+      "kind": "look",
+      "brief": "Does an open wish change the work?",
+      "options": [
+       "work_changes",
+       "nothing"
+      ],
+      "routes": {
+       "work_changes": {
+        "end": "it_changes_the_work",
+        "because": "a_wish_changes_it"
+       },
+       "nothing": {
+        "end": "go_on",
+        "because": "nothing_for_the_work"
+       }
+      }
+     },
+     {
+      "stage_id": "ask_parts",
+      "kind": "ask",
+      "who": "person",
+      "question": "many_parts",
+      "no": "stop_the_run",
+      "options": [
+       "go_on",
+       "stop_the_run"
+      ],
+      "routes": {
+       "go_on": {
+        "goto": "next_part"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "stopped_at_the_list"
+       }
+      }
+     },
+     {
+      "stage_id": "not_read",
+      "kind": "ask",
+      "who": "person",
+      "question": "not_read",
+      "no": "stop_the_run",
+      "options": [
+       "try_again",
+       "it_changes_nothing",
+       "it_changes_the_work",
+       "stop_the_run"
+      ],
+      "routes": {
+       "try_again": {
+        "goto": "read_it"
+       },
+       "it_changes_nothing": {
+        "end": "go_on",
+        "because": "the_person_said_so"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "the_person_said_so"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "the_person_said_so"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "work",
+    "title": "Plan and write",
+    "options": [
+     "written",
+     "stopped"
+    ],
+    "routes": {
+     "written": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "on_message": {
+      "it_changes_the_work": {
+       "goto": "write_plan"
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "write_plan",
+       "kind": "task",
+       "brief": "Write the plan.",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "look"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_plan_not_allowed"
+        }
+       }
+      },
+      -1,
+      {
+       "stage_id": "change_files",
+       "kind": "task",
+       "brief": "Change the files.",
+       "actions": [
+        "commit"
+       ],
+       "options": [
+        "ready",
+        "cannot",
+        "unknown",
+        "not_allowed"
+       ],
+       "routes": {
+        "ready": {
+         "end": "written",
+         "because": "now_done"
+        },
+        "cannot": {
+         "goto": "ask_person"
+        },
+        "unknown": {
+         "goto": "look_after"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "not_allowed_here"
+        }
+       },
+       "work": "change_files",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": []
+      },
+      {
+       "stage_id": "look_after",
+       "kind": "look",
+       "brief": "Is it there?",
+       "options": [
+        "seen",
+        "cannot_tell"
+       ],
+       "routes": {
+        "seen": {
+         "end": "written",
+         "because": "seen"
+        },
+        "cannot_tell": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "stuck",
+       "no": "end_it",
+       "options": [
+        "go_on",
+        "end_it"
+       ],
+       "routes": {
+        "go_on": {
+         "goto": "look"
+        },
+        "end_it": {
+         "end": "stopped",
+         "because": "end_it_here"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "tell",
+    "title": "Tell what was made",
+    "options": [
+     "shown",
+     "stopped"
+    ],
+    "routes": {
+     "shown": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "on_message": "beside",
+     "stages": [
+      {
+       "stage_id": "show",
+       "kind": "record",
+       "brief": "Writes down what was made.",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "shown"
+        }
+       },
+       "on_failed": "none"
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "stuck": {
+    "text": "(it doesn't go on by itself)",
+    "options": {
+     "go_on": "Go on",
+     "end_it": "End the run"
+    }
+   },
+   "not_read": {
+    "text": "No AI may read what you wrote. What does it mean for this work?",
+    "options": {
+     "try_again": "Let an AI read it after all",
+     "it_changes_nothing": "It changes nothing",
+     "it_changes_the_work": "It changes the work",
+     "stop_the_run": "End the run"
+    }
+   },
+   "did_you_mean_stop": {
+    "text": "(did you mean: stop?)",
+    "options": {
+     "go_on": "No, go on",
+     "stop_the_run": "Yes, end the run"
+    }
+   },
+   "many_parts": {
+    "text": "(there are still parts to read)",
+    "options": {
+     "go_on": "Go on",
+     "stop_the_run": "End the run"
+    }
+   }
+  },
+  "form_version": "4.0",
+  "workflow_id": "sample-flow"
+ }
+}

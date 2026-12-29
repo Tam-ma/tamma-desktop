@@ -1,0 +1,294 @@
+{
+ "expect": [
+  "limit_not_a_setting"
+ ],
+ "about": "Made up. A setting with words is used as a limit.",
+ "flow": {
+  "form": "blocks.v1",
+  "settings": {
+   "read_code_tries": {
+    "type": "word",
+    "values": [
+     "a",
+     "b"
+    ],
+    "default": "a"
+   },
+   "read_docs_tries": {
+    "default": 2
+   }
+  },
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "loops": {},
+  "stages": [
+   {
+    "stage_id": "read_code",
+    "title": "Read the code",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "loops": {
+      "tries": {
+       "max": {
+        "setting": "read_code_tries"
+       }
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "work",
+       "kind": "task",
+       "brief": "Read the project. Look at: the code the change touches",
+       "allowed_tools": [
+        "read",
+        "grep"
+       ],
+       "options": [
+        "done",
+        "failed",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done"
+        },
+        "failed": {
+         "goto": "work",
+         "loop": "tries",
+         "else": {
+          "goto": "ask_person"
+         }
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "work_not_allowed"
+        }
+       },
+       "work": "read_project"
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "read_code_step_failed",
+       "no": "stop",
+       "options": [
+        "try_again",
+        "stop"
+       ],
+       "routes": {
+        "try_again": {
+         "goto": "work",
+         "reset": [
+          "tries"
+         ]
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_by_person"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "design",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "work",
+       "kind": "task",
+       "brief": "Write the plan.",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "work_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": []
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "read_docs",
+    "title": "Read the documents",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "loops": {
+      "tries": {
+       "max": {
+        "setting": "read_docs_tries"
+       }
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "work",
+       "kind": "task",
+       "brief": "Read the project. Look at: the documents the plan changes",
+       "allowed_tools": [
+        "read",
+        "grep"
+       ],
+       "options": [
+        "done",
+        "failed",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done"
+        },
+        "failed": {
+         "goto": "work",
+         "loop": "tries",
+         "else": {
+          "goto": "ask_person"
+         }
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "work_not_allowed"
+        }
+       },
+       "work": "read_project"
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "read_docs_step_failed",
+       "no": "stop",
+       "options": [
+        "try_again",
+        "stop"
+       ],
+       "routes": {
+        "try_again": {
+         "goto": "work",
+         "reset": [
+          "tries"
+         ]
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_by_person"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "finish",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "work",
+       "kind": "task",
+       "brief": "Finish the plan.",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "work_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": []
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "read_code_step_failed": {
+    "text": "(it did not work)",
+    "options": {
+     "stop": "Stop",
+     "try_again": "Try again"
+    }
+   },
+   "read_docs_step_failed": {
+    "text": "(it did not work)",
+    "options": {
+     "stop": "Stop",
+     "try_again": "Try again"
+    }
+   }
+  },
+  "form_version": "4.0"
+ }
+}

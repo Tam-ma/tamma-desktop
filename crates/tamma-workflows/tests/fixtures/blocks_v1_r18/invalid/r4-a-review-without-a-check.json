@@ -1,0 +1,178 @@
+{
+ "about": "Made up. A review without `check` has no word for \"I check it myself\".",
+ "expect": [
+  "bad_check"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "review-without-check-two-results",
+  "on_message": "beside",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "stages": [
+   {
+    "stage_id": "write",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "text",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [],
+       "brief": "Write the draft in style A or B according to the direction you receive on retry.",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "text_denied"
+        }
+       },
+       "partly": []
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "draft",
+    "options": [
+     "a",
+     "b",
+     "stopped"
+    ],
+    "routes": {
+     "a": {
+      "goto": "large"
+     },
+     "b": {
+      "goto": "small"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "style",
+       "kind": "task",
+       "options": [
+        "a",
+        "b",
+        "not_allowed"
+       ],
+       "routes": {
+        "a": {
+         "end": "a"
+        },
+        "b": {
+         "end": "b"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "style_denied"
+        }
+       },
+       "brief": "Which style is it?",
+       "work": "review",
+       "allowed_tools": [],
+       "reads": [
+        "text"
+       ]
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "large",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "wide",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "wide_layout"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "small",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "narrow",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "narrow_layout"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ]
+ }
+}

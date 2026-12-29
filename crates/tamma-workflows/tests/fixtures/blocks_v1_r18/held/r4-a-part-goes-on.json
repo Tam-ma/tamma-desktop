@@ -1,0 +1,103 @@
+{
+ "about": "Made up. One result is only a part. The flow goes on with it as if it were the whole.",
+ "expect": [],
+ "held_by": [
+  "open-points",
+  "step-broke-off"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [],
+       "options": [
+        "all_of_it",
+        "first_half",
+        "not_allowed"
+       ],
+       "routes": {
+        "all_of_it": {
+         "end": "ready",
+         "because": "r1"
+        },
+        "first_half": {
+         "end": "ready",
+         "because": "r2"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "r3"
+        }
+       },
+       "partly": [
+        "first_half"
+       ]
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "finish",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "r4"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ]
+ }
+}

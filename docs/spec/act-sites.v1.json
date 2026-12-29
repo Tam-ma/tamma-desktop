@@ -6823,6 +6823,70 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/open_points.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 3,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/open_points.rs",
+      "function": "save_step_work_and_points",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/open_points.rs",
+      "function": "settle_points",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/pre_start.rs",
+      "function": "check_and_record_ai_start",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/pre_start.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/pre_start.rs",
+      "function": "grant_local_reads",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/pre_start.rs",
+      "function": "mark_ai_start_finished",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/project_areas.rs",
+      "function": "build_project_areas_list",
+      "kind": "spawn",
+      "site": "let output = Command::new(\"git\")"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/refusals.rs",
       "function": "clear_text_refusal_by_person_yes",
       "kind": "durable_state",

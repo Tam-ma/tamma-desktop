@@ -1,0 +1,233 @@
+{
+ "about": "Made up. Case 159 of the second review: a number that needs a yes for its third value.",
+ "expect": [
+  "box_that_asks"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "toy",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "counter": {
+      "type": "number",
+      "min": 0,
+      "max": 3,
+      "default": 0,
+      "used_by": [
+       "first"
+      ],
+      "why": "count"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "bypass",
+       "kind": "look",
+       "options": [
+        "ok",
+        "start"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "initial"
+        },
+        "start": {
+         "goto": "choose"
+        }
+       }
+      },
+      {
+       "stage_id": "choose",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "second",
+         "loop": "n",
+         "else": {
+          "goto": "help"
+         }
+        }
+       }
+      },
+      {
+       "stage_id": "second",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "third",
+         "loop": "n",
+         "else": {
+          "goto": "help"
+         }
+        }
+       }
+      },
+      {
+       "stage_id": "third",
+       "kind": "look",
+       "options": [
+        "ok",
+        "question"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "read"
+        },
+        "question": {
+         "goto": "help"
+        }
+       }
+      },
+      {
+       "stage_id": "read",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "ok"
+        }
+       }
+      },
+      {
+       "stage_id": "help",
+       "kind": "ask",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "goto": "extra"
+        },
+        "no": {
+         "end": "stopped",
+         "because": "no"
+        }
+       },
+       "question": "help",
+       "no": "no",
+       "who": "person"
+      },
+      {
+       "stage_id": "extra",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "finish",
+         "loop": "n",
+         "else": {
+          "goto": "help"
+         }
+        }
+       }
+      },
+      {
+       "stage_id": "finish",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "asked"
+        }
+       }
+      }
+     ],
+     "loops": {
+      "n": {
+       "max": {
+        "setting": "r"
+       },
+       "state": "counter"
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "end_it",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {
+   "help": {
+    "text": "Decide?",
+    "options": {
+     "yes": "yes",
+     "no": "no"
+    }
+   }
+  },
+  "settings": {
+   "r": {
+    "default": 3,
+    "max": 3
+   }
+  }
+ }
+}

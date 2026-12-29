@@ -1,0 +1,209 @@
+{
+ "about": "Made up. What was answered shows in the result of a later block.",
+ "expect": [
+  "box_that_asks"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "later-result",
+  "on_message": "beside",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "stages": [
+   {
+    "stage_id": "preference",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "choose",
+       "kind": "ask",
+       "options": [
+        "include",
+        "omit"
+       ],
+       "routes": {
+        "include": {
+         "goto": "full"
+        },
+        "omit": {
+         "goto": "short"
+        }
+       },
+       "who": "person",
+       "question": "appendix",
+       "no": "omit"
+      },
+      {
+       "stage_id": "full",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "include_it"
+        }
+       }
+      },
+      {
+       "stage_id": "short",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "omit_it"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "format",
+    "options": [
+     "a",
+     "b",
+     "stopped"
+    ],
+    "routes": {
+     "a": {
+      "goto": "large"
+     },
+     "b": {
+      "goto": "small"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "plan",
+       "kind": "task",
+       "options": [
+        "a",
+        "b",
+        "not_allowed"
+       ],
+       "routes": {
+        "a": {
+         "end": "a"
+        },
+        "b": {
+         "end": "b"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "plan_denied"
+        }
+       },
+       "brief": "Use format b if the appendix is on the app’s list of refusals, otherwise use format a.",
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "large",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "wide",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "wide_layout"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "small",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "narrow",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "narrow_layout"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {
+   "appendix": {
+    "text": "Include the appendix?",
+    "options": {
+     "include": "Include it",
+     "omit": "Leave it out"
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,261 @@
+{
+ "form": "blocks.v1",
+ "about": "Made up. A block without an AI: the app pushes the finished work and tells the issue. If somebody pushed first, an AI brings both together, counted.",
+ "settings": {
+  "joins": {
+   "default": 3,
+   "max": 9
+  }
+ },
+ "outcomes": [
+  "completed",
+  "stopped"
+ ],
+ "says_done": [
+  "completed"
+ ],
+ "on_message": "your_message",
+ "loops": {},
+ "parts": {
+  "your_message": {
+   "about": "Reads what the person wrote. Never does anything itself.",
+   "loops": {},
+   "stages": [
+    {
+     "stage_id": "read_it",
+     "kind": "task",
+     "brief": "What does the person want? A question is answered.",
+     "allowed_tools": [
+      "read"
+     ],
+     "options": [
+      "nothing_changes",
+      "something_changes",
+      "stop_the_run",
+      "not_allowed"
+     ],
+     "routes": {
+      "nothing_changes": {
+       "end": "go_on",
+       "because": "read_it_said_so"
+      },
+      "something_changes": {
+       "end": "it_changes_the_work",
+       "because": "read_it_said_so"
+      },
+      "stop_the_run": {
+       "end": "stop",
+       "because": "read_it_said_so"
+      },
+      "not_allowed": {
+       "goto": "not_read"
+      }
+     },
+     "work": "read_message"
+    },
+    {
+     "stage_id": "not_read",
+     "kind": "ask",
+     "who": "person",
+     "question": "not_read",
+     "no": "stop_the_run",
+     "options": [
+      "try_again",
+      "it_changes_nothing",
+      "it_changes_the_work",
+      "stop_the_run"
+     ],
+     "routes": {
+      "try_again": {
+       "goto": "read_it"
+      },
+      "it_changes_nothing": {
+       "end": "go_on",
+       "because": "the_person_said_so"
+      },
+      "it_changes_the_work": {
+       "end": "it_changes_the_work",
+       "because": "the_person_said_so"
+      },
+      "stop_the_run": {
+       "end": "stop",
+       "because": "the_person_said_so"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "stages": [
+  {
+   "stage_id": "bring_out",
+   "options": [
+    "out",
+    "stopped"
+   ],
+   "routes": {
+    "out": {
+     "end": "completed"
+    },
+    "stopped": {
+     "end": "stopped"
+    }
+   },
+   "state": {},
+   "inside": {
+    "on_message": {
+     "it_changes_the_work": "stopped"
+    },
+    "loops": {
+     "joins": {
+      "max": {
+       "setting": "joins"
+      }
+     }
+    },
+    "stages": [
+     {
+      "stage_id": "send",
+      "kind": "do",
+      "actions": [
+       "push",
+       "comment_on_issue"
+      ],
+      "options": [
+       "done",
+       "others_pushed_first",
+       "refused",
+       "check_failed",
+       "changed",
+       "unknown"
+      ],
+      "routes": {
+       "done": {
+        "end": "out",
+        "because": "sent"
+       },
+       "others_pushed_first": {
+        "goto": "bring_together",
+        "loop": "joins",
+        "else": {
+         "goto": "ask_person"
+        }
+       },
+       "refused": {
+        "end": "stopped",
+        "because": "refused"
+       },
+       "check_failed": {
+        "goto": "ask_person"
+       },
+       "changed": {
+        "goto": "ask_person"
+       },
+       "unknown": {
+        "goto": "look"
+       }
+      }
+     },
+     {
+      "stage_id": "bring_together",
+      "kind": "task",
+      "brief": "Bring the new work of the others and ours together.",
+      "allowed_tools": [
+       "read",
+       "edit"
+      ],
+      "actions": [
+       "commit"
+      ],
+      "options": [
+       "ready",
+       "cannot",
+       "unknown",
+       "not_allowed"
+      ],
+      "routes": {
+       "ready": {
+        "goto": "send"
+       },
+       "cannot": {
+        "goto": "ask_person"
+       },
+       "unknown": {
+        "goto": "look"
+       },
+       "not_allowed": {
+        "end": "stopped",
+        "because": "bring_together_not_allowed"
+       }
+      },
+      "work": "change_files",
+      "partly": []
+     },
+     {
+      "stage_id": "look",
+      "kind": "look",
+      "options": [
+       "settled",
+       "cannot_tell"
+      ],
+      "routes": {
+       "settled": {
+        "goto": "send",
+        "loop": "joins",
+        "else": {
+         "goto": "ask_person"
+        }
+       },
+       "cannot_tell": {
+        "goto": "ask_person"
+       }
+      }
+     },
+     {
+      "stage_id": "ask_person",
+      "kind": "ask",
+      "who": "person",
+      "question": "not_out",
+      "no": "stop",
+      "options": [
+       "try_again",
+       "stop"
+      ],
+      "routes": {
+       "try_again": {
+        "goto": "send",
+        "reset": [
+         "joins"
+        ]
+       },
+       "stop": {
+        "end": "stopped",
+        "because": "stopped_by_person"
+       }
+      }
+     }
+    ]
+   }
+  }
+ ],
+ "texts": {
+  "not_out": {
+   "text": "(the work is not out yet)",
+   "options": {
+    "try_again": "Try again",
+    "stop": "Stop"
+   }
+  },
+  "not_read": {
+   "text": "No AI may read what you wrote. What does it mean for this work?",
+   "options": {
+    "try_again": "Let an AI read it after all",
+    "it_changes_nothing": "It changes nothing",
+    "it_changes_the_work": "It changes the work",
+    "stop_the_run": "End the run"
+   }
+  }
+ },
+ "form_version": "4.0",
+ "workflow_id": "actions-without-ai"
+}

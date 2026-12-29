@@ -1,0 +1,179 @@
+{
+ "about": "Made up. The step after the question stands before it in the file. It has not run yet, so the choice goes on. The order in the file says nothing.",
+ "expect": [],
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "brief": "x",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "robot"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_na"
+        }
+       },
+       "partly": []
+      },
+      {
+       "stage_id": "tidy",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "brief": "x",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "r1"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "tidy_na"
+        }
+       },
+       "partly": []
+      },
+      {
+       "stage_id": "robot",
+       "kind": "ask",
+       "who": "orchestrator",
+       "question": "robot",
+       "options": [
+        "go",
+        "hand"
+       ],
+       "routes": {
+        "go": {
+         "goto": "tidy"
+        },
+        "hand": {
+         "goto": "q"
+        }
+       },
+       "handover": "hand",
+       "means": {
+        "go": "goes_on"
+       },
+       "reads": [
+        "write"
+       ]
+      },
+      {
+       "stage_id": "q",
+       "kind": "ask",
+       "who": "person",
+       "question": "q",
+       "options": [
+        "yes",
+        "stop"
+       ],
+       "routes": {
+        "yes": {
+         "end": "done",
+         "because": "r2"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "r3"
+        }
+       },
+       "no": "stop"
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "r4"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "robot": {
+    "text": "?",
+    "options": {
+     "go": "go",
+     "hand": "hand"
+    }
+   },
+   "q": {
+    "text": "?",
+    "options": {
+     "yes": "yes",
+     "stop": "stop"
+    }
+   }
+  }
+ }
+}

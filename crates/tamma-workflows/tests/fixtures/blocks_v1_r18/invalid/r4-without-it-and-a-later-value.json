@@ -1,0 +1,152 @@
+{
+ "about": "Made up. `without_it` takes the length of a list that a later step would save.",
+ "expect": [
+  "bad_value"
+ ],
+ "piece": 3,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "without-it-future-count",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "msg",
+  "settings": {},
+  "texts": {},
+  "stages": [
+   {
+    "stage_id": "b1",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "cnt": {
+      "type": "number",
+      "min": 0,
+      "max": 5,
+      "default": 0,
+      "used_by": [
+       "b2"
+      ],
+      "why": "count"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "first_step",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": "next"
+       },
+       "without_it": {
+        "end": "done",
+        "because": "skipped",
+        "set": {
+         "cnt": {
+          "count": "later_step"
+         }
+        },
+        "outside": {
+         "end": "done",
+         "because": "out"
+        }
+       }
+      },
+      {
+       "stage_id": "later_step",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done",
+         "because": "ran"
+        }
+       }
+      }
+     ],
+     "on_message": "beside"
+    }
+   },
+   {
+    "stage_id": "b2",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "s2",
+       "kind": "look",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done"
+        }
+       },
+       "reads_state": [
+        "cnt"
+       ]
+      }
+     ],
+     "on_message": "beside"
+    }
+   }
+  ],
+  "parts": {
+   "msg": {
+    "stages": [
+     {
+      "stage_id": "m",
+      "kind": "look",
+      "options": [
+       "a",
+       "b",
+       "c"
+      ],
+      "routes": {
+       "a": {
+        "end": "go_on"
+       },
+       "b": {
+        "end": "it_changes_the_work"
+       },
+       "c": {
+        "end": "stop"
+       }
+      }
+     }
+    ]
+   }
+  }
+ }
+}

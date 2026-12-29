@@ -1,0 +1,116 @@
+{
+ "about": "Made up. A counted ending comes with piece 3, also with a counter that is a field.",
+ "expect": [
+  "not_built_yet"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "tries": {
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "used_by": [
+       "first"
+      ],
+      "why": "Resume the count."
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "read",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "loop": "tries",
+         "else": {
+          "end": "stopped",
+          "because": "r2"
+         },
+         "because": "r1"
+        }
+       }
+      }
+     ],
+     "loops": {
+      "tries": {
+       "max": {
+        "setting": "limit"
+       },
+       "state": "tries"
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "finish",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "r3"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "settings": {
+   "limit": {
+    "default": 1,
+    "max": 1
+   }
+  }
+ }
+}

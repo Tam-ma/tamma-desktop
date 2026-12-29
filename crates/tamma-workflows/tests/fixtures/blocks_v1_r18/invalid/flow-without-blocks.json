@@ -1,0 +1,46 @@
+{
+ "expect": [
+  "nothing_inside"
+ ],
+ "about": "Made up. A flow without a block.",
+ "flow": {
+  "form": "blocks.v1",
+  "about": "Made up. A flow with ways of its own for a step that says it did not work: the Orchestrator first, then the person. Without them the app's standard help does the same.",
+  "settings": {
+   "draft_tries": {
+    "default": 2
+   }
+  },
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "loops": {},
+  "stages": [],
+  "texts": {
+   "step_failed": {
+    "text": "(step failed?)",
+    "options": {
+     "retry": "Retry",
+     "ask_person": "Ask person",
+     "report": "Report",
+     "abort": "Abort"
+    }
+   },
+   "action_not_allowed": {
+    "text": "(action denied?)",
+    "options": {
+     "retry": "Retry",
+     "report": "Report",
+     "abort": "Abort"
+    }
+   }
+  },
+  "form_version": "4.0",
+  "workflow_id": "step-failed"
+ }
+}

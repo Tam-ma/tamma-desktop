@@ -1,0 +1,131 @@
+{
+ "about": "Made up. Case 69 of the second review: a bad check in the place of a missing one.",
+ "expect": [],
+ "piece": 1,
+ "held_by": [
+  "open-points"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "toy",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "first_read",
+       "kind": "task",
+       "options": [
+        "good",
+        "bad",
+        "not_allowed"
+       ],
+       "routes": {
+        "good": {
+         "end": "ready",
+         "because": "ok"
+        },
+        "bad": {
+         "end": "stopped",
+         "because": "bad"
+        },
+        "not_allowed": {
+         "goto": "second"
+        }
+       },
+       "work": "review",
+       "allowed_tools": [],
+       "check": {
+        "good": "good",
+        "not_good": "bad"
+       }
+      },
+      {
+       "stage_id": "second",
+       "kind": "task",
+       "options": [
+        "good",
+        "bad",
+        "not_allowed"
+       ],
+       "routes": {
+        "good": {
+         "end": "ready",
+         "because": "read"
+        },
+        "bad": {
+         "end": "ready",
+         "because": "bad_again"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "no"
+        }
+       },
+       "work": "review",
+       "allowed_tools": [],
+       "check": {
+        "good": "good",
+        "not_good": "bad"
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "end_it",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {}
+ }
+}
