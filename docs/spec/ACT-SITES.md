@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 569 | 452 |
 | network | 126 | 113 |
-| durable_state | 805 | 323 |
-| **all** | **1503** | **888** |
+| durable_state | 810 | 328 |
+| **all** | **1508** | **893** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -190,7 +190,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `db.rs` | `backup_once`: 1 durable_state; `held_flow_starts`: 1 durable_state; `migrate_1`: 1 durable_state; `migrate_10`: 1 durable_state; `migrate_11`: 1 durable_state; `migrate_12`: 1 durable_state; `migrate_13`: 1 durable_state; `migrate_14`: 1 durable_state; `migrate_15`: 1 durable_state; `migrate_16`: 1 durable_state; `migrate_17`: 1 durable_state; `migrate_18`: 1 durable_state; `migrate_19`: 1 durable_state; `migrate_2`: 2 durable_state; `migrate_20`: 1 durable_state; `migrate_21`: 1 durable_state; `migrate_22`: 1 durable_state; `migrate_23`: 1 durable_state; `migrate_3`: 1 durable_state; `migrate_4`: 1 durable_state; `migrate_5`: 1 durable_state; `migrate_6`: 1 durable_state; `migrate_7`: 1 durable_state; `migrate_8`: 1 durable_state; `migrate_9`: 1 durable_state; `open`: 1 durable_state; `open_readonly`: 1 durable_state; `person_refusal_tables`: 1 durable_state; `set_version`: 1 durable_state; `split_orc_state`: 4 durable_state | none [ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
+| `db.rs` | `backup_once`: 1 durable_state; `held_flow_starts`: 1 durable_state; `migrate_1`: 1 durable_state; `migrate_10`: 1 durable_state; `migrate_11`: 1 durable_state; `migrate_12`: 1 durable_state; `migrate_13`: 1 durable_state; `migrate_14`: 1 durable_state; `migrate_15`: 1 durable_state; `migrate_16`: 1 durable_state; `migrate_17`: 1 durable_state; `migrate_18`: 1 durable_state; `migrate_19`: 1 durable_state; `migrate_2`: 2 durable_state; `migrate_20`: 1 durable_state; `migrate_21`: 1 durable_state; `migrate_22`: 1 durable_state; `migrate_23`: 1 durable_state; `migrate_3`: 1 durable_state; `migrate_4`: 1 durable_state; `migrate_5`: 1 durable_state; `migrate_6`: 1 durable_state; `migrate_7`: 1 durable_state; `migrate_8`: 1 durable_state; `migrate_9`: 1 durable_state; `open`: 1 durable_state; `open_readonly`: 1 durable_state; `person_refusal_tables`: 1 durable_state; `run_dial_floors_table`: 1 durable_state; `set_version`: 1 durable_state; `split_orc_state`: 4 durable_state | none [ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
 
 ## Dev runs: build, test and serve processes, reports
 
@@ -244,7 +244,7 @@ acts **Tamma itself** performs outside a turn.
 | `orch_tools/ops_cloud.rs` | `run_alert_ack`: 2 fs_write | ORC.ALERT.ACKNOWLEDGED [ORC.SECRET.REQUESTED] |
 | `orch_tools/text_tools.rs` | `run_record_decision`: 2 fs_write | ORC.DECISION.RECORDED |
 | `person_refusals.rs` | `clear_exact_checkout_refusal`: 1 durable_state; `clear_run_action_kind_refusal`: 1 durable_state; `clear_subject_refusal`: 1 durable_state; `record_checkout_refusal`: 1 durable_state; `record_run_action_kind_refusal`: 1 durable_state; `record_subject_refusal`: 1 durable_state | none |
-| `policy.rs` | `close_stranded_level_requests`: 1 durable_state; `drop_custom_levels`: 2 durable_state; `governance_action_override_set`: 1 durable_state; `governance_dial_request`: 1 durable_state; `store_policy`: 1 durable_state | POLICY.ACTION_OVERRIDE.CHANGED, POLICY.CUSTOM_LEVELS.DROPPED, POLICY.DIAL.OUT_OF_RANGE, POLICY.OVERRIDE.ACK_REQUIRED, POLICY.OVERRIDE.BELOW_MIN_LEVEL, POLICY.OVERRIDE.LOCKED, POLICY.OVERRIDE.NOT_ALLOWED, POLICY.OVERRIDE.OUT_OF_RANGE, POLICY.OVERRIDE.UNKNOWN_ACTION, TASK.GATE.CANCELLED [POLICY.AUTONOMY.CHANGED, POLICY.GENERATION.CONFLICT, POLICY.TUTORIAL.COMPLETED] |
+| `policy.rs` | `close_stranded_level_requests`: 1 durable_state; `drop_custom_levels`: 2 durable_state; `governance_action_override_set`: 1 durable_state; `governance_dial_request`: 1 durable_state; `store_policy`: 1 durable_state; `sync_run_dial_floors`: 4 durable_state | POLICY.ACTION_OVERRIDE.CHANGED, POLICY.CUSTOM_LEVELS.DROPPED, POLICY.DIAL.OUT_OF_RANGE, POLICY.OVERRIDE.ACK_REQUIRED, POLICY.OVERRIDE.BELOW_MIN_LEVEL, POLICY.OVERRIDE.LOCKED, POLICY.OVERRIDE.NOT_ALLOWED, POLICY.OVERRIDE.OUT_OF_RANGE, POLICY.OVERRIDE.UNKNOWN_ACTION, TASK.GATE.CANCELLED [POLICY.AUTONOMY.CHANGED, POLICY.GENERATION.CONFLICT, POLICY.TUTORIAL.COMPLETED] |
 | `ports.rs` | `implement`: 2 fs_write | none |
 | `processes.rs` | `drop`: 1 durable_state; `record_process`: 1 durable_state; `stop_records`: 4 durable_state | (event via helper) [PROJECT.PROCESS.AGED_OUT, PROJECT.PROCESS.CLOSED, PROJECT.PROCESS.NOT_RECORDED, PROJECT.PROCESS.RECORDED, PROJECT.PROCESS.STOPPED, PROJECT.PROCESS.STOPPING, …] |
 | `prompt_wait.rs` | `cancel_held_start`: 1 durable_state; `end_held`: 1 durable_state; `hold_shared_flow_start`: 1 durable_state | (event via helper) [ORC.MESSAGE.APPENDED, WORKFLOW.HELD_START.CANCELLED, WORKFLOW.HELD_START.GONE, WORKFLOW.HELD_START.KEPT, WORKFLOW.HELD_START.STARTED, WORKFLOW.HELD_START.TOO_LARGE, …] |

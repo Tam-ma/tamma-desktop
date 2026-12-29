@@ -6188,10 +6188,13 @@ impl ProviderHub {
     pub fn cancel_turns_below_dial(&self, prev_dial: u8, new_dial: u8) -> usize {
         let mut inner = self.lock();
         if new_dial >= prev_dial {
-            inner.lowered_workflows.retain(|_, floor| {
-                *floor = new_dial;
-                new_dial < 40
-            });
+            if new_dial >= 100 {
+                inner.lowered_workflows.clear();
+            } else {
+                for floor in inner.lowered_workflows.values_mut() {
+                    *floor = new_dial;
+                }
+            }
             return 0;
         }
         let mut stopped_workflows = Vec::new();

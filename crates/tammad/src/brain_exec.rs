@@ -1635,7 +1635,7 @@ Return a JSON object with:
                         r @ ("provider_turn.invalid_turn_budget"
                         | "provider_turn.invalid_tool_allowlist"),
                     ) => CallOutcome::blocked(r),
-                    Some("spend_over_limit" | "level_lowered") => {
+                    Some("spend_over_limit" | "level_lowered" | "level_check_unavailable") => {
                         CallOutcome::blocked("governance.denied")
                     }
                     Some("workflow_cancelled") => CallOutcome::blocked("cancelled"),

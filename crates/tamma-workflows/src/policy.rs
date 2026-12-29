@@ -341,12 +341,95 @@ fn with_shipped_floors(mut p: AutonomyPolicy) -> AutonomyPolicy {
     p
 }
 
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    let found: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [name],
+        |r| r.get(0),
+    )?;
+    Ok(found > 0)
+}
+
+fn sync_run_dial_floors(conn: &Connection, prev_dial: u8, new_dial: u8, now: &str) -> Result<()> {
+    if new_dial == prev_dial || !table_exists(conn, "run_dial_floors")? {
+        return Ok(());
+    }
+    let mut open_ids: Vec<String> = Vec::new();
+    if table_exists(conn, "workflows")? {
+        let mut stmt = conn.prepare(
+            "SELECT workflow_id FROM workflows WHERE status IN ('pending', 'running', 'waiting', 'escalated')",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for id in rows {
+            open_ids.push(id?);
+        }
+    }
+    for table in ["dev_runs", "requirements_runs"] {
+        if table_exists(conn, table)? {
+            let sql =
+                format!("SELECT run_id, work_workflow_id FROM {table} WHERE status = 'active'");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            for row in rows {
+                let (run_id, work_wf) = row?;
+                if !run_id.is_empty() {
+                    open_ids.push(run_id);
+                }
+                if let Some(wf_id) = work_wf.filter(|s| !s.is_empty()) {
+                    open_ids.push(wf_id);
+                }
+            }
+        }
+    }
+
+    // Prune rows belonging to runs that are no longer open.
+    let existing: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT workflow_id FROM run_dial_floors")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for id in existing {
+        if !open_ids.contains(&id) {
+            conn.execute("DELETE FROM run_dial_floors WHERE workflow_id = ?1", [id])?;
+        }
+    }
+
+    if new_dial < prev_dial {
+        for id in open_ids {
+            conn.execute(
+                "INSERT INTO run_dial_floors (workflow_id, lowered_dial, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(workflow_id) DO UPDATE SET
+                    lowered_dial = excluded.lowered_dial,
+                    updated_at = excluded.updated_at",
+                params![id, i64::from(new_dial), now],
+            )?;
+        }
+    } else if new_dial >= DIAL_MAX {
+        conn.execute("DELETE FROM run_dial_floors", [])?;
+    } else {
+        // Update stored floor to the raised dial and let the pre-start gate compare against
+        // each turn's required work level (no hardcoded level threshold duplicated here).
+        conn.execute(
+            "UPDATE run_dial_floors SET lowered_dial = ?1, updated_at = ?2",
+            params![i64::from(new_dial), now],
+        )?;
+    }
+    Ok(())
+}
+
 fn store_policy(conn: &Connection, p: &AutonomyPolicy, now: &str) -> Result<()> {
+    let prev_dial = load_built_in_policy(conn)?.global_dial;
     conn.execute(
         "INSERT INTO policy (id, body, updated_at) VALUES (1, ?1, ?2)
          ON CONFLICT (id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at",
         params![serde_json::to_string(p)?, now],
     )?;
+    sync_run_dial_floors(conn, prev_dial, p.global_dial, now)?;
     Ok(())
 }
 
@@ -648,6 +731,38 @@ impl Workflows {
     pub fn effective_dial(&self) -> u8 {
         self.read_readonly(load_policy)
             .map_or(DIAL_MIN, |p| p.global_dial)
+    }
+
+    /// Returns the persisted lowered autonomy dial for `workflow_id` if the dial was decreased
+    /// while that run was open. Propagates storage errors so callers fail closed on writing turns
+    /// when the database cannot be read.
+    pub fn lowered_dial_for(&self, workflow_id: &str) -> Result<Option<u8>> {
+        if workflow_id.is_empty() {
+            return Ok(None);
+        }
+        self.read(|c| {
+            let raw: Option<i64> = c
+                .query_row(
+                    "SELECT lowered_dial FROM run_dial_floors WHERE workflow_id = ?1",
+                    [workflow_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match raw {
+                None => Ok(None),
+                Some(v) => {
+                    let dial = u8::try_from(v)
+                        .ok()
+                        .filter(|&d| (DIAL_MIN..=DIAL_MAX).contains(&d))
+                        .ok_or_else(|| {
+                            WorkflowError::internal(format!(
+                                "invalid stored lowered_dial value {v} for workflow {workflow_id}"
+                            ))
+                        })?;
+                    Ok(Some(dial))
+                }
+            }
+        })
     }
 
     /// Resolves `action_key` through the full autonomy policy resolver (respecting the tutorial
@@ -1223,5 +1338,87 @@ mod tests {
             let err = requested_dial(&asked).unwrap_err().to_string();
             assert!(err.contains("built-in levels"), "{err}");
         }
+    }
+
+    #[test]
+    fn dial_floor_persists_between_turns_across_restart_and_clears_when_raised() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("workflows");
+        crate::tutorial::testing::seed_finished(&db_dir).unwrap();
+        let open_wf = || {
+            let cfg = crate::WorkflowsConfig::new(
+                db_dir.clone(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            );
+            Workflows::open(cfg, crate::events::null_sink()).unwrap()
+        };
+
+        let wf = open_wf();
+        // Start at dial 80 and insert open workflow rows (pending + running, no active turn).
+        wf.governance_dial_set(json!({"value": 80}), "desktop")
+            .unwrap();
+        wf.tx(|tx| {
+            for (wf_id, st) in [("wf-open", "running"), ("wf-pending", "pending")] {
+                tx.execute(
+                    "INSERT INTO workflows (
+                        workflow_id, definition_id, definition_version, issue_id, project_id,
+                        correlation_id, status, stage_index, generation, dry_run,
+                        params, graph, accepted, outputs, created_at, updated_at
+                    ) VALUES (
+                        ?1, 'adl.issue-to-pr', 1, 'ISSUE-1', 'proj-1',
+                        'corr-1', ?2, 0, 1, 0,
+                        '{}', '[]', '{}', '{}', '2026-12-29T00:00:00.000Z', '2026-12-29T00:00:00.000Z'
+                    )",
+                    params![wf_id, st],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(wf.lowered_dial_for("wf-open").unwrap(), None);
+        assert_eq!(wf.lowered_dial_for("wf-pending").unwrap(), None);
+
+        // 1) Lower dial between turns (80 -> 20): open and pending workflows record floor 20.
+        wf.governance_dial_set(json!({"value": 20}), "desktop")
+            .unwrap();
+        assert_eq!(wf.lowered_dial_for("wf-open").unwrap(), Some(20));
+        assert_eq!(wf.lowered_dial_for("wf-pending").unwrap(), Some(20));
+        // A workflow that was not open when the dial decreased has no floor.
+        assert_eq!(wf.lowered_dial_for("wf-started-later").unwrap(), None);
+
+        // 2) Restart (drop and reopen from the same SQLite directory): floor persists.
+        drop(wf);
+        let wf = open_wf();
+        assert_eq!(wf.effective_dial(), 20);
+        assert_eq!(wf.lowered_dial_for("wf-open").unwrap(), Some(20));
+        assert_eq!(wf.lowered_dial_for("wf-pending").unwrap(), Some(20));
+
+        // 3) Raise dial partially (20 -> 30): floor updates to 30.
+        wf.governance_dial_set(json!({"value": 30}), "desktop")
+            .unwrap();
+        assert_eq!(wf.lowered_dial_for("wf-open").unwrap(), Some(30));
+
+        // 4) Raise dial to 60: floor updates to 60 (above writing work_level 40).
+        wf.governance_dial_set(json!({"value": 60}), "desktop")
+            .unwrap();
+        assert_eq!(wf.lowered_dial_for("wf-open").unwrap(), Some(60));
+
+        // Reopen again to confirm updated state persists.
+        drop(wf);
+        let wf = open_wf();
+        assert_eq!(wf.lowered_dial_for("wf-open").unwrap(), Some(60));
+
+        // 5) Once a workflow ends and the dial changes again, its row is pruned.
+        wf.tx(|tx| {
+            tx.execute(
+                "UPDATE workflows SET status = 'completed' WHERE workflow_id = 'wf-open'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        wf.governance_dial_set(json!({"value": 70}), "desktop")
+            .unwrap();
+        assert_eq!(wf.lowered_dial_for("wf-open").unwrap(), None);
     }
 }
