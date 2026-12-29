@@ -880,22 +880,24 @@ impl BrainStore {
         stage_id: &str,
         wait_kind: &str,
     ) -> BrainResult<()> {
-        let conn = self.lock()?;
-        let lineage = Self::lineage_run_ids(&conn, run_id)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let lineage = Self::lineage_run_ids(&tx, run_id)?;
         let ts = now();
         let root_id = lineage.last().map(String::as_str).unwrap_or(run_id);
-        conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO brain_person_rejected_stages (run_id, stage_id, wait_kind, created_at)
              VALUES (?1, ?2, ?3, ?4)",
             params![run_id, stage_id, wait_kind, ts],
         )?;
         if root_id != run_id {
-            conn.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO brain_person_rejected_stages (run_id, stage_id, wait_kind, created_at)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![root_id, stage_id, wait_kind, ts],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 

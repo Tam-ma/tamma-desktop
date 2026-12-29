@@ -411,3 +411,58 @@ fn git_commit_push_refusal_holds_across_new_runs_dial_raises_and_restart() {
         "committed"
     );
 }
+
+#[test]
+fn escalated_action_rejection_records_checkout_refusal_for_later_runs() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    std::fs::write(repo.join("esc.rs"), "pub fn esc() {}\n").unwrap();
+    git(&repo, &["add", "esc.rs"]);
+
+    dial(&wf, 30);
+    let run1 = start_commit_push(&wf, &repo, false);
+    let run1_id = run1["workflow_id"].as_str().unwrap().to_owned();
+    let tasks1 = pending(&wf, &run1_id);
+    assert_eq!(tasks1.len(), 1);
+
+    // Escalate the action card, then reject the escalated card as the person.
+    let esc_resp = wf
+        .task_respond(
+            json!({
+                "task_id": tasks1[0]["task_id"],
+                "expected_revision": tasks1[0]["revision"],
+                "command_id": "cmd-esc-1",
+                "response": "escalate",
+                "reason": "needs closer look",
+            }),
+            "local:user",
+        )
+        .unwrap();
+    let esc_task = &esc_resp["escalation_task"];
+    wf.task_respond(
+        json!({
+            "task_id": esc_task["task_id"],
+            "expected_revision": esc_task["revision"],
+            "command_id": "cmd-esc-reject-1",
+            "response": "reject",
+        }),
+        "local:user",
+    )
+    .unwrap();
+
+    // Raise automation level to 100 and start a fresh run for the exact same staged file.
+    dial(&wf, 100);
+    let run2 = start_commit_push(&wf, &repo, false);
+    let run2_id = run2["workflow_id"].as_str().unwrap().to_owned();
+    assert_ne!(run2_id, run1_id);
+    let tasks2 = pending(&wf, &run2_id);
+    assert_eq!(
+        tasks2.len(),
+        1,
+        "rejecting an escalated action card must record the checkout refusal"
+    );
+    assert!(tasks2[0]["summary"]
+        .as_str()
+        .unwrap_or("")
+        .contains(NOTICE_SAID_NO_BEFORE));
+}

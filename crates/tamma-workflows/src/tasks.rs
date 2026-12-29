@@ -1179,7 +1179,7 @@ impl Workflows {
                     subject_revision: &rev_str,
                     attempt: 1,
                 };
-                let esc_request = json!({
+                let mut esc_request = json!({
                     "escalated_from_task_id": task.task_id,
                     "escalated_from_bookmark_id": task.bookmark_id,
                     "original_kind": task.kind,
@@ -1187,6 +1187,9 @@ impl Workflows {
                     "reason": p.reason,
                     "escalated_by": principal,
                 });
+                if let Some(scope) = orig_bm.request.get("refusal_scope") {
+                    esc_request["refusal_scope"] = scope.clone();
+                }
                 let (esc_bm, _) = open_bookmark(tx, &esc_gate, &esc_request, &orig_bm.response_schema, &now)?;
                 let mut esc_subject = match task.subject.clone() {
                     Value::Object(mut m) => {
@@ -1340,7 +1343,9 @@ impl Workflows {
                 return Ok((response, None, false));
             }
             if let Some(bm) = bookmark {
-                if task.kind == "action" && !crate::is_agent_principal(principal) {
+                if (task.kind == "action" || bm.gate == "user_escalation")
+                    && !crate::is_agent_principal(principal)
+                {
                     if let Some(scope) = bm.request.get("refusal_scope") {
                         let scope_key = scope["scope_key"].as_str().unwrap_or("");
                         let checkout_key = scope["checkout_key"].as_str().unwrap_or("");
@@ -1429,6 +1434,31 @@ impl Workflows {
                 .tag("workflowId", &task.workflow_id)
                 .emit(tx)?;
             if task.kind == "acceptance" {
+                if !crate::is_agent_principal(principal) {
+                    let acc_scope = if task.issue_id.trim().is_empty() {
+                        task.workflow_id.as_str()
+                    } else {
+                        task.issue_id.as_str()
+                    };
+                    match p.response {
+                        TaskResponse::Reject | TaskResponse::RequestRevision => {
+                            crate::person_refusals::record_subject_refusal(
+                                tx,
+                                acc_scope,
+                                crate::person_refusals::RefusalSubject::Acceptance,
+                                &now,
+                            )?;
+                        }
+                        TaskResponse::Accept => {
+                            crate::person_refusals::clear_subject_refusal(
+                                tx,
+                                acc_scope,
+                                crate::person_refusals::RefusalSubject::Acceptance,
+                            )?;
+                        }
+                        TaskResponse::Escalate | TaskResponse::Retry => {}
+                    }
+                }
                 crate::decision::record_acceptance_human_resolution(
                     tx,
                     &task.project_id,

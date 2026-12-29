@@ -12472,7 +12472,7 @@ impl Workflows {
                 ))
             })
             .unwrap_or(crate::person_refusals::RefusalCheck::AskPerson { notice: None });
-        let refusal_notice = refusal_check.notice();
+        let mut refusal_notice = refusal_check.notice();
         // A shipped build has no test hook here: no branch and no lock.
         #[cfg(feature = "test-fixtures")]
         let force_human = force_human || self.asked_for_tests(action_key);
@@ -12515,34 +12515,58 @@ impl Workflows {
             }
             Ok(None)
         };
-        let route = |tx: &rusqlite::Transaction<'_>| {
+        let route = |tx: &rusqlite::Transaction<'_>, res: &_| {
             crate::orc::agent::route_action_gate(
                 tx,
                 wf,
                 stage_id,
                 action_key,
                 level,
-                &resolved,
+                res,
                 &gate_bookmark,
                 &now,
             )
         };
         if resolved.decision != Decision::Human {
-            if let Some(outcome) = self.tx(|tx| {
+            enum AutoGateCheck {
+                Settled(Option<Step>),
+                RefusalTripped(Option<&'static str>),
+                Proceed,
+            }
+            match self.tx(|tx| {
                 if let Some(outcome) = settled(tx)? {
-                    return Ok(Some(outcome));
+                    return Ok(AutoGateCheck::Settled(outcome));
+                }
+                let tx_refusal = crate::person_refusals::check_action_refusal(
+                    tx,
+                    scope_key,
+                    &checkout_key,
+                    action_key,
+                    target_key.as_deref(),
+                    content_hash.as_deref(),
+                );
+                if tx_refusal.must_ask_person() {
+                    return Ok(AutoGateCheck::RefusalTripped(tx_refusal.notice()));
                 }
                 if !crate::orc::agent::gate_routed(tx, &gate_bookmark)? {
                     let current = load_workflow(tx, &wf.workflow_id)?;
                     if current.generation == wf.generation
                         && matches!(current.status.as_str(), "running" | "waiting")
                     {
-                        route(tx)?;
+                        route(tx, &resolved)?;
                     }
                 }
-                Ok(None)
+                Ok(AutoGateCheck::Proceed)
             })? {
-                return Ok(outcome);
+                AutoGateCheck::Settled(outcome) => return Ok(outcome),
+                AutoGateCheck::RefusalTripped(notice) => {
+                    if resolved.decision == Decision::Automated {
+                        resolved.decision = Decision::Human;
+                        resolved.always_escalate = true;
+                        refusal_notice = notice;
+                    }
+                }
+                AutoGateCheck::Proceed => {}
             }
         } else if let Some(outcome) = self.read(settled)? {
             return Ok(outcome);
@@ -12610,7 +12634,7 @@ impl Workflows {
             }
             let (bm, fresh) = open_bookmark(tx, &gate, &bm_request, "action-approval/v1", &now)?;
             if fresh {
-                route(tx)?;
+                route(tx, &resolved)?;
             }
             if bm.is_open() {
                 create_task(
