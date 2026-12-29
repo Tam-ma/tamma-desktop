@@ -47,7 +47,9 @@ pub fn build_project_areas_list(
         return AREAS_UNAVAILABLE.to_owned();
     }
 
-    let base_git = tamma_git::Git::new();
+    let Ok(base_git) = tamma_git::Git::system() else {
+        return AREAS_UNAVAILABLE.to_owned();
+    };
     let Ok(guarded) = tamma_git::repo_guard::for_checks(&base_git, repo_dir, false) else {
         return AREAS_UNAVAILABLE.to_owned();
     };
