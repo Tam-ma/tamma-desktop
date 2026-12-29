@@ -1258,6 +1258,17 @@ async fn r1_run_tests_and_bash_with_matrix_write_never_allow_unlisted_shell_writ
     let w = world().await;
     w.wf.governance_dial_set(json!({"value": 90}), "desktop")
         .unwrap();
+    // This test exercises tool-scope allowlist resolution on an unpinned, unsandboxed tempdir
+    // at dial 90; explicitly opt into unsandboxed modified tests at 85 for this test fixture.
+    w.wf.governance_action_override_set(
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+        "desktop",
+    )
+    .unwrap();
     let repo = tempfile::tempdir().unwrap();
     let repo_root = tamma_core::paths::canonicalize(repo.path()).unwrap();
     let wf_dir = repo_root.join(".github").join("workflows");
@@ -1349,6 +1360,17 @@ async fn r2_multi_target_write_brace_edit_and_truncated_redirects_fail_closed() 
     let w = world().await;
     w.wf.governance_dial_set(json!({"value": 90}), "desktop")
         .unwrap();
+    // This test exercises tool-scope allowlist resolution on an unpinned, unsandboxed tempdir
+    // at dial 90; explicitly opt into unsandboxed modified tests at 85 for this test fixture.
+    w.wf.governance_action_override_set(
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+        "desktop",
+    )
+    .unwrap();
     let repo = tempfile::tempdir().unwrap();
     let repo_root = tamma_core::paths::canonicalize(repo.path()).unwrap();
     let wf_dir = repo_root.join(".github").join("workflows");
