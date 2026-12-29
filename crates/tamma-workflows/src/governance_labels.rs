@@ -117,6 +117,7 @@ pub fn plain_label(key: &str) -> Option<&'static str> {
         "orc.unblock.retry" => "Tell a stuck agent to try the step again",
         "schedule.delete" => "Delete a schedule",
         "test.run" => "Run the project's tests or lint checks",
+        "test.run.unsandboxed_modified" => "Run modified tests without a sandbox",
         "tracker.doc.draft" => "Draft a tracker document without sending it",
         "tracker.preferences.change" => "Change Tamma's issue display defaults",
         "web.fetch" => "Read a public web page",

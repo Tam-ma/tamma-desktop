@@ -575,6 +575,16 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    call(
+        &mut c,
+        "governance.action_override.set",
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+    )
+    .await;
     confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
     let started = call(&mut c, "workflow.start", json!({
         "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
@@ -685,6 +695,16 @@ async fn a_cloud_playbook_without_a_planning_step_is_not_held_for_a_missing_plan
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    call(
+        &mut c,
+        "governance.action_override.set",
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+    )
+    .await;
     confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
     let started = call(&mut c, "workflow.start", json!({
         "definition_id":"tamma-ai.bugfix-fast", "project_id":id, "brief":"Fix the project",
@@ -779,6 +799,16 @@ async fn a_cloud_plan_that_could_not_be_saved_fails_the_planning_step() {
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    call(
+        &mut c,
+        "governance.action_override.set",
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+    )
+    .await;
     confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
     let started = call(
         &mut c,
@@ -865,6 +895,16 @@ async fn a_planning_step_that_could_not_be_recorded_fails_before_its_turn() {
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    call(
+        &mut c,
+        "governance.action_override.set",
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+    )
+    .await;
     confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
     let started = call(
         &mut c,
@@ -963,6 +1003,16 @@ async fn cloud_delivery_runs_the_done_checks_first_and_delivers_nothing_when_the
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    call(
+        &mut c,
+        "governance.action_override.set",
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+    )
+    .await;
     confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
     let started = call(&mut c, "workflow.start", json!({
         "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
@@ -1058,6 +1108,16 @@ async fn cloud_run_with_review(review: Value) -> (Value, Vec<Value>, Vec<Value>)
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    call(
+        &mut c,
+        "governance.action_override.set",
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+    )
+    .await;
     confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
     let started = call(&mut c, "workflow.start", json!({
         "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
@@ -1336,6 +1396,16 @@ async fn cloud_sync_moves_head_reruns_verify_and_reports_changed_bool() {
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    call(
+        &mut c,
+        "governance.action_override.set",
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+    )
+    .await;
     confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
 
     let started = call(
@@ -1440,6 +1510,16 @@ async fn cloud_sync_already_up_to_date_sends_changed_false_and_continues() {
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    call(
+        &mut c,
+        "governance.action_override.set",
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+    )
+    .await;
     confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
 
     let started = call(
@@ -1525,6 +1605,16 @@ async fn cloud_sync_conflict_aborts_merge_leaves_worktree_clean_and_reports_bloc
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    call(
+        &mut c,
+        "governance.action_override.set",
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+    )
+    .await;
     confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
 
     let started = call(
@@ -1649,6 +1739,16 @@ async fn cloud_sync_then_repair_review_diff_covers_only_run_changes() {
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    call(
+        &mut c,
+        "governance.action_override.set",
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+    )
+    .await;
     confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
 
     let started = call(

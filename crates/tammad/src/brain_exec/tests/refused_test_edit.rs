@@ -51,6 +51,15 @@ async fn run() -> Run {
 /// [`run`] on a project that also holds `files` at the base.
 async fn run_with(files: &[(&str, &str)]) -> Run {
     let w = world_with_checkouts().await;
+    w.wf.governance_action_override_set(
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+        "desktop",
+    )
+    .unwrap();
     let repo_dir = tempfile::tempdir().unwrap();
     let repo = tamma_core::paths::canonicalize(repo_dir.path()).unwrap();
     std::fs::create_dir_all(repo.join("test")).unwrap();
