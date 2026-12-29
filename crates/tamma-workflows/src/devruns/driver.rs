@@ -4635,6 +4635,12 @@ impl Workflows {
                 "test" | "tests" => {
                     if let Some(out) = self.run_test_command(work.as_ref(), &root, &mut facts)? {
                         self.unless_shutting_down()?;
+                        if work
+                            .as_ref()
+                            .is_some_and(|w| self.is_workflow_cancelled(&w.workflow_id))
+                        {
+                            return Ok(None);
+                        }
                         ran_any = true;
                         check_families.push("tests".into());
                         let passed = out.passed();
@@ -16399,7 +16405,7 @@ diff --git a/src/greet.rs b/src/greet.rs
                 tamma_core::agent_pids::AgentPidRegistry::new(),
             );
             cfg.ports.runner = runner.clone();
-            cfg.ports.workspace = Some(workspace);
+            cfg.ports.workspace = Some(workspace.clone());
             let wf = Arc::new(crate::Workflows::open(cfg, crate::events::null_sink()).unwrap());
             let _ = runner.wf.set(Arc::downgrade(&wf));
 

@@ -9750,6 +9750,9 @@ impl Workflows {
         let mut checks = if server_completed {
             let tests_res = self.standalone_tests(&id, folder);
             self.unless_shutting_down()?;
+            if self.is_workflow_cancelled(&id) {
+                return Ok(None);
+            }
             vec![
                 Check::new(DoneGate::EndState, Ok(())),
                 Check::new(DoneGate::TestsOnHead, tests_res),
@@ -19451,13 +19454,14 @@ mod rr889_probes {
             definition_version: 1,
             issue_id: "ISSUE-1".into(),
             project_id: "proj-1".into(),
+            correlation_id: "corr".into(),
             status: "running".into(),
-            current_step: "verify".into(),
-            waiting_for: None,
-            autonomy_level: 100,
-            repo_path: Some(repo.to_string_lossy().into_owned()),
-            branch: Some("main".into()),
-            pr_url: None,
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({}),
+            graph: vec![],
+            accepted: Default::default(),
             outputs: Default::default(),
             escalation: None,
             occurrence_id: None,
@@ -19467,12 +19471,8 @@ mod rr889_probes {
         let diff = "diff --git a/app.rs b/app.rs\n--- a/app.rs\n+++ b/app.rs\n@@ -0,0 +1 @@\n+pub fn msg() -> &'static str { \"EXACT_TOKEN\" }\n";
         let ctx = GateContext {
             texts: Vec::new(),
-            confirmed: std::collections::BTreeSet::new(),
-            exact: vec![crate::asked::AskedExact {
-                literal: "EXACT_TOKEN".into(),
-                case_insensitive: false,
-                origin: "requirements".into(),
-            }],
+            confirmed: Vec::new(),
+            exact: vec![("EXACT_TOKEN".into(), "requirements".into())],
         };
         let plan = GatePlan {
             diff: Some(diff.into()),
@@ -19522,10 +19522,10 @@ mod rr889_probes {
         config2.ports.workspace = Some(workspace);
         let wf2 = Arc::new(Workflows::open(config2, crate::events::null_sink()).unwrap());
         let _ = runner2.wf.set(Arc::downgrade(&wf2));
-        wf2.set_project_config_resolver(Arc::new(move |_| {
-            Some(json!({
+        wf2.set_project_config(Arc::new(move |_| {
+            Ok(json!({
                 "test_command": ["cargo", "test"],
-                "confirmed_check_commands": [["cargo", "test"]],
+                "confirmed_commands": [["cargo", "test"]],
             }))
         }));
         let standalone_res = wf2.standalone_completion("run-shutdown-1", "completed", Some(&repo));
