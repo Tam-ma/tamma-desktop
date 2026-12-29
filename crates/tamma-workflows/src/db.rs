@@ -950,6 +950,10 @@ pub fn open(path: &Path, now: &str) -> Result<Connection> {
     }
     held_flow_starts(&conn)?;
     person_refusal_tables(&conn)?;
+    crate::blocks_v1::safety::ensure_tables(&conn)?;
+    crate::blocks_v1::approvals::ensure_tables(&conn)?;
+    crate::blocks_v1::one_move::ensure_tables(&conn)?;
+    crate::blocks_v1::refusals::ensure_tables(&conn)?;
     Ok(conn)
 }
 
