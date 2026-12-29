@@ -12546,13 +12546,18 @@ impl Workflows {
         let summary_text = summary_override.unwrap_or(default_summary).to_owned();
         let subject_val = subject_override
             .unwrap_or_else(|| json!({"kind": "action", "id": stage_id, "action_key": action_key}));
-        let bm = self.tx(|tx| {
+        let Some(bm) = self.tx(|tx| {
             // A cancellation can race the policy lookup. Do not open a task on a terminal run.
             let current = load_workflow(tx, &wf.workflow_id)?;
             if current.generation != wf.generation
                 || !matches!(current.status.as_str(), "running" | "waiting")
             {
                 return Err(WorkflowError::conflict("This run is no longer active."));
+            }
+            // If an automated check already recorded "action begun" in an earlier transaction,
+            // do not open a late approval card after automation began.
+            if crate::inputs::kept(tx, "action_gate.begun", &gate_bookmark)?.is_some() {
+                return Ok(None);
             }
             let (bm, fresh) = open_bookmark(
                 tx,
@@ -12583,8 +12588,11 @@ impl Workflows {
                     &now,
                 )?;
             }
-            Ok(bm)
-        })?;
+            Ok(Some(bm))
+        })?
+        else {
+            return Ok(None);
+        };
         if bm.is_open() {
             return Ok(Some(Step::Waiting {
                 bookmark_id: bm.bookmark_id,
