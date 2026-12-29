@@ -52,7 +52,7 @@ fn rig() -> (tempfile::TempDir, Arc<ScriptedFactory>, Arc<ProviderHub>) {
     .unwrap();
     hub.register(spec(json!({
         "instance_id": "backup",
-        "driver": "claude",
+        "driver": "codex",
         "account": "backup@example.com",
         "account_home": "isolated",
         "display_name": "Backup",
@@ -60,6 +60,7 @@ fn rig() -> (tempfile::TempDir, Arc<ScriptedFactory>, Arc<ProviderHub>) {
         "models": ["m"],
     })))
     .unwrap();
+    hub.set_unattended(true);
     hub.set_chain(spec(json!({"chain": {
         "id": "coding",
         "scope": {"role": "coder"},
@@ -103,13 +104,10 @@ fn pre_start_gate_runs_before_every_attempt_including_failover() {
     });
     hub.set_pre_start_gate(gate.clone());
 
-    // Attempt 1 fails with a retryable error, triggering failover to `backup`.
+    // Attempt 1 hits a rate limit, triggering automatic failover to `backup` (different vendor).
     factory
         .account("primary")
-        .fail_next_turn(ProviderError::new(
-            ErrorKind::Unavailable,
-            "transient error",
-        ));
+        .fail_next_turn(ProviderError::new(ErrorKind::RateLimited, "rate limited"));
 
     let turn: tamma_providers::hub::TurnSpec = spec(json!({
         "workflow_id": "wf-failover",
