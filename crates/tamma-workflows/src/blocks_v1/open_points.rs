@@ -352,20 +352,6 @@ pub fn settle_points(
     point_ids: &[String],
     for_good: bool,
 ) -> Result<()> {
-    if let Some(item) = work_item {
-        if item.run_id != run_id {
-            return Err(WorkflowError::invalid(
-                "work item run_id does not match locked run_id",
-            ));
-        }
-    }
-    for pt in points {
-        if pt.run_id != run_id {
-            return Err(WorkflowError::invalid(
-                "open point run_id does not match locked run_id",
-            ));
-        }
-    }
     global_run_locks().with_lock(run_id, || {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for pid in point_ids {
