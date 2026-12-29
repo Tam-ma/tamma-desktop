@@ -1852,6 +1852,16 @@ async fn cloud_run_guarded(
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    call(
+        &mut c,
+        "governance.action_override.set",
+        json!({
+            "action_id": "test.run.unsandboxed_modified",
+            "level": 85,
+            "acknowledged": tamma_workflows::policy::ALWAYS_ASK_WARNING_ACK,
+        }),
+    )
+    .await;
     confirm_test_command(&mut c, repo, &["node", "verify.js"]).await;
     let started = call(
         &mut c,
