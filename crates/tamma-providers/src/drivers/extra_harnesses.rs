@@ -2372,7 +2372,8 @@ impl ExtraHarnessDriver {
                             CodecKind::OpenCode {
                                 interactive: true,
                                 require_permission_policy,
-                                require_web_deny: disallow_builtin_web,
+                                require_web_deny: disallow_builtin_web
+                                    && req.require_builtin_web_disabled,
                                 deferred_prompt,
                                 expected_session: resume.map(str::to_owned),
                             },
