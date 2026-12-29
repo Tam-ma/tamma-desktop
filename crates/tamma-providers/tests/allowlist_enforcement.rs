@@ -2296,9 +2296,13 @@ fn http_api_tool_loop_enforces_single_total_deadline_across_rounds() {
         "expected several rounds inside one total deadline (rounds={rounds_made}, requests={}, elapsed={elapsed:?})",
         arrivals.len()
     );
+    // Every completed round must stay strictly inside `TOTAL`: under a per-round timeout of
+    // `TOTAL`, no round shorter than `TOTAL` could trip it, so `rounds_made >= 2` +
+    // `longest_round < TOTAL` + `elapsed >= TOTAL` proves only a single total deadline ended the
+    // loop (without flaking on a single 750–900ms scheduling stall under LLVM coverage load).
     assert!(
-        longest_round < TOTAL / 2,
-        "each round must stay well inside the deadline, so only a total one can end the turn \
+        longest_round < TOTAL,
+        "each round must stay inside the deadline, so only a total one can end the turn \
          (longest round {longest_round:?}, deadline {TOTAL:?})"
     );
     assert!(
