@@ -1307,14 +1307,21 @@ async fn a_sandboxed_step_command_lands_at_40_and_runs_at_dial_75() {
         assert!(decision.is_allow(), "{cmd} was not allowed at dial 75");
 
         // Fail closed: an unconfined or failed confinement never keeps sandbox_verified.
+        // Unsandboxed test runners elevate to `test.run.unsandboxed_modified` (101) rather
+        // than `shell.run.local` (85).
+        let expected_unconfined = if cmd == "cargo test" {
+            ("test.run.unsandboxed_modified".to_owned(), 101)
+        } else {
+            ("shell.run.local".to_owned(), 85)
+        };
         for unconfined in [
             CheckConfinement::Unsandboxed,
             CheckConfinement::SandboxFailed,
         ] {
             assert_eq!(
                 shell_gate(&policy, Some(&wt), &req, unconfined),
-                Some(("shell.run.local".to_owned(), 85)),
-                "{unconfined:?} must fail closed to 85 for {cmd}"
+                Some(expected_unconfined.clone()),
+                "{unconfined:?} must fail closed for {cmd}"
             );
             let cancel = CancellationToken::new();
             let (decision, gated) = tokio::task::block_in_place(|| {

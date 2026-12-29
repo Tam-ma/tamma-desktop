@@ -6946,7 +6946,8 @@ fn decide_outside_allowlist_call(
                                 &act,
                                 &classify_policy.commands,
                             ));
-                            (act, Some(lvl), "Run this project command?")
+                            let gate_level = (act != TEST_RUN_UNSANDBOXED_MODIFIED).then_some(lvl);
+                            (act, gate_level, "Run this project command?")
                         }
                         None => {
                             // The gate refuses a call in bounds for its own reasons: not time.
@@ -7559,7 +7560,11 @@ fn shell_gate_from_classified(
 ) -> Option<(String, u8)> {
     use tamma_decide::decision::DecisionModule;
     use tamma_providers::project_checks::Verdict;
+    let unsandboxed = !matches!(confinement, CheckConfinement::Sandboxed);
     if winning.action_id != TEST_RUN {
+        if unsandboxed && winning.level < 101 && is_test_runner_command(request) {
+            return Some((TEST_RUN_UNSANDBOXED_MODIFIED.to_owned(), 101));
+        }
         return Some((winning.action_id, winning.level));
     }
     // Leave >= 35 ms headroom for subprocess teardown, fallback classification, SQLite rules
@@ -7624,7 +7629,6 @@ fn shell_gate_from_classified(
     if pinned_cmds.len() == policy.commands.len() {
         return Some((winning.action_id, winning.level));
     }
-    let unsandboxed = !matches!(confinement, CheckConfinement::Sandboxed);
     // If no pinned check could be verified within the checkout-check deadline, `winning` was
     // `test.run` (so every other shell part had level <= `test.run`). Unsandboxed tests whose
     // state cannot be verified fail closed to `test.run.unsandboxed_modified` (default 101);
@@ -7658,6 +7662,68 @@ const TEST_RUN: &str = "test.run";
 /// The matrix action of running project tests without a sandbox when tests or worktree may have
 /// been modified (shipped default 101; configurable in Settings).
 const TEST_RUN_UNSANDBOXED_MODIFIED: &str = "test.run.unsandboxed_modified";
+
+/// Whether a shell approval request invokes a test runner command (so unsandboxed execution
+/// cannot bypass `test.run.unsandboxed_modified` via `shell.run.local@85`).
+fn is_test_runner_command(request: &ApprovalRequest) -> bool {
+    let Some(cmd) = request
+        .input
+        .get("command")
+        .and_then(|v| v.as_str())
+        .or_else(|| request.input.get("cmd").and_then(|v| v.as_str()))
+    else {
+        return false;
+    };
+    let lower = cmd.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (i, &tok) in tokens.iter().enumerate() {
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        if matches!(
+            base,
+            "pytest"
+                | "py.test"
+                | "vitest"
+                | "jest"
+                | "mocha"
+                | "ava"
+                | "rspec"
+                | "phpunit"
+                | "ctest"
+                | "cargo-nextest"
+        ) {
+            return true;
+        }
+        let next = tokens.get(i + 1).copied().unwrap_or("");
+        let next2 = tokens.get(i + 2).copied().unwrap_or("");
+        if matches!(
+            (base, next),
+            ("cargo", "test" | "nextest")
+                | ("npm" | "pnpm" | "yarn" | "bun", "test")
+                | ("go", "test")
+                | ("dotnet", "test")
+                | ("mvn" | "mvnw" | "gradle" | "gradlew", "test")
+                | ("make" | "gmake" | "just" | "mix" | "rake", "test")
+        ) {
+            return true;
+        }
+        if matches!(base, "npm" | "pnpm" | "yarn" | "bun")
+            && next == "run"
+            && (next2 == "test" || next2.starts_with("test:"))
+        {
+            return true;
+        }
+        if matches!(base, "python" | "python3")
+            && next == "-m"
+            && matches!(next2, "pytest" | "unittest")
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// The most of a command a card shows, after whitespace runs are collapsed.
 const MAX_CARD_COMMAND_CHARS: usize = 4_000;

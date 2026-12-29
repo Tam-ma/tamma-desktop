@@ -1486,7 +1486,10 @@ fn a_pinned_check_on_a_15k_checkout_fails_closed_past_its_deadline_and_holds_wit
     );
 
     let expired = gate_cargo_test_until(&repo_root, &pin, bash, Instant::now());
-    assert_eq!(expired, Some(("shell.run.local".to_owned(), 85)));
+    assert_eq!(
+        expired,
+        Some(("test.run.unsandboxed_modified".to_owned(), 101))
+    );
 
     // The best of three: other programs on the machine can slow one of them, slow code all.
     const REGRESSION_BOUND: Duration = Duration::from_secs(5);
