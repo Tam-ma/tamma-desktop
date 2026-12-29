@@ -840,3 +840,120 @@ fn exhaustive_outgoing_message_fields_and_hardened_gate() {
         "different stage AND different wait kind stays free"
     );
 }
+
+#[test]
+fn person_rejection_propagates_across_parts_replaced_parts_and_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    fn make_run<'a>(
+        run_id: &'a str,
+        parent_run_id: Option<&'a str>,
+        depth: u8,
+    ) -> tamma_brain_client::store::NewRun<'a> {
+        tamma_brain_client::store::NewRun {
+            run_id,
+            parent_run_id,
+            depth,
+            workflow_id: "coding",
+            pack_version: "1.0.0",
+            workflow_version: "1",
+            stage_id: "implement",
+            step_seq: 1,
+            run_token: "tok",
+            delivers_changes: Some(true),
+        }
+    }
+    {
+        let store = tamma_brain_client::store::BrainStore::open(dir.path()).unwrap();
+        store.insert_run(&make_run("root-5", None, 0)).unwrap();
+        store
+            .insert_run(&make_run("part-a", Some("root-5"), 1))
+            .unwrap();
+        store
+            .insert_run(&make_run("part-b-replaced", Some("root-5"), 1))
+            .unwrap();
+        store
+            .insert_run(&make_run("part-c-nested", Some("part-b-replaced"), 2))
+            .unwrap();
+
+        // Person rejects or redirects inside `part-a` (e.g., changed tests sent back,
+        // rejected diagnosis, stuck review, direction, or refused commit).
+        store
+            .record_person_rejection("part-a", "verify_tests", "action_approval")
+            .unwrap();
+        store
+            .record_person_rejection("part-a", "diagnose", "plan_decision")
+            .unwrap();
+    }
+
+    // Reopen across simulated restart: root, replaced sibling part, and nested child all see it.
+    let store = tamma_brain_client::store::BrainStore::open(dir.path()).unwrap();
+    for run_id in ["root-5", "part-a", "part-b-replaced", "part-c-nested"] {
+        assert!(
+            store
+                .has_person_rejection(run_id, "commit_changes", "action_approval")
+                .unwrap(),
+            "{run_id} must inherit action_approval rejection across restart and part replacement"
+        );
+        assert!(
+            store
+                .has_person_rejection(run_id, "diagnose_v2", "plan_decision")
+                .unwrap(),
+            "{run_id} must inherit plan_decision rejection across new diagnosis revision"
+        );
+        assert!(
+            store
+                .has_person_rejection(run_id, "verify_tests", "escalation")
+                .unwrap(),
+            "{run_id} must inherit stage rejection on follow-up escalation"
+        );
+    }
+
+    // Unrelated root run is unaffected.
+    store.insert_run(&make_run("other-root", None, 0)).unwrap();
+    assert!(!store
+        .has_person_rejection("other-root", "commit_changes", "action_approval")
+        .unwrap());
+
+    // Once requires_user_answer is set on PendingHuman, auto-answer is refused for every choice.
+    let directive = tamma_brain_client::protocol::AwaitHumanDirective {
+        wait_id: "w-1".into(),
+        step_seq: 2,
+        stage_id: "commit_changes".into(),
+        kind: tamma_brain_client::protocol::HumanWaitKind::ActionApproval,
+        reason_code: None,
+        question: "Proceed?".into(),
+        options: vec![
+            tamma_brain_client::protocol::WaitOption {
+                id: "approve".into(),
+                label: "Approve".into(),
+                orchestrator: true,
+                action_key: Some("effect:repo.commit".into()),
+            },
+            tamma_brain_client::protocol::WaitOption {
+                id: "decline".into(),
+                label: "Decline".into(),
+                orchestrator: true,
+                action_key: None,
+            },
+        ],
+        action_key: Some("effect:repo.commit".into()),
+        assumed: None,
+        assumption_reason: None,
+        expires_at_ms: 0,
+        questions: Vec::new(),
+        question_fill: None,
+        questions_from: None,
+        reads_stages: Vec::new(),
+        binds: None,
+        answer_stays_local: Some(false),
+    };
+    let pending =
+        tamma_brain_client::driver::PendingHuman::from_directive("part-b-replaced", directive)
+            .with_person_only();
+    for choice in ["approve", "decline", "retry", "abort"] {
+        assert!(
+            !pending.takes_auto(choice),
+            "person-only wait must reject auto-answer for `{choice}`"
+        );
+    }
+}

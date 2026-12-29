@@ -12432,10 +12432,53 @@ impl Workflows {
             None => self.read(|c| crate::policy::decide(c, action_key))?,
             Some(level) => self.read(|c| crate::policy::decide_at_level(c, action_key, level))?,
         };
+        let scope_key = if wf.definition_id == crate::git_commit_push::DEFINITION_ID
+            || wf.issue_id.trim().is_empty()
+        {
+            wf.workflow_id.as_str()
+        } else {
+            wf.issue_id.as_str()
+        };
+        let checkout_key = subject_override
+            .as_ref()
+            .and_then(|s| s["checkout_key"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(crate::person_refusals::normalize_checkout_key)
+            .or_else(|| {
+                wf.params["repo_path"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(crate::person_refusals::normalize_checkout_key)
+            })
+            .unwrap_or_default();
+        let target_key = subject_override
+            .as_ref()
+            .and_then(|s| s["target"].as_str())
+            .map(str::to_owned);
+        let content_hash = subject_override
+            .as_ref()
+            .and_then(|s| s["content_hash"].as_str())
+            .map(str::to_owned)
+            .or_else(|| revision.clone());
+        let refusal_check = self
+            .read(|c| {
+                Ok(crate::person_refusals::check_action_refusal(
+                    c,
+                    scope_key,
+                    &checkout_key,
+                    action_key,
+                    target_key.as_deref(),
+                    content_hash.as_deref(),
+                ))
+            })
+            .unwrap_or(crate::person_refusals::RefusalCheck::AskPerson { notice: None });
+        let refusal_notice = refusal_check.notice();
         // A shipped build has no test hook here: no branch and no lock.
         #[cfg(feature = "test-fixtures")]
         let force_human = force_human || self.asked_for_tests(action_key);
-        if force_human && resolved.decision == Decision::Automated {
+        if (force_human || refusal_check.must_ask_person())
+            && resolved.decision == Decision::Automated
+        {
             resolved.decision = Decision::Human;
             resolved.always_escalate = true;
         }
@@ -12533,9 +12576,30 @@ impl Workflows {
             "tool:visual_verify.preview_command" => "This starts the project's local preview command so Tamma can check the app's screens.",
             _ => title,
         };
-        let summary_text = summary_override.unwrap_or(default_summary).to_owned();
-        let subject_val = subject_override
+        let mut summary_text = summary_override.unwrap_or(default_summary).to_owned();
+        if let Some(notice) = refusal_notice {
+            if !summary_text.starts_with(notice) {
+                summary_text = format!("{notice} {summary_text}");
+            }
+        }
+        let mut subject_val = subject_override
             .unwrap_or_else(|| json!({"kind": "action", "id": stage_id, "action_key": action_key}));
+        if let Some(notice) = refusal_notice {
+            if let Some(obj) = subject_val.as_object_mut() {
+                obj.insert("refusal_notice".into(), json!(notice));
+            }
+        }
+        let bm_request = json!({
+            "action_key": action_key,
+            "stage_id": stage_id,
+            "refusal_scope": {
+                "scope_key": scope_key,
+                "checkout_key": checkout_key,
+                "action_key": action_key,
+                "target": target_key.as_deref().unwrap_or(""),
+                "content_hash": content_hash.as_deref().unwrap_or(""),
+            },
+        });
         let bm = self.tx(|tx| {
             // A cancellation can race the policy lookup. Do not open a task on a terminal run.
             let current = load_workflow(tx, &wf.workflow_id)?;
@@ -12544,13 +12608,7 @@ impl Workflows {
             {
                 return Err(WorkflowError::conflict("This run is no longer active."));
             }
-            let (bm, fresh) = open_bookmark(
-                tx,
-                &gate,
-                &json!({"action_key": action_key, "stage_id": stage_id}),
-                "action-approval/v1",
-                &now,
-            )?;
+            let (bm, fresh) = open_bookmark(tx, &gate, &bm_request, "action-approval/v1", &now)?;
             if fresh {
                 route(tx)?;
             }

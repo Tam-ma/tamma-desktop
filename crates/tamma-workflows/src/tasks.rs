@@ -676,11 +676,15 @@ fn without_local_summary(subject: &Value) -> Value {
 fn event_subject(subject: &Value) -> Value {
     let subject = &without_local_summary(subject);
     if subject["kind"] == crate::git_commit_push::DEFINITION_ID {
-        // The names of changed hook files, and the commands the hooks run, are on the card only.
+        // The names of changed hook files, hook commands, and local checkout/branch targets
+        // stay on this computer only.
         let mut out = subject.clone();
         if let Some(o) = out.as_object_mut() {
             o.remove("hook_files");
             o.remove("hook_commands");
+            o.remove("checkout_key");
+            o.remove("target");
+            o.remove("content_hash");
         }
         return out;
     }
@@ -819,6 +823,11 @@ pub(crate) struct RespondParams {
     /// Whether "Work only on this computer" should be remembered for this project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remember_local_only: Option<bool>,
+    /// Explicit person opt-in ("decide this by my settings again") to lift a run-scoped
+    /// action-kind refusal lock for this task's action key. A plain `accept` without this
+    /// tick clears only the exact item on this card, never the run-scoped action-kind lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decide_by_settings_again: Option<bool>,
 }
 
 /// The principal Lawh answers gates as (`tammad`'s own Lawh bridge). Transport-derived
@@ -1331,6 +1340,56 @@ impl Workflows {
                 return Ok((response, None, false));
             }
             if let Some(bm) = bookmark {
+                if task.kind == "action" && !crate::is_agent_principal(principal) {
+                    if let Some(scope) = bm.request.get("refusal_scope") {
+                        let scope_key = scope["scope_key"].as_str().unwrap_or("");
+                        let checkout_key = scope["checkout_key"].as_str().unwrap_or("");
+                        let action_key = scope["action_key"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&task.action_key);
+                        let target = scope["target"].as_str().unwrap_or("");
+                        let content_hash = scope["content_hash"].as_str().unwrap_or("");
+                        match p.response {
+                            TaskResponse::Reject | TaskResponse::RequestRevision => {
+                                let kind = if p.choice.as_deref() == Some("left")
+                                    || p.reason.as_deref() == Some("left")
+                                {
+                                    crate::person_refusals::RefusalKind::Left
+                                } else {
+                                    crate::person_refusals::RefusalKind::No
+                                };
+                                crate::person_refusals::record_checkout_refusal(
+                                    tx,
+                                    checkout_key,
+                                    action_key,
+                                    target,
+                                    content_hash,
+                                    kind,
+                                    &now,
+                                )?;
+                                crate::person_refusals::record_run_action_kind_refusal(
+                                    tx, scope_key, action_key, kind, &now,
+                                )?;
+                            }
+                            TaskResponse::Accept => {
+                                crate::person_refusals::clear_exact_checkout_refusal(
+                                    tx,
+                                    checkout_key,
+                                    action_key,
+                                    target,
+                                    content_hash,
+                                )?;
+                                if p.decide_by_settings_again == Some(true) {
+                                    crate::person_refusals::clear_run_action_kind_refusal(
+                                        tx, scope_key, action_key,
+                                    )?;
+                                }
+                            }
+                            TaskResponse::Escalate | TaskResponse::Retry => {}
+                        }
+                    }
+                }
                 if bm.gate == "user_escalation" {
                     if let Some(orig_bm_id) = bm.request["escalated_from_bookmark_id"].as_str() {
                         tx.execute(

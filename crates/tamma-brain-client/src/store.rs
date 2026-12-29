@@ -845,43 +845,87 @@ impl BrainStore {
             .map_err(Into::into)
     }
 
-    /// Records that a person rejected or requested changes on `(run_id, stage_id, wait_kind)` so
-    /// subsequent waits for that stage/kind require a person and cannot be auto-answered.
+    fn lineage_run_ids(conn: &Connection, run_id: &str) -> BrainResult<Vec<String>> {
+        let mut ids = Vec::new();
+        let mut current = Some(run_id.to_owned());
+        for _ in 0..16 {
+            let Some(id) = current else {
+                break;
+            };
+            if ids.contains(&id) {
+                break;
+            }
+            let parent: Option<String> = conn
+                .query_row(
+                    "SELECT parent_run_id FROM brain_runs WHERE run_id = ?1",
+                    params![&id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+            ids.push(id);
+            current = parent;
+        }
+        Ok(ids)
+    }
+
+    /// Records that a person rejected, deferred, or redirected `(run_id, stage_id, wait_kind)`
+    /// so subsequent waits for that stage/kind require a person and cannot be auto-answered.
+    ///
+    /// Stored on both `run_id` and its root ancestor run so child parts, replaced parts, and
+    /// parent follow-up waits share the person-decision lock across restarts.
     pub fn record_person_rejection(
         &self,
         run_id: &str,
         stage_id: &str,
         wait_kind: &str,
     ) -> BrainResult<()> {
-        self.lock()?.execute(
+        let conn = self.lock()?;
+        let lineage = Self::lineage_run_ids(&conn, run_id)?;
+        let ts = now();
+        let root_id = lineage.last().map(String::as_str).unwrap_or(run_id);
+        conn.execute(
             "INSERT OR IGNORE INTO brain_person_rejected_stages (run_id, stage_id, wait_kind, created_at)
              VALUES (?1, ?2, ?3, ?4)",
-            params![run_id, stage_id, wait_kind, now()],
+            params![run_id, stage_id, wait_kind, ts],
         )?;
+        if root_id != run_id {
+            conn.execute(
+                "INSERT OR IGNORE INTO brain_person_rejected_stages (run_id, stage_id, wait_kind, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![root_id, stage_id, wait_kind, ts],
+            )?;
+        }
         Ok(())
     }
 
-    /// Whether a person previously rejected or requested changes on this `run_id` for either the
-    /// same `stage_id` or the same `wait_kind`. Intentionally uses `OR` so a follow-up wait on the
-    /// same stage (with a different kind) or of the same kind (under another stage id) still goes
-    /// to the person.
+    /// Whether a person previously rejected, deferred, or redirected a wait on this `run_id`
+    /// (or any ancestor/root run in its lineage) for either the same `stage_id` or the same
+    /// `wait_kind`. Intentionally uses `OR` so a follow-up wait on the same stage (with a
+    /// different kind) or of the same kind (under another stage id) still goes to the person.
     pub fn has_person_rejection(
         &self,
         run_id: &str,
         stage_id: &str,
         wait_kind: &str,
     ) -> BrainResult<bool> {
-        let found: Option<i64> = self
-            .lock()?
-            .query_row(
-                "SELECT 1 FROM brain_person_rejected_stages
-                 WHERE run_id = ?1 AND (stage_id = ?2 OR wait_kind = ?3)
-                 LIMIT 1",
-                params![run_id, stage_id, wait_kind],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(found.is_some())
+        let conn = self.lock()?;
+        let lineage = Self::lineage_run_ids(&conn, run_id)?;
+        for id in &lineage {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM brain_person_rejected_stages
+                     WHERE run_id = ?1 AND (stage_id = ?2 OR wait_kind = ?3)
+                     LIMIT 1",
+                    params![id, stage_id, wait_kind],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if found.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

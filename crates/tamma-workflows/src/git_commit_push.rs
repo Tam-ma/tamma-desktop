@@ -718,11 +718,18 @@ impl Workflows {
         let summary = format!(
             "{what} The check found no secret files by name. An agent asked for this; only you can answer."
         );
+        let target_key = plan
+            .target
+            .as_ref()
+            .map(|t| format!("{}:{}", t.remote, t.dest))
+            .unwrap_or_default();
         let subject = json!({
             "kind": DEFINITION_ID,
             "id": "approve",
             "action_key": plan.key,
             "workflow_id": wf.workflow_id,
+            "target": target_key,
+            "content_hash": plan.fingerprint,
             "files": files,
             "commit": !matches!(ask, Ask::Push),
             "push": !matches!(ask, Ask::Commit),
@@ -875,11 +882,14 @@ impl Workflows {
             HookOp::Commit => ("approve.hooks", "Run this repo's commit hooks?", "commit"),
             HookOp::Push => ("approve.push-hooks", "Run this repo's push hooks?", "push"),
         };
+        let revision = sha(&[operation, &check.digest, &report.digest, &level.to_string()]);
         let subject = json!({
             "kind": DEFINITION_ID,
             "id": "hooks",
             "action_key": HOOKS_KEY,
             "workflow_id": wf.workflow_id,
+            "target": operation,
+            "content_hash": revision,
             "op": op,
             "files": check.changed.len(),
             "push": op == HookOp::Push,
@@ -888,7 +898,6 @@ impl Workflows {
             "hook_commands": report.card(),
             "trigger": trigger_of(wf),
         });
-        let revision = sha(&[operation, &check.digest, &report.digest, &level.to_string()]);
         let gate = self.action_gate_at_level(
             wf, stage, HOOKS_KEY, level, title, &text, subject, &revision,
         )?;
