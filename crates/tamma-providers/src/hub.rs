@@ -224,8 +224,6 @@ struct AcpLoginIdentity {
     binary: String,
     folder: Option<String>,
     credential_generation: u64,
-    /// Project monthly spend-limit state observed BEFORE this attempt reserved its own hold.
-    spend_over_limit_before_hold: bool,
 }
 
 impl AcpLoginIdentity {
