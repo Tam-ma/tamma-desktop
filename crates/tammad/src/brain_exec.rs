@@ -6907,16 +6907,20 @@ fn decide_outside_allowlist_call(
                 && decision_is_bounded(&classified, classify_policy.dial)
                 && winning.action_id != TEST_RUN
             {
+                let (act, lvl) = if !matches!(confinement, CheckConfinement::Sandboxed)
+                    && winning.level < 101
+                    && is_test_runner_command(&canonical)
+                {
+                    (TEST_RUN_UNSANDBOXED_MODIFIED.to_owned(), None)
+                } else {
+                    (winning.action_id, Some(winning.level))
+                };
                 summary = Some(shell_card_summary_from_value(
                     &canonical.input["command"],
-                    &winning.action_id,
+                    &act,
                     &classify_policy.commands,
                 ));
-                (
-                    winning.action_id,
-                    Some(winning.level),
-                    "Run this project command?",
-                )
+                (act, lvl, "Run this project command?")
             } else if in_scope && decision_is_bounded(&classified, classify_policy.dial) {
                 // Fast-path role denial BEFORE expensive clean-checkout git verification:
                 // if this role cannot execute commands at all (e.g. Planner on `test.run`),
