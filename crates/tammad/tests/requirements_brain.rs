@@ -569,6 +569,47 @@ async fn restart_above_threshold_keeps_active_action_key_and_auto_approves_with_
         .unwrap();
 
     let (d, mut c) = restart(d, &home, &mock, &chat, &model, true).await;
+    // Once the approval card was already shown to the person at dial 20, raising the dial to
+    // 75 and restarting must NOT auto-approve it; `/active` still preserves `action_key`, and
+    // only the person's explicit answer completes the run.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let active_after = runs(&mut c)
+        .await
+        .into_iter()
+        .find(|r| r["run_id"] == run_id)
+        .expect("requirements run present after restart");
+    assert_eq!(active_after["status"], "active", "{active_after}");
+    assert_eq!(active_after["waiting_for_you"], true, "{active_after}");
+    assert_eq!(
+        active_after["wait"]["action_key"], "doc.accept.acceptance_criteria",
+        "recovery must preserve action_key from /active: {active_after}"
+    );
+    let auto_responds: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .filter(|(p, b)| p == "/v1/workflows/respond" && b["choice"] == "approve")
+        .collect();
+    assert!(
+        auto_responds.is_empty(),
+        "a shown card must never be auto-answered after raising the dial and restarting: {auto_responds:?}"
+    );
+
+    let wait_id = active_after["wait"]["wait_id"]
+        .as_str()
+        .expect("wait_id")
+        .to_owned();
+    let _ = c
+        .call(
+            "requirements.respond",
+            json!({
+                "run_id": run_id,
+                "wait_id": wait_id,
+                "choice": "approve",
+                "command_id": "cmd-person-approve-after-restart",
+            }),
+        )
+        .await
+        .unwrap();
     let done = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if let Some(r) = runs(&mut c).await.into_iter().next() {
@@ -582,7 +623,7 @@ async fn restart_above_threshold_keeps_active_action_key_and_auto_approves_with_
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "expected auto-approval after restart: {}",
+            "expected completion after person approval: {}",
             requests_seen(&mock)
         )
     });
@@ -596,8 +637,8 @@ async fn restart_above_threshold_keeps_active_action_key_and_auto_approves_with_
         .find(|b| b["choice"] == "approve")
         .expect("Brain received approve respond");
     assert_eq!(
-        approve_respond["answered_by"], "auto",
-        "automated approval must send answered_by=auto: {approve_respond}"
+        approve_respond["answered_by"], "user",
+        "person approval must send answered_by=user: {approve_respond}"
     );
     let user_respond = mock
         .requests()

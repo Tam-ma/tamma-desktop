@@ -3308,17 +3308,6 @@ impl Workflows {
                     }
                 }
             }
-            if by != crate::orc::asks::PERSON && is_person_only_wait(tx, run_id, wait_id)? {
-                return Err(WorkflowError::invalid(
-                    "Only the person can give this answer: this question was already shown to the person.",
-                ));
-            }
-            if automated_only
-                && row.stage == ASK
-                && (choice == policy::CHOICE_ANSWER || choice == policy::CHOICE_PROCEED)
-            {
-                crate::orc::asks::person_only(tx, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
-            }
             if choice == policy::CHOICE_ANSWER
                 && answers.is_empty()
                 && tamma_answers.is_empty()
@@ -3336,6 +3325,20 @@ impl Workflows {
                 return Err(WorkflowError::invalid(
                     "An answer names an unknown question.",
                 ));
+            }
+            if by != crate::orc::asks::PERSON
+                && person_message_id.is_none()
+                && is_person_only_wait(tx, run_id, wait_id)?
+            {
+                return Err(WorkflowError::invalid(
+                    "Only the person can give this answer: this question was already shown to the person.",
+                ));
+            }
+            if automated_only
+                && row.stage == ASK
+                && (choice == policy::CHOICE_ANSWER || choice == policy::CHOICE_PROCEED)
+            {
+                crate::orc::asks::person_only(tx, crate::policy::RESOLVE_AMBIGUITY_ACTION_KEY)?;
             }
             let mut person_words = None;
             let mut person_receipt = None;

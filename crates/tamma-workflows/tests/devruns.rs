@@ -14842,6 +14842,13 @@ fn a_server_runs_own_review_decides_whether_an_accept_may_be_automatic() {
                 [&id, action],
             )
             .unwrap();
+            // Rewrite simulates a wait that arrived with `action_key` already holdable for the
+            // Orchestrator rather than one previously shown to the person.
+            db.execute(
+                "DELETE FROM receipts WHERE scope = 'inputs.kept.devruns.person_only_wait' AND command_id = ?1",
+                [&id],
+            )
+            .unwrap();
             dial(&wf, 100);
             brains[1].respond_with.lock().unwrap().push(halt());
             let wait = r["wait"]["wait_id"].as_str().unwrap();

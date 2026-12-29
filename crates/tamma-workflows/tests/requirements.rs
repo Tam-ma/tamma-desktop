@@ -2506,8 +2506,16 @@ fn a_waiting_yes_never_approves_through_the_orchestrator_what_it_was_asked_later
         }
         let (work, run) = held_approval(&h, &model, &wf, &[]);
         set_dial(&wf, 100);
-        tamma_says(&h, "", vec![ask("Approve these requirements?")]);
-        let (wake, _) = ask_wakes(&h).remove(0);
+        let (wake, body) = ask_wakes(&h).remove(0);
+        tamma_says(
+            &h,
+            "",
+            vec![ToolCall {
+                tool: "chat.ask".into(),
+                args: json!({"question": "Approve these requirements?", "workflow_id": work,
+                    "wait_id": body["ask"]["wait_id"]}),
+            }],
+        );
         wf.orc_wake("proj", &wake).unwrap();
         if !written_before_the_question {
             queue_message(&wf, "yes");
@@ -6423,7 +6431,11 @@ fn chat_ask_and_direct_requirements_wait_flip_stage_subthread_to_waiting_on_pers
     tamma_says(
         &h,
         "One question for you.",
-        vec![ask("Who should be able to export invoices?")],
+        vec![ToolCall {
+            tool: "chat.ask".into(),
+            args: json!({"question": "Who should be able to export invoices?", "workflow_id": work,
+                "wait_id": body["ask"]["wait_id"]}),
+        }],
     );
     wf.orc_wake("proj", wake).unwrap();
     let changed = h.events_of("SUBTHREAD.STATUS.CHANGED");

@@ -9592,12 +9592,14 @@ impl Workflows {
                             if handoff {
                                 let _ = thread_note(tx, &row, note, &now)?;
                             } else {
-                                crate::inputs::keep(
-                                    tx,
-                                    DEVRUN_PERSON_ONLY_WAIT_SCOPE,
-                                    &row.run_id,
-                                    &json!(wait_id),
-                                )?;
+                                if self.has_waker() {
+                                    crate::inputs::keep(
+                                        tx,
+                                        DEVRUN_PERSON_ONLY_WAIT_SCOPE,
+                                        &row.run_id,
+                                        &json!(wait_id),
+                                    )?;
+                                }
                                 if let Some(wait_ref) = row.wait.as_ref() {
                                     let include_body = !matches!(
                                         reason.as_deref(),
@@ -10076,14 +10078,6 @@ impl Workflows {
                 }
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
-            if by != crate::orc::asks::PERSON
-                && (is_devrun_person_only_wait(tx, &p.run_id, &wait.wait_id)?
-                    || !crate::requirements::auto_answer_allowed(&wait, &choice))
-            {
-                return Err(WorkflowError::invalid(
-                    "Only the person can give this answer: this question was already shown to the person or is marked for them.",
-                ));
-            }
             let red_edit_decision = coding::is_red_edit_decision(wait.reason_code.as_deref());
             let accept_offered = wait.options.iter().any(|o| o.id == coding::CHOICE_ACCEPT);
             if review_decision || red_edit_decision || accept_offered {
@@ -10137,6 +10131,15 @@ impl Workflows {
             // And by the person: the Orchestrator neither files it nor skips it.
             if file_issue_wait && by_orchestrator {
                 return Err(WorkflowError::invalid("Only the person can approve filing this issue, or skip it: give it to them with workflow.ask_person."));
+            }
+            if by != crate::orc::asks::PERSON
+                && ((person_message_id.is_none()
+                    && is_devrun_person_only_wait(tx, &p.run_id, &wait.wait_id)?)
+                    || !crate::requirements::auto_answer_allowed(&wait, &choice))
+            {
+                return Err(WorkflowError::invalid(
+                    "Only the person can give this answer: this question was already shown to the person or is marked for them.",
+                ));
             }
             if by_orchestrator
                 && !local
