@@ -250,11 +250,13 @@ jobs:
           CARGO_PROFILE_TEST_DEBUG: "0"
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
-          CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/coverage-build/workspace
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           eval "$(cargo llvm-cov show-env --export-prefix)"
           cargo llvm-cov clean --workspace
-          cargo nextest archive --locked --workspace --profile ci --archive-file nextest-cov-macos.tar.zst
+          cargo build --locked -p tamma-saqr-ffi --lib
+          cargo nextest archive --locked --workspace --profile ci-macos --archive-file nextest-cov-macos.tar.zst
           sha=$(shasum -a 256 nextest-cov-macos.tar.zst | cut -d' ' -f1)
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
@@ -302,12 +304,19 @@ jobs:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/target/coverage-profraw/shard-${{ matrix.shard }}-%p-%m.profraw
         run: |
           mkdir -p "$PWD/target/coverage-profraw"
-          cargo nextest run --profile ci \
+          status=0
+          cargo nextest run --profile ci-macos \
             --archive-file nextest-cov-macos.tar.zst \
             --extract-to . --extract-overwrite \
             --workspace-remap . \
             --partition hash:${{ matrix.shard }}/${{ strategy.job-total }} \
-            --no-fail-fast
+            --no-fail-fast || status=1
+          # Prune unusable or mode-0000 profiles before artifact upload so upload never fails.
+          python3 -I scripts/ci/prune-profraw.py "$PWD/target/coverage-profraw" "$PWD/target/coverage-corrupt/shard-${{ matrix.shard }}" || status=1
+          if [ -d "$PWD/target/coverage-corrupt" ]; then
+            chmod -R u+r "$PWD/target/coverage-corrupt"
+          fi
+          exit "$status"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -315,6 +324,13 @@ jobs:
           path: target/coverage-profraw/
           retention-days: 1
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: corrupt-profraw-macos-shard-${{ matrix.shard }}
+          path: target/coverage-corrupt/
+          retention-days: 1
+          if-no-files-found: ignore
 
   coverage-macos-desktop:
     name: Test coverage (macOS, Tauri & Vitest)
@@ -400,20 +416,38 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@v4
         with:
+          pattern: corrupt-profraw-macos-shard-*
+          path: target/coverage/corrupt-profraw/workspace
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
           name: coverage-macos-desktop
           path: target/coverage
       - name: Merge workspace coverage and write tables
         if: needs.coverage-macos-build.result == 'success'
         env:
-          CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/coverage-build/workspace
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           out="$PWD/target/coverage"
-          mkdir -p "$out" "$CARGO_LLVM_COV_TARGET_DIR"
-          # Extract instrumented test binaries so cargo-llvm-cov report can map the shard profiles.
-          cargo nextest list --archive-file nextest-cov-macos.tar.zst \
+          mkdir -p "$out" "$out/corrupt-profraw/workspace"
+          # Extract instrumented test binaries into `target/debug` where `cargo llvm-cov report`
+          # looks for them under `CARGO_LLVM_COV_TARGET_DIR=$PWD/target`.
+          cargo nextest list --profile ci-macos --archive-file nextest-cov-macos.tar.zst \
             --extract-to . --extract-overwrite --workspace-remap . >/dev/null
           find target/coverage-profraw-shards -name '*.profraw' -exec mv {} "$CARGO_LLVM_COV_TARGET_DIR/" \;
           python3 -I scripts/ci/prune-profraw.py "$CARGO_LLVM_COV_TARGET_DIR" "$out/corrupt-profraw/workspace"
+          # Enforce the aggregate corruption threshold across all 4 shards + merge.
+          usable=$(find "$CARGO_LLVM_COV_TARGET_DIR" -maxdepth 1 -name '*.profraw' | wc -l | tr -d ' ')
+          dropped=$(find "$out/corrupt-profraw/workspace" -name '*.profraw' | wc -l | tr -d ' ')
+          total=$((usable + dropped))
+          allowed=$((total / 100))
+          if [ "$allowed" -gt 2 ]; then allowed=2; fi
+          echo "Aggregate workspace profiles: usable=$usable, dropped=$dropped, allowed=$allowed"
+          if [ "$dropped" -gt "$allowed" ]; then
+            echo "Too many unusable profiles across shards ($dropped > $allowed)" >&2
+            exit 1
+          fi
           cargo llvm-cov report --manifest-path Cargo.toml --json --summary-only --output-path "$out/workspace.json"
           cargo llvm-cov report --manifest-path Cargo.toml --lcov |
             awk -v prefix="SF:$PWD/" 'index($0, prefix) == 1 { $0 = "SF:" substr($0, length(prefix) + 1) } { print }' > "$out/workspace.lcov"
