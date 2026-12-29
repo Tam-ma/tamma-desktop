@@ -31,7 +31,14 @@ fn rig() -> (tempfile::TempDir, Arc<ScriptedFactory>, Arc<ProviderHub>) {
     let mut config = HubConfig::new(dir.path().join("providers"));
     config.factory = factory.clone();
     config.clock = Arc::new(SystemClock);
-    config.ambient = AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let home_str = home.to_string_lossy().into_owned();
+    config.ambient = AmbientEnv::Fixed(vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HOME".into(), home_str.clone()),
+        ("USERPROFILE".into(), home_str),
+    ]);
     let hub = Arc::new(
         ProviderHub::open(
             config,
