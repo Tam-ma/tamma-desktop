@@ -2436,6 +2436,71 @@ async fn serve(
     None
 }
 
+fn workflows_pre_start_gate(
+    wf: std::sync::Weak<tamma_workflows::Workflows>,
+) -> Arc<dyn tamma_providers::pre_start::PreStartGate> {
+    #[derive(Debug)]
+    struct WorkflowsPreStartGate(std::sync::Weak<tamma_workflows::Workflows>);
+    impl tamma_providers::pre_start::PreStartGate for WorkflowsPreStartGate {
+        fn check(
+            &self,
+            req: &tamma_providers::pre_start::PreStartRequest<'_>,
+        ) -> tamma_providers::pre_start::PreStartVerdict {
+            if req.is_metered_api && req.spend_over_limit {
+                return tamma_providers::pre_start::PreStartVerdict::deny(
+                    "spend_over_limit",
+                    "Project monthly spending limit reached; approval is required before starting another paid AI turn.",
+                );
+            }
+            let wf_opt = self.0.upgrade();
+            let persisted_lowered = match wf_opt.as_ref() {
+                Some(wf) => match wf.lowered_dial_for(req.workflow_id) {
+                    Ok(v) => v,
+                    Err(_) if req.work_level.is_some() => {
+                        return tamma_providers::pre_start::PreStartVerdict::deny(
+                            "level_check_unavailable",
+                            "Unable to read the run's autonomy level; refusing to start a writing turn until it can be checked.",
+                        );
+                    }
+                    Err(_) => None,
+                },
+                None if req.work_level.is_some() => {
+                    return tamma_providers::pre_start::PreStartVerdict::deny(
+                        "level_check_unavailable",
+                        "Unable to read the run's autonomy level; refusing to start a writing turn until it can be checked.",
+                    );
+                }
+                None => None,
+            };
+            let effective_lowered = match (req.lowered_dial, persisted_lowered) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if effective_lowered
+                .zip(req.work_level)
+                .is_some_and(|(dial, min)| dial < min)
+            {
+                return tamma_providers::pre_start::PreStartVerdict::deny(
+                    "level_lowered",
+                    "Autonomy level was lowered below this writing turn's required level; refusing to start until the level is raised.",
+                );
+            }
+            if let Some(wf) = wf_opt {
+                if wf.is_workflow_cancelled(req.workflow_id) {
+                    return tamma_providers::pre_start::PreStartVerdict::deny(
+                        "workflow_cancelled",
+                        "Workflow is cancelled; refusing to start a new AI attempt.",
+                    );
+                }
+            }
+            tamma_providers::pre_start::PreStartVerdict::Allow
+        }
+    }
+    Arc::new(WorkflowsPreStartGate(wf))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2806,69 +2871,4 @@ mod tests {
         );
         assert_eq!(factory2.account("primary").counters().turns, 2);
     }
-}
-
-fn workflows_pre_start_gate(
-    wf: std::sync::Weak<tamma_workflows::Workflows>,
-) -> Arc<dyn tamma_providers::pre_start::PreStartGate> {
-    #[derive(Debug)]
-    struct WorkflowsPreStartGate(std::sync::Weak<tamma_workflows::Workflows>);
-    impl tamma_providers::pre_start::PreStartGate for WorkflowsPreStartGate {
-        fn check(
-            &self,
-            req: &tamma_providers::pre_start::PreStartRequest<'_>,
-        ) -> tamma_providers::pre_start::PreStartVerdict {
-            if req.is_metered_api && req.spend_over_limit {
-                return tamma_providers::pre_start::PreStartVerdict::deny(
-                    "spend_over_limit",
-                    "Project monthly spending limit reached; approval is required before starting another paid AI turn.",
-                );
-            }
-            let wf_opt = self.0.upgrade();
-            let persisted_lowered = match wf_opt.as_ref() {
-                Some(wf) => match wf.lowered_dial_for(req.workflow_id) {
-                    Ok(v) => v,
-                    Err(_) if req.work_level.is_some() => {
-                        return tamma_providers::pre_start::PreStartVerdict::deny(
-                            "level_check_unavailable",
-                            "Unable to read the run's autonomy level; refusing to start a writing turn until it can be checked.",
-                        );
-                    }
-                    Err(_) => None,
-                },
-                None if req.work_level.is_some() => {
-                    return tamma_providers::pre_start::PreStartVerdict::deny(
-                        "level_check_unavailable",
-                        "Unable to read the run's autonomy level; refusing to start a writing turn until it can be checked.",
-                    );
-                }
-                None => None,
-            };
-            let effective_lowered = match (req.lowered_dial, persisted_lowered) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            if effective_lowered
-                .zip(req.work_level)
-                .is_some_and(|(dial, min)| dial < min)
-            {
-                return tamma_providers::pre_start::PreStartVerdict::deny(
-                    "level_lowered",
-                    "Autonomy level was lowered below this writing turn's required level; refusing to start until the level is raised.",
-                );
-            }
-            if let Some(wf) = wf_opt {
-                if wf.is_workflow_cancelled(req.workflow_id) {
-                    return tamma_providers::pre_start::PreStartVerdict::deny(
-                        "workflow_cancelled",
-                        "Workflow is cancelled; refusing to start a new AI attempt.",
-                    );
-                }
-            }
-            tamma_providers::pre_start::PreStartVerdict::Allow
-        }
-    }
-    Arc::new(WorkflowsPreStartGate(wf))
 }
