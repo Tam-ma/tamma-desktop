@@ -10114,7 +10114,10 @@ impl Workflows {
                 }
             } else if let Some(subject) = refusal_subject {
                 let lower = choice.to_ascii_lowercase();
-                if matches!(lower.as_str(), "approve" | "accept" | "yes") {
+                if matches!(
+                    lower.as_str(),
+                    "approve" | "accept" | "yes" | coding::CHOICE_APPROVE_RED_EDIT
+                ) {
                     crate::person_refusals::clear_subject_refusal(tx, refusal_scope, subject)?;
                 } else {
                     let recorded_at = self.now();
