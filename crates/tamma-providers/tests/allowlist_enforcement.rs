@@ -2277,7 +2277,8 @@ fn http_api_tool_loop_enforces_single_total_deadline_across_rounds() {
     let err = driver
         .run_turn_streaming(&ctx, &req, &exec)
         .expect_err("single total deadline must terminate unbounded tool loop");
-    let elapsed = t0.elapsed();
+    let t_end = Instant::now();
+    let elapsed = t_end.saturating_duration_since(t0);
     assert_eq!(err.kind, ErrorKind::Unavailable);
     assert!(
         err.message.contains("timed out"),
@@ -2285,25 +2286,32 @@ fn http_api_tool_loop_enforces_single_total_deadline_across_rounds() {
     );
     let rounds_made = count.load(Ordering::SeqCst);
     let arrivals = arrivals.lock().unwrap().clone();
-    // Round k lasts from request k reaching the server to request k + 1 reaching it.
+    // Round k lasts from request k reaching the server to request k + 1 reaching it;
+    // `terminal_round` covers the final round from the last request arrival until timeout.
     let longest_round = arrivals
         .windows(2)
         .map(|w| w[1] - w[0])
         .max()
         .unwrap_or_default();
+    let terminal_round = arrivals
+        .last()
+        .map(|last| t_end.saturating_duration_since(*last))
+        .unwrap_or(elapsed);
     assert!(
         rounds_made >= 2 && arrivals.len() >= 3,
         "expected several rounds inside one total deadline (rounds={rounds_made}, requests={}, elapsed={elapsed:?})",
         arrivals.len()
     );
-    // Every completed round must stay strictly inside `TOTAL`: under a per-round timeout of
-    // `TOTAL`, no round shorter than `TOTAL` could trip it, so `rounds_made >= 2` +
-    // `longest_round < TOTAL` + `elapsed >= TOTAL` proves only a single total deadline ended the
-    // loop (without flaking on a single 750–900ms scheduling stall under LLVM coverage load).
+    // Every round — including the terminal round that was interrupted by the deadline — must
+    // stay strictly shorter than `TOTAL`: under a per-round timeout of `TOTAL`, the timed-out
+    // round would itself take >= `TOTAL`. Together with `rounds_made >= 2` and `elapsed >= TOTAL`,
+    // this proves only a single total deadline ended the loop (without flaking on a single
+    // 750–900ms scheduling stall under LLVM coverage load).
     assert!(
-        longest_round < TOTAL,
-        "each round must stay inside the deadline, so only a total one can end the turn \
-         (longest round {longest_round:?}, deadline {TOTAL:?})"
+        longest_round < TOTAL && terminal_round < TOTAL,
+        "every round (including the terminal round) must stay inside the deadline, so only a \
+         total one can end the turn (longest_round={longest_round:?}, terminal_round={terminal_round:?}, \
+         deadline={TOTAL:?})"
     );
     assert!(
         elapsed >= TOTAL,
