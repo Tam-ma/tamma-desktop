@@ -6879,14 +6879,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tamma-workflows/src/blocks_v1/project_areas.rs",
-      "function": "build_project_areas_list",
-      "kind": "spawn",
-      "site": "let output = Command::new(\"git\")"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/refusals.rs",
       "function": "clear_text_refusal_by_person_yes",
       "kind": "durable_state",

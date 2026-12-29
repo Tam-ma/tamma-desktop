@@ -173,6 +173,11 @@ pub fn check_and_record_ai_start(
                 reason: "late_no_hold",
             });
         }
+        if matches!(move_state.begun, BegunState::RunAlreadyFinished) {
+            return Ok(PreStartDecision::DeferredToEvent {
+                reason: "run_already_finished",
+            });
+        }
         if input.message_waiting || move_state.pending_message.is_some() {
             if input.is_orchestrator {
                 return Ok(PreStartDecision::UseOrchestratorHandover {

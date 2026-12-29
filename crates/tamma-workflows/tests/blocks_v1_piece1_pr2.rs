@@ -184,6 +184,32 @@ fn open_points_blocks_finished_report_reopens_on_later_work_and_enforces_card_ru
     let part_card = open_points::build_points_card(&conn, "run-part", false, None, vec![]);
     assert!(!part_card.buttons.contains(&PointsCardButton::TakeAsIs));
     assert!(part_card.unshowable_reason.is_some());
+    // Attempting to settle an unshowable part (even with for_good = true) leaves it open.
+    open_points::settle_points(&mut conn, "run-part", &["pt-part".into()], false).unwrap();
+    open_points::settle_points(&mut conn, "run-part", &["pt-part".into()], true).unwrap();
+    assert!(open_points::list_points(&conn, "run-part").unwrap()[0].is_open());
+
+    // Cross-run write under another run's lock is rejected.
+    let cross_run_pt = OpenPoint {
+        run_id: "other-run".into(),
+        point_id: "pt-cross".into(),
+        kind: OpenPointKind::Failed,
+        reason: "x".into(),
+        subject_key: "k".into(),
+        subject_version: 1,
+        settled_for_version: None,
+        settled_for_good: false,
+        showable: true,
+    };
+    assert!(open_points::save_step_work_and_points(
+        &mut conn,
+        "run-part",
+        None,
+        &[cross_run_pt],
+        false,
+        "t3b"
+    )
+    .is_err());
 
     // Sections extraction: duplicate heading from two texts + missing heading reported cleanly.
     let sections = open_points::extract_sections(
@@ -335,6 +361,17 @@ fn before_an_ai_starts_checks_orchestrator_records_start_and_enforces_program_an
         pre_start::check_and_record_ai_start(&mut conn, &unseen_reads, "s-ok-2", "t11").unwrap(),
         PreStartDecision::ShowStartCard(_)
     ));
+
+    // A run already finished can never start another AI.
+    let mut fin_st = one_move::load_state(&conn, "run-pre").unwrap();
+    fin_st.begun = BegunState::RunAlreadyFinished;
+    one_move::save_state(&conn, &fin_st, "t12").unwrap();
+    assert_eq!(
+        pre_start::check_and_record_ai_start(&mut conn, &unseen_reads, "s-fin", "t13").unwrap(),
+        PreStartDecision::DeferredToEvent {
+            reason: "run_already_finished"
+        }
+    );
 }
 
 #[test]
@@ -375,9 +412,10 @@ fn project_areas_list_builds_from_git_scrubs_private_names_and_handles_missing_g
         "crates/alpha/Cargo.toml",
         "crates/alpha/src/lib.rs",
         "crates/alpha/src/secret_filename.rs",
+        "secret-client-folder/a.md",
+        "secret-client-folder/b.md",
         "apps/web/package.json",
         "apps/web/index.ts",
-        "secret-client-folder/notes.md",
         "docs/readme.md",
     ] {
         let full = repo.path().join(rel);
@@ -394,13 +432,14 @@ fn project_areas_list_builds_from_git_scrubs_private_names_and_handles_missing_g
         3,
         &["secret-client-folder".to_owned()],
     );
-    // Folder counts and build tag present; individual file names NEVER appear; private folder scrubbed;
-    // truncation line names omitted count.
+    // Top 3 areas include the private folder (2 files) which MUST be scrubbed to [REDACTED];
+    // individual file names NEVER appear; truncation line names omitted count (`docs`).
     assert!(
         summary.contains("crates/alpha: 3 files [build]"),
         "{summary}"
     );
     assert!(summary.contains("apps/web: 2 files [build]"), "{summary}");
+    assert!(summary.contains("[REDACTED]: 2 files"), "{summary}");
     assert!(!summary.contains("secret_filename.rs"), "{summary}");
     assert!(!summary.contains("secret-client-folder"), "{summary}");
     assert!(summary.contains("1 more area(s) left out"), "{summary}");

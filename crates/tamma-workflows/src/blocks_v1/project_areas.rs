@@ -6,7 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
+
+use tamma_core::process::Cmd;
 
 use super::safety;
 
@@ -48,10 +49,10 @@ pub fn build_project_areas_list(
         return AREAS_UNAVAILABLE.to_owned();
     }
 
-    let output = Command::new("git")
+    let output = Cmd::new("git")
         .arg("-C")
         .arg(repo_dir)
-        .args(["ls-tree", "-r", "--name-only", sha])
+        .args(["ls-tree", "-r", "-z", "--name-only", sha])
         .output();
     let Ok(out) = output else {
         return AREAS_UNAVAILABLE.to_owned();
@@ -63,7 +64,7 @@ pub fn build_project_areas_list(
         return AREAS_UNAVAILABLE.to_owned();
     };
 
-    let areas = summarize_paths(stdout.lines());
+    let areas = summarize_paths(stdout.split('\0'));
     if areas.is_empty() {
         return AREAS_UNAVAILABLE.to_owned();
     }

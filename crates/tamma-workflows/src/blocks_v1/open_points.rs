@@ -16,7 +16,7 @@
 
 use rusqlite::{params, Connection, TransactionBehavior};
 
-use crate::error::Result;
+use crate::error::{Result, WorkflowError};
 
 use super::approvals::OpenPointKind;
 use super::one_move::global_run_locks;
@@ -200,6 +200,20 @@ pub fn save_step_work_and_points(
     reopen_prior_settled: bool,
     now: &str,
 ) -> Result<()> {
+    if let Some(item) = work_item {
+        if item.run_id != run_id {
+            return Err(WorkflowError::invalid(
+                "work item run_id does not match locked run_id",
+            ));
+        }
+    }
+    for pt in points {
+        if pt.run_id != run_id {
+            return Err(WorkflowError::invalid(
+                "open point run_id does not match locked run_id",
+            ));
+        }
+    }
     global_run_locks().with_lock(run_id, || {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(item) = work_item {
@@ -338,6 +352,20 @@ pub fn settle_points(
     point_ids: &[String],
     for_good: bool,
 ) -> Result<()> {
+    if let Some(item) = work_item {
+        if item.run_id != run_id {
+            return Err(WorkflowError::invalid(
+                "work item run_id does not match locked run_id",
+            ));
+        }
+    }
+    for pt in points {
+        if pt.run_id != run_id {
+            return Err(WorkflowError::invalid(
+                "open point run_id does not match locked run_id",
+            ));
+        }
+    }
     global_run_locks().with_lock(run_id, || {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for pid in point_ids {
@@ -345,14 +373,14 @@ pub fn settle_points(
                 tx.execute(
                     "UPDATE blocks_v1_open_points
                      SET settled_for_good = 1, settled_for_version = subject_version
-                     WHERE run_id = ?1 AND point_id = ?2",
+                     WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
                     params![run_id, pid],
                 )?;
             } else {
                 tx.execute(
                     "UPDATE blocks_v1_open_points
                      SET settled_for_version = subject_version
-                     WHERE run_id = ?1 AND point_id = ?2 AND kind != 'unreadable_message'",
+                     WHERE run_id = ?1 AND point_id = ?2 AND kind != 'unreadable_message' AND showable = 1",
                     params![run_id, pid],
                 )?;
             }
@@ -465,15 +493,8 @@ pub struct CardPointsSummary {
     pub unreadable: bool,
 }
 
-/// Builds the unfolded status line directly under a question from the run's durable points.
-pub fn build_card_points_summary(conn: &Connection, run_id: &str) -> CardPointsSummary {
-    let Ok(points) = list_points(conn, run_id) else {
-        return CardPointsSummary {
-            status_line: "It can't be read what is open".to_owned(),
-            accepted_as_is_line: None,
-            unreadable: true,
-        };
-    };
+/// Builds the unfolded status line directly under a question from a pre-loaded points slice.
+fn summarize_points_slice(points: &[OpenPoint]) -> CardPointsSummary {
     let open: Vec<&OpenPoint> = points.iter().filter(|p| p.is_open()).collect();
     let accepted: Vec<&OpenPoint> = points.iter().filter(|p| !p.is_open()).collect();
     let status_line = if open.is_empty() {
@@ -492,6 +513,18 @@ pub fn build_card_points_summary(conn: &Connection, run_id: &str) -> CardPointsS
         status_line,
         accepted_as_is_line,
         unreadable: false,
+    }
+}
+
+/// Builds the unfolded status line directly under a question from the run's durable points.
+pub fn build_card_points_summary(conn: &Connection, run_id: &str) -> CardPointsSummary {
+    match list_points(conn, run_id) {
+        Ok(points) => summarize_points_slice(&points),
+        Err(_) => CardPointsSummary {
+            status_line: "It can't be read what is open".to_owned(),
+            accepted_as_is_line: None,
+            unreadable: true,
+        },
     }
 }
 
@@ -529,18 +562,20 @@ pub fn build_points_card(
     folded_more: Option<String>,
     sections: Vec<RenderedSection>,
 ) -> PointsCard {
-    let summary = build_card_points_summary(conn, run_id);
-    if summary.unreadable {
+    let Ok(points) = list_points(conn, run_id) else {
         return PointsCard {
-            summary,
+            summary: CardPointsSummary {
+                status_line: "It can't be read what is open".to_owned(),
+                accepted_as_is_line: None,
+                unreadable: true,
+            },
             buttons: vec![PointsCardButton::TryAgain, PointsCardButton::EndTheRun],
             unshowable_reason: None,
             folded_more,
             sections,
         };
-    }
-
-    let points = list_points(conn, run_id).unwrap_or_default();
+    };
+    let summary = summarize_points_slice(&points);
     let unshowable = points.iter().find(|p| p.is_open() && !p.showable);
     let mut buttons = Vec::new();
     let unshowable_reason = if let Some(pt) = unshowable {
