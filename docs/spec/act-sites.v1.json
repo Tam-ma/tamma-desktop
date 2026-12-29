@@ -7196,6 +7196,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/db.rs",
+      "function": "run_dial_floors_table",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
       "function": "set_version",
       "kind": "durable_state",
       "site": "tx.execute("
@@ -9859,6 +9867,30 @@
       "function": "store_policy",
       "kind": "durable_state",
       "site": "conn.execute("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/policy.rs",
+      "function": "sync_run_dial_floors",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/policy.rs",
+      "function": "sync_run_dial_floors",
+      "kind": "durable_state",
+      "site": "conn.execute(\"DELETE FROM run_dial_floors WHERE workflow_id = ?1\", [id])?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/policy.rs",
+      "function": "sync_run_dial_floors",
+      "kind": "durable_state",
+      "site": "conn.execute(\"DELETE FROM run_dial_floors\", [])?;"
     },
     {
       "count": 1,

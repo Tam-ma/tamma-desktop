@@ -1680,41 +1680,7 @@ async fn open_workflows(
         Ok(Ok(wf)) => {
             let wf = Arc::new(wf);
             if let Some(hub) = hub_for_gate {
-                #[derive(Debug)]
-                struct WorkflowsPreStartGate(std::sync::Weak<tamma_workflows::Workflows>);
-                impl tamma_providers::pre_start::PreStartGate for WorkflowsPreStartGate {
-                    fn check(
-                        &self,
-                        req: &tamma_providers::pre_start::PreStartRequest<'_>,
-                    ) -> tamma_providers::pre_start::PreStartVerdict {
-                        if req.is_metered_api && req.spend_over_limit {
-                            return tamma_providers::pre_start::PreStartVerdict::deny(
-                                "spend_over_limit",
-                                "Project monthly spending limit reached; approval is required before starting another paid AI turn.",
-                            );
-                        }
-                        if req
-                            .lowered_dial
-                            .zip(req.work_level)
-                            .is_some_and(|(dial, min)| dial < min)
-                        {
-                            return tamma_providers::pre_start::PreStartVerdict::deny(
-                                "level_lowered",
-                                "Autonomy level was lowered below this writing turn's required level; refusing to start until the level is raised.",
-                            );
-                        }
-                        if let Some(wf) = self.0.upgrade() {
-                            if wf.is_workflow_cancelled(req.workflow_id) {
-                                return tamma_providers::pre_start::PreStartVerdict::deny(
-                                    "workflow_cancelled",
-                                    "Workflow is cancelled; refusing to start a new AI attempt.",
-                                );
-                            }
-                        }
-                        tamma_providers::pre_start::PreStartVerdict::Allow
-                    }
-                }
-                hub.set_pre_start_gate(Arc::new(WorkflowsPreStartGate(Arc::downgrade(&wf))));
+                hub.set_pre_start_gate(workflows_pre_start_gate(Arc::downgrade(&wf)));
             }
             // Background drives for non-waiting starts, responses and scheduled dispatches.
             let handle = tokio::runtime::Handle::current();
@@ -2470,6 +2436,71 @@ async fn serve(
     None
 }
 
+fn workflows_pre_start_gate(
+    wf: std::sync::Weak<tamma_workflows::Workflows>,
+) -> Arc<dyn tamma_providers::pre_start::PreStartGate> {
+    #[derive(Debug)]
+    struct WorkflowsPreStartGate(std::sync::Weak<tamma_workflows::Workflows>);
+    impl tamma_providers::pre_start::PreStartGate for WorkflowsPreStartGate {
+        fn check(
+            &self,
+            req: &tamma_providers::pre_start::PreStartRequest<'_>,
+        ) -> tamma_providers::pre_start::PreStartVerdict {
+            if req.is_metered_api && req.spend_over_limit {
+                return tamma_providers::pre_start::PreStartVerdict::deny(
+                    "spend_over_limit",
+                    "Project monthly spending limit reached; approval is required before starting another paid AI turn.",
+                );
+            }
+            let wf_opt = self.0.upgrade();
+            let persisted_lowered = match wf_opt.as_ref() {
+                Some(wf) => match wf.lowered_dial_for(req.workflow_id) {
+                    Ok(v) => v,
+                    Err(_) if req.work_level.is_some() => {
+                        return tamma_providers::pre_start::PreStartVerdict::deny(
+                            "level_check_unavailable",
+                            "Unable to read the run's autonomy level; refusing to start a writing turn until it can be checked.",
+                        );
+                    }
+                    Err(_) => None,
+                },
+                None if req.work_level.is_some() => {
+                    return tamma_providers::pre_start::PreStartVerdict::deny(
+                        "level_check_unavailable",
+                        "Unable to read the run's autonomy level; refusing to start a writing turn until it can be checked.",
+                    );
+                }
+                None => None,
+            };
+            let effective_lowered = match (req.lowered_dial, persisted_lowered) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if effective_lowered
+                .zip(req.work_level)
+                .is_some_and(|(dial, min)| dial < min)
+            {
+                return tamma_providers::pre_start::PreStartVerdict::deny(
+                    "level_lowered",
+                    "Autonomy level was lowered below this writing turn's required level; refusing to start until the level is raised.",
+                );
+            }
+            if let Some(wf) = wf_opt {
+                if wf.is_workflow_cancelled(req.workflow_id) {
+                    return tamma_providers::pre_start::PreStartVerdict::deny(
+                        "workflow_cancelled",
+                        "Workflow is cancelled; refusing to start a new AI attempt.",
+                    );
+                }
+            }
+            tamma_providers::pre_start::PreStartVerdict::Allow
+        }
+    }
+    Arc::new(WorkflowsPreStartGate(wf))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2672,5 +2703,172 @@ mod tests {
         assert_eq!(owner.workflow_id, "wf-owner");
         assert_eq!(owner.project_id.as_deref(), Some("proj-owner"));
         assert!(owners("no-such-turn").is_none());
+    }
+
+    #[test]
+    fn pre_start_gate_enforces_persisted_dial_between_turns_across_restart_and_fails_closed() {
+        use tamma_providers::clock::SystemClock;
+        use tamma_providers::driver::{CollectingSink, TurnExecutionContext};
+        use tamma_providers::drivers::ScriptedFactory;
+        use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("workflows");
+        tamma_workflows::tutorial::testing::seed_finished(&db_dir).unwrap();
+
+        let open_wf = || {
+            let cfg = tamma_workflows::WorkflowsConfig::new(
+                db_dir.clone(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            );
+            Arc::new(
+                tamma_workflows::Workflows::open(cfg, tamma_workflows::events::null_sink())
+                    .unwrap(),
+            )
+        };
+        let open_hub = |wf: &Arc<tamma_workflows::Workflows>, sub: &str| {
+            let factory = ScriptedFactory::new();
+            let mut config = HubConfig::new(dir.path().join(sub));
+            config.factory = factory.clone();
+            config.clock = Arc::new(SystemClock);
+            config.ambient = AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+            let hub = Arc::new(
+                ProviderHub::open(
+                    config,
+                    Arc::new(|_| {}),
+                    tamma_core::agent_pids::AgentPidRegistry::new(),
+                )
+                .unwrap(),
+            );
+            hub.register(
+                serde_json::from_value(serde_json::json!({
+                    "instance_id": "primary",
+                    "driver": "claude",
+                    "account": "primary@example.com",
+                    "account_home": "isolated",
+                    "display_name": "Primary",
+                    "billing": "subscription",
+                    "models": ["m"],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            hub.set_chain(
+                serde_json::from_value(serde_json::json!({"chain": {
+                    "id": "coding",
+                    "scope": {"role": "coder"},
+                    "entries": [{"instance_id": "primary", "model": "m"}],
+                }}))
+                .unwrap(),
+            )
+            .unwrap();
+            hub.set_chain(
+                serde_json::from_value(serde_json::json!({"chain": {
+                    "id": "chat",
+                    "scope": {"role": "orchestrator"},
+                    "entries": [{"instance_id": "primary", "model": "m"}],
+                }}))
+                .unwrap(),
+            )
+            .unwrap();
+            hub.set_pre_start_gate(workflows_pre_start_gate(Arc::downgrade(wf)));
+            (factory, hub)
+        };
+
+        // 1) Open workflow, lower dial between turns (no active turn).
+        let wf = open_wf();
+        wf.governance_dial_set(serde_json::json!({"value": 80}), "desktop")
+            .unwrap();
+        {
+            let conn = rusqlite::Connection::open(db_dir.join("workflows.sqlite")).unwrap();
+            conn.execute(
+                "INSERT INTO workflows (
+                    workflow_id, definition_id, definition_version, issue_id, project_id,
+                    correlation_id, status, stage_index, generation, dry_run,
+                    params, graph, accepted, outputs, created_at, updated_at
+                ) VALUES (
+                    'wf-e2e', 'adl.issue-to-pr', 1, 'ISSUE-1', 'proj-1',
+                    'corr-1', 'running', 0, 1, 0,
+                    '{}', '[]', '{}', '{}', '2026-12-29T00:00:00.000Z', '2026-12-29T00:00:00.000Z'
+                )",
+                [],
+            )
+            .unwrap();
+        }
+        wf.governance_dial_set(serde_json::json!({"value": 20}), "desktop")
+            .unwrap();
+
+        let (factory1, hub1) = open_hub(&wf, "hub-1");
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        let write_spec = || {
+            serde_json::from_value::<tamma_providers::hub::TurnSpec>(serde_json::json!({
+                "workflow_id": "wf-e2e",
+                "role": "coder",
+                "input": "edit code",
+            }))
+            .unwrap()
+        };
+        let chat_spec = || {
+            serde_json::from_value::<tamma_providers::hub::TurnSpec>(serde_json::json!({
+                "workflow_id": "wf-e2e",
+                "role": "orchestrator",
+                "input": "hello",
+            }))
+            .unwrap()
+        };
+        let err = hub1.run_turn_streaming(write_spec(), &exec).unwrap_err();
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["reason"].as_str()),
+            Some("level_lowered"),
+            "{err:?}"
+        );
+        assert_eq!(factory1.account("primary").counters().turns, 0);
+        // Non-writing turn still runs.
+        hub1.run_turn_streaming(chat_spec(), &exec).unwrap();
+        assert_eq!(factory1.account("primary").counters().turns, 1);
+
+        // 2) Restart both Workflows and ProviderHub (fresh empty in-memory state): still refused.
+        drop(hub1);
+        drop(wf);
+        let wf = open_wf();
+        let (factory2, hub2) = open_hub(&wf, "hub-2");
+        let err = hub2.run_turn_streaming(write_spec(), &exec).unwrap_err();
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["reason"].as_str()),
+            Some("level_lowered"),
+            "{err:?}"
+        );
+        assert_eq!(factory2.account("primary").counters().turns, 0);
+
+        // 3) Raise dial back to 60: writing turn now starts.
+        wf.governance_dial_set(serde_json::json!({"value": 60}), "desktop")
+            .unwrap();
+        hub2.run_turn_streaming(write_spec(), &exec).unwrap();
+        assert_eq!(factory2.account("primary").counters().turns, 1);
+
+        // 4) Unreadable run_dial_floors table fails closed for writing turns, allows non-writing.
+        {
+            let conn = rusqlite::Connection::open(db_dir.join("workflows.sqlite")).unwrap();
+            conn.execute("DROP TABLE run_dial_floors", []).unwrap();
+        }
+        let err = hub2.run_turn_streaming(write_spec(), &exec).unwrap_err();
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["reason"].as_str()),
+            Some("level_check_unavailable"),
+            "{err:?}"
+        );
+        assert_eq!(factory2.account("primary").counters().turns, 1);
+        hub2.run_turn_streaming(chat_spec(), &exec).unwrap();
+        assert_eq!(factory2.account("primary").counters().turns, 2);
+
+        // 5) Dropped Workflows handle also fails closed for writing turns.
+        drop(wf);
+        let err = hub2.run_turn_streaming(write_spec(), &exec).unwrap_err();
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["reason"].as_str()),
+            Some("level_check_unavailable"),
+            "{err:?}"
+        );
+        assert_eq!(factory2.account("primary").counters().turns, 2);
     }
 }
