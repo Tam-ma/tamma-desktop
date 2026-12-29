@@ -16407,6 +16407,7 @@ diff --git a/src/greet.rs b/src/greet.rs
             cfg.ports.runner = runner.clone();
             cfg.ports.workspace = Some(workspace.clone());
             let wf = Arc::new(crate::Workflows::open(cfg, crate::events::null_sink()).unwrap());
+            wf.set_load_gate(crate::machine::OsLoad::shared());
             let _ = runner.wf.set(Arc::downgrade(&wf));
 
             let run_id = format!("devrun-shutdown-{check_kind}");

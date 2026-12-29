@@ -19446,6 +19446,7 @@ mod rr889_probes {
         config.ports.runner = runner.clone();
         config.ports.workspace = Some(workspace.clone());
         let wf = Arc::new(Workflows::open(config, crate::events::null_sink()).unwrap());
+        wf.set_load_gate(crate::machine::OsLoad::shared());
         let _ = runner.wf.set(Arc::downgrade(&wf));
 
         let row = WorkflowRow {
@@ -19521,6 +19522,7 @@ mod rr889_probes {
         config2.ports.runner = runner2.clone();
         config2.ports.workspace = Some(workspace);
         let wf2 = Arc::new(Workflows::open(config2, crate::events::null_sink()).unwrap());
+        wf2.set_load_gate(crate::machine::OsLoad::shared());
         let _ = runner2.wf.set(Arc::downgrade(&wf2));
         wf2.set_project_config(Arc::new(move |_| {
             Ok(json!({
