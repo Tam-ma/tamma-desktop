@@ -238,7 +238,11 @@ fn scan_dir(root: &Path, dir: &Path, violations: &mut Vec<String>) {
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
         }
-        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
         if rel.ends_with("_tests.rs")
             || rel.ends_with("/tests.rs")
             || rel == "tamma-providers/src/hub.rs"
@@ -251,17 +255,14 @@ fn scan_dir(root: &Path, dir: &Path, violations: &mut Vec<String>) {
             continue;
         };
         let prod_src = strip_cfg_test_blocks(&src);
-        // Check for any `.run_turn(` or `.run_turn_streaming(` call that also passes a
-        // `DriverContext` (i.e. 2+ args to `run_turn(&ctx, &req)` or 3 args to
-        // `run_turn_streaming(&ctx, &req, &exec)`), or any explicit `ProviderDriver::run_turn`.
-        let compact: String = prod_src
+        let no_ws: String = prod_src
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if compact.contains("ProviderDriver::run_turn")
-            || compact.contains("driver.run_turn(")
-            || compact.contains("driver.run_turn_streaming(")
+            .flat_map(|l| l.chars().filter(|c| !c.is_whitespace()))
+            .collect();
+        if no_ws.contains("ProviderDriver::run_turn")
+            || no_ws.contains("driver.run_turn(")
+            || no_ws.contains("driver.run_turn_streaming(")
         {
             violations.push(format!("{rel}: direct ProviderDriver::run_turn* call"));
         }
