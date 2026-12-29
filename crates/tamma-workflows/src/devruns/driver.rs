@@ -4634,6 +4634,13 @@ impl Workflows {
             match norm.as_str() {
                 "test" | "tests" => {
                     if let Some(out) = self.run_test_command(work.as_ref(), &root, &mut facts)? {
+                        self.unless_shutting_down()?;
+                        if work
+                            .as_ref()
+                            .is_some_and(|w| self.is_workflow_cancelled(&w.workflow_id))
+                        {
+                            return Ok(None);
+                        }
                         ran_any = true;
                         check_families.push("tests".into());
                         let passed = out.passed();
@@ -4655,7 +4662,10 @@ impl Workflows {
                         let cancelled = work
                             .as_ref()
                             .map(|w| self.workflow_cancel_poll(&w.workflow_id));
-                        let is_cancelled = || cancelled.as_ref().is_some_and(|f| f());
+                        let is_cancelled = || {
+                            self.unless_shutting_down().is_err()
+                                || cancelled.as_ref().is_some_and(|f| f())
+                        };
                         if !self.authorize_windows_check(work.as_ref(), &cmd, is_cancelled) {
                             lint_ok = Some(false);
                             report.push_str(
@@ -4674,6 +4684,10 @@ impl Workflows {
                                     )
                                 },
                             )?;
+                            self.unless_shutting_down()?;
+                            if is_cancelled() {
+                                return Ok(None);
+                            }
                             let passed = out.passed();
                             lint_ok = Some(lint_ok.unwrap_or(true) && passed);
                             report.push_str(&format!(
@@ -4693,7 +4707,10 @@ impl Workflows {
                         let cancelled = work
                             .as_ref()
                             .map(|w| self.workflow_cancel_poll(&w.workflow_id));
-                        let is_cancelled = || cancelled.as_ref().is_some_and(|f| f());
+                        let is_cancelled = || {
+                            self.unless_shutting_down().is_err()
+                                || cancelled.as_ref().is_some_and(|f| f())
+                        };
                         if !self.authorize_windows_check(work.as_ref(), &cmd, is_cancelled) {
                             build_ok = false;
                             report.push_str(
@@ -4712,6 +4729,10 @@ impl Workflows {
                                     )
                                 },
                             )?;
+                            self.unless_shutting_down()?;
+                            if is_cancelled() {
+                                return Ok(None);
+                            }
                             let passed = out.passed();
                             build_ok &= passed;
                             report.push_str(&format!(
@@ -16302,5 +16323,147 @@ diff --git a/src/greet.rs b/src/greet.rs
             std::fs::read(backup_root.join("tests/a.test.js")).unwrap(),
             b"user edit"
         );
+    }
+
+    #[test]
+    fn shutdown_during_verify_gate_lint_and_build_leaves_pending_receipt_empty() {
+        #[derive(Debug)]
+        struct ShutdownOnCheck {
+            wf: std::sync::OnceLock<std::sync::Weak<crate::Workflows>>,
+        }
+        impl crate::ports::CommandRunner for ShutdownOnCheck {
+            fn run(
+                &self,
+                _cwd: &Path,
+                _argv: &[String],
+                _timeout: std::time::Duration,
+            ) -> crate::ports::CommandOutcome {
+                crate::ports::CommandOutcome {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    output_tail: String::new(),
+                    full_output: None,
+                    report: None,
+                }
+            }
+            fn run_cancellable_with(
+                &self,
+                _cwd: &Path,
+                _argv: &[String],
+                _timeout: std::time::Duration,
+                cancelled: &(dyn Fn() -> bool + Send + Sync),
+            ) -> crate::ports::CommandOutcome {
+                if let Some(wf) = self.wf.get().and_then(|w| w.upgrade()) {
+                    wf.close_load_gate();
+                }
+                assert!(cancelled(), "verify_gate cancel poll must observe shutdown");
+                crate::ports::CommandOutcome {
+                    exit_code: None,
+                    timed_out: true,
+                    output_tail: "interrupted by shutdown".into(),
+                    full_output: None,
+                    report: None,
+                }
+            }
+            fn is_confined(&self) -> bool {
+                true
+            }
+        }
+
+        for check_kind in ["lint", "build"] {
+            let temp = tempfile::tempdir().unwrap();
+            let repo = temp.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            let workspace = Arc::new(
+                tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
+                    temp.path().join("worktrees"),
+                ))
+                .unwrap(),
+            );
+            let git = workspace.git();
+            let run_git = |args: &[&str]| git.cmd(&repo).args(args.iter().copied()).run().unwrap();
+            run_git(&["init", "-b", "main"]);
+            std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+            run_git(&["add", "README.md"]);
+            run_git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "init",
+            ]);
+
+            let runner = Arc::new(ShutdownOnCheck {
+                wf: std::sync::OnceLock::new(),
+            });
+            let mut cfg = crate::WorkflowsConfig::new(
+                temp.path().join(format!("wf-{check_kind}")),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            );
+            cfg.ports.runner = runner.clone();
+            cfg.ports.workspace = Some(workspace.clone());
+            let wf = Arc::new(crate::Workflows::open(cfg, crate::events::null_sink()).unwrap());
+            wf.set_load_gate(crate::machine::OsLoad::shared());
+            let _ = runner.wf.set(Arc::downgrade(&wf));
+
+            let run_id = format!("devrun-shutdown-{check_kind}");
+            let head = run_git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+            let repo_str = repo.to_string_lossy().into_owned();
+            let facts = store::Facts {
+                base_oid: Some(head),
+                lint_command: Some(vec!["cargo".into(), "clippy".into()]),
+                build_command: Some(vec!["cargo".into(), "build".into()]),
+                ..Default::default()
+            };
+            wf.tx(|tx| {
+                store::insert(
+                    tx,
+                    &store::NewRun {
+                        run_id: &run_id,
+                        kind: Kind::Coding.as_str(),
+                        workflow_id: "desktop-coding",
+                        engine: "brain",
+                        parent_run_id: None,
+                        work_workflow_id: None,
+                        work_stage: None,
+                        project_id: "proj-1",
+                        thread_id: "orc:proj-1",
+                        wire_thread_id: "t-1",
+                        wire_project_id: None,
+                        request_id: None,
+                        origin: "chat",
+                        request: "fix",
+                        labels: &[],
+                        worktree: Some(&repo_str),
+                        facts: &facts,
+                        now_ms: 1,
+                    },
+                )?;
+                let mut r = store::load(tx, &run_id)?;
+                r.stage = "verify".into();
+                r.step_seq = 1;
+                r.phase = phase::STEP.into();
+                r.status = status::ACTIVE.into();
+                store::save(tx, &r)?;
+                Ok(())
+            })
+            .unwrap();
+            let row = wf.read(|c| store::load(c, &run_id)).unwrap();
+
+            let res = wf.devrun_verify_gate_step(&row, &[check_kind.to_owned()]);
+            assert!(
+                res.is_err(),
+                "shutdown during {check_kind} must return ShuttingDown error, not save a failed receipt: {res:?}"
+            );
+            let saved = wf.read(|c| store::load(c, &run_id)).unwrap();
+            assert!(
+                saved.pending_receipt.is_none(),
+                "shutdown during {check_kind} must leave pending_receipt empty so the step runs again after restart"
+            );
+        }
     }
 }

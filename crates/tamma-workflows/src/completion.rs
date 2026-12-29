@@ -9748,9 +9748,14 @@ impl Workflows {
         }
         let server_completed = status == "completed";
         let mut checks = if server_completed {
+            let tests_res = self.standalone_tests(&id, folder);
+            self.unless_shutting_down()?;
+            if self.is_workflow_cancelled(&id) {
+                return Ok(None);
+            }
             vec![
                 Check::new(DoneGate::EndState, Ok(())),
-                Check::new(DoneGate::TestsOnHead, self.standalone_tests(&id, folder)),
+                Check::new(DoneGate::TestsOnHead, tests_res),
             ]
         } else {
             vec![
@@ -10057,6 +10062,14 @@ impl Workflows {
             baseline,
         };
         let proofs = crate::exact_proof::prove(&ctx.exact, &checked, &prior, &mut run, clean)?;
+        if self.unless_shutting_down().is_err() {
+            return Err(
+                "Daemon is shutting down; exact-string check will run again after restart.".into(),
+            );
+        }
+        if cancelled() {
+            return Err("Exact-string check was cancelled.".into());
+        }
         self.tx(|tx| {
             for proof in proofs.iter().filter(|p| !p.reused) {
                 for r in &proof.runs {
@@ -19358,5 +19371,182 @@ mod rr889_probes {
         assert!(cloud_delivers_changes(&wf));
         assert!(cloud_step_failed(&wf));
         assert!(!cloud_result_shown(&wf));
+    }
+
+    #[test]
+    fn shutdown_during_prove_exact_and_standalone_checks_records_no_failure_or_proof() {
+        #[derive(Debug)]
+        struct ShutdownDuringRun {
+            wf: std::sync::OnceLock<std::sync::Weak<Workflows>>,
+        }
+        impl crate::ports::CommandRunner for ShutdownDuringRun {
+            fn run(
+                &self,
+                _cwd: &Path,
+                _argv: &[String],
+                _timeout: std::time::Duration,
+            ) -> crate::ports::CommandOutcome {
+                crate::ports::CommandOutcome {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    output_tail: String::new(),
+                    full_output: None,
+                    report: None,
+                }
+            }
+            fn run_cancellable_with(
+                &self,
+                _cwd: &Path,
+                _argv: &[String],
+                _timeout: std::time::Duration,
+                cancelled: &(dyn Fn() -> bool + Send + Sync),
+            ) -> crate::ports::CommandOutcome {
+                if let Some(wf) = self.wf.get().and_then(|w| w.upgrade()) {
+                    wf.close_load_gate();
+                }
+                assert!(
+                    cancelled(),
+                    "cancel predicate must observe daemon shutdown immediately"
+                );
+                crate::ports::CommandOutcome {
+                    exit_code: None,
+                    timed_out: true,
+                    output_tail: "interrupted by shutdown".into(),
+                    full_output: None,
+                    report: None,
+                }
+            }
+            fn is_confined(&self) -> bool {
+                true
+            }
+        }
+
+        // 1) Shutdown during `prove_exact` returns Err and emits zero mutation events / proofs.
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("app.rs"),
+            "pub fn msg() -> &'static str { \"EXACT_TOKEN\" }\n",
+        )
+        .unwrap();
+        let workspace = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
+                temp.path().join("worktrees"),
+            ))
+            .unwrap(),
+        );
+        let runner = Arc::new(ShutdownDuringRun {
+            wf: std::sync::OnceLock::new(),
+        });
+        let mut config = crate::WorkflowsConfig::new(
+            temp.path().join("workflows-exact"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        config.ports.runner = runner.clone();
+        config.ports.workspace = Some(workspace.clone());
+        let wf = Arc::new(Workflows::open(config, crate::events::null_sink()).unwrap());
+        wf.set_load_gate(crate::machine::OsLoad::shared());
+        let _ = runner.wf.set(Arc::downgrade(&wf));
+
+        let row = WorkflowRow {
+            workflow_id: "wf-shutdown-exact".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-1".into(),
+            project_id: "proj-1".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({}),
+            graph: vec![],
+            accepted: Default::default(),
+            outputs: Default::default(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-29T00:00:00.000Z".into(),
+            updated_at: "2026-12-29T00:00:00.000Z".into(),
+        };
+        let diff = "diff --git a/app.rs b/app.rs\n--- a/app.rs\n+++ b/app.rs\n@@ -0,0 +1 @@\n+pub fn msg() -> &'static str { \"EXACT_TOKEN\" }\n";
+        let ctx = GateContext {
+            texts: Vec::new(),
+            confirmed: Vec::new(),
+            exact: vec![("EXACT_TOKEN".into(), "requirements".into())],
+        };
+        let plan = GatePlan {
+            diff: Some(diff.into()),
+            ..Default::default()
+        };
+        let v = Verify {
+            wf: &row,
+            git: workspace.git(),
+            repo: &repo,
+            dir: &repo,
+            revision: "deadbeef",
+            base_label: "head",
+            pin: None,
+            ctx: &ctx,
+            plan: &plan,
+        };
+        let cmds = vec![vec!["cargo".into(), "test".into()]];
+        let baseline = vec![json!({"passed": true, "total": 1})];
+        let res = wf.prove_exact(&v, &cmds, &baseline, &|| Ok(()));
+        assert!(
+            res.is_err(),
+            "shutdown during prove_exact must return Err rather than caching NotProven proofs: {res:?}"
+        );
+        let mutated_count: i64 = wf
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE event_type = 'WORKFLOW.EXACT_STRING.MUTATED'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            mutated_count, 0,
+            "no mutation proof events may be saved on shutdown"
+        );
+
+        // 2) Shutdown during `standalone_completion` returns shutting_down without recording a failed check.
+        let runner2 = Arc::new(ShutdownDuringRun {
+            wf: std::sync::OnceLock::new(),
+        });
+        let mut config2 = crate::WorkflowsConfig::new(
+            temp.path().join("workflows-standalone"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        config2.ports.runner = runner2.clone();
+        config2.ports.workspace = Some(workspace);
+        let wf2 = Arc::new(Workflows::open(config2, crate::events::null_sink()).unwrap());
+        wf2.set_load_gate(crate::machine::OsLoad::shared());
+        let _ = runner2.wf.set(Arc::downgrade(&wf2));
+        wf2.set_project_config(Arc::new(move |_| {
+            Ok(json!({
+                "test_command": ["cargo", "test"],
+                "confirmed_commands": [["cargo", "test"]],
+            }))
+        }));
+        let standalone_res = wf2.standalone_completion("run-shutdown-1", "completed", Some(&repo));
+        assert!(
+            standalone_res.is_err(),
+            "shutdown during standalone_completion must propagate shutting_down: {standalone_res:?}"
+        );
+        let recorded_count: i64 = wf2
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE event_type = ?1",
+                    [EVENT],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            recorded_count, 0,
+            "shutdown during standalone_completion must not record a failed completion gate"
+        );
     }
 }

@@ -1693,6 +1693,16 @@ async fn open_workflows(
                                 "Project monthly spending limit reached; approval is required before starting another paid AI turn.",
                             );
                         }
+                        if req
+                            .lowered_dial
+                            .zip(req.work_level)
+                            .is_some_and(|(dial, min)| dial < min)
+                        {
+                            return tamma_providers::pre_start::PreStartVerdict::deny(
+                                "level_lowered",
+                                "Autonomy level was lowered below this writing turn's required level; refusing to start until the level is raised.",
+                            );
+                        }
                         if let Some(wf) = self.0.upgrade() {
                             if wf.is_workflow_cancelled(req.workflow_id) {
                                 return tamma_providers::pre_start::PreStartVerdict::deny(

@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tamma_core::ErrorCode;
 use tamma_providers::clock::SystemClock;
 use tamma_providers::driver::{CollectingSink, ProviderError, TurnExecutionContext};
-use tamma_providers::drivers::ScriptedFactory;
+use tamma_providers::drivers::{InteractiveTurn, ScriptedFactory};
 use tamma_providers::pre_start::{PreStartGate, PreStartRequest, PreStartVerdict};
 use tamma_providers::usage::WindowKind;
 use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
@@ -151,6 +151,8 @@ fn default_gate_blocks_metered_api_over_limit_but_allows_subscription_and_local(
         is_metered_api: true,
         attempt_index: 0,
         write_turn: true,
+        work_level: Some(40),
+        lowered_dial: None,
         spend_over_limit: true,
     };
     assert!(
@@ -173,6 +175,87 @@ fn default_gate_blocks_metered_api_over_limit_but_allows_subscription_and_local(
         PreStartVerdict::Allow,
         "subscription and local accounts have no cash spend limit"
     );
+}
+
+#[test]
+fn lowered_dial_blocks_subsequent_writing_turn_until_raised() {
+    let (_dir, factory, hub) = rig();
+
+    // Start an active writing turn on `wf-lowered-write`, then lower the dial from 80 to 20 so
+    // the running turn is stopped and retries of that workflow are blocked until the dial rises.
+    factory
+        .account("primary")
+        .next_interactive_turn(InteractiveTurn {
+            wait_for_steer: true,
+            ..Default::default()
+        });
+    let control = tamma_providers::driver::TurnControl::new();
+    let control_bg = control.clone();
+    let hub_bg = hub.clone();
+    let handle = std::thread::spawn(move || {
+        let exec =
+            TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_control(control_bg);
+        let turn: tamma_providers::hub::TurnSpec = spec(json!({
+            "workflow_id": "wf-lowered-write",
+            "role": "coder",
+            "input": "edit code",
+        }));
+        hub_bg.run_turn_streaming(turn, &exec)
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while factory.account("primary").counters().turns < 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "initial writing turn never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Mirror production IPC ordering: `hub.cancel_turns_below_dial` runs before
+    // `turns.apply_dial_change`, stopping the running turn and recording the workflow.
+    assert_eq!(hub.cancel_turns_below_dial(80, 20), 1);
+    assert!(control.is_cancelled());
+    let _ = handle.join().unwrap();
+
+    // Retrying the stopped workflow at the lowered level must be refused by PreStartGate.
+    let retry_turn: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": "wf-lowered-write",
+        "role": "coder",
+        "input": "retry edit code",
+    }));
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let err = hub.run_turn_streaming(retry_turn, &exec).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    assert_eq!(
+        err.data.as_ref().and_then(|d| d["reason"].as_str()),
+        Some("level_lowered"),
+        "{err:?}"
+    );
+    assert_eq!(factory.account("primary").counters().turns, 1);
+
+    // Non-writing turns (chat / orchestrator) are unaffected by lowering below write work_level.
+    hub.set_chain(spec(json!({"chain": {
+        "id": "chat",
+        "scope": {"role": "orchestrator"},
+        "entries": [{"instance_id": "primary", "model": "m"}],
+    }})))
+    .unwrap();
+    let chat_turn: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": "wf-lowered-write",
+        "role": "orchestrator",
+        "input": "hello",
+    }));
+    hub.run_turn_streaming(chat_turn, &exec).unwrap();
+    assert_eq!(factory.account("primary").counters().turns, 2);
+
+    // Raising the dial back to 60 allows writing turns for that workflow again.
+    hub.cancel_turns_below_dial(20, 60);
+    let write_turn_after: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": "wf-lowered-write",
+        "role": "coder",
+        "input": "edit code again",
+    }));
+    hub.run_turn_streaming(write_turn_after, &exec).unwrap();
+    assert_eq!(factory.account("primary").counters().turns, 3);
 }
 
 /// Ratchet test: no production code outside `crates/tamma-providers/src/hub.rs` may call
