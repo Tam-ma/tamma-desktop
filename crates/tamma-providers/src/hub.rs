@@ -6197,14 +6197,16 @@ impl ProviderHub {
         let mut stopped_workflows = Vec::new();
         let mut count = 0;
         for entry in inner.live_controls.values() {
-            if entry.work_level.is_some_and(|min| new_dial < min) && !entry.control.is_cancelled() {
-                *entry
-                    .revocation_reason
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = Some("level_lowered");
-                entry.control.cancel();
+            if entry.work_level.is_some_and(|min| new_dial < min) {
                 stopped_workflows.push(entry.workflow_id.clone());
-                count += 1;
+                if !entry.control.is_cancelled() {
+                    *entry
+                        .revocation_reason
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Some("level_lowered");
+                    entry.control.cancel();
+                    count += 1;
+                }
             }
         }
         for wf_id in stopped_workflows {

@@ -189,9 +189,12 @@ fn lowered_dial_blocks_subsequent_writing_turn_until_raised() {
             wait_for_steer: true,
             ..Default::default()
         });
+    let control = tamma_providers::driver::TurnControl::new();
+    let control_bg = control.clone();
     let hub_bg = hub.clone();
     let handle = std::thread::spawn(move || {
-        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        let exec =
+            TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_control(control_bg);
         let turn: tamma_providers::hub::TurnSpec = spec(json!({
             "workflow_id": "wf-lowered-write",
             "role": "coder",
@@ -207,7 +210,10 @@ fn lowered_dial_blocks_subsequent_writing_turn_until_raised() {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    // Mirror production IPC ordering: `hub.cancel_turns_below_dial` runs before
+    // `turns.apply_dial_change`, stopping the running turn and recording the workflow.
     assert_eq!(hub.cancel_turns_below_dial(80, 20), 1);
+    assert!(control.is_cancelled());
     let _ = handle.join().unwrap();
 
     // Retrying the stopped workflow at the lowered level must be refused by PreStartGate.

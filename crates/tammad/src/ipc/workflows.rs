@@ -848,10 +848,10 @@ pub(crate) async fn dispatch(
         match method.as_str() {
             "governance.dial.set" => {
                 let new_dial = wf.effective_dial();
-                turns.apply_dial_change(new_dial);
                 if let (Some(hub), Some(prev)) = (providers.as_ref(), prev_dial) {
                     hub.cancel_turns_below_dial(prev, new_dial);
                 }
+                turns.apply_dial_change(new_dial);
             }
             "governance.hosts.revoke" | "governance.hosts.clear" => {
                 let net = wf.net_hosts_for(project_for_refresh.as_deref().unwrap_or(""));
