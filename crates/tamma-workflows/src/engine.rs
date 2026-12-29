@@ -12462,27 +12462,18 @@ impl Workflows {
                         kind: "action".into(),
                     })));
                 }
-                return match existing
-                    .response
-                    .as_ref()
-                    .and_then(|r| r["decision"].as_str())
-                {
-                    Some("accept") => Ok(Some(None)),
-                    Some("automated_begun") => {
-                        if resolved.decision == Decision::Denied {
-                            Err(WorkflowError::coded(
-                                tamma_core::ErrorCode::Conflict,
-                                GOVERNANCE_DENIED,
-                                "Project policy does not allow this action.",
-                            ))
-                        } else {
-                            Ok(Some(None))
-                        }
-                    }
-                    _ => Ok(Some(Some(Step::Rejected {
-                        reason: "The approval request was declined.".into(),
-                    }))),
-                };
+                return Ok(Some(
+                    match existing
+                        .response
+                        .as_ref()
+                        .and_then(|r| r["decision"].as_str())
+                    {
+                        Some("accept") => None,
+                        _ => Some(Step::Rejected {
+                            reason: "The approval request was declined.".into(),
+                        }),
+                    },
+                ));
             }
             Ok(None)
         };
@@ -12519,22 +12510,10 @@ impl Workflows {
                 }
                 if active && resolved.decision == Decision::Automated {
                     // Record "action begun" in the same transaction as the open-card check,
-                    // before the action starts, so a late answer cannot race an already-begun
-                    // automated action.
-                    let (bm, _) = open_bookmark(
-                        tx,
-                        &gate,
-                        &json!({"action_key": action_key, "stage_id": stage_id}),
-                        "action-approval/v1",
-                        &now,
-                    )?;
-                    let _ = crate::tasks::consume_bookmark(
-                        tx,
-                        &bm.bookmark_id,
-                        "automation",
-                        &json!({"decision": "automated_begun"}),
-                        &now,
-                    )?;
+                    // before the action starts (using a dedicated local key rather than a
+                    // bookmark row so completion checks never count automated runs as person
+                    // action answers).
+                    crate::inputs::keep(tx, "action_gate.begun", &gate_bookmark, &json!(true))?;
                 }
                 Ok(None)
             })? {
@@ -12613,7 +12592,7 @@ impl Workflows {
             }));
         }
         match bm.response.as_ref().and_then(|r| r["decision"].as_str()) {
-            Some("accept" | "automated_begun") => Ok(None),
+            Some("accept") => Ok(None),
             _ => Ok(Some(Step::Rejected {
                 reason: "The approval request was declined.".into(),
             })),

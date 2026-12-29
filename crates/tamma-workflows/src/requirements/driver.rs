@@ -3225,10 +3225,7 @@ impl Workflows {
             if !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
-            if by != crate::orc::asks::PERSON
-                && (is_person_only_wait(tx, run_id, wait_id)?
-                    || !super::auto_answer_allowed(&wait, &choice))
-            {
+            if by != crate::orc::asks::PERSON && !super::auto_answer_allowed(&wait, &choice) {
                 return Err(WorkflowError::invalid(
                     "Only the person can give this answer: Tamma AI marked other choices for the Orchestrator.",
                 ));
@@ -3310,6 +3307,11 @@ impl Workflows {
                         ));
                     }
                 }
+            }
+            if by != crate::orc::asks::PERSON && is_person_only_wait(tx, run_id, wait_id)? {
+                return Err(WorkflowError::invalid(
+                    "Only the person can give this answer: this question was already shown to the person.",
+                ));
             }
             if automated_only
                 && row.stage == ASK
