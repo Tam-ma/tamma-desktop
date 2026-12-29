@@ -657,9 +657,7 @@ impl Drop for RpcConn {
     fn drop(&mut self) {
         self.chan.writer = None;
         if !self.dead {
-            if !self.chan.process.wait_for(Duration::from_millis(200)) {
-                self.chan.process.kill_direct_only();
-            }
+            self.chan.process.kill_direct_only();
             self.dead = true;
         }
     }
