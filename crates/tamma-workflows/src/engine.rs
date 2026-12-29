@@ -12510,10 +12510,23 @@ impl Workflows {
                 }
                 if active && resolved.decision == Decision::Automated {
                     // Record "action begun" in the same transaction as the open-card check,
-                    // before the action starts (using a dedicated local key rather than a
-                    // bookmark row so completion checks never count automated runs as person
-                    // action answers).
-                    crate::inputs::keep(tx, "action_gate.begun", &gate_bookmark, &json!(true))?;
+                    // before the action starts (using a dedicated receipt scope rather than a
+                    // bookmark row or `inputs.kept.*`).
+                    let (digest, existing) = crate::service::receipt_lookup(
+                        tx,
+                        "action_gate.begun",
+                        &gate_bookmark,
+                        &json!(true),
+                    )?;
+                    if existing.is_none() {
+                        crate::service::receipt_store(
+                            tx,
+                            "action_gate.begun",
+                            &gate_bookmark,
+                            &digest,
+                            &json!(true),
+                        )?;
+                    }
                 }
                 Ok(None)
             })? {
@@ -12556,7 +12569,15 @@ impl Workflows {
             }
             // If an automated check already recorded "action begun" in an earlier transaction,
             // do not open a late approval card after automation began.
-            if crate::inputs::kept(tx, "action_gate.begun", &gate_bookmark)?.is_some() {
+            if crate::service::receipt_lookup(
+                tx,
+                "action_gate.begun",
+                &gate_bookmark,
+                &json!(true),
+            )?
+            .1
+            .is_some()
+            {
                 return Ok(None);
             }
             let (bm, fresh) = open_bookmark(
