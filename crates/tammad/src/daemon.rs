@@ -1693,8 +1693,17 @@ async fn open_workflows(
                                 "Project monthly spending limit reached; approval is required before starting another paid AI turn.",
                             );
                         }
-                        if req
-                            .lowered_dial
+                        let persisted_lowered = self
+                            .0
+                            .upgrade()
+                            .and_then(|wf| wf.lowered_dial_for(req.workflow_id));
+                        let effective_lowered = match (req.lowered_dial, persisted_lowered) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
+                        if effective_lowered
                             .zip(req.work_level)
                             .is_some_and(|(dial, min)| dial < min)
                         {

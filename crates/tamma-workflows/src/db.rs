@@ -884,6 +884,19 @@ fn held_flow_starts(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Tracks the lowered autonomy dial for runs that were open when the dial decreased,
+/// persisted in SQLite so the state survives between turns and across restarts.
+fn run_dial_floors_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS run_dial_floors (
+            workflow_id TEXT PRIMARY KEY,
+            lowered_dial INTEGER NOT NULL,
+            updated_at TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -950,6 +963,7 @@ pub fn open(path: &Path, now: &str) -> Result<Connection> {
     }
     held_flow_starts(&conn)?;
     person_refusal_tables(&conn)?;
+    run_dial_floors_table(&conn)?;
     Ok(conn)
 }
 
