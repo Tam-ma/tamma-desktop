@@ -61,6 +61,10 @@ pub fn check_unsupported_start_labels(labels: &[String]) -> crate::BrainResult<(
                 | "plan-decision"
                 | "fanout"
                 | "epic"
+                | "tamma:plan-approval"
+                | "tamma:require-plan-approval"
+                | "tamma:plan-decision"
+                | "tamma:epic"
                 | "tamma:fanout"
         ) || l
             .strip_prefix("fanout:")

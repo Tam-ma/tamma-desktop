@@ -467,15 +467,25 @@ impl DaemonExecutor {
         card: &CardText,
     ) -> bool {
         self.workflows.upgrade().is_some_and(|w| {
-            w.authorize_cloud_action_described(
-                self.workflow.as_ref(),
-                action,
-                level,
-                title,
-                card.as_summary(),
-                || ctx.cancel.is_cancelled(),
-            )
-            .unwrap_or(false)
+            let res = if action == TEST_RUN_UNSANDBOXED_MODIFIED {
+                w.authorize_cloud_action_by_policy_described(
+                    self.workflow.as_ref(),
+                    action,
+                    title,
+                    card.as_summary(),
+                    || ctx.cancel.is_cancelled(),
+                )
+            } else {
+                w.authorize_cloud_action_described(
+                    self.workflow.as_ref(),
+                    action,
+                    level,
+                    title,
+                    card.as_summary(),
+                    || ctx.cancel.is_cancelled(),
+                )
+            };
+            res.unwrap_or(false)
         })
     }
 
@@ -7410,6 +7420,19 @@ fn decide_tool_call_with_preclassified(
     };
     let authorized = |w: Arc<Workflows>| {
         let cancelled = || cancel.is_cancelled();
+        if action == TEST_RUN_UNSANDBOXED_MODIFIED {
+            return match summary.as_ref() {
+                Some(card) => w.authorize_cloud_action_by_policy_described(
+                    workflow,
+                    &action,
+                    title,
+                    card.as_summary(),
+                    cancelled,
+                ),
+                None => w.authorize_cloud_action(workflow, &action, title, cancelled),
+            }
+            .unwrap_or(false);
+        }
         match (level, summary.as_ref()) {
             (Some(level), Some(card)) => w.authorize_cloud_action_described(
                 workflow,
@@ -7601,11 +7624,17 @@ fn shell_gate_from_classified(
     if pinned_cmds.len() == policy.commands.len() {
         return Some((winning.action_id, winning.level));
     }
+    let unsandboxed = !matches!(confinement, CheckConfinement::Sandboxed);
     // If no pinned check could be verified within the checkout-check deadline, `winning` was
-    // `test.run` (so every other shell part had level <= `test.run`). Fail closed immediately to
-    // `shell.run.local` (level 85) without running a second classification pass past the deadline.
+    // `test.run` (so every other shell part had level <= `test.run`). Unsandboxed tests whose
+    // state cannot be verified fail closed to `test.run.unsandboxed_modified` (default 101);
+    // sandboxed checks fail closed to `shell.run.local` (85).
     if pinned_cmds.is_empty() && check_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-        return Some(("shell.run.local".to_owned(), 85));
+        return if unsandboxed {
+            Some((TEST_RUN_UNSANDBOXED_MODIFIED.to_owned(), 101))
+        } else {
+            Some(("shell.run.local".to_owned(), 85))
+        };
     }
     let fallback_walk_cap = check_deadline.map(|d| {
         d.saturating_duration_since(std::time::Instant::now())
@@ -7618,11 +7647,17 @@ fn shell_gate_from_classified(
     };
     let strict = DecisionModule::with_rules(policy.dial)
         .preview(&pinned_only.classify_decision("", "", scope, request));
+    if unsandboxed && strict.level < 101 {
+        return Some((TEST_RUN_UNSANDBOXED_MODIFIED.to_owned(), 101));
+    }
     Some((strict.action_id, strict.level))
 }
 
 /// The matrix action of a confirmed project check.
 const TEST_RUN: &str = "test.run";
+/// The matrix action of running project tests without a sandbox when tests or worktree may have
+/// been modified (shipped default 101; configurable in Settings).
+const TEST_RUN_UNSANDBOXED_MODIFIED: &str = "test.run.unsandboxed_modified";
 
 /// The most of a command a card shows, after whitespace runs are collapsed.
 const MAX_CARD_COMMAND_CHARS: usize = 4_000;

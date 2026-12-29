@@ -1045,8 +1045,15 @@ mod tests {
         // flow's read `worktree.status`; 369 with the 21 flow decision/action keys (including
         // `git.history.rewrite`); 371 with the process stop primitives
         // `project.processes.list` and `process.stop.recorded`; 372 with `machine.load.read`;
-        // 373 with `git.merge.base` (level 100, min_level 100).
-        assert_eq!(m.actions.len(), 373);
+        // 373 with `git.merge.base` (level 100, min_level 100); 374 with
+        // `test.run.unsandboxed_modified` (level 101, configurable).
+        assert_eq!(m.actions.len(), 374);
+        let unsandboxed_tests = m
+            .resolve_action("test.run.unsandboxed_modified")
+            .expect("test.run.unsandboxed_modified action present");
+        assert_eq!(unsandboxed_tests.id, "test.run.unsandboxed_modified");
+        assert_eq!(unsandboxed_tests.level, 101);
+        assert!(!unsandboxed_tests.locked);
         let merge_base = m
             .resolve_action("effect:git.merge.base")
             .expect("git.merge.base action present");
@@ -1062,8 +1069,8 @@ mod tests {
         // `orc.resolve.ambiguity` (level 101, min_level 100); 76 with the seven always-ask
         // flow keys (`cert.renew`, `dns.apply`, `git.history.rewrite`,
         // `host.patch.production`, `infra.apply.production`, `runbook.step_gate`,
-        // `shift_handover.ack`).
-        assert_eq!(always_ask_count, 76);
+        // `shift_handover.ack`); 77 with `test.run.unsandboxed_modified` (level 101).
+        assert_eq!(always_ask_count, 77);
 
         let locked: Vec<&str> = m
             .actions

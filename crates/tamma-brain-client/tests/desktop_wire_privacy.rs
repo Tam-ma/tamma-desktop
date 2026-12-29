@@ -762,6 +762,10 @@ fn exhaustive_outgoing_message_fields_and_hardened_gate() {
         "plan-decision",
         "fanout",
         "epic",
+        "tamma:plan-approval",
+        "tamma:require-plan-approval",
+        "tamma:plan-decision",
+        "tamma:epic",
         "tamma:fanout",
         "fanout:3",
     ] {
