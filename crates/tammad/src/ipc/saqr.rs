@@ -322,33 +322,35 @@ impl StoreExecutor {
                     return Ok(detail);
                 }
                 if matches!(method, "thread.send" | "thread.steer" | "thread.interrupt") {
-                    let res = threads
-                        .remote_delivery(method, principal, &c.command_id, p.clone())
-                        .map_err(|e| failed(e.message))?;
+                    // Cancel active turns BEFORE `thread.interrupt` kicks any replacement
+                    // generation, and scope project-wide `orc-*` cancellation to root threads only.
                     if method == "thread.interrupt" {
-                        if let Some(tid) = res["thread_id"]
-                            .as_str()
-                            .or_else(|| p["thread_id"].as_str())
-                        {
+                        if let Some(tid) = p["thread_id"].as_str() {
+                            let detail = threads
+                                .call("thread.get", principal, json!({ "thread_id": tid }))
+                                .ok();
                             let project_id = p["project_id"]
                                 .as_str()
                                 .map(str::to_owned)
                                 .or_else(|| {
-                                    threads
-                                        .call("thread.get", principal, json!({ "thread_id": tid }))
-                                        .ok()
-                                        .and_then(|d| {
-                                            d["project_id"]
-                                                .as_str()
-                                                .or_else(|| d["thread"]["project_id"].as_str())
-                                                .map(str::to_owned)
-                                        })
+                                    detail.as_ref().and_then(|d| {
+                                        d["project_id"]
+                                            .as_str()
+                                            .or_else(|| d["thread"]["project_id"].as_str())
+                                            .map(str::to_owned)
+                                    })
                                 })
                                 .unwrap_or_default();
-                            state.turns.cancel_thread_turns(&project_id, tid);
+                            let is_root = detail.as_ref().is_some_and(|d| {
+                                d["parent_thread_id"].is_null()
+                                    && d["thread"]["parent_thread_id"].is_null()
+                            });
+                            state.turns.cancel_thread_turns(&project_id, tid, is_root);
                         }
                     }
-                    Ok(res)
+                    threads
+                        .remote_delivery(method, principal, &c.command_id, p)
+                        .map_err(|e| failed(e.message))
                 } else {
                     threads
                         .call(method, principal, p)

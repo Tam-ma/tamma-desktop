@@ -1373,6 +1373,7 @@ export class DaemonStore {
   approvalTime = $state(Date.now());
 
   chatStreams = $state<Record<string, ChatStream>>({});
+  private chatTurnCursors = new Map<string, number>();
   private chatInFlight = $state<Record<string, number>>({});
   private wakeWatch: (() => void) | null = null;
 
@@ -1399,18 +1400,27 @@ export class DaemonStore {
         const live = await this.liveTurns();
         if (stopped) return;
         this.liveChildren = live.map(t => t["sub_thread_id"]).filter((id): id is string => typeof id === "string");
-        this.chatSessions = Object.fromEntries(
-          live
-            .filter(
-              (t) =>
-                typeof t["project_id"] === "string" &&
-                (t["workflow_id"] === `orc-${t["project_id"]}` ||
-                  (typeof t["workflow_id"] === "string" &&
-                    t["workflow_id"].startsWith(`orc-${t["project_id"]}:`))) &&
-                !t["sub_thread_id"],
-            )
-            .map((t) => [String(t["project_id"]), String(t["turn_id"])]),
-        );
+        const liveChatByProject = new Map<string, string[]>();
+        for (const t of live) {
+          if (
+            typeof t["project_id"] === "string" &&
+            (t["workflow_id"] === `orc-${t["project_id"]}` ||
+              (typeof t["workflow_id"] === "string" &&
+                t["workflow_id"].startsWith(`orc-${t["project_id"]}:`))) &&
+            !t["sub_thread_id"]
+          ) {
+            const proj = String(t["project_id"]);
+            const list = liveChatByProject.get(proj) ?? [];
+            list.push(String(t["turn_id"]));
+            liveChatByProject.set(proj, list);
+          }
+        }
+        const nextChatSessions: Record<string, string> = {};
+        for (const [proj, turnIds] of liveChatByProject.entries()) {
+          const current = this.chatStreams[proj]?.turn ?? this.chatSessions[proj];
+          nextChatSessions[proj] = current && turnIds.includes(current) ? current : turnIds[0]!;
+        }
+        this.chatSessions = nextChatSessions;
         // Keep accumulated segments while a chat reply is still in flight across tool steps;
         // drain any final buffered events of a just-finished turn once before a successor starts.
         const drainTurns: { project: string; turn: string; after: number }[] = [];
@@ -1449,9 +1459,12 @@ export class DaemonStore {
           const turn = String(t["turn_id"]);
           const chat = this.chatSessions[project] === turn;
           const prev = this.chatStreams[project];
-          const after_seq = prev && prev.turn === turn ? prev.after : undefined;
+          const after_seq =
+            (prev && prev.turn === turn ? prev.after : undefined) ??
+            this.chatTurnCursors.get(turn);
           const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: turn, limit: chat ? 256 : 1, ...(after_seq !== undefined ? { after_seq } : {}) } }));
           if (chat && !stopped) {
+            this.chatTurnCursors.set(turn, page.nextAfterSeq);
             this.noteCallerInfo(project, turn, page.events);
             approvalRecords.noteTurnEvents(page.events);
             this.chatStreams[project] = appendChatTurnEvents(this.chatStreams[project], turn, page.nextAfterSeq, page.events);

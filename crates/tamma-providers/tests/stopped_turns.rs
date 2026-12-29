@@ -200,11 +200,18 @@ fn cancel_thread_turns_cancels_busy_orc_and_sub_thread_turns() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 
-    let cancelled_count = turns.cancel_thread_turns("proj-1", "thr-99");
-    assert_eq!(cancelled_count, 2);
+    // Interrupting a sub-thread (`include_project_orc = false`) cancels ONLY that sub-thread,
+    // leaving the project's independent orchestrator chat turn running.
+    let sub_only = turns.cancel_thread_turns("proj-1", "thr-99", false);
+    assert_eq!(sub_only, 1);
+
+    let r2 = j2.join().unwrap().unwrap();
+    assert!(cancelled(&r2), "{r2}");
+
+    // Interrupting the root thread (`include_project_orc = true`) cancels the busy orc chat turn.
+    let root_cancel = turns.cancel_thread_turns("proj-1", "root-1", true);
+    assert_eq!(root_cancel, 1);
 
     let r1 = j1.join().unwrap().unwrap();
-    let r2 = j2.join().unwrap().unwrap();
     assert!(cancelled(&r1), "{r1}");
-    assert!(cancelled(&r2), "{r2}");
 }

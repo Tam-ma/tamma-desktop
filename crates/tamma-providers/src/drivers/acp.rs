@@ -1788,6 +1788,7 @@ impl AcpDriver {
         let result = loop {
             let now = Instant::now();
             if exec.cancel.is_cancelled() && cancelled_at.is_none() {
+                conn.snapshot_descendants();
                 conn.notify("session/cancel", json!({"sessionId": st.session_id}));
                 cancelled_at = Some(now);
             }

@@ -69,8 +69,15 @@ pub(crate) const INVALID_PARAMS: i64 = -32602;
 
 /// Process control for a JSON-RPC peer.
 pub trait RpcProcess: Send {
-    /// Terminates the peer (idempotent).
+    /// Terminates the peer and its process tree (idempotent).
     fn kill(&mut self);
+    /// Terminates only the direct peer process (for normal/idle teardown without killing
+    /// background servers).
+    fn kill_direct_only(&mut self) {
+        self.kill();
+    }
+    /// Snapshots live descendants before a graceful protocol interrupt.
+    fn snapshot_descendants(&mut self) {}
     /// Waits up to `timeout` for exit; `true` when the peer has exited.
     fn wait_for(&mut self, timeout: Duration) -> bool;
     /// The operating system's process id, when the peer is a real process.
@@ -385,6 +392,14 @@ impl RpcProcess for ChildProcess {
         let _survivors = self.0.kill_tree();
     }
 
+    fn kill_direct_only(&mut self) {
+        self.0.kill_direct_only();
+    }
+
+    fn snapshot_descendants(&mut self) {
+        self.0.snapshot_descendants();
+    }
+
     fn pid(&self) -> Option<u32> {
         Some(self.0.id())
     }
@@ -473,9 +488,7 @@ impl RpcLauncher for ProcessLauncher {
         let mut cmd = Cmd::new(resolved);
         // The agent CLI for a turn.
         cmd.act_as("model.turn");
-        crate::process_tree::configure_command(&mut cmd);
-        #[cfg(windows)]
-        cmd.creation_flags(crate::detect::WINDOWS_CREATE_NO_WINDOW);
+        crate::process_tree::configure_command(&mut cmd, true);
         cmd.args(args)
             .env_clear()
             .envs(&launch.env)
@@ -488,11 +501,9 @@ impl RpcLauncher for ProcessLauncher {
         let mut child =
             crate::process_tree::ManagedChild::new(cmd.spawn_retrying().map_err(not_started)?);
         let pid_guard = launch.agent_pids.register(child.id());
-        let (Some(stdin), Some(stdout), Some(stderr)) = (
-            child.take_stdin(),
-            child.take_stdout(),
-            child.take_stderr(),
-        ) else {
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.take_stdin(), child.take_stdout(), child.take_stderr())
+        else {
             let _ = child.kill_tree();
             return Err(ProviderError::new(
                 ErrorKind::Unavailable,
@@ -644,7 +655,12 @@ impl Debug for RpcConn {
 impl Drop for RpcConn {
     fn drop(&mut self) {
         self.chan.writer = None;
-        self.chan.process.kill();
+        if !self.dead {
+            if !self.chan.process.wait_for(Duration::from_millis(200)) {
+                self.chan.process.kill_direct_only();
+            }
+            self.dead = true;
+        }
     }
 }
 
@@ -794,6 +810,10 @@ impl RpcConn {
     /// The peer's process id, when it is a real process.
     pub fn pid(&self) -> Option<u32> {
         self.chan.process.pid()
+    }
+
+    pub fn snapshot_descendants(&mut self) {
+        self.chan.process.snapshot_descendants();
     }
 
     pub fn kill(&mut self) {
@@ -2474,6 +2494,7 @@ impl CodexDriver {
         let done = loop {
             let now = Instant::now();
             if exec.cancel.is_cancelled() && interrupted_at.is_none() {
+                conn.snapshot_descendants();
                 conn.request(
                     "turn/interrupt",
                     json!({"threadId": st.thread_id, "turnId": st.turn_id}),
@@ -2623,11 +2644,13 @@ impl CodexDriver {
                 crate::tool_actions::log_if_unknown("codex", &req);
                 exec.sink
                     .on_event(TurnEvent::ApprovalRequested(req.clone()));
-                let decision = if interrupted_at.is_some() || exec.cancel.is_cancelled() || st.foreign(params) {
-                    ApprovalDecision::deny("the turn is being cancelled")
-                } else {
-                    crate::tool_allowlist::decide(exec, allowed_tools, cwd, &req)
-                };
+                let decision =
+                    if interrupted_at.is_some() || exec.cancel.is_cancelled() || st.foreign(params)
+                    {
+                        ApprovalDecision::deny("the turn is being cancelled")
+                    } else {
+                        crate::tool_allowlist::decide(exec, allowed_tools, cwd, &req)
+                    };
                 conn.respond(id, codex_approval_response(method, params, &decision));
             }
             "item/tool/requestUserInput" => {

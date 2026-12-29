@@ -56,6 +56,8 @@ const POLL: Duration = Duration::from_millis(20);
 /// Process control for a running peer.
 pub trait PeerControl: Send {
     fn kill(&mut self);
+    /// Snapshots live descendants before a graceful protocol interrupt.
+    fn snapshot_descendants(&mut self) {}
     /// Waits up to `timeout` for exit; `true` once the peer has exited.
     fn wait_for(&mut self, timeout: Duration) -> bool;
     /// OS process ID of the peer when backed by a child process.
@@ -134,6 +136,10 @@ struct ChildControl(
 impl PeerControl for ChildControl {
     fn kill(&mut self) {
         let _survivors = self.0.kill_tree();
+    }
+
+    fn snapshot_descendants(&mut self) {
+        self.0.snapshot_descendants();
     }
 
     fn pid(&self) -> Option<u32> {
@@ -229,7 +235,7 @@ impl PeerConnector for ProcessConnector {
         let mut cmd = Cmd::new(resolved);
         // The agent CLI for a turn.
         cmd.act_as("model.turn");
-        crate::process_tree::configure_command(&mut cmd);
+        crate::process_tree::configure_command(&mut cmd, false);
         cmd.args(args)
             .env_clear()
             .envs(ctx.env.vars())
@@ -243,11 +249,9 @@ impl PeerConnector for ProcessConnector {
         let mut child =
             crate::process_tree::ManagedChild::new(cmd.spawn_retrying().map_err(not_started)?);
         let pid_guard = ctx.agent_pids.register(child.id());
-        let (Some(stdin), Some(stdout), Some(stderr)) = (
-            child.take_stdin(),
-            child.take_stdout(),
-            child.take_stderr(),
-        ) else {
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.take_stdin(), child.take_stdout(), child.take_stderr())
+        else {
             let _ = child.kill_tree();
             return Err(ProviderError::new(
                 ErrorKind::Unavailable,
@@ -1783,6 +1787,7 @@ fn drive(
     loop {
         let now = Instant::now();
         if exec.cancel.is_cancelled() && interrupted_at.is_none() {
+            peer.control.snapshot_descendants();
             interrupted_at = Some(now);
             match codec.interrupt_frame() {
                 Some(f) if peer.send(&f) => {}
@@ -1892,7 +1897,10 @@ fn drive(
     }
 
     peer.stdin = None;
-    if interrupted_at.is_some() || exec.cancel.is_cancelled() || !peer.control.wait_for(limits.exit_grace) {
+    if interrupted_at.is_some()
+        || exec.cancel.is_cancelled()
+        || !peer.control.wait_for(limits.exit_grace)
+    {
         peer.control.kill();
     }
     let stderr = peer.take_stderr();

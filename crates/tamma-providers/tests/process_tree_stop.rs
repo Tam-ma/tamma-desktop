@@ -28,6 +28,8 @@ fn main() {
     normal_turn_exit_leaves_background_server_alive();
     #[cfg(unix)]
     stop_ends_detached_setsid_child();
+    #[cfg(unix)]
+    stop_ends_detached_setsid_child_after_graceful_parent_exit();
 
     println!("process_tree_stop: all tests passed");
 }
@@ -96,6 +98,14 @@ fn run_child_role(role: &str) {
             loop {
                 std::thread::sleep(Duration::from_secs(60));
             }
+        }
+        "parent_setsid_then_exit" => {
+            append_pid("parent", std::process::id());
+            let _child = spawn_self("setsid_sleep", &pid_file);
+            // Wait briefly for the test to snapshot descendants, then exit cleanly like a
+            // harness responding to a protocol interrupt before `kill_tree()` runs.
+            std::thread::sleep(Duration::from_millis(600));
+            std::process::exit(0);
         }
         "setsid_sleep" => {
             #[cfg(unix)]
@@ -181,7 +191,10 @@ fn is_pid_alive(pid: u32) -> bool {
 #[cfg(unix)]
 fn cleanup_pid(pid: u32) {
     if let Ok(raw) = i32::try_from(pid) {
-        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), nix::sys::signal::Signal::SIGKILL);
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(raw),
+            nix::sys::signal::Signal::SIGKILL,
+        );
     }
 }
 
@@ -216,7 +229,7 @@ fn assert_all_dead_within(pids: &[(String, u32)], timeout: Duration) {
 fn spawn_managed(role: &str, pid_file: &Path) -> ManagedChild {
     let exe = std::env::current_exe().expect("current_exe");
     let mut cmd = Cmd::new(exe);
-    configure_command(&mut cmd);
+    configure_command(&mut cmd, false);
     cmd.env(ROLE_ENV, role).env(PID_FILE_ENV, pid_file);
     let child = cmd.spawn().expect("spawn managed child");
     ManagedChild::new(child)
@@ -233,12 +246,20 @@ fn stop_ends_parent_child_and_grandchild_within_10s() {
         Duration::from_secs(10),
     );
     for (label, pid) in &pids {
-        assert!(is_pid_alive(*pid), "{label} ({pid}) should be alive before Stop");
+        assert!(
+            is_pid_alive(*pid),
+            "{label} ({pid}) should be alive before Stop"
+        );
     }
 
     let survivors = managed.kill_tree();
-    assert!(survivors.is_empty(), "unexpected surviving pids: {survivors:?}");
+    assert!(
+        survivors.is_empty(),
+        "unexpected surviving pids: {survivors:?}"
+    );
     assert_all_dead_within(&pids, Duration::from_secs(10));
+    // Calling kill_tree() a second time is an idempotent no-op.
+    assert!(managed.kill_tree().is_empty());
 }
 
 fn stop_ends_grandchild_even_after_intermediate_child_exits() {
@@ -256,11 +277,19 @@ fn stop_ends_grandchild_even_after_intermediate_child_exits() {
         .find(|(l, _)| l == "grandchild")
         .expect("grandchild pid")
         .1;
-    assert!(is_pid_alive(grandchild_pid), "grandchild should be alive before Stop");
+    assert!(
+        is_pid_alive(grandchild_pid),
+        "grandchild should be alive before Stop"
+    );
 
     let survivors = managed.kill_tree();
-    assert!(survivors.is_empty(), "unexpected surviving pids: {survivors:?}");
+    assert!(
+        survivors.is_empty(),
+        "unexpected surviving pids: {survivors:?}"
+    );
     assert_all_dead_within(&pids, Duration::from_secs(10));
+    // Calling kill_tree() a second time is an idempotent no-op.
+    assert!(managed.kill_tree().is_empty());
 }
 
 fn normal_turn_exit_leaves_background_server_alive() {
@@ -268,7 +297,11 @@ fn normal_turn_exit_leaves_background_server_alive() {
     let pid_file = dir.path().join("pids.txt");
     let mut managed = spawn_managed("parent_normal_exit_with_server", &pid_file);
 
-    let pids = wait_for_labels(&pid_file, &["parent", "grandchild"], Duration::from_secs(10));
+    let pids = wait_for_labels(
+        &pid_file,
+        &["parent", "grandchild"],
+        Duration::from_secs(10),
+    );
     let server_pid = pids
         .iter()
         .find(|(l, _)| l == "grandchild")
@@ -297,15 +330,68 @@ fn stop_ends_detached_setsid_child() {
     let pid_file = dir.path().join("pids.txt");
     let mut managed = spawn_managed("parent_setsid_child", &pid_file);
 
-    let pids = wait_for_labels(&pid_file, &["parent", "setsid_child"], Duration::from_secs(10));
+    let pids = wait_for_labels(
+        &pid_file,
+        &["parent", "setsid_child"],
+        Duration::from_secs(10),
+    );
     let detached_pid = pids
         .iter()
         .find(|(l, _)| l == "setsid_child")
         .expect("setsid_child pid")
         .1;
-    assert!(is_pid_alive(detached_pid), "setsid child should be alive before Stop");
+    assert!(
+        is_pid_alive(detached_pid),
+        "setsid child should be alive before Stop"
+    );
 
     let survivors = managed.kill_tree();
-    assert!(survivors.is_empty(), "unexpected surviving pids: {survivors:?}");
+    assert!(
+        survivors.is_empty(),
+        "unexpected surviving pids: {survivors:?}"
+    );
+    assert_all_dead_within(&pids, Duration::from_secs(10));
+    // Calling kill_tree() a second time is an idempotent no-op.
+    assert!(managed.kill_tree().is_empty());
+}
+
+#[cfg(unix)]
+fn stop_ends_detached_setsid_child_after_graceful_parent_exit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("pids.txt");
+    let mut managed = spawn_managed("parent_setsid_then_exit", &pid_file);
+
+    let pids = wait_for_labels(
+        &pid_file,
+        &["parent", "setsid_child"],
+        Duration::from_secs(10),
+    );
+    let detached_pid = pids
+        .iter()
+        .find(|(l, _)| l == "setsid_child")
+        .expect("setsid_child pid")
+        .1;
+    assert!(
+        is_pid_alive(detached_pid),
+        "setsid child should be alive before Stop"
+    );
+
+    // Snapshot while parent is still alive (as drivers do when Stop is requested),
+    // then let parent exit cleanly (reparenting the setsid child), then run kill_tree().
+    managed.snapshot_descendants();
+    assert!(
+        managed.wait_for(Duration::from_secs(5)),
+        "parent should exit cleanly"
+    );
+    assert!(
+        is_pid_alive(detached_pid),
+        "setsid child should outlive parent until kill_tree()"
+    );
+
+    let survivors = managed.kill_tree();
+    assert!(
+        survivors.is_empty(),
+        "unexpected surviving pids: {survivors:?}"
+    );
     assert_all_dead_within(&pids, Duration::from_secs(10));
 }

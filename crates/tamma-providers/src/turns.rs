@@ -3866,15 +3866,22 @@ impl ActiveTurnRegistry {
         }
     }
 
-    /// Cancels every live turn belonging to `thread_id` (as a sub-thread) or to `project_id`'s
-    /// orchestrator chat route (`orc-{project_id}` and `orc-{project_id}:*` busy-message keys).
-    pub fn cancel_thread_turns(&self, project_id: &str, thread_id: &str) -> usize {
+    /// Cancels every live turn belonging to `thread_id` (as a sub-thread) and, when
+    /// `include_project_orc` is true (root thread), any live turn on `project_id`'s orchestrator
+    /// chat route (`orc-{project_id}` and `orc-{project_id}:*` busy-message keys).
+    pub fn cancel_thread_turns(
+        &self,
+        project_id: &str,
+        thread_id: &str,
+        include_project_orc: bool,
+    ) -> usize {
         let orc_key = format!("orc-{project_id}");
         let orc_prefix = format!("{orc_key}:");
         let mut count = 0;
         for turn in self.lock().values() {
             let matches_sub = turn.sub_thread_id.as_deref() == Some(thread_id);
-            let matches_orc = !project_id.is_empty()
+            let matches_orc = include_project_orc
+                && !project_id.is_empty()
                 && turn.project_id.as_deref() == Some(project_id)
                 && turn.sub_thread_id.is_none()
                 && (turn.workflow_id == orc_key || turn.workflow_id.starts_with(&orc_prefix));

@@ -83,6 +83,8 @@ impl ClaudeTransport {
 /// Process control for a peer.
 pub(crate) trait PeerProcess: Send {
     fn kill(&mut self);
+    /// Snapshots live descendants before a graceful protocol interrupt.
+    fn snapshot_descendants(&mut self) {}
     /// Waits up to `timeout` for exit; `true` when the peer has exited.
     fn wait_for(&mut self, timeout: Duration) -> bool;
     /// OS process ID of the peer when backed by a child process.
@@ -169,6 +171,10 @@ impl PeerProcess for ChildProcess {
             cb();
         }
         let _survivors = self.child.kill_tree();
+    }
+
+    fn snapshot_descendants(&mut self) {
+        self.child.snapshot_descendants();
     }
 
     fn pid(&self) -> Option<u32> {
@@ -267,7 +273,7 @@ fn spawn_peer(
     let mut cmd = Cmd::new(resolved);
     // The agent CLI for a turn.
     cmd.act_as("model.turn");
-    crate::process_tree::configure_command(&mut cmd);
+    crate::process_tree::configure_command(&mut cmd, false);
     cmd.args(args)
         .env_clear()
         .envs(ctx.env.vars())
@@ -278,13 +284,12 @@ fn spawn_peer(
         .stderr(Stdio::piped());
     cmd.current_dir(ctx.cwd.as_ref().unwrap_or(&ctx.profile_root));
     ProviderError::seal_before_launch(&ctx.agent_pids)?;
-    let mut child = crate::process_tree::ManagedChild::new(cmd.spawn_retrying().map_err(not_started)?);
+    let mut child =
+        crate::process_tree::ManagedChild::new(cmd.spawn_retrying().map_err(not_started)?);
     let pid_guard = ctx.agent_pids.register(child.id());
-    let (Some(stdin), Some(stdout), Some(stderr)) = (
-        child.take_stdin(),
-        child.take_stdout(),
-        child.take_stderr(),
-    ) else {
+    let (Some(stdin), Some(stdout), Some(stderr)) =
+        (child.take_stdin(), child.take_stdout(), child.take_stderr())
+    else {
         let _ = child.kill_tree();
         return Err(ProviderError::new(
             ErrorKind::Unavailable,
@@ -1711,6 +1716,7 @@ fn drive_inner(
             }
         }
         if exec.cancel.is_cancelled() && !interrupted {
+            peer.process.snapshot_descendants();
             interrupt_seq += 1;
             peer.send(&wire.interrupt_frame(interrupt_seq));
             interrupted = true;
