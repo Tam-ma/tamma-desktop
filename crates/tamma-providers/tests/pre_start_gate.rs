@@ -16,9 +16,10 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tamma_core::ErrorCode;
 use tamma_providers::clock::SystemClock;
-use tamma_providers::driver::{CollectingSink, ErrorKind, ProviderError, TurnExecutionContext};
+use tamma_providers::driver::{CollectingSink, ProviderError, TurnExecutionContext};
 use tamma_providers::drivers::ScriptedFactory;
 use tamma_providers::pre_start::{PreStartGate, PreStartRequest, PreStartVerdict};
+use tamma_providers::usage::WindowKind;
 use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
 
 fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
@@ -111,10 +112,10 @@ fn pre_start_gate_runs_before_every_attempt_including_failover() {
     });
     hub.set_pre_start_gate(gate.clone());
 
-    // Attempt 1 hits a rate limit, triggering automatic failover to `backup` (different vendor).
+    // Attempt 1 hits a quota exhaustion, triggering automatic failover to `backup`.
     factory
         .account("primary")
-        .fail_next_turn(ProviderError::new(ErrorKind::RateLimited, "rate limited"));
+        .fail_next_turn(ProviderError::quota("weekly", WindowKind::Weekly, None));
 
     let turn: tamma_providers::hub::TurnSpec = spec(json!({
         "workflow_id": "wf-failover",
