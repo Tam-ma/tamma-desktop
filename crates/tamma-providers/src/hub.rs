@@ -224,6 +224,8 @@ struct AcpLoginIdentity {
     binary: String,
     folder: Option<String>,
     credential_generation: u64,
+    /// Project monthly spend-limit state observed BEFORE this attempt reserved its own hold.
+    spend_over_limit_before_hold: bool,
 }
 
 impl AcpLoginIdentity {
@@ -4835,6 +4837,8 @@ struct Dispatch {
     fence: crate::lease::AttemptFence,
     selection: Selection,
     credential_generation: u64,
+    /// Project monthly spend-limit state observed BEFORE this attempt reserved its own hold.
+    spend_over_limit_before_hold: bool,
     /// Taken from durable state before a Claude resume and used only on verified success.
     prior_watermark: Option<Micros>,
     /// When the driver was handed the turn (for the usage record's duration).
@@ -9629,6 +9633,11 @@ impl ProviderHub {
                         )
                     })
                     .flatten();
+                let spend_over_limit_before_hold = spec
+                    .project_id
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .is_some_and(|p| inner.state.cost.project_month_over_limit(p, now));
                 if inst.billing == Billing::Api {
                     let attr = Attribution {
                         attempt_id: &fence.attempt_id,
@@ -10024,6 +10033,7 @@ impl ProviderHub {
                     fence,
                     selection,
                     credential_generation: inst.credential_generation,
+                    spend_over_limit_before_hold,
                     prior_watermark,
                     started_at_ms: self.now(),
                     started: std::time::Instant::now(),
@@ -10092,9 +10102,8 @@ impl ProviderHub {
             }
 
             let pre_start_verdict = {
-                let spend_over_limit = self.project_spend_over_limit(spec.project_id.as_deref());
-                let is_subscription =
-                    dispatch.ctx.instance.billing == crate::registry::Billing::Subscription;
+                let is_metered_api = dispatch.ctx.instance.billing == Billing::Api;
+                let driver_wire = dispatch.ctx.instance.driver.wire();
                 let write_turn = spec.approval_policy.worktree_edits
                     || spec.role.as_deref().is_some_and(|r| {
                         matches!(
@@ -10115,11 +10124,11 @@ impl ProviderHub {
                     role: spec.role.as_deref(),
                     stage_id: spec.stage_id.as_deref(),
                     instance_id: dispatch.ctx.instance.instance_id.as_str(),
-                    driver: dispatch.ctx.instance.driver.wire(),
-                    is_subscription,
+                    driver: &driver_wire,
+                    is_metered_api,
                     attempt_index: attempts.len(),
                     write_turn,
-                    spend_over_limit,
+                    spend_over_limit: dispatch.spend_over_limit_before_hold,
                 })
             };
             if let crate::pre_start::PreStartVerdict::Deny { code, message } = pre_start_verdict {
@@ -10127,11 +10136,9 @@ impl ProviderHub {
                 let _ = inner.attempts.finish(&dispatch.fence);
                 inner.state.cost.release(&dispatch.fence.attempt_id);
                 let _ = self.save(&inner);
-                return Err(
-                    HubError::conflict("TURN.NOT_ALLOWED", message.clone()).with_data(
-                        crate::pre_start::PreStartVerdict::denial_payload(code, &message),
-                    ),
-                );
+                return Err(HubError::conflict(message.clone()).with_data(
+                    crate::pre_start::PreStartVerdict::denial_payload(code, &message),
+                ));
             }
 
             let (tamma_configured, handshake) =
