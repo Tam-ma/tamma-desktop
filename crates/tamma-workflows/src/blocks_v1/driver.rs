@@ -492,22 +492,22 @@ impl<'a> BlockDriver<'a> {
                     out.push(block_prefixed);
                     continue;
                 }
-                // Check for a unique step with trailing `/{raw}` in earlier blocks (CONTRACT 337).
+                // Check prior steps across the run with matching trailing `/{raw}` (or legacy
+                // bare `raw`). Per CONTRACT line 337, if ambiguity survives validation and multiple
+                // steps match, include ALL matching steps (oldest-first) rather than dropping work.
                 let suffix = format!("/{raw}");
                 let matches: Vec<&str> = all_prior
                     .iter()
                     .map(|v| v.step_id.as_str())
-                    .filter(|id| id.ends_with(&suffix))
+                    .filter(|id| *id == raw || id.ends_with(&suffix))
                     .collect();
-                if matches.len() == 1 {
-                    out.push(matches[0].to_owned());
+                if !matches.is_empty() {
+                    for m in matches {
+                        out.push(m.to_owned());
+                    }
                     continue;
                 }
-                if super::safety::latest_version(conn, run_id, raw)?.is_some() {
-                    out.push(raw.to_owned());
-                } else {
-                    out.push(part_prefixed.unwrap_or(block_prefixed));
-                }
+                out.push(part_prefixed.unwrap_or(block_prefixed));
             }
             return Ok(out);
         }

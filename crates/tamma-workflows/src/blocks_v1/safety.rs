@@ -546,10 +546,12 @@ pub fn lookup_and_clean_sections(
                 }
                 n += 1;
             }
-            chosen.unwrap_or_else(|| {
+            chosen.unwrap_or_else(|| loop {
                 let fallback = format!("{base_heading} {n}");
-                used_names.insert(fallback.clone());
-                fallback
+                if used_names.insert(fallback.clone()) {
+                    return fallback;
+                }
+                n += 1;
             })
         };
         let clean_body = match matched_body {
