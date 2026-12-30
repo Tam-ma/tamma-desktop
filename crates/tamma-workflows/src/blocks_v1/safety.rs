@@ -365,6 +365,43 @@ pub fn latest_version(
     .map_err(Into::into)
 }
 
+/// Lists the newest saved version of EVERY step in `run_id`, oldest first (by `created_at ASC,
+/// rowid ASC`), so a step without `reads` receives the newest result of every task and look that
+/// ran before it across all blocks.
+pub fn list_all_latest_versions_oldest_first(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Vec<SavedTextVersion>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.step_id, t.version, t.text, t.sha256, t.is_only_a_part, t.created_at
+         FROM blocks_v1_texts t
+         INNER JOIN (
+             SELECT step_id, MAX(version) AS max_ver
+             FROM blocks_v1_texts
+             WHERE run_id = ?1
+             GROUP BY step_id
+         ) latest
+         ON t.step_id = latest.step_id AND t.version = latest.max_ver
+         WHERE t.run_id = ?1
+         ORDER BY t.created_at ASC, t.rowid ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![run_id], |r| {
+            let v: i64 = r.get(1)?;
+            Ok(SavedTextVersion {
+                run_id: run_id.to_owned(),
+                step_id: r.get(0)?,
+                version: u32::try_from(v).unwrap_or(0),
+                text: r.get(2)?,
+                sha256: r.get(3)?,
+                is_only_a_part: r.get::<_, i64>(4)? != 0,
+                created_at: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// Lists every step of `run_id` whose newest saved result is marked `is_only_a_part == true`,
 /// derived directly from saved results (never from open points) so cards and end reports always
 /// name every partial result even after "Go on without it" or "Work on it again".
@@ -473,22 +510,43 @@ pub fn clean_json_value_everywhere(
 /// Looks up requested `sections` by their ORIGINAL (uncleaned) heading in `headings_in_work`,
 /// then cleans BOTH the heading and the matched body for display/storage.
 ///
-/// Returns a `Vec` preserving every requested section in order so two distinct headings that
-/// become equal after cleaning never swallow one another.
+/// Returns a `Vec` preserving every requested section in deterministic list order; if two
+/// distinct headings clean to the same text, subsequent occurrences receive `" (2)"`, `" (3)"`,
+/// ... (without reintroducing any private value) so neither swallows the other and the original
+/// uncleaned heading is never saved.
 pub fn lookup_and_clean_sections(
     sections_requested: &[&str],
     headings_in_work: &[(String, String)],
     private_values: &[String],
 ) -> Result<Vec<(String, Option<String>)>> {
     let mut out = Vec::with_capacity(sections_requested.len());
+    let mut seen_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for &orig_heading in sections_requested {
         let matched_body = headings_in_work
             .iter()
             .find(|(h, _)| h == orig_heading)
             .map(|(_, body)| body.as_str());
-        let clean_heading = scan_and_clean(orig_heading, private_values)
+        let base_heading = scan_and_clean(orig_heading, private_values)
             .map_err(|e| WorkflowError::invalid(e.reason))?
             .text;
+        let count = seen_counts.entry(base_heading.clone()).or_insert(0);
+        *count += 1;
+        let clean_heading = if *count == 1 {
+            base_heading
+        } else {
+            let mut n = *count;
+            let mut chosen: Option<String> = None;
+            for _ in 0..1024 {
+                let candidate = format!("{base_heading} ({n})");
+                if scan_and_clean(&candidate, private_values).is_ok_and(|c| c.redacted_count == 0) {
+                    chosen = Some(candidate);
+                    break;
+                }
+                n += 1;
+            }
+            chosen.unwrap_or_else(|| format!("{base_heading} {n}"))
+        };
         let clean_body = match matched_body {
             Some(body) => Some(
                 scan_and_clean(body, private_values)

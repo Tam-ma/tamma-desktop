@@ -305,6 +305,9 @@ fn unshown_change_between_card_and_answer_is_refused_and_sections_extract_real_h
         shown_digest_seen: String,
     }
     impl DriverPort for MutatingBetweenCardAndAnswerPort {
+        fn work_is_showable(&mut self, _run_id: &str, _stage: &Value) -> bool {
+            true
+        }
         fn live_work_snapshot(
             &mut self,
             _run_id: &str,
@@ -469,8 +472,9 @@ fn retry_loop_retries_failed_try_and_shows_failed_step_card_at_cap_and_delivers_
         assert_eq!(
             out,
             DriverOutcome::NeedsFailedStepCard {
-                stage_id: "s_ai".into(),
-                try_count: 2
+                stage_id: "b1/s_ai".into(),
+                try_count: 3,
+                last_reason: Some("step failed".into()),
             }
         );
     }

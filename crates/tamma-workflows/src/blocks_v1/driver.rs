@@ -117,20 +117,35 @@ pub struct ServerBlock {
 /// External IO / UI port implemented by production daemon adapters or deterministic test doubles.
 pub trait DriverPort {
     /// Supplies the live pre-start facts (account, verified program, spend/permission state,
-    /// project id) before an AI `task` starts. Returning `None` (unknown) fails closed and refuses
-    /// launching the AI.
+    /// project id) before an AI `task` or `check` starts. Returning `None` (unknown) fails closed
+    /// and refuses launching the AI.
     fn pre_start_input(&mut self, _run_id: &str, _stage: &Value) -> Option<PreStartInput> {
         None
     }
-    /// Optionally supplies the live work snapshot right after `answer_question` returns (to detect
-    /// unshown changes between card display and answer). Returning `None` reads live state from
-    /// SQLite.
+    /// Supplies the live work snapshot right after `answer_question` returns (to detect unshown
+    /// changes — including files changed from outside — between card display and answer).
+    /// Returning `None` (unknown) fails closed and prevents accepting `yes`.
     fn live_work_snapshot(&mut self, _run_id: &str, _stage: &Value) -> Option<LiveWorkSnapshot> {
         None
     }
     /// Whether the work shown on an `ask` card is showable (`false` strips every `yes` option).
+    /// Defaults to `false` (fail closed) so unknown never permits `yes`.
     fn work_is_showable(&mut self, _run_id: &str, _stage: &Value) -> bool {
-        true
+        false
+    }
+    /// Configured number of retries AFTER the first try (CONTRACT: default `2`, meaning 3 starts
+    /// in all before showing the failed-step card).
+    fn max_retries_after_first(&self) -> u32 {
+        2
+    }
+    /// Optional git-derived summary of project areas for steps that may read the project.
+    /// Returning `None` emits `"The areas can't be listed"` when the step may read the project.
+    fn project_areas_summary(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
+        None
+    }
+    /// Optional summary of files changed in the run, provided to `check` steps.
+    fn changed_files_summary(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
+        None
     }
     /// Executes an AI `task` or `check` step and returns its reply + chosen option word.
     fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>);
@@ -138,6 +153,12 @@ pub trait DriverPort {
     fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer;
     /// Runs a deterministic local `look` step and returns one of `stage["options"]`.
     fn run_look(&mut self, stage: &Value) -> String;
+    /// Runs a deterministic local `look` step and returns `(optional_result_text, chosen_option)`.
+    /// The result text (or `chosen_option` when `None`) is saved in `blocks_v1_texts` under the
+    /// canonical `box/step` name so downstream steps can read it.
+    fn run_look_with_text(&mut self, stage: &Value) -> (Option<String>, String) {
+        (None, self.run_look(stage))
+    }
     /// Runs a deterministic local `record` step and returns `(note_text, chosen_option)`.
     fn run_record(&mut self, stage: &Value) -> (String, String);
 }
@@ -150,8 +171,13 @@ pub enum DriverOutcome {
     /// A `task` failed or lacked a required document, but retry budget remains -> stay on
     /// `stage_id` and retry.
     StepRetryScheduled { stage_id: String, try_count: u32 },
-    /// A `task` exhausted its retry cap -> show the app's own failed-step card.
-    NeedsFailedStepCard { stage_id: String, try_count: u32 },
+    /// A `task` exhausted its retry cap -> show the app's own failed-step card with the last
+    /// cleaned failure reason.
+    NeedsFailedStepCard {
+        stage_id: String,
+        try_count: u32,
+        last_reason: Option<String>,
+    },
     /// Assembled step brief exceeded the AI context window without silent truncation.
     BriefTooLong {
         total_bytes: usize,
@@ -409,6 +435,57 @@ impl<'a> BlockDriver<'a> {
         };
         save_driver_state(self.conn, &st, now)?;
         Ok(Ok(st))
+    }
+
+    /// Returns the canonical step name (`box/step`, or `box/part/step` inside a sub-part) used
+    /// consistently across results, tries, notes, open points, and AI starts so two blocks with a
+    /// step of the same bare name never overwrite each other.
+    pub fn canonical_step_name(st: &PersistedDriverState, frame: &DriverFrame) -> String {
+        if frame.map_name == "inside" {
+            format!("{}/{}", st.block_id, frame.stage_id)
+        } else {
+            format!("{}/{}/{}", st.block_id, frame.map_name, frame.stage_id)
+        }
+    }
+
+    /// Resolves `stage["reads"]` into canonical step names:
+    /// - Explicit `box/step` entries are kept as-is.
+    /// - Bare `step` entries resolve to `{current_block_id}/{step}` (falling back to bare `step`
+    ///   only if no prefixed version exists and a legacy bare row exists).
+    /// - When `reads` is absent (not present on `stage`), returns the newest saved version of
+    ///   every task and look that ran before this step across all blocks, oldest first (excluding
+    ///   `current_canonical_step`, which is provided separately as own last result).
+    fn resolve_read_step_names(
+        conn: &Connection,
+        run_id: &str,
+        block_id: &str,
+        stage: &Value,
+        current_canonical_step: &str,
+    ) -> Result<Vec<String>> {
+        if let Some(arr) = stage.get("reads").and_then(Value::as_array) {
+            let mut out = Vec::with_capacity(arr.len());
+            for raw in arr.iter().filter_map(Value::as_str) {
+                if raw.contains('/') {
+                    out.push(raw.to_owned());
+                } else {
+                    let prefixed = format!("{block_id}/{raw}");
+                    if super::safety::latest_version(conn, run_id, &prefixed)?.is_some() {
+                        out.push(prefixed);
+                    } else if super::safety::latest_version(conn, run_id, raw)?.is_some() {
+                        out.push(raw.to_owned());
+                    } else {
+                        out.push(prefixed);
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        let prior = super::safety::list_all_latest_versions_oldest_first(conn, run_id)?;
+        Ok(prior
+            .into_iter()
+            .map(|v| v.step_id)
+            .filter(|id| id != current_canonical_step)
+            .collect())
     }
 
     fn current_map<'b>(block: &'b ServerBlock, map_name: &str) -> Result<&'b Value> {
@@ -790,13 +867,15 @@ impl<'a> BlockDriver<'a> {
             });
         }
 
+        let canonical_step = Self::canonical_step_name(st, &top_frame);
         let kind = stage
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
 
         match kind {
-            "task" => {
+            "task" | "check" => {
+                let is_check = kind == "check" || stage.get("check").is_some();
                 self.start_seq += 1;
                 let start_id = format!(
                     "{}:b{}:s{}:{}",
@@ -805,37 +884,92 @@ impl<'a> BlockDriver<'a> {
                     self.start_seq,
                     uuid::Uuid::new_v4()
                 );
-                let reads_owned: Vec<String> = stage
-                    .get("reads")
+                let reads_owned = Self::resolve_read_step_names(
+                    self.conn,
+                    &block.run_id,
+                    &st.block_id,
+                    stage,
+                    &canonical_step,
+                )?;
+                let reads_refs: Vec<&str> = reads_owned.iter().map(String::as_str).collect();
+                let done_when_str = stage.get("done_when").and_then(Value::as_str);
+                let done_when_doc = done_when_str == Some("document");
+                // CONTRACT line 71: `max_retries_after_first` retries after the first try =>
+                // `total_starts = max_retries_after_first + 1` starts in all (default 2 => 3).
+                let total_starts = port.max_retries_after_first().saturating_add(1).max(1);
+                let stage_brief = stage.get("brief").and_then(Value::as_str);
+                let role = stage.get("role").and_then(Value::as_str);
+                let uses_skills: Vec<String> = stage
+                    .get("uses")
                     .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
+                    .map(|a| {
+                        a.iter()
                             .filter_map(Value::as_str)
                             .map(str::to_owned)
                             .collect()
                     })
                     .unwrap_or_default();
-                let reads_refs: Vec<&str> = reads_owned.iter().map(String::as_str).collect();
-                let done_when_doc =
-                    stage.get("done_when").and_then(Value::as_str) == Some("document");
-                let max_tries = block
-                    .settings
-                    .get("max_tries")
-                    .and_then(|s| s.get("default"))
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .filter(|&v| v > 0)
-                    .unwrap_or(3);
-                let stage_brief = stage.get("brief").and_then(Value::as_str);
+                let acceptance_checks: Vec<String> = stage
+                    .get("acceptance_checks")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let request_text = block
+                    .inputs
+                    .get("request")
+                    .and_then(Value::as_str)
+                    .or_else(|| block.inputs.get("prompt").and_then(Value::as_str));
+                let own_last_result = if is_check {
+                    None
+                } else {
+                    super::safety::latest_version(self.conn, &block.run_id, &canonical_step)?
+                        .map(|v| v.text)
+                };
+                let may_read_project = stage
+                    .get("allowed_tools")
+                    .or_else(|| stage.get("tools"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| {
+                        a.iter().filter_map(Value::as_str).any(|t| {
+                            matches!(
+                                t,
+                                "read"
+                                    | "edit"
+                                    | "run"
+                                    | "read_files"
+                                    | "edit_files"
+                                    | "run_commands"
+                                    | "git"
+                            )
+                        })
+                    });
+
+                // Valid option words declared on this stage (`stage["options"]`).
+                let valid_options: Vec<String> = stage
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
 
                 // Clean the stage JSON through the single outbound cleaner BEFORE handing it to
-                // the port (for both pre-start lookup and task execution).
+                // the port (for pre-start lookup, project areas, changed files, and task execution).
                 let cleaned_stage =
                     super::safety::clean_json_value_everywhere(stage, private_values)?;
 
                 // Pull real pre-start facts from the port; unknown (`None`) fails closed directly
-                // without constructing any synthetic `PreStartInput`.
-                let Some(pre) = port.pre_start_input(&block.run_id, &cleaned_stage) else {
+                // without constructing any synthetic `PreStartInput`. Override `step_id` with the
+                // driver's canonical `box/step` name so results/tries/open points never collide.
+                let Some(mut pre) = port.pre_start_input(&block.run_id, &cleaned_stage) else {
                     return Ok(DriverOutcome::PreStartBlocked(
                         PreStartDecision::ShowStartCard(StartCard {
                             reason: "pre-start facts are unavailable for this AI step".to_owned(),
@@ -846,6 +980,38 @@ impl<'a> BlockDriver<'a> {
                             cannot_be_allowed: true,
                         }),
                     ));
+                };
+                pre.step_id = canonical_step.clone();
+
+                // Load pending person's words newest-first (CONTRACT: newest first).
+                let pending_words_raw =
+                    super::choice_with_words::undelivered_words(self.conn, &block.run_id)?;
+                let pending_word_ids: Vec<String> =
+                    pending_words_raw.iter().map(|(id, _)| id.clone()).collect();
+                let person_words_newest_first: Vec<String> = pending_words_raw
+                    .into_iter()
+                    .rev()
+                    .map(|(_, w)| w)
+                    .collect();
+
+                let project_areas = port.project_areas_summary(&block.run_id, &cleaned_stage);
+                let changed_files = if is_check {
+                    port.changed_files_summary(&block.run_id, &cleaned_stage)
+                } else {
+                    None
+                };
+
+                let extra_brief = step_progress::ExtraBriefInputs {
+                    stage_brief,
+                    role,
+                    uses_skills: &uses_skills,
+                    done_when: done_when_str,
+                    acceptance_checks: &acceptance_checks,
+                    request_text,
+                    own_last_result: own_last_result.as_deref(),
+                    is_check,
+                    changed_files_summary: changed_files.as_deref(),
+                    may_read_project,
                 };
 
                 let split_fault = self.faults.split_driver_state_write;
@@ -864,12 +1030,12 @@ impl<'a> BlockDriver<'a> {
                         &block.run_id,
                         &start_id,
                         &pre,
-                        stage_brief,
+                        &extra_brief,
                         &reads_refs,
                         done_when_doc,
-                        max_tries,
-                        &[],
-                        None,
+                        total_starts,
+                        &person_words_newest_first,
+                        project_areas.as_deref(),
                         private_values,
                         server_caps,
                         where_checked_this_session,
@@ -877,8 +1043,56 @@ impl<'a> BlockDriver<'a> {
                         now,
                         |brief| {
                             let (reply, opt) = port.run_task(&cleaned_stage, brief);
-                            *chosen_override.borrow_mut() = opt;
-                            reply
+                            match reply {
+                                AiStepReply::Done { text, has_document } => {
+                                    // An answer without an option word or with an unknown option
+                                    // word is an unusable try (keep any produced text, count the
+                                    // try, never map silently to `done` or roll back uncounted).
+                                    match opt {
+                                        None => AiStepReply::Unusable {
+                                            maybe_text: Some(text),
+                                            reason: "AI reply did not include an option word"
+                                                .to_owned(),
+                                        },
+                                        Some(ref w)
+                                            if !valid_options.is_empty()
+                                                && !valid_options.iter().any(|v| v == w) =>
+                                        {
+                                            AiStepReply::Unusable {
+                                                maybe_text: Some(text),
+                                                reason: format!(
+                                                    "AI reply used unknown option word `{w}`"
+                                                ),
+                                            }
+                                        }
+                                        Some(w) => {
+                                            *chosen_override.borrow_mut() = Some(w);
+                                            AiStepReply::Done { text, has_document }
+                                        }
+                                    }
+                                }
+                                AiStepReply::OnlyAPart { text } => {
+                                    if let Some(ref w) = opt {
+                                        if w != "a_part"
+                                            && !valid_options.is_empty()
+                                            && !valid_options.iter().any(|v| v == w)
+                                        {
+                                            return AiStepReply::Unusable {
+                                                maybe_text: Some(text),
+                                                reason: format!(
+                                                    "AI reply used unknown option word `{w}`"
+                                                ),
+                                            };
+                                        }
+                                    }
+                                    *chosen_override.borrow_mut() = opt;
+                                    AiStepReply::OnlyAPart { text }
+                                }
+                                other => {
+                                    *chosen_override.borrow_mut() = opt;
+                                    other
+                                }
+                            }
                         },
                         |tx, default_route_key| {
                             let opt_owned = chosen_override.borrow().clone();
@@ -908,6 +1122,22 @@ impl<'a> BlockDriver<'a> {
                     out
                 };
 
+                // Mark pending words delivered once the AI actually ran and received them.
+                if !pending_word_ids.is_empty()
+                    && matches!(
+                        step_out,
+                        RunnerStepOutcome::StepSaved { .. }
+                            | RunnerStepOutcome::StepBlocked { .. }
+                            | RunnerStepOutcome::StepRetryOrFailedCard { .. }
+                    )
+                {
+                    let _ = super::choice_with_words::mark_words_delivered_to_ai(
+                        self.conn,
+                        &block.run_id,
+                        &pending_word_ids,
+                    );
+                }
+
                 match step_out {
                     RunnerStepOutcome::BlockedByGate(dec) => Ok(DriverOutcome::BlockedByGate(dec)),
                     RunnerStepOutcome::PreStartBlocked(dec) => {
@@ -930,13 +1160,20 @@ impl<'a> BlockDriver<'a> {
                         cap_reached,
                     } => {
                         if cap_reached {
+                            let last_reason = step_progress::get_step_try_state(
+                                self.conn,
+                                &block.run_id,
+                                &canonical_step,
+                            )?
+                            .last_failed_reason;
                             Ok(DriverOutcome::NeedsFailedStepCard {
-                                stage_id: top_frame.stage_id,
+                                stage_id: canonical_step,
                                 try_count,
+                                last_reason,
                             })
                         } else {
                             Ok(DriverOutcome::StepRetryScheduled {
-                                stage_id: top_frame.stage_id,
+                                stage_id: canonical_step,
                                 try_count,
                             })
                         }
@@ -975,7 +1212,7 @@ impl<'a> BlockDriver<'a> {
                     );
                     let out = runner.check_pre_step_gate(
                         &block.run_id,
-                        &top_frame.stage_id,
+                        &canonical_step,
                         server_caps,
                         where_checked_this_session,
                         old_ai_confirmed_gone,
@@ -1028,19 +1265,15 @@ impl<'a> BlockDriver<'a> {
                         }
                     };
 
-                // Load REAL shown version/digest across ALL `reads` steps (so a change to ANY
-                // read step invalidates the approval) and extract REAL markdown headings from
-                // their saved texts.
-                let reads_owned: Vec<String> = stage
-                    .get("reads")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                // Load REAL shown version/digest across ALL `reads` steps (resolved to canonical
+                // `box/step` names) and extract REAL markdown headings from their saved texts.
+                let reads_owned = Self::resolve_read_step_names(
+                    self.conn,
+                    &block.run_id,
+                    &st.block_id,
+                    stage,
+                    &canonical_step,
+                )?;
                 let mut headings_in_work: Vec<(String, String)> = Vec::new();
                 let (shown_version, shown_digest) = Self::compute_reads_snapshot(
                     self.conn,
@@ -1055,7 +1288,7 @@ impl<'a> BlockDriver<'a> {
                 let card = ShownCard {
                     run_id: block.run_id.clone(),
                     question_id: qid.clone(),
-                    step_id: top_frame.stage_id.clone(),
+                    step_id: canonical_step.clone(),
                     shown_version,
                     shown_digest,
                     work_showable,
@@ -1098,14 +1331,15 @@ impl<'a> BlockDriver<'a> {
                 let cleaned_card_surface =
                     super::safety::clean_json_value_everywhere(&raw_card_surface, private_values)?;
                 self.observed.push(ObservedEvent::OutboundSurfaceObserved {
-                    surface: format!("card:{}", top_frame.stage_id),
+                    surface: format!("card:{canonical_step}"),
                     raw_record: cleaned_card_surface.to_string(),
                 });
 
                 let ans = port.answer_question(&cleaned_stage, &card);
 
-                // Read LIVE work snapshot AFTER the answer arrives across ALL `reads` steps; if
-                // open points become unreadable, fail closed with the recovery card.
+                // Read LIVE work snapshot AFTER the answer arrives across ALL `reads` steps.
+                // When the port cannot supply a live work snapshot (`None`), unknown MUST take
+                // `yes` away (never trust SQLite alone, which cannot see outside file changes).
                 let live = if let Some(from_port) =
                     port.live_work_snapshot(&block.run_id, &cleaned_stage)
                 {
@@ -1135,8 +1369,14 @@ impl<'a> BlockDriver<'a> {
                                 ));
                             }
                         };
-                    let (live_ver, live_dig) =
-                        Self::compute_reads_snapshot(self.conn, &block.run_id, &reads_owned, None)?;
+                    let (live_ver, live_dig) = if ans.is_yes {
+                        (
+                            card.shown_version.saturating_add(1),
+                            "live-work-snapshot-unavailable".to_owned(),
+                        )
+                    } else {
+                        Self::compute_reads_snapshot(self.conn, &block.run_id, &reads_owned, None)?
+                    };
                     LiveWorkSnapshot {
                         version: live_ver,
                         digest: live_dig,
@@ -1171,8 +1411,26 @@ impl<'a> BlockDriver<'a> {
                         old_ai_confirmed_gone,
                         now,
                         |tx, outcome| {
-                            if matches!(outcome, AnswerOutcome::Accepted { .. }) && !split_fault {
-                                save_driver_state_in_tx(tx, &next_st, now)?;
+                            if matches!(outcome, AnswerOutcome::Accepted { .. }) {
+                                if let Some(raw_words) =
+                                    ans.words.as_deref().filter(|w| !w.trim().is_empty())
+                                {
+                                    let word_id =
+                                        format!("{canonical_step}:w:{}", uuid::Uuid::new_v4());
+                                    let _ = super::choice_with_words::save_pending_words_in_tx(
+                                        tx,
+                                        &block.run_id,
+                                        &word_id,
+                                        &qid,
+                                        &ans.choice,
+                                        raw_words,
+                                        private_values,
+                                        now,
+                                    )?;
+                                }
+                                if !split_fault {
+                                    save_driver_state_in_tx(tx, &next_st, now)?;
+                                }
                             }
                             Ok(())
                         },
@@ -1217,7 +1475,7 @@ impl<'a> BlockDriver<'a> {
                     );
                     let out = runner.check_pre_step_gate(
                         &block.run_id,
-                        &top_frame.stage_id,
+                        &canonical_step,
                         server_caps,
                         where_checked_this_session,
                         old_ai_confirmed_gone,
@@ -1231,7 +1489,8 @@ impl<'a> BlockDriver<'a> {
                 }
                 let cleaned_stage =
                     super::safety::clean_json_value_everywhere(stage, private_values)?;
-                let opt = port.run_look(&cleaned_stage);
+                let (look_text_opt, opt) = port.run_look_with_text(&cleaned_stage);
+                let saved_look_text = look_text_opt.unwrap_or_else(|| opt.clone());
                 let (next_st, _label, target) = Self::compute_transition(
                     block,
                     st,
@@ -1241,7 +1500,31 @@ impl<'a> BlockDriver<'a> {
                     stage,
                     &opt,
                 )?;
-                save_driver_state(self.conn, &next_st, now)?;
+                let split_fault = self.faults.split_driver_state_write;
+                global_run_locks().with_lock(&block.run_id, || -> Result<()> {
+                    let tx = self
+                        .conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let _ = super::safety::save_cleaned_version_with_part_flag(
+                        &tx,
+                        &block.run_id,
+                        &canonical_step,
+                        &saved_look_text,
+                        false,
+                        private_values,
+                        now,
+                    )?;
+                    if !split_fault {
+                        save_driver_state_in_tx(&tx, &next_st, now)?;
+                    }
+                    tx.commit()?;
+                    Ok(())
+                })?;
+                if split_fault {
+                    return Err(WorkflowError::invalid(
+                        "simulated crash between look result write and driver state write",
+                    ));
+                }
                 *st = next_st;
                 match target {
                     TransitionTarget::NextStage(next_id) => Ok(DriverOutcome::Stepped {
@@ -1262,7 +1545,7 @@ impl<'a> BlockDriver<'a> {
                     );
                     let out = runner.check_pre_step_gate(
                         &block.run_id,
-                        &top_frame.stage_id,
+                        &canonical_step,
                         server_caps,
                         where_checked_this_session,
                         old_ai_confirmed_gone,
@@ -1294,7 +1577,7 @@ impl<'a> BlockDriver<'a> {
                     step_progress::append_record_note_in_tx(
                         &tx,
                         &block.run_id,
-                        &top_frame.stage_id,
+                        &canonical_step,
                         &note,
                         private_values,
                         now,
@@ -1398,13 +1681,49 @@ impl<'a> BlockDriver<'a> {
     }
 
     /// Extracts markdown `#` / `##` / `###` heading sections from saved step text so `sections`
-    /// lookups find real section bodies before cleaning.
+    /// lookups find real section bodies before cleaning. Ignores `#` lines inside fenced code
+    /// blocks (```` ``` ```` or `~~~`).
     pub fn extract_markdown_headings(text: &str) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
         let mut current_heading: Option<String> = None;
         let mut current_body = String::new();
+        let mut active_fence: Option<char> = None;
         for line in text.lines() {
             let trimmed = line.trim_start();
+            if let Some(fence_ch) = active_fence {
+                if (fence_ch == '`' && trimmed.starts_with("```"))
+                    || (fence_ch == '~' && trimmed.starts_with("~~~"))
+                {
+                    active_fence = None;
+                }
+                if current_heading.is_some() {
+                    if !current_body.is_empty() {
+                        current_body.push('\n');
+                    }
+                    current_body.push_str(line);
+                }
+                continue;
+            }
+            if trimmed.starts_with("```") {
+                active_fence = Some('`');
+                if current_heading.is_some() {
+                    if !current_body.is_empty() {
+                        current_body.push('\n');
+                    }
+                    current_body.push_str(line);
+                }
+                continue;
+            }
+            if trimmed.starts_with("~~~") {
+                active_fence = Some('~');
+                if current_heading.is_some() {
+                    if !current_body.is_empty() {
+                        current_body.push('\n');
+                    }
+                    current_body.push_str(line);
+                }
+                continue;
+            }
             if let Some(rest) = trimmed.strip_prefix('#') {
                 let heading_text = rest.trim_start_matches('#').trim();
                 if !heading_text.is_empty() {
