@@ -7205,7 +7205,7 @@
       "site": "conn.execute("
     },
     {
-      "count": 5,
+      "count": 8,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "blocks_v1_answer",
@@ -7213,7 +7213,15 @@
       "site": "tx.execute("
     },
     {
-      "count": 6,
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_consume_card_action",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 8,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "blocks_v1_late_no",

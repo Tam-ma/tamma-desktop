@@ -352,6 +352,59 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
         assert!(words[0].2.contains("[REDACTED]"));
     }
 
+    // Open a newer card before late-No reversal to prove reversal supersedes it so only 1 card is
+    // active, and verify queued directive actions (`server_mismatch` -> `look_again`) are readable
+    // and consumable through `blocks_v1_pending_card_actions` / `blocks_v1_consume_card_action`.
+    let mismatch_card = wf
+        .blocks_v1_open_card(OpenCardSpec {
+            card_id: "card-mismatch-1".into(),
+            run_id: "run-9b".into(),
+            card_kind: "server_mismatch".into(),
+            question_id: "server_mismatch".into(),
+            step_id: "server_mismatch".into(),
+            computer: "comp-9b".into(),
+            flow: "demo".into(),
+            version: "1.0.0".into(),
+            reads: vec![],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            buttons: vec![],
+        })
+        .unwrap();
+    let queued = wf
+        .blocks_v1_answer(json!({ "card_id": mismatch_card, "button_id": "look_again" }))
+        .unwrap();
+    assert_eq!(queued["status"], "action_queued");
+    let pending_acts = wf.blocks_v1_pending_card_actions("run-9b").unwrap();
+    assert_eq!(pending_acts.len(), 1);
+    assert_eq!(pending_acts[0].action, "look_again");
+    wf.blocks_v1_consume_card_action(&pending_acts[0].action_id)
+        .unwrap();
+    assert!(wf
+        .blocks_v1_pending_card_actions("run-9b")
+        .unwrap()
+        .is_empty());
+
+    // Open another unanswered card right before restart + late-No reversal.
+    let _newer_card = wf
+        .blocks_v1_open_card(OpenCardSpec {
+            card_id: "card-newer-before-late-no".into(),
+            run_id: "run-9b".into(),
+            card_kind: "old_ai_running".into(),
+            question_id: "old_ai".into(),
+            step_id: "old_ai".into(),
+            computer: "comp-9b".into(),
+            flow: "demo".into(),
+            version: "1.0.0".into(),
+            reads: vec![],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            buttons: vec![],
+        })
+        .unwrap();
+
     // Restart: drop `wf` and reopen from the same SQLite directory!
     drop(wf);
     let wf2 = open_wf(tmp.path());
@@ -363,6 +416,23 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
 
     {
         let conn = Connection::open(&db_path).unwrap();
+        let open_card_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM blocks_v1_open_cards WHERE run_id = 'run-9b' AND answered = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            open_card_count, 1,
+            "reversal must supersede any newer unanswered card so only 1 card is active"
+        );
+        let remaining_pending_words =
+            choice_with_words::list_all_person_words_newest_first(&conn, "run-9b").unwrap();
+        assert!(
+            remaining_pending_words.is_empty(),
+            "withdrawn words must be removed from pending AI instructions"
+        );
         let drv_st = driver::load_driver_state(&conn, "run-9b").unwrap().unwrap();
         assert_eq!(drv_st.frames[0].stage_id, "s_look");
         let ans_count: i64 = conn
@@ -416,6 +486,25 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
     assert_eq!(held["outcome"], "held_for_person_decision");
     assert_eq!(held["report_may_be_out"], true);
     let late_card_id = held["card_id"].as_str().unwrap().to_owned();
+    // Opening an ordinary card while `late_no_hold` is active must be refused so the late-No card
+    // can never be superseded.
+    assert!(wf2
+        .blocks_v1_open_card(OpenCardSpec {
+            card_id: "card-blocked-by-late-no".into(),
+            run_id: "run-9b".into(),
+            card_kind: "old_ai_running".into(),
+            question_id: "old_ai".into(),
+            step_id: "old_ai".into(),
+            computer: "comp-9b".into(),
+            flow: "demo".into(),
+            version: "1.0.0".into(),
+            reads: vec![],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            buttons: vec![],
+        })
+        .is_err());
     let stop_it = wf2
         .blocks_v1_answer(json!({ "card_id": late_card_id, "button_id": "stop_it" }))
         .unwrap();
