@@ -840,7 +840,12 @@ impl<'a> BlockDriver<'a> {
         old_ai_confirmed_gone: bool,
         now: &str,
     ) -> Result<DriverOutcome> {
-        let _ = self.apply_pending_card_actions(&block.run_id, now)?;
+        let applied_actions = self.apply_pending_card_actions(&block.run_id, now)?;
+        if !applied_actions.is_empty() {
+            if let Some(fresh_st) = load_driver_state(self.conn, &block.run_id)? {
+                *st = fresh_st;
+            }
+        }
         if let Some(end_word) = st.pending_end_result.clone() {
             return self.finish_block_with_result(block, st, &end_word, private_values, now);
         }
