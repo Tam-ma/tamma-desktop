@@ -2310,6 +2310,7 @@ enum RouteTarget {
     EndFrame(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransitionTarget {
     NextStage(String),
     EndBlock(String),
