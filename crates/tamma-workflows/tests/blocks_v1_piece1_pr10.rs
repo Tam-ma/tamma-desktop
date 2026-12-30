@@ -714,6 +714,8 @@ async fn end_to_end_via_real_blocks_v1_answer_with_file_change_and_stop_it_with_
                 is_no: false,
                 takes_words: "none".into(),
                 next_step: "make_list".into(),
+                app_word: "Goes on".into(),
+                label: "Goes on".into(),
             }],
         })
         .unwrap();
@@ -725,8 +727,8 @@ async fn end_to_end_via_real_blocks_v1_answer_with_file_change_and_stop_it_with_
     {
         let conn = Connection::open(&db_path).unwrap();
         let mut st = one_move::load_state(&conn, &stop_run_id).unwrap();
-        st.begun = one_move::BegunState::AiStartWritten {
-            step_id: "plan/make_list".into(),
+        st.begun = one_move::BegunState::ReportMayHaveGoneOut {
+            block_id: "plan".into(),
         };
         one_move::save_state(&conn, &st, "t1").unwrap();
     }

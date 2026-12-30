@@ -7221,7 +7221,7 @@
       "site": "conn.execute("
     },
     {
-      "count": 7,
+      "count": 12,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "blocks_v1_answer",
@@ -7237,7 +7237,7 @@
       "site": "conn.execute("
     },
     {
-      "count": 9,
+      "count": 2,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "blocks_v1_late_no",
@@ -7273,6 +7273,14 @@
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "reopen_card_with_fresh_snapshot_in_tx",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 7,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "revert_last_answered_card_to_no_in_tx",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7329,6 +7337,14 @@
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/step_progress.rs",
       "function": "reset_orc_help_for_first_step",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/step_progress.rs",
+      "function": "reset_step_tries_in_tx",
       "kind": "durable_state",
       "site": "tx.execute("
     },

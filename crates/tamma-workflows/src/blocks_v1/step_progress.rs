@@ -276,6 +276,39 @@ pub fn record_step_try(
     })
 }
 
+/// Resets `try_count` to 0 for `(run_id, step_id)` inside an existing transaction (CONTRACT line
+/// 184: "Try again" and "Give a direction" start the count of failures again).
+pub fn reset_step_tries_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    step_id: &str,
+    now: &str,
+) -> Result<()> {
+    let prev = get_step_try_state(tx, run_id, step_id)?;
+    tx.execute(
+        "INSERT INTO blocks_v1_step_tries (
+            run_id, step_id, try_count, last_content_digest, orc_help_count,
+            last_orc_help_digest, last_blocked_text, awaiting_missing_document,
+            last_failed_reason, updated_at
+        ) VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, NULL, ?8)
+        ON CONFLICT(run_id, step_id) DO UPDATE SET
+            try_count = 0,
+            last_failed_reason = NULL,
+            updated_at = excluded.updated_at",
+        params![
+            run_id,
+            step_id,
+            prev.last_content_digest,
+            i64::from(prev.orc_help_count),
+            prev.last_orc_help_digest,
+            prev.last_blocked_text,
+            i64::from(prev.awaiting_missing_document),
+            now,
+        ],
+    )?;
+    Ok(())
+}
+
 /// Checks whether the Orchestrator may help on `(run_id, step_id)` again and, if allowed,
 /// records the help attempt under the per-run lock (tests 22 & 25):
 /// - Allowed on first help (`orc_help_count == 0`).

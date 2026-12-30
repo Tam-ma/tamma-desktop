@@ -373,13 +373,39 @@ describe('blocks.v1 screens (PR 6)', () => {
   });
 
   it('OrcRow sends only card_id/button_id/tick_checked/words, shows daemon feedback, and routes last-answer end_the_run through blocks_v1_late_no', async () => {
-    // OrcRow queries `blocks_v1_open_card` on mount to restore any persisted daemon card.
+    // OrcRow queries `blocks_v1_open_card` on mount to restore any persisted daemon card,
+    // and refreshes `blocks_v1_open_card` after every answer (including `void_reask` and
+    // `action_applied`).
     const callSpy = vi
       .spyOn(daemon, 'call')
       .mockResolvedValueOnce({ run_id: 'run-orc-1', card: null })
       .mockResolvedValueOnce({
         status: 'void_reask',
+        new_card_id: 'card-daemon-2',
         message: 'The work or open points changed while this card was open; please review again.',
+      })
+      .mockResolvedValueOnce({
+        run_id: 'run-orc-1',
+        card: {
+          card_id: 'card-daemon-2',
+          card_kind: 'flow_question',
+          question_id: 'q_review',
+          step_id: 'b1/review',
+          work_showable: true,
+          offers_tick: true,
+          buttons: [
+            { id: 'yes', label: 'Yes: Ship it', app_word: 'Yes', is_yes: true, takes_words: 'none' },
+            { id: 'no', label: 'No', app_word: 'No', is_yes: false, takes_words: 'none' },
+          ],
+          shown_open_points: [
+            { point_id: 'pt-1', kind: 'check', reason: 'Needs second AI check', showable: true },
+          ],
+          display: {
+            question: 'Should we ship this?',
+            status_line: 'Still open: Needs second AI check',
+            work_items: [{ step_id: 'b1/write', title: 'Draft', content: 'Updated draft', version: 2 }],
+          },
+        },
       });
     try {
       const first = render(OrcRow, {
@@ -433,18 +459,24 @@ describe('blocks.v1 screens (PR 6)', () => {
         run_id: 'run-orc-1',
       });
 
-      callSpy.mockResolvedValueOnce({
-        status: 'action_applied',
-        action: 'stop_it',
-        message: 'Action `stop_it` recorded.',
-      });
+      callSpy
+        .mockResolvedValueOnce({
+          status: 'action_applied',
+          action: 'stop_it',
+          message: 'Action `stop_it` recorded.',
+        })
+        .mockResolvedValueOnce({ run_id: 'run-orc-1', card: null });
       await fireEvent.click(screen.getByTestId('blocks-v1-option-stop_it'));
       await waitFor(() => {
-        expect(callSpy).toHaveBeenLastCalledWith({
+        expect(callSpy).toHaveBeenCalledWith({
           op: 'blocks_v1_answer',
           card_id: 'late-card-99',
           button_id: 'stop_it',
           tick_checked: false,
+        });
+        expect(callSpy).toHaveBeenLastCalledWith({
+          op: 'blocks_v1_open_card',
+          run_id: 'run-orc-1',
         });
       });
 

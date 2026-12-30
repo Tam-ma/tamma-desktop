@@ -253,6 +253,8 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
                     is_no: false,
                     takes_words: "none".into(),
                     next_step: "s_done".into(),
+                    app_word: "Yes".into(),
+                    label: "Yes".into(),
                 },
                 SavedCardButton {
                     id: "revise_with_words".into(),
@@ -260,6 +262,8 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
                     is_no: false,
                     takes_words: "must_be_filled".into(),
                     next_step: "s_draft".into(),
+                    app_word: "Work on it again".into(),
+                    label: "Work on it again".into(),
                 },
             ],
         })
@@ -387,11 +391,15 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
     assert_eq!(pending_acts.len(), 1);
     assert_eq!(pending_acts[0].action, "look_again");
     {
+        // PR 9d Item 7: host-level actions like `look_again` stay unconsumed until the host loop
+        // executes them and calls `blocks_v1_consume_card_action`.
         let mut conn = Connection::open(&db_path).unwrap();
         let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
         let applied = drv.apply_pending_card_actions("run-9b", "t3").unwrap();
-        assert_eq!(applied, vec!["look_again".to_owned()]);
+        assert!(applied.is_empty());
     }
+    wf.blocks_v1_consume_card_action(&pending_acts[0].action_id)
+        .unwrap();
     assert!(wf
         .blocks_v1_pending_card_actions("run-9b")
         .unwrap()
@@ -767,6 +775,8 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
                     is_no: false,
                     takes_words: "none".into(),
                     next_step: "done".into(),
+                    app_word: "Yes".into(),
+                    label: "Yes".into(),
                 },
                 SavedCardButton {
                     id: "retry".into(),
@@ -774,6 +784,8 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
                     is_no: false,
                     takes_words: "none".into(),
                     next_step: "q_gate".into(),
+                    app_word: "Work on it again".into(),
+                    label: "Work on it again".into(),
                 },
                 SavedCardButton {
                     id: "no".into(),
@@ -781,6 +793,8 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
                     is_no: true,
                     takes_words: "none".into(),
                     next_step: "rejected".into(),
+                    app_word: "No".into(),
+                    label: "No".into(),
                 },
             ],
         })
@@ -1011,7 +1025,9 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
         "EndTheRun must succeed on ReportKept426 runs"
     );
 
-    // Item 11: missing `reads` step sets `work_showable = false` on the saved card!
+    // PR 9d Item 0 (CONTRACT line 171): a step in `reads` that made nothing yet in this run is
+    // "not made" and does NOT make `work_showable = false`; its digest includes `not_made` so a
+    // first version saved later changes the digest!
     let _c_missing = wf
         .blocks_v1_open_card(OpenCardSpec {
             card_id: "card-missing-read".into(),
@@ -1034,7 +1050,14 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
     let open_miss = wf
         .blocks_v1_get_open_card(json!({ "run_id": "run-btns" }))
         .unwrap();
-    assert_eq!(open_miss["card"]["work_showable"], false);
+    assert_eq!(open_miss["card"]["work_showable"], true);
+    assert!(
+        !open_miss["card"]["shown_digest"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty(),
+        "not_made step must contribute to shown_digest"
+    );
 
     // `before_ai_start` `yes` grants single-use start; `no` records durable ai_start refusal.
     let c_pre_yes = wf
@@ -1066,7 +1089,8 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
         assert!(refusals::consume_single_start_yes(&conn, "run-btns", "write").unwrap());
     }
 
-    // `circle_limit` `go_on` clears loop counters in driver state.
+    // PR 9d Item 7 (CONTRACT line 194): `circle_limit` `go_on` settles ONLY this standstill and
+    // preserves all flow loop counters in driver state!
     let c_lim = wf
         .blocks_v1_open_card(OpenCardSpec {
             card_id: "card-lim".into(),
@@ -1096,10 +1120,15 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
         let st = driver::load_driver_state(&conn, "run-btns")
             .unwrap()
             .unwrap();
-        assert!(st.loops.is_empty(), "circle_limit go_on must clear loops");
+        assert_eq!(
+            st.loops.get("inside.tries"),
+            Some(&2),
+            "circle_limit go_on must NOT wipe flow loop counters"
+        );
     }
 
-    // `failed_step` `go_on_without_it` marks step partial in `blocks_v1_partial_steps`.
+    // PR 9d Item 6 (CONTRACT line 182): `failed_step` `go_on_without_it` is refused when the
+    // stage does not declare a `without_it` route, and NEVER overwrites `blocks_v1_texts`.
     let c_fail = wf
         .blocks_v1_open_card(OpenCardSpec {
             card_id: "card-fail".into(),
@@ -1122,11 +1151,679 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
     assert_eq!(
         wf.blocks_v1_answer(json!({ "card_id": c_fail, "button_id": "go_on_without_it" }))
             .unwrap()["status"],
+        "unknown_button",
+        "go_on_without_it must be refused when stage declares no without_it route"
+    );
+}
+
+#[test]
+fn piece1_pr9d_all_items_behavioral_proof() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wf = open_wf(tmp.path());
+    let db_path = tmp.path().join("workflows.sqlite");
+
+    let make_rich_block = |run_id: &str| ServerBlock {
+        run_id: run_id.to_owned(),
+        computer: "comp-9d".into(),
+        flow: "rich-flow".into(),
+        version: "1.0.0".into(),
+        number: 1,
+        definition: json!({
+            "stage_id": "b_rich",
+            "title": "Rich Block",
+            "options": ["done", "stopped"],
+            "state": {},
+            "routes": {
+                "done": { "end": "completed" },
+                "stopped": { "end": "cancelled" }
+            },
+            "inside": {
+                "loops": { "tries": { "max": { "setting": "max_tries" } } },
+                "stages": [
+                    {
+                        "stage_id": "write",
+                        "kind": "task",
+                        "title": "Write Draft",
+                        "work": "write_text",
+                        "partly": ["a_part"],
+                        "options": ["done", "a_part"],
+                        "without_it": { "goto": "review" },
+                        "routes": {
+                            "done": { "goto": "review" },
+                            "a_part": { "goto": "review" }
+                        }
+                    },
+                    {
+                        "stage_id": "review",
+                        "kind": "ask",
+                        "title": "Review Draft",
+                        "question": "q_review",
+                        "who": "person",
+                        "reads": ["write", "not_made_yet"],
+                        "no": "reject",
+                        "options": ["ship_it", "take", "reject"],
+                        "takes_words": { "take": "may_stay_empty" },
+                        "routes": {
+                            "ship_it": { "end": "done" },
+                            "take": { "goto": "write" },
+                            "reject": { "end": "stopped" }
+                        }
+                    }
+                ]
+            }
+        }),
+        parts: serde_json::Map::new(),
+        settings: json!({
+            "max_tries": { "type": "number", "default": 2 }
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+        texts: json!({
+            "q_review": {
+                "text": "Should we ship this draft?",
+                "options": {
+                    "ship_it": "Ship to prod",
+                    "take": "Revise draft",
+                    "reject": "Cancel run"
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+        ends_as_done: vec!["done".into()],
+        inputs: serde_json::Map::new(),
+        initial_state: serde_json::Map::new(),
+    };
+
+    // --- Items 0, 1, 8, 11: route-derived `is_yes`, app words, rich card display, "not made",
+    //     unshowable button filtering, and idempotent `step_once_interactive` ---
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        restart_recovery::upsert_local_run(&mut conn, "run-1", LocalRunState::Open, "t0").unwrap();
+        let blk = make_rich_block("run-1");
+        let mut st = {
+            let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+            drv.init_or_resume_block(&blk, "t0").unwrap().unwrap()
+        };
+        st.frames[0].stage_id = "review".into();
+        driver::save_driver_state(&mut conn, &st, "t0").unwrap();
+        safety::save_cleaned_version(
+            &conn,
+            "run-1",
+            "b_rich/write",
+            "Real draft body v1",
+            &[],
+            "t0",
+        )
+        .unwrap();
+        open_points::save_step_work_and_points(
+            &mut conn,
+            "run-1",
+            None,
+            &[OpenPoint {
+                run_id: "run-1".into(),
+                point_id: "pt-check-1".into(),
+                kind: approvals::OpenPointKind::Check,
+                reason: "Needs second AI check".into(),
+                subject_key: "b_rich/write".into(),
+                subject_version: 1,
+                settled_for_version: None,
+                settled_for_good: false,
+                showable: true,
+            }],
+            false,
+            "t0",
+        )
+        .unwrap();
+
+        struct ShowablePort(bool);
+        impl driver::DriverPort for ShowablePort {
+            fn work_is_showable(&mut self, _: &str, _: &Value) -> bool {
+                self.0
+            }
+            fn run_task(
+                &mut self,
+                _: &Value,
+                _: &str,
+            ) -> (
+                tamma_workflows::blocks_v1::runner::AiStepReply,
+                Option<String>,
+            ) {
+                unreachable!()
+            }
+            fn answer_question(
+                &mut self,
+                _: &Value,
+                _: &approvals::ShownCard,
+            ) -> approvals::CardAnswer {
+                unreachable!()
+            }
+            fn run_look(&mut self, _: &Value) -> String {
+                unreachable!()
+            }
+            fn run_record(&mut self, _: &Value) -> (String, String) {
+                unreachable!()
+            }
+        }
+
+        let mut p_show = ShowablePort(true);
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let out1 = drv
+            .step_once_interactive(
+                &blk,
+                &mut st,
+                &mut p_show,
+                &[],
+                &[],
+                restart_recovery::ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+                "t1",
+            )
+            .unwrap();
+        let card_id_1 = match out1 {
+            DriverOutcome::WaitingForCard { card_id, .. } => card_id,
+            other => panic!("expected WaitingForCard, got {other:?}"),
+        };
+        // Item 11: calling `step_once_interactive` a second time with unchanged content returns
+        // the EXACT same `card_id` without superseding it!
+        let out2 = drv
+            .step_once_interactive(
+                &blk,
+                &mut st,
+                &mut p_show,
+                &[],
+                &[],
+                restart_recovery::ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+                "t2",
+            )
+            .unwrap();
+        assert_eq!(
+            out2,
+            DriverOutcome::WaitingForCard {
+                card_id: card_id_1.clone(),
+                question_id: "q_review".into(),
+            }
+        );
+
+        // Item 1 (unshowable): `classify_ask_buttons` with `work_showable = false` removes `ship_it`!
+        let map = blk.definition.get("inside").unwrap();
+        let stage = &map["stages"][1];
+        let unshowable_btns = BlockDriver::classify_ask_buttons(
+            &blk,
+            &st,
+            map,
+            "inside",
+            1,
+            stage,
+            blk.texts.get("q_review"),
+            false,
+            &["b_rich/write".into()],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(unshowable_btns.iter().all(|b| !b.is_yes));
+        assert!(unshowable_btns.iter().any(|b| b.id == "reject"));
+        assert!(unshowable_btns.iter().any(|b| b.id == "take"));
+        assert!(!unshowable_btns.iter().any(|b| b.id == "ship_it"));
+    }
+
+    // Verify rich card display & route-derived `is_yes` via `blocks_v1_get_open_card`:
+    let open = wf
+        .blocks_v1_get_open_card(json!({ "run_id": "run-1" }))
+        .unwrap();
+    let card = &open["card"];
+    assert_eq!(card["work_showable"], true);
+    assert_eq!(card["display"]["question"], "Should we ship this draft?");
+    assert_eq!(
+        card["shown_open_points"][0]["reason"],
+        "Needs second AI check"
+    );
+    assert_eq!(
+        card["display"]["work_items"][0]["content"],
+        "Real draft body v1"
+    );
+    assert_eq!(card["display"]["not_made_steps"][0], "b_rich/not_made_yet");
+    let btns = card["buttons"].as_array().unwrap();
+    let ship_btn = btns.iter().find(|b| b["id"] == "ship_it").unwrap();
+    assert_eq!(
+        ship_btn["is_yes"], true,
+        "ship_it route ends non-stopped -> is_yes"
+    );
+    assert_eq!(ship_btn["label"], "Yes: Ship to prod");
+    let take_btn = btns.iter().find(|b| b["id"] == "take").unwrap();
+    assert_eq!(
+        take_btn["is_yes"], false,
+        "button named `take` that reworks `write` must NOT be is_yes"
+    );
+    assert_eq!(take_btn["app_word"], "Work on it again");
+    let reject_btn = btns.iter().find(|b| b["id"] == "reject").unwrap();
+    assert_eq!(reject_btn["is_no"], true);
+    assert_eq!(reject_btn["app_word"], "No, end the run");
+
+    // Item 0: saving a first version of `b_rich/not_made_yet` changes the digest -> `void_reask`!
+    // Item 9: words on a void non-`no` answer (or `take` with words when points change) stay an open wish!
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        safety::save_cleaned_version(
+            &conn,
+            "run-1",
+            "b_rich/not_made_yet",
+            "First version!",
+            &[],
+            "t3",
+        )
+        .unwrap();
+    }
+    let cid_1 = card["card_id"].as_str().unwrap().to_owned();
+    let reask = wf
+        .blocks_v1_answer(json!({
+            "card_id": cid_1,
+            "button_id": "ship_it",
+            "tick_checked": true
+        }))
+        .unwrap();
+    assert_eq!(
+        reask["status"], "void_reask",
+        "first version of previously not_made step must void pending yes"
+    );
+    // Replacement card MUST refresh `work_items` and `not_made_steps` to match the new digest!
+    let refreshed = wf
+        .blocks_v1_get_open_card(json!({ "run_id": "run-1" }))
+        .unwrap();
+    assert_eq!(
+        refreshed["card"]["display"]["work_items"][1]["content"],
+        "First version!"
+    );
+    assert_eq!(
+        refreshed["card"]["display"]["not_made_steps"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // --- Items 2, 3, 4: true LAST answer in late-No, `begun` reset on new answer, and "Stop it"
+    //     on AiStartWritten reverting back to question with `no` instead of ending the run ---
+    let cid_2 = reask["new_card_id"].as_str().unwrap().to_owned();
+    // Simulate an earlier `AiStartWritten` before answering `cid_2`:
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let mut ms = one_move::load_state(&conn, "run-1").unwrap();
+        ms.begun = one_move::BegunState::AiStartWritten {
+            step_id: "b_rich/write".into(),
+        };
+        one_move::save_state(&conn, &ms, "t4").unwrap();
+    }
+    // Answer `cid_2` with `ship_it` (with tick) -> Item 3 MUST reset `begun` to `NotBegun`!
+    assert_eq!(
+        wf.blocks_v1_answer(json!({
+            "card_id": cid_2,
+            "button_id": "ship_it",
+            "tick_checked": true
+        }))
+        .unwrap()["status"],
+        "accepted"
+    );
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let ms = one_move::load_state(&conn, "run-1").unwrap();
+        assert_eq!(
+            ms.begun,
+            one_move::BegunState::NotBegun,
+            "every accepted answer must reset begun to NotBegun"
+        );
+    }
+    // Now mark `AiStartWritten` for the next step -> `blocks_v1_late_no` holds -> press `stop_it`:
+    // Item 4: since NO report may be out, `stop_it` MUST go back to the question with `no`
+    // (`reject` -> `pending_end_result = "stopped"`) and MUST NOT set `late_no_stop_pressed`!
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let mut ms = one_move::load_state(&conn, "run-1").unwrap();
+        ms.begun = one_move::BegunState::AiStartWritten {
+            step_id: "b_rich/next_ai".into(),
+        };
+        one_move::save_state(&conn, &ms, "t5").unwrap();
+    }
+    let held = wf.blocks_v1_late_no(json!({ "run_id": "run-1" })).unwrap();
+    assert_eq!(held["outcome"], "held_for_person_decision");
+    assert_eq!(held["report_may_be_out"], false);
+    let late_cid = held["card_id"].as_str().unwrap().to_owned();
+    let stop_ai = wf
+        .blocks_v1_answer(json!({ "card_id": late_cid, "button_id": "stop_it" }))
+        .unwrap();
+    assert_eq!(stop_ai["status"], "action_applied");
+    assert_eq!(stop_ai["outcome"], "reverted_to_question_with_no");
+    assert_eq!(stop_ai["applied_no_choice"], "reject");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let ms = one_move::load_state(&conn, "run-1").unwrap();
+        assert!(
+            !ms.late_no_stop_pressed,
+            "Stop it on AiStartWritten must NOT set late_no_stop_pressed"
+        );
+        assert!(ms.pending_report.is_none());
+    }
+    // Item 2: pressing `blocks_v1_late_no` AGAIN now that the last answer is `reject` (a `no`)
+    // MUST return `cannot_take_back_no_or_handover` and never skip to an older answer!
+    let second_late = wf.blocks_v1_late_no(json!({ "run_id": "run-1" })).unwrap();
+    assert_eq!(second_late["outcome"], "cannot_take_back_no_or_handover");
+
+    // --- Item 5: `on_report_clearly_refused` sets `state: {}` AND accepted report with
+    //     `late_no_stop_pressed` builds `stopped` report for the next open block ---
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let mut ms = one_move::load_state(&conn, "run-ref5").unwrap();
+        ms.late_no_stop_pressed = true;
+        ms.report_in_flight = true;
+        ms.pending_report = Some(
+            json!({
+                "computer": "c",
+                "run_id": "run-ref5",
+                "flow": "f",
+                "version": "1",
+                "block": "b1",
+                "number": 1,
+                "result": "done",
+                "state": { "x": 1 }
+            })
+            .to_string(),
+        );
+        one_move::save_state(&conn, &ms, "t0").unwrap();
+        let after_ref = one_move::on_report_clearly_refused(&mut conn, "run-ref5", "t1").unwrap();
+        let rep_v: Value =
+            serde_json::from_str(after_ref.pending_report.as_deref().unwrap()).unwrap();
+        assert_eq!(rep_v["result"], "stopped");
+        assert_eq!(rep_v["state"], json!({}));
+
+        // Accepted earlier report while `late_no_stop_pressed = true` -> next block builds `stopped`!
+        let mut ms2 = one_move::load_state(&conn, "run-acc5").unwrap();
+        ms2.late_no_stop_pressed = true;
+        ms2.pending_report = Some(json!({"result": "done"}).to_string());
+        one_move::save_state(&conn, &ms2, "t0").unwrap();
+        let cleared = one_move::clear_accepted_report(&mut conn, "run-acc5", "t1").unwrap();
+        assert!(cleared.late_no_stop_pressed);
+        assert!(cleared.pending_report.is_none());
+        let blk_next = make_rich_block("run-acc5");
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let _ = drv.init_or_resume_block(&blk_next, "t2").unwrap().unwrap();
+        let ms2_after = one_move::load_state(&conn, "run-acc5").unwrap();
+        let built: Value =
+            serde_json::from_str(ms2_after.pending_report.as_deref().unwrap()).unwrap();
+        assert_eq!(built["result"], "stopped");
+        assert_eq!(built["state"], json!({}));
+        assert_eq!(built["block"], "b_rich");
+    }
+
+    // --- Items 6, 7, 13: TakePart, GoOnWithoutIt, TryAgain, GiveDirection, WorkOnItAgain ---
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        restart_recovery::upsert_local_run(&mut conn, "run-act", LocalRunState::Open, "t0")
+            .unwrap();
+        let blk = make_rich_block("run-act");
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let _ = drv.init_or_resume_block(&blk, "t0").unwrap().unwrap();
+        safety::save_cleaned_version_with_part_flag(
+            &conn,
+            "run-act",
+            "b_rich/write",
+            "Original partial text kept intact",
+            true,
+            &[],
+            "t0",
+        )
+        .unwrap();
+        tamma_workflows::blocks_v1::step_progress::record_step_try(
+            &mut conn,
+            "run-act",
+            "b_rich/write",
+            None,
+            3,
+            "t0",
+        )
+        .unwrap();
+        tamma_workflows::blocks_v1::step_progress::record_step_try(
+            &mut conn,
+            "run-act",
+            "b_rich/write",
+            None,
+            3,
+            "t0",
+        )
+        .unwrap();
+    }
+    let blk_act = make_rich_block("run-act");
+    let blk_act_json = serde_json::to_string(&blk_act).unwrap();
+
+    // 1. `TryAgain` resets `try_count` to 0:
+    let c_try = wf
+        .blocks_v1_open_card(OpenCardSpec {
+            card_id: "c-try".into(),
+            run_id: "run-act".into(),
+            card_kind: "failed_step".into(),
+            question_id: "failed_step".into(),
+            step_id: "b_rich/write".into(),
+            computer: "comp-9d".into(),
+            flow: "rich-flow".into(),
+            version: "1.0.0".into(),
+            reads: vec![],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            block_json: Some(blk_act_json.clone()),
+            card_display_json: None,
+            buttons: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        wf.blocks_v1_answer(json!({ "card_id": c_try, "button_id": "try_again" }))
+            .unwrap()["status"],
         "action_applied"
     );
     {
         let conn = Connection::open(&db_path).unwrap();
-        let partials = safety::list_partial_steps(&conn, "run-btns").unwrap();
-        assert!(partials.iter().any(|p| p.step_id == "b_main/write"));
+        assert_eq!(
+            tamma_workflows::blocks_v1::step_progress::get_step_try_state(
+                &conn,
+                "run-act",
+                "b_rich/write"
+            )
+            .unwrap()
+            .try_count,
+            0
+        );
     }
+
+    // 2. `TakePart` preserves original partial text AND advances driver from `write` -> `review`!
+    let c_part = wf
+        .blocks_v1_open_card(OpenCardSpec {
+            card_id: "c-part".into(),
+            run_id: "run-act".into(),
+            card_kind: "failed_step".into(),
+            question_id: "failed_step".into(),
+            step_id: "b_rich/write".into(),
+            computer: "comp-9d".into(),
+            flow: "rich-flow".into(),
+            version: "1.0.0".into(),
+            reads: vec![],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            block_json: Some(blk_act_json.clone()),
+            card_display_json: None,
+            buttons: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        wf.blocks_v1_answer(json!({ "card_id": c_part, "button_id": "take_part" }))
+            .unwrap()["status"],
+        "action_applied"
+    );
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let latest = safety::latest_version(&conn, "run-act", "b_rich/write")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            latest.text, "Original partial text kept intact",
+            "Take the part must NEVER overwrite real work with an app sentence"
+        );
+        let st = driver::load_driver_state(&conn, "run-act")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            st.frames[0].stage_id, "review",
+            "Take the part must advance along the partial route"
+        );
+    }
+
+    // 3. `WorkOnItAgain` resets block to stage 0 (`write`), clears `loops`, and saves open-point reasons!
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let mut st = driver::load_driver_state(&conn, "run-act")
+            .unwrap()
+            .unwrap();
+        st.loops.insert("inside.tries".into(), 2);
+        st.pending_end_result = Some("done".into());
+        driver::save_driver_state(&mut conn, &st, "t1").unwrap();
+        open_points::save_step_work_and_points(
+            &mut conn,
+            "run-act",
+            None,
+            &[OpenPoint {
+                run_id: "run-act".into(),
+                point_id: "pt-rework".into(),
+                kind: approvals::OpenPointKind::Check,
+                reason: "Missing unit test coverage".into(),
+                subject_key: "b_rich/write".into(),
+                subject_version: 1,
+                settled_for_version: None,
+                settled_for_good: false,
+                showable: true,
+            }],
+            false,
+            "t1",
+        )
+        .unwrap();
+    }
+    let c_rework = wf
+        .blocks_v1_open_card(OpenCardSpec {
+            card_id: "c-rework".into(),
+            run_id: "run-act".into(),
+            card_kind: "points_card".into(),
+            question_id: "points_card".into(),
+            step_id: "b_rich".into(),
+            computer: "comp-9d".into(),
+            flow: "rich-flow".into(),
+            version: "1.0.0".into(),
+            reads: vec![],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            block_json: Some(blk_act_json.clone()),
+            card_display_json: None,
+            buttons: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        wf.blocks_v1_answer(json!({ "card_id": c_rework, "button_id": "work_on_it_again" }))
+            .unwrap()["status"],
+        "action_applied"
+    );
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let st = driver::load_driver_state(&conn, "run-act")
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.frames[0].stage_id, "write");
+        assert!(st.loops.is_empty());
+        assert!(st.pending_end_result.is_none());
+        let words =
+            choice_with_words::list_all_person_words_newest_first(&conn, "run-act").unwrap();
+        assert!(
+            words
+                .iter()
+                .any(|(_, _, w)| w.contains("Missing unit test coverage")),
+            "Work on it again must carry open-point reasons into next round's brief"
+        );
+    }
+
+    // 4. `GoOnWithoutIt` advances along `without_it` (`write` -> `review`) WITHOUT overwriting text!
+    let c_skip = wf
+        .blocks_v1_open_card(OpenCardSpec {
+            card_id: "c-skip".into(),
+            run_id: "run-act".into(),
+            card_kind: "failed_step".into(),
+            question_id: "failed_step".into(),
+            step_id: "b_rich/write".into(),
+            computer: "comp-9d".into(),
+            flow: "rich-flow".into(),
+            version: "1.0.0".into(),
+            reads: vec![],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            block_json: Some(blk_act_json),
+            card_display_json: None,
+            buttons: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        wf.blocks_v1_answer(json!({ "card_id": c_skip, "button_id": "go_on_without_it" }))
+            .unwrap()["status"],
+        "action_applied"
+    );
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let latest = safety::latest_version(&conn, "run-act", "b_rich/write")
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.text, "Original partial text kept intact");
+        let st = driver::load_driver_state(&conn, "run-act")
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.frames[0].stage_id, "review");
+    }
+
+    // 5. Item 13: `GiveDirection` refused in a block with >1 non-stopped results!
+    let mut multi_blk = make_rich_block("run-act");
+    multi_blk.definition["routes"] = json!({
+        "done": { "end": "completed" },
+        "alt": { "end": "completed" },
+        "stopped": { "end": "cancelled" }
+    });
+    let c_dir_denied = wf
+        .blocks_v1_open_card(OpenCardSpec {
+            card_id: "c-dir-denied".into(),
+            run_id: "run-act".into(),
+            card_kind: "failed_step".into(),
+            question_id: "failed_step".into(),
+            step_id: "b_rich/write".into(),
+            computer: "comp-9d".into(),
+            flow: "rich-flow".into(),
+            version: "1.0.0".into(),
+            reads: vec![],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            block_json: Some(serde_json::to_string(&multi_blk).unwrap()),
+            card_display_json: None,
+            buttons: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        wf.blocks_v1_answer(json!({
+            "card_id": c_dir_denied,
+            "button_id": "give_direction",
+            "words": "Try a different approach"
+        }))
+        .unwrap()["status"],
+        "unknown_button",
+        "Give a direction must be refused in blocks with several non-stopped results"
+    );
 }

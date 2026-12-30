@@ -447,6 +447,27 @@ impl<'a> BlockDriver<'a> {
             .and_then(Value::as_str)
             .ok_or_else(|| WorkflowError::invalid("block definition missing stage_id"))?
             .to_owned();
+
+        // Item 5 (CONTRACT line 98): if "Stop it" was pressed while an earlier report was in
+        // flight and that report was accepted, build and persist the `stopped` report (`state: {}`)
+        // for the block that is open now so `SendStoppedReport` always has a valid payload.
+        let move_state_after_check = super::one_move::load_state(self.conn, &block.run_id)?;
+        if move_state_after_check.late_no_stop_pressed
+            && move_state_after_check.pending_report.is_none()
+            && !move_state_after_check.stopped_by_person
+        {
+            let _ = super::one_move::ensure_stopped_report_for_open_block(
+                self.conn,
+                &block.run_id,
+                &block.computer,
+                &block.flow,
+                &block.version,
+                &block_id,
+                block.number,
+                now,
+            )?;
+        }
+
         let first_stage = block
             .definition
             .pointer("/inside/stages/0/stage_id")
@@ -717,18 +738,241 @@ impl<'a> BlockDriver<'a> {
         )
     }
 
-    /// Extracts authoritative `SavedCardButton` records from a flow `ask` stage definition.
-    pub fn extract_ask_buttons(
+    /// Pure route transition for an explicit route JSON value (e.g. a stage's `without_it` route)
+    /// from the active top frame.
+    pub fn compute_transition_for_route(
+        block: &ServerBlock,
+        st: &PersistedDriverState,
+        route_val: &Value,
+        chosen_option: &str,
+    ) -> Result<(PersistedDriverState, String, TransitionTarget)> {
+        let top_frame = st
+            .frames
+            .last()
+            .ok_or_else(|| WorkflowError::invalid("driver state has no active frame"))?;
+        let map = Self::current_map(block, &top_frame.map_name)?;
+        let (stage_idx, _stage) = Self::find_stage(map, &top_frame.stage_id)?;
+        Self::compute_transition_with_route(
+            block,
+            st,
+            map,
+            &top_frame.map_name,
+            stage_idx,
+            route_val,
+            chosen_option,
+        )
+    }
+
+    /// Returns `true` iff `block` allows `"Give a direction"` / `"Work on it again"` (CONTRACT
+    /// lines 62 & 182: only in a block with at most one non-`"stopped"` result and no state
+    /// fields, otherwise the server could observe what the person's words changed).
+    pub fn block_allows_give_direction(block: &ServerBlock) -> bool {
+        let non_stopped_results = block
+            .definition
+            .get("routes")
+            .and_then(Value::as_object)
+            .map(|r| r.keys().filter(|k| k.as_str() != "stopped").count())
+            .unwrap_or(0);
+        let has_state_fields = !block.initial_state.is_empty()
+            || block
+                .definition
+                .get("state")
+                .and_then(Value::as_object)
+                .is_some_and(|s| !s.is_empty());
+        non_stopped_results <= 1 && !has_state_fields
+    }
+
+    /// Walks reachable non-failure paths from `route` in `map` as they stand right now (using
+    /// `st.loops` / `st.state` without mutating `st`) to classify an `ask` option per CONTRACT
+    /// lines 163–169.
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_ask_option_route(
+        route: &Value,
+        map: &Value,
+        map_name: &str,
+        ask_stage_idx: usize,
+        ask_stage_id: &str,
+        block: &ServerBlock,
+        st: &PersistedDriverState,
+        reads_owned: &[String],
+        tracked_files: &[String],
+    ) -> RouteAnalysis {
+        let mut analysis = RouteAnalysis::default();
+        let stages = match map.get("stages").and_then(Value::as_array) {
+            Some(s) => s,
+            None => {
+                analysis.unknown = true;
+                return analysis;
+            }
+        };
+        let mut sim_st = st.clone();
+        let first_target =
+            match Self::resolve_route(route, map, map_name, ask_stage_idx, block, &mut sim_st) {
+                Ok(t) => t,
+                Err(_) => {
+                    analysis.unknown = true;
+                    return analysis;
+                }
+            };
+        let work_includes_files = !tracked_files.is_empty()
+            || reads_owned.iter().any(|r| {
+                stages.iter().any(|s| {
+                    let sid = s.get("stage_id").and_then(Value::as_str).unwrap_or("");
+                    let matches_read = r == sid || r.ends_with(&format!("/{sid}"));
+                    matches_read && Self::stage_may_change_files(s)
+                })
+            });
+        let read_stage_ids: std::collections::HashSet<&str> = reads_owned
+            .iter()
+            .map(|r| r.rsplit('/').next().unwrap_or(r.as_str()))
+            .collect();
+
+        let mut stack: Vec<(RouteTarget, PersistedDriverState)> = vec![(first_target, sim_st)];
+        let mut visited_stages: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut steps = 0usize;
+
+        while let Some((target, cur_st)) = stack.pop() {
+            steps += 1;
+            if steps > 128 {
+                analysis.unknown = true;
+                break;
+            }
+            match target {
+                RouteTarget::EndFrame(end_word) => {
+                    if end_word == "stopped" {
+                        analysis.reaches_stopped_end = true;
+                    } else {
+                        analysis.reaches_non_stopped_end = true;
+                    }
+                }
+                RouteTarget::Goto(next_id) => {
+                    if next_id == ask_stage_id {
+                        analysis.hits_later_ask_same_work = true;
+                        analysis.leads_back_to_self = true;
+                        continue;
+                    }
+                    if !visited_stages.insert(next_id.clone()) {
+                        continue;
+                    }
+                    let Ok((sidx, stage)) = Self::find_stage(map, &next_id) else {
+                        analysis.unknown = true;
+                        continue;
+                    };
+                    let kind = stage.get("kind").and_then(Value::as_str).unwrap_or("");
+                    match kind {
+                        "task" => {
+                            let is_check = stage.get("check").is_some();
+                            if !is_check {
+                                let reworks_read = if read_stage_ids.is_empty() {
+                                    // Without explicit `reads`, any prior task in this map is part
+                                    // of the work shown on this question.
+                                    sidx < ask_stage_idx
+                                } else {
+                                    read_stage_ids.contains(next_id.as_str())
+                                };
+                                if reworks_read
+                                    || (work_includes_files && Self::stage_may_change_files(stage))
+                                {
+                                    analysis.reworks_same_work = true;
+                                } else {
+                                    analysis.goes_on_to_other_work = true;
+                                }
+                            } else {
+                                analysis.goes_on_to_other_work = true;
+                            }
+                        }
+                        "ask" => {
+                            let other_reads = stage.get("reads").and_then(Value::as_array);
+                            let overlaps = match other_reads {
+                                None => true, // CONTRACT line 168: later ask without `reads` always counts.
+                                Some(arr) => arr.iter().filter_map(Value::as_str).any(|r| {
+                                    let bare = r.rsplit('/').next().unwrap_or(r);
+                                    read_stage_ids.is_empty() || read_stage_ids.contains(bare)
+                                }),
+                            };
+                            if overlaps {
+                                analysis.hits_later_ask_same_work = true;
+                            } else {
+                                analysis.goes_on_to_other_work = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    // Follow non-failure outgoing routes (`routes` keys except `"failed"`).
+                    if let Some(routes_obj) = stage.get("routes").and_then(Value::as_object) {
+                        for (opt_key, rval) in routes_obj {
+                            if opt_key == "failed" {
+                                continue;
+                            }
+                            let mut branch_st = cur_st.clone();
+                            if let Ok(nt) = Self::resolve_route(
+                                rval,
+                                map,
+                                map_name,
+                                sidx,
+                                block,
+                                &mut branch_st,
+                            ) {
+                                stack.push((nt, branch_st));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        analysis
+    }
+
+    fn stage_may_change_files(stage: &Value) -> bool {
+        if stage.get("work").and_then(Value::as_str) == Some("change_files") {
+            return true;
+        }
+        stage
+            .get("allowed_tools")
+            .or_else(|| stage.get("tools"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .any(|t| matches!(t, "edit" | "edit_files" | "run" | "run_commands"))
+            })
+    }
+
+    /// Single canonical button classifier (CONTRACT lines 163–171) used by cards, levels, and the
+    /// Orchestrator. Derives `is_yes`, `app_word`, and cleaned display `label` strictly from the
+    /// route graph — NEVER by guessing from button names.
+    ///
+    /// When `work_showable == false` (CONTRACT line 171), filters to ONLY `no`, `"Work on it
+    /// again"`, and `"End the run"`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn classify_ask_buttons(
+        block: &ServerBlock,
+        st: &PersistedDriverState,
+        map: &Value,
+        map_name: &str,
+        stage_idx: usize,
         stage: &Value,
         text_entry: Option<&Value>,
-    ) -> Vec<super::service_ipc::SavedCardButton> {
+        work_showable: bool,
+        reads_owned: &[String],
+        tracked_files: &[String],
+        private_values: &[String],
+    ) -> Result<Vec<super::service_ipc::SavedCardButton>> {
         let no_opt = stage.get("no").and_then(Value::as_str);
         let yes_opt = stage.get("yes").and_then(Value::as_str);
         let takes_words_map = stage.get("takes_words").and_then(Value::as_object);
         let text_words_map = text_entry
             .and_then(|t| t.get("takes_words"))
             .and_then(Value::as_object);
+        let flow_option_labels = text_entry
+            .and_then(|t| t.get("options"))
+            .and_then(Value::as_object);
         let routes = stage.get("routes").and_then(Value::as_object);
+        let ask_stage_id = stage
+            .get("stage_id")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
         let options: Vec<String> = stage
             .get("options")
             .and_then(Value::as_array)
@@ -743,78 +987,163 @@ impl<'a> BlockDriver<'a> {
                     .map(|r| r.keys().cloned().collect())
                     .unwrap_or_default()
             });
-        options
-            .into_iter()
-            .map(|id| {
-                let is_no = no_opt == Some(id.as_str()) || id == "handover";
-                let is_yes = yes_opt == Some(id.as_str())
-                    || (!is_no && matches!(id.as_str(), "yes" | "take" | "approve" | "accept"));
-                let takes_words = takes_words_map
-                    .and_then(|m| m.get(&id))
-                    .or_else(|| text_words_map.and_then(|m| m.get(&id)))
-                    .and_then(Value::as_str)
-                    .unwrap_or("none")
-                    .to_owned();
-                let next_step = routes
-                    .and_then(|r| r.get(&id))
-                    .and_then(|rv| {
-                        rv.as_str()
-                            .or_else(|| rv.get("goto").and_then(Value::as_str))
-                            .or_else(|| rv.get("end").and_then(Value::as_str))
-                    })
-                    .unwrap_or("next")
-                    .to_owned();
-                super::service_ipc::SavedCardButton {
-                    id,
-                    is_yes,
-                    is_no,
-                    takes_words,
-                    next_step,
+        let non_no_count = options
+            .iter()
+            .filter(|id| no_opt != Some(id.as_str()) && id.as_str() != "handover")
+            .count();
+
+        let mut out = Vec::with_capacity(options.len());
+        for id in options {
+            let is_no = no_opt == Some(id.as_str());
+            let is_handover = id == "handover";
+            let takes_words = takes_words_map
+                .and_then(|m| m.get(&id))
+                .or_else(|| text_words_map.and_then(|m| m.get(&id)))
+                .and_then(Value::as_str)
+                .unwrap_or("none")
+                .to_owned();
+            let route_val = routes.and_then(|r| r.get(&id));
+            let analysis = match route_val {
+                Some(rv) => Self::analyze_ask_option_route(
+                    rv,
+                    map,
+                    map_name,
+                    stage_idx,
+                    ask_stage_id,
+                    block,
+                    st,
+                    reads_owned,
+                    tracked_files,
+                ),
+                None => RouteAnalysis {
+                    unknown: true,
+                    ..RouteAnalysis::default()
+                },
+            };
+
+            let is_yes = !is_no
+                && !is_handover
+                && takes_words == "none"
+                && !analysis.unknown
+                && !analysis.reworks_same_work
+                && !analysis.hits_later_ask_same_work
+                && (analysis.reaches_non_stopped_end
+                    || (analysis.goes_on_to_other_work
+                        && (non_no_count == 1 || yes_opt == Some(id.as_str()))));
+
+            let app_word = if is_yes {
+                "Yes"
+            } else if is_no {
+                if analysis.reaches_stopped_end
+                    && !analysis.reaches_non_stopped_end
+                    && !analysis.reworks_same_work
+                {
+                    "No, end the run"
+                } else if analysis.reworks_same_work || analysis.leads_back_to_self {
+                    "No, work on it again"
+                } else {
+                    "No"
                 }
-            })
-            .collect()
+            } else if analysis.reaches_stopped_end
+                && !analysis.reaches_non_stopped_end
+                && !analysis.reworks_same_work
+            {
+                "End the run"
+            } else if analysis.reworks_same_work
+                || (analysis.leads_back_to_self && !analysis.reaches_non_stopped_end)
+            {
+                "Work on it again"
+            } else {
+                "Goes on"
+            };
+
+            let raw_flow_label = flow_option_labels
+                .and_then(|m| m.get(&id))
+                .and_then(Value::as_str);
+            let cleaned_flow_label = match raw_flow_label {
+                Some(raw) if !raw.trim().is_empty() => Some(
+                    super::safety::scan_and_clean(raw.trim(), private_values)
+                        .map_err(|e| WorkflowError::invalid(e.reason))?
+                        .text,
+                ),
+                _ => None,
+            };
+            let label = match cleaned_flow_label {
+                Some(fl) if !fl.eq_ignore_ascii_case(app_word) => format!("{app_word}: {fl}"),
+                _ => app_word.to_owned(),
+            };
+
+            let next_step = route_val
+                .and_then(|rv| {
+                    rv.as_str()
+                        .or_else(|| rv.get("goto").and_then(Value::as_str))
+                        .or_else(|| rv.get("end").and_then(Value::as_str))
+                })
+                .unwrap_or("next")
+                .to_owned();
+
+            out.push(super::service_ipc::SavedCardButton {
+                id,
+                is_yes,
+                is_no,
+                takes_words,
+                next_step,
+                app_word: app_word.to_owned(),
+                label,
+            });
+        }
+
+        // CONTRACT line 171: when work cannot be shown, ONLY the `no`, "Work on it again", and
+        // "End the run" buttons remain on the card.
+        if !work_showable {
+            out.retain(|b| {
+                b.is_no || b.app_word == "Work on it again" || b.app_word == "End the run"
+            });
+        }
+        Ok(out)
     }
 
-    /// Consumes queued app-card directives from `blocks_v1_card_actions` for `run_id` and applies
-    /// their driver-level effects (e.g. resetting retry/loop state or recording provider/check
-    /// directives), returning the consumed action names.
+    /// Consumes ONLY queued app-card directives that `BlockDriver` actually executes here.
+    /// Host-level directives (`look_again`, `choose_another_ai`, `wait`, `who_checks` choices,
+    /// non-failed-step `try_again`) stay unconsumed (`consumed = 0`) until the host loop executes
+    /// them and calls `blocks_v1_consume_card_action`.
     pub fn apply_pending_card_actions(&mut self, run_id: &str, now: &str) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT action_id, action FROM blocks_v1_card_actions
+            "SELECT action_id, card_kind, action FROM blocks_v1_card_actions
              WHERE run_id = ?1 AND consumed = 0
              ORDER BY created_at ASC, rowid ASC",
         )?;
-        let rows: Vec<(String, String)> = stmt
-            .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let mut applied = Vec::with_capacity(rows.len());
+        let mut applied = Vec::new();
         global_run_locks().with_lock(run_id, || -> Result<()> {
             let tx = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for (action_id, action) in &rows {
-                if let Some(mut st) = load_driver_state(&tx, run_id)? {
-                    match action.as_str() {
-                        "go_on" => {
-                            st.loops.clear();
+            for (action_id, card_kind, action) in &rows {
+                let handled = match (card_kind.as_str(), action.as_str()) {
+                    ("circle_limit", "go_on") => {
+                        if let Some(mut st) = load_driver_state(&tx, run_id)? {
+                            // CONTRACT line 194: settles only this standstill; never wipes flow counters.
+                            st.last_chosen_option = Some("go_on".to_owned());
+                            save_driver_state_in_tx(&tx, &st, now)?;
                         }
-                        "work_on_it_again" => {
-                            st.pending_end_result = None;
-                        }
-                        _ => {}
+                        true
                     }
-                    st.last_chosen_option = Some(action.clone());
-                    save_driver_state_in_tx(&tx, &st, now)?;
+                    _ => false,
+                };
+                if handled {
+                    tx.execute(
+                        "UPDATE blocks_v1_card_actions SET consumed = 1 WHERE action_id = ?1",
+                        params![action_id],
+                    )?;
+                    applied.push(action.clone());
                 }
-                tx.execute(
-                    "UPDATE blocks_v1_card_actions SET consumed = 1 WHERE action_id = ?1",
-                    params![action_id],
-                )?;
-                applied.push(action.clone());
             }
             tx.commit()?;
             Ok(())
@@ -855,7 +1184,7 @@ impl<'a> BlockDriver<'a> {
             ));
         };
         let map = Self::current_map(block, &top_frame.map_name)?;
-        let (_stage_idx, stage) = Self::find_stage(map, &top_frame.stage_id)?;
+        let (stage_idx, stage) = Self::find_stage(map, &top_frame.stage_id)?;
         let kind = stage
             .get("kind")
             .and_then(Value::as_str)
@@ -871,6 +1200,35 @@ impl<'a> BlockDriver<'a> {
                 old_ai_confirmed_gone,
                 now,
             );
+        }
+
+        // Item 10 (one driver for Person, Level, and Orchestrator): if this ask stage is marked
+        // `who: "by_level"` or `who: "orchestrator"` and the work is showable, route through
+        // `step_once` so level/Orchestrator answers record their card row and advance the flow.
+        // If refused as needing the person (`RefusedNeedsPerson`) or work is unshowable, fall
+        // through to opening the authoritative person card below.
+        let stage_who = stage.get("who").and_then(Value::as_str).unwrap_or("person");
+        let tracked_files_readable = tracked_files
+            .iter()
+            .all(|p| std::fs::read(std::path::Path::new(p)).is_ok());
+        let work_showable_for_stage =
+            port.work_is_showable(&block.run_id, stage) && tracked_files_readable;
+        if matches!(stage_who, "by_level" | "orchestrator") && work_showable_for_stage {
+            match self.step_once(
+                block,
+                st,
+                port,
+                private_values,
+                server_caps,
+                where_checked_this_session,
+                old_ai_confirmed_gone,
+                now,
+            )? {
+                DriverOutcome::AskNotAccepted(AnswerOutcome::RefusedNeedsPerson { .. }) => {
+                    // Fall through and open the person card for this question.
+                }
+                other => return Ok(other),
+            }
         }
 
         let canonical_step = Self::canonical_step_name(st, &top_frame);
@@ -929,25 +1287,133 @@ impl<'a> BlockDriver<'a> {
             .iter()
             .map(|(h, b)| serde_json::json!({ "heading": h, "body": b }))
             .collect();
+
+        // Item 8 & Item 0: assemble real work items + "not made" markers + cleaned flow words +
+        // unfolded status line + open points with reasons.
+        let mut work_items_json: Vec<Value> = Vec::new();
+        let mut not_made_steps: Vec<String> = Vec::new();
+        if reads_owned.is_empty() {
+            for saved in
+                super::safety::list_all_latest_versions_oldest_first(self.conn, &block.run_id)?
+            {
+                work_items_json.push(serde_json::json!({
+                    "step_id": saved.step_id,
+                    "title": saved.step_id,
+                    "content": saved.text,
+                    "version": saved.version,
+                    "is_only_a_part": saved.is_only_a_part,
+                }));
+            }
+        } else {
+            for rstep in &reads_owned {
+                if let Some(saved) = super::safety::latest_version(self.conn, &block.run_id, rstep)?
+                {
+                    work_items_json.push(serde_json::json!({
+                        "step_id": saved.step_id,
+                        "title": saved.step_id,
+                        "content": saved.text,
+                        "version": saved.version,
+                        "is_only_a_part": saved.is_only_a_part,
+                    }));
+                } else {
+                    not_made_steps.push(rstep.clone());
+                }
+            }
+        }
+
+        let live_points_full: Vec<open_points::OpenPoint> =
+            open_points::list_points(self.conn, &block.run_id)?
+                .into_iter()
+                .filter(|p| p.is_open())
+                .collect();
+        let points_summary = open_points::build_card_points_summary(self.conn, &block.run_id);
+        let open_points_display: Vec<Value> = live_points_full
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "point_id": p.point_id,
+                    "kind": open_points::kind_as_str(p.kind),
+                    "version": p.subject_version,
+                    "reason": p.reason,
+                    "showable": p.showable,
+                })
+            })
+            .collect();
+
+        let question_text = text_entry
+            .and_then(|t| {
+                t.get("text")
+                    .or_else(|| t.get("question"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| stage.get("title").and_then(Value::as_str))
+            .unwrap_or(raw_qid);
+        let buttons = Self::classify_ask_buttons(
+            block,
+            st,
+            map,
+            &top_frame.map_name,
+            stage_idx,
+            stage,
+            text_entry,
+            work_showable_for_stage,
+            &reads_owned,
+            tracked_files,
+            private_values,
+        )?;
+        let buttons_display: Vec<Value> = buttons
+            .iter()
+            .map(|b| {
+                serde_json::json!({
+                    "id": b.id,
+                    "label": b.label,
+                    "app_word": b.app_word,
+                    "is_yes": b.is_yes,
+                    "is_no": b.is_no,
+                    "takes_words": b.takes_words,
+                })
+            })
+            .collect();
         let raw_display = serde_json::json!({
             "card_kind": "flow_question",
             "stage_id": top_frame.stage_id,
-            "question": qid,
+            "question": question_text,
             "title": stage.get("title").cloned().unwrap_or(Value::Null),
+            "status_line": points_summary.status_line,
             "more": text_entry.and_then(|t| t.get("more")).cloned().unwrap_or(Value::Null),
             "options": stage.get("options").cloned().unwrap_or(Value::Null),
+            "buttons": buttons_display,
+            "work_items": work_items_json,
+            "not_made_steps": not_made_steps,
+            "open_points": open_points_display,
             "sections": rendered_sections_val,
         });
         let cleaned_display =
             super::safety::clean_json_value_everywhere(&raw_display, private_values)?;
-        let buttons = Self::extract_ask_buttons(stage, text_entry);
-        let offers_tick = open_points::list_points(self.conn, &block.run_id)?
-            .into_iter()
-            .any(|p| p.is_open());
+        let offers_tick = !live_points_full.is_empty();
         let card_id = format!("card:{}:{}:{}", block.run_id, qid, uuid::Uuid::new_v4());
         let block_json = serde_json::to_string(block)
             .map_err(|e| WorkflowError::invalid(format!("serialize block: {e}")))?;
         let display_json = cleaned_display.to_string();
+
+        // Item 11: if an unanswered `flow_question` card for the exact same question, step,
+        // work snapshot, showable state, and open points is already open, return it without
+        // superseding it so the person's in-flight click never hits `already_answered`.
+        if let Some(existing_id) = super::service_ipc::find_matching_open_flow_card(
+            self.conn,
+            &block.run_id,
+            &qid,
+            &canonical_step,
+            &reads_owned,
+            tracked_files,
+            work_showable_for_stage,
+        )? {
+            return Ok(DriverOutcome::WaitingForCard {
+                card_id: existing_id,
+                question_id: qid,
+            });
+        }
+
         super::service_ipc::persist_open_card_on_conn(
             self.conn,
             super::service_ipc::OpenCardSpec {
@@ -961,7 +1427,7 @@ impl<'a> BlockDriver<'a> {
                 version: block.version.clone(),
                 reads: reads_owned,
                 tracked_files: tracked_files.to_vec(),
-                work_showable: port.work_is_showable(&block.run_id, stage),
+                work_showable: work_showable_for_stage,
                 offers_tick,
                 buttons,
                 block_json: Some(block_json),
@@ -1000,7 +1466,26 @@ impl<'a> BlockDriver<'a> {
                 "stage `{stage_id}` has no route for option `{chosen_option}`"
             ))
         })?;
+        Self::compute_transition_with_route(
+            block,
+            st,
+            map,
+            map_name,
+            stage_idx,
+            route_val,
+            chosen_option,
+        )
+    }
 
+    fn compute_transition_with_route(
+        block: &ServerBlock,
+        st: &PersistedDriverState,
+        map: &Value,
+        map_name: &str,
+        stage_idx: usize,
+        route_val: &Value,
+        chosen_option: &str,
+    ) -> Result<(PersistedDriverState, String, TransitionTarget)> {
         let mut next_st = st.clone();
         next_st.last_chosen_option = Some(chosen_option.to_owned());
         let mut target =
@@ -1679,7 +2164,35 @@ impl<'a> BlockDriver<'a> {
                     raw_record: cleaned_card_surface.to_string(),
                 });
 
-                let ans = port.answer_question(&cleaned_stage, &card);
+                let buttons_for_card = Self::classify_ask_buttons(
+                    block,
+                    st,
+                    map,
+                    &top_frame.map_name,
+                    stage_idx,
+                    stage,
+                    text_entry,
+                    work_showable,
+                    &reads_owned,
+                    &[],
+                    private_values,
+                )?;
+                let mut ans = port.answer_question(&cleaned_stage, &card);
+                // Enforce route-derived `is_yes` and reject choices absent from the classified
+                // buttons (e.g. a hidden approval when work is unshowable) so no port can bypass
+                // unshowable-work or stale-work validation.
+                let Some(matched_btn) = buttons_for_card.iter().find(|b| b.id == ans.choice) else {
+                    if !work_showable {
+                        return Ok(DriverOutcome::AskNotAccepted(
+                            AnswerOutcome::RefusedUnshowable,
+                        ));
+                    }
+                    return Err(WorkflowError::invalid(format!(
+                        "choice `{}` is not offered on this card",
+                        ans.choice
+                    )));
+                };
+                ans.is_yes = matched_btn.is_yes;
 
                 // Read LIVE work snapshot AFTER the answer arrives across ALL `reads` steps.
                 // When the port cannot supply a live work snapshot (`None`), unknown MUST take
@@ -1736,7 +2249,6 @@ impl<'a> BlockDriver<'a> {
                     stage,
                     &ans.choice,
                 )?;
-                let buttons_for_card = Self::extract_ask_buttons(stage, text_entry);
                 let block_json_for_card = serde_json::to_string(block)
                     .map_err(|e| WorkflowError::invalid(format!("serialize block: {e}")))?;
                 let prev_state_json_for_card = serde_json::to_string(st)
@@ -1779,31 +2291,39 @@ impl<'a> BlockDriver<'a> {
                         old_ai_confirmed_gone,
                         now,
                         |tx, outcome| {
-                            if matches!(
-                                outcome,
-                                AnswerOutcome::Accepted { .. } | AnswerOutcome::VoidReask { .. }
-                            ) {
-                                if let Some(raw_words) =
-                                    ans.words.as_deref().filter(|w| !w.trim().is_empty())
-                                {
-                                    let word_id =
-                                        format!("{canonical_step}:w:{}", uuid::Uuid::new_v4());
-                                    let choice_label =
-                                        if matches!(outcome, AnswerOutcome::Accepted { .. }) {
-                                            ans.choice.as_str()
-                                        } else {
-                                            "void"
-                                        };
-                                    let _ = super::choice_with_words::save_pending_words_in_tx(
-                                        tx,
-                                        &block.run_id,
-                                        &word_id,
-                                        &qid,
-                                        choice_label,
-                                        raw_words,
-                                        private_values,
-                                        now,
-                                    )?;
+                            if let Some(raw_words) =
+                                ans.words.as_deref().filter(|w| !w.trim().is_empty())
+                            {
+                                match outcome {
+                                    AnswerOutcome::Accepted { .. } => {
+                                        let word_id =
+                                            format!("{canonical_step}:w:{}", uuid::Uuid::new_v4());
+                                        let _ = super::choice_with_words::save_pending_words_in_tx(
+                                            tx,
+                                            &block.run_id,
+                                            &word_id,
+                                            &qid,
+                                            ans.choice.as_str(),
+                                            raw_words,
+                                            private_values,
+                                            now,
+                                        )?;
+                                    }
+                                    AnswerOutcome::VoidReask { .. } => {
+                                        let wish_id =
+                                            format!("void-words:{}:{}", qid, uuid::Uuid::new_v4());
+                                        super::open_wish::record_open_wish_in_tx(
+                                            tx,
+                                            &block.run_id,
+                                            &wish_id,
+                                            raw_words,
+                                            None,
+                                            false,
+                                            private_values,
+                                            now,
+                                        )?;
+                                    }
+                                    _ => {}
                                 }
                             }
                             if let AnswerOutcome::Accepted {
@@ -1887,6 +2407,12 @@ impl<'a> BlockDriver<'a> {
                                         now,
                                     ],
                                 )?;
+                                // Item 3: every new accepted answer begins with `BegunState::NotBegun`
+                                // atomically in the same write so a late-No before the next AI starts
+                                // is never treated as already begun.
+                                let mut move_st = super::one_move::load_state(tx, &block.run_id)?;
+                                move_st.begun = super::one_move::BegunState::NotBegun;
+                                super::one_move::save_state(tx, &move_st, now)?;
                                 if !split_fault {
                                     save_driver_state_in_tx(tx, &next_st, now)?;
                                 }
@@ -2120,6 +2646,7 @@ impl<'a> BlockDriver<'a> {
         for rstep in reads_steps {
             if let Some(saved) = super::safety::latest_version(conn, run_id, rstep)? {
                 version_sum = version_sum.saturating_add(saved.version);
+                digest_input.push_str("step:");
                 digest_input.push_str(rstep);
                 digest_input.push(':');
                 digest_input.push_str(&saved.version.to_string());
@@ -2129,6 +2656,12 @@ impl<'a> BlockDriver<'a> {
                 if let Some(ref mut out) = headings_out {
                     out.extend(Self::extract_markdown_headings(&saved.text));
                 }
+            } else {
+                // Item 0 (CONTRACT line 171): a step in `reads` that made nothing yet is
+                // recorded in the digest as `not_made` so a later first version changes it.
+                digest_input.push_str("step:");
+                digest_input.push_str(rstep);
+                digest_input.push_str(":not_made\n");
             }
         }
         let digest = if digest_input.is_empty() {
@@ -2303,6 +2836,17 @@ pub enum ReportSendOutcome {
     Accepted,
     ClearlyRefused,
     LeftInFlight,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct RouteAnalysis {
+    reaches_non_stopped_end: bool,
+    reaches_stopped_end: bool,
+    reworks_same_work: bool,
+    hits_later_ask_same_work: bool,
+    leads_back_to_self: bool,
+    goes_on_to_other_work: bool,
+    unknown: bool,
 }
 
 enum RouteTarget {

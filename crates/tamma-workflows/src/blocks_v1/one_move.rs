@@ -357,11 +357,16 @@ pub fn on_report_clearly_refused(
         let mut st = load_state(tx, run_id)?;
         st.report_in_flight = false;
         if st.late_no_stop_pressed {
-            // Ensure the pending report never retains the old non-`stopped` result after refusal.
+            // Ensure the pending report never retains the old non-`stopped` result or state
+            // after refusal (`stopped` reports always carry `"state": {}`).
             if let Some(raw) = st.pending_report.as_deref() {
                 if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
                     if let Some(obj) = parsed.as_object_mut() {
                         obj.insert("result".into(), serde_json::Value::String("stopped".into()));
+                        obj.insert(
+                            "state".into(),
+                            serde_json::Value::Object(serde_json::Map::new()),
+                        );
                         st.pending_report = Some(parsed.to_string());
                     }
                 }
@@ -515,6 +520,47 @@ pub fn clear_accepted_report(
         st.late_no_hold = false;
         save_state(tx, &st, now)?;
         Ok(st)
+    })
+}
+
+/// Ensures that when `late_no_stop_pressed` is set and `pending_report` is empty (for example
+/// right after an earlier in-flight report was accepted and the server opened the next block),
+/// a durable `stopped` report with `"state": {}` is built and persisted for the open block so
+/// `SendStoppedReport` always has a valid payload to send.
+#[allow(clippy::too_many_arguments)]
+pub fn ensure_stopped_report_for_open_block(
+    conn: &mut Connection,
+    run_id: &str,
+    computer: &str,
+    flow: &str,
+    version: &str,
+    block_id: &str,
+    block_number: u64,
+    now: &str,
+) -> Result<Option<String>> {
+    with_immediate_tx(conn, run_id, |tx| {
+        let mut st = load_state(tx, run_id)?;
+        if !st.late_no_stop_pressed || st.stopped_by_person {
+            return Ok(None);
+        }
+        if let Some(existing) = st.pending_report.clone() {
+            return Ok(Some(existing));
+        }
+        let stopped_report = serde_json::json!({
+            "computer": computer,
+            "run_id": run_id,
+            "flow": flow,
+            "version": version,
+            "block": block_id,
+            "number": block_number,
+            "result": "stopped",
+            "state": {},
+        })
+        .to_string();
+        st.pending_report = Some(stopped_report.clone());
+        st.report_in_flight = false;
+        save_state(tx, &st, now)?;
+        Ok(Some(stopped_report))
     })
 }
 
