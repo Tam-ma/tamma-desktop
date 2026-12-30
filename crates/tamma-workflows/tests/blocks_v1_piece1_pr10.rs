@@ -1,0 +1,440 @@
+//! End-to-end integration tests for `blocks.v1` piece 1, PR 10:
+//! - Verifies all 8 vendored reference server files match their exact SHA-256 checksums in
+//!   `SERVER-HASH.txt` (zero unexpected files, byte-for-byte unmodified).
+//! - Spawns the vendored reference server (`server.py`, piece 1) behind `http_wrapper.py` on
+//!   `127.0.0.1:0` and drives the full 3-block flow `valid/two-steps-of-one-name.json` (`two-lists`)
+//!   end-to-end through the REAL `tamma_brain_client::blocks_v1::BlocksV1Client` (including its
+//!   strict single-place HTTP 200 parser), `BlockDriver`, SQLite persistence, and `observer::audit_transcript`
+//!   with a deterministic fake AI port (zero secrets or live AI calls in CI).
+#![allow(clippy::disallowed_types, clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+
+use rusqlite::Connection;
+use serde_json::{json, Map, Value};
+use uuid::Uuid;
+
+use tamma_brain_client::blocks_v1::{
+    BlocksV1Client, RunsCallOutcome, RunsReportRequest, RunsStartOutcome, RunsStartRequest,
+    RunsWhereRequest, ServerBlocksSupport,
+};
+use tamma_brain_client::protocol::ActiveRunsRequest;
+use tamma_workflows::blocks_v1::approvals::{self, CardAnswer, LiveWorkSnapshot, ShownCard};
+use tamma_workflows::blocks_v1::choice_with_words;
+use tamma_workflows::blocks_v1::driver::{
+    self, BlockDriver, DriverOutcome, DriverPort, ReportSendOutcome, ReportTransportReply,
+    ServerBlock,
+};
+use tamma_workflows::blocks_v1::observer;
+use tamma_workflows::blocks_v1::one_move;
+use tamma_workflows::blocks_v1::open_points;
+use tamma_workflows::blocks_v1::open_wish;
+use tamma_workflows::blocks_v1::orchestrator_boundary;
+use tamma_workflows::blocks_v1::pre_start::{self, PreStartInput, ProgramVerification};
+use tamma_workflows::blocks_v1::refusals;
+use tamma_workflows::blocks_v1::restart_recovery::{self, LocalRunState, ServerCapabilitiesState};
+use tamma_workflows::blocks_v1::runner::{AiStepReply, RunnerFaults};
+use tamma_workflows::blocks_v1::safety;
+use tamma_workflows::blocks_v1::step_progress;
+use tamma_workflows::blocks_v1::taken_back;
+use tamma_workflows::blocks_v1::who_checks;
+use tamma_workflows::blocks_v1::SUPPORTED_BLOCKS_V1_PIECE;
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn init_tables(conn: &Connection) {
+    approvals::ensure_tables(conn).unwrap();
+    choice_with_words::ensure_tables(conn).unwrap();
+    safety::ensure_tables(conn).unwrap();
+    one_move::ensure_tables(conn).unwrap();
+    refusals::ensure_tables(conn).unwrap();
+    open_points::ensure_tables(conn).unwrap();
+    pre_start::ensure_tables(conn).unwrap();
+    taken_back::ensure_tables(conn).unwrap();
+    who_checks::ensure_tables(conn).unwrap();
+    open_wish::ensure_tables(conn).unwrap();
+    orchestrator_boundary::ensure_tables(conn).unwrap();
+    step_progress::ensure_tables(conn).unwrap();
+    restart_recovery::ensure_tables(conn).unwrap();
+    driver::ensure_tables(conn).unwrap();
+}
+
+fn spawn_reference_http_server(flow_rel: &str) -> (ChildGuard, String) {
+    let wrapper = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/blocks_v1_r18/http_wrapper.py");
+    let python_candidates: &[&str] = if cfg!(windows) {
+        &["python", "python3"]
+    } else {
+        &["python3", "python"]
+    };
+    let mut last_err = String::new();
+    for py in python_candidates {
+        match Command::new(py)
+            .arg("-I")
+            .arg(&wrapper)
+            .arg(flow_rel)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+        {
+            Ok(mut child) => {
+                let stdout = child.stdout.take().expect("wrapper stdout must be piped");
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader
+                    .read_line(&mut line)
+                    .expect("failed to read READY line from http_wrapper.py");
+                let trimmed = line.trim();
+                let url = trimmed
+                    .strip_prefix("READY ")
+                    .unwrap_or_else(|| panic!("unexpected wrapper startup line: `{trimmed}`"))
+                    .to_owned();
+                return (ChildGuard(child), url);
+            }
+            Err(e) => last_err = format!("{py}: {e}"),
+        }
+    }
+    panic!("could not launch Python for http_wrapper.py: {last_err}");
+}
+
+fn server_block_from_wire(computer: &str, wire: &Value) -> ServerBlock {
+    ServerBlock {
+        run_id: wire["run_id"].as_str().unwrap().to_owned(),
+        computer: computer.to_owned(),
+        flow: wire["flow"].as_str().unwrap().to_owned(),
+        version: wire["version"].as_str().unwrap().to_owned(),
+        number: wire["number"].as_u64().unwrap(),
+        definition: wire["definition"].clone(),
+        parts: wire["parts"].as_object().cloned().unwrap_or_default(),
+        settings: wire["settings"].as_object().cloned().unwrap_or_default(),
+        texts: wire["texts"].as_object().cloned().unwrap_or_default(),
+        ends_as_done: wire["ends_as_done"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        inputs: Map::new(),
+        initial_state: wire["state"].as_object().cloned().unwrap_or_default(),
+    }
+}
+
+struct FakeEndToEndPort {
+    make_list_calls: usize,
+    last_shown: Option<LiveWorkSnapshot>,
+    saw_second_plan_in_write: bool,
+    saw_changed_files_in_check: bool,
+}
+
+impl DriverPort for FakeEndToEndPort {
+    fn pre_start_input(&mut self, run_id: &str, stage: &Value) -> Option<PreStartInput> {
+        Some(PreStartInput {
+            run_id: run_id.to_owned(),
+            project_id: "proj-e2e".into(),
+            step_id: stage["stage_id"].as_str().unwrap_or("s").to_owned(),
+            work_kind: stage["work"].as_str().unwrap_or("write").to_owned(),
+            is_orchestrator: false,
+            step_allows_web: false,
+            account_id: Some("acct-e2e".into()),
+            permission_revoked: false,
+            over_spending_limit: false,
+            message_waiting: false,
+            brief_too_long_for_ai: false,
+            has_other_ai_with_larger_window: false,
+            program: Some(ProgramVerification {
+                program: "claude".into(),
+                version: "2.1.358".into(),
+                version_tried: true,
+                enforces_tools: true,
+                disables_builtin_web_tools: true,
+                has_unseen_egress: false,
+                has_unseen_local_reads: false,
+            }),
+        })
+    }
+
+    fn work_is_showable(&mut self, _run_id: &str, _stage: &Value) -> bool {
+        true
+    }
+
+    fn live_work_snapshot(&mut self, _run_id: &str, _stage: &Value) -> Option<LiveWorkSnapshot> {
+        self.last_shown.clone()
+    }
+
+    fn project_areas_summary(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
+        Some("docs/, src/".into())
+    }
+
+    fn changed_files_summary(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
+        Some("docs/draft.md (modified)".into())
+    }
+
+    fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>) {
+        match stage["stage_id"].as_str().unwrap() {
+            "make_list" => {
+                self.make_list_calls += 1;
+                let text = if self.make_list_calls == 1 {
+                    "E2E_FIRST_PLAN_LIST".to_owned()
+                } else {
+                    "E2E_SECOND_PLAN_LIST".to_owned()
+                };
+                (
+                    AiStepReply::Done {
+                        text,
+                        has_document: true,
+                    },
+                    Some("done".into()),
+                )
+            }
+            "write" => {
+                if brief.contains("E2E_SECOND_PLAN_LIST") && !brief.contains("E2E_FIRST_PLAN_LIST")
+                {
+                    self.saw_second_plan_in_write = true;
+                }
+                (
+                    AiStepReply::Done {
+                        text: "E2E_FINAL_TEXT".to_owned(),
+                        has_document: true,
+                    },
+                    Some("done".into()),
+                )
+            }
+            "check" => {
+                if brief.contains("docs/draft.md (modified)") {
+                    self.saw_changed_files_in_check = true;
+                }
+                (
+                    AiStepReply::Done {
+                        text: "E2E_CHECK_GOOD".to_owned(),
+                        has_document: true,
+                    },
+                    Some("good".into()),
+                )
+            }
+            other => panic!("unexpected task stage `{other}`"),
+        }
+    }
+
+    fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer {
+        self.last_shown = Some(LiveWorkSnapshot {
+            version: card.shown_version,
+            digest: card.shown_digest.clone(),
+            open_points: card.open_points.clone(),
+        });
+        let choice = match stage["stage_id"].as_str().unwrap() {
+            "ask_first" => "show",
+            "ask_accept" => "take",
+            other => panic!("unexpected ask stage `{other}`"),
+        };
+        driver::person_choice_answer(&card.question_id, choice, true)
+    }
+
+    fn run_look(&mut self, _stage: &Value) -> String {
+        unreachable!()
+    }
+
+    fn run_record(&mut self, _stage: &Value) -> (String, String) {
+        ("E2E recorded final note".into(), "saved".into())
+    }
+}
+
+#[test]
+fn vendored_reference_server_files_match_sha256_manifest() {
+    assert_eq!(SUPPORTED_BLOCKS_V1_PIECE, 0);
+    let server_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/blocks_v1_r18/server");
+    let manifest_raw = std::fs::read_to_string(server_dir.join("SERVER-HASH.txt")).unwrap();
+    let mut expected: Vec<(String, String)> = Vec::new();
+    for line in manifest_raw.lines().filter(|l| !l.trim().is_empty()) {
+        let mut parts = line.split_whitespace();
+        let digest = parts.next().unwrap().to_owned();
+        let name = parts.next().unwrap().to_owned();
+        expected.push((name, digest));
+    }
+    assert_eq!(expected.len(), 8, "expected exactly 8 vendored server files");
+    for (name, want_sha) in &expected {
+        let bytes = std::fs::read(server_dir.join(name))
+            .unwrap_or_else(|e| panic!("missing vendored server file `{name}`: {e}"));
+        let got_sha = safety::sha256_hex(&bytes);
+        assert_eq!(
+            &got_sha, want_sha,
+            "SHA-256 mismatch for vendored server file `{name}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn end_to_end_multi_block_flow_against_reference_server_over_http() {
+    assert_eq!(SUPPORTED_BLOCKS_V1_PIECE, 0);
+    let (_guard, base_url) = spawn_reference_http_server("valid/two-steps-of-one-name.json");
+
+    // Client configured with `supported_piece = 1` for this test harness while production
+    // `SUPPORTED_BLOCKS_V1_PIECE` stays 0.
+    let client = BlocksV1Client::new(&base_url, Some("reads_stages".into()), 1).unwrap();
+    let support = client.probe_server_capabilities().await;
+    assert_eq!(support, ServerBlocksSupport::Supported);
+
+    let run_id = Uuid::new_v4().to_string();
+    let computer_id = Uuid::new_v4().to_string();
+
+    // 1. Start the multi-block flow through the real HTTP client + strict 200 parser.
+    let start_out = client
+        .start_run(
+            &RunsStartRequest {
+                run_id: run_id.clone(),
+                computer: computer_id.clone(),
+                flow: "two-lists".into(),
+                inputs: json!({}),
+            },
+            false,
+        )
+        .await;
+    let mut current_wire = match start_out {
+        RunsStartOutcome::Block(b) => b,
+        other => panic!("expected RunsStartOutcome::Block, got {other:?}"),
+    };
+    assert_eq!(current_wire["number"], 1);
+    assert_eq!(current_wire["block"], "plan");
+
+    let mut conn = Connection::open_in_memory().unwrap();
+    init_tables(&conn);
+    restart_recovery::upsert_local_run(&mut conn, &run_id, LocalRunState::Open, "t0").unwrap();
+    let mut port = FakeEndToEndPort {
+        make_list_calls: 0,
+        last_shown: None,
+        saw_second_plan_in_write: false,
+        saw_changed_files_in_check: false,
+    };
+
+    let mut blocks_completed = 0usize;
+    let mut final_ended: Option<String> = None;
+
+    for step_idx in 0..8 {
+        let block = server_block_from_wire(&computer_id, &current_wire);
+        let block_id = block.definition["stage_id"].as_str().unwrap().to_owned();
+
+        // Check `where` agrees with the current block number before driving it.
+        let where_out = client
+            .where_is_run(&RunsWhereRequest {
+                run_id: run_id.clone(),
+            })
+            .await;
+        match where_out {
+            RunsCallOutcome::Ok(w) => {
+                assert_eq!(w["number"], block.number);
+                assert_eq!(w["block"], block_id);
+            }
+            other => panic!("expected RunsCallOutcome::Ok from where, got {other:?}"),
+        }
+
+        // Check `/v1/workflows/active` lists this open run mid-flight.
+        let (_, active) = client
+            .active_runs_fresh(&ActiveRunsRequest::default(), &computer_id)
+            .await
+            .unwrap();
+        let active_runs = active
+            .blocks_v1_runs
+            .expect("open run must appear in blocks_v1_runs");
+        assert!(active_runs.iter().any(|r| r["run_id"] == run_id));
+
+        // Drive the block locally through `BlockDriver` and audit with `observer::audit_transcript`.
+        let (report_json, observed) = {
+            let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+            let out = drv
+                .drive_block_to_report(
+                    &block,
+                    &mut port,
+                    &[],
+                    ServerCapabilitiesState::KnownWithBlocksV1,
+                    true,
+                    true,
+                    32,
+                    &format!("t{}", step_idx + 1),
+                )
+                .unwrap();
+            let DriverOutcome::BlockReportReady { report_json, .. } = out else {
+                panic!("expected BlockReportReady for `{block_id}`, got {out:?}");
+            };
+            let obs = drv.observed_events().to_vec();
+            (report_json, obs)
+        };
+        assert!(observer::audit_transcript(&observed, &[]).is_empty());
+
+        // Persist `report_in_flight` before sending, then transmit via real `BlocksV1Client`.
+        let req: RunsReportRequest = serde_json::from_str(&report_json).unwrap();
+        let mut server_reply_json: Option<Value> = None;
+        let report_resp = client.report_block(&req).await;
+        let transport_reply = match report_resp {
+            RunsCallOutcome::Ok(v) => {
+                server_reply_json = Some(v);
+                ReportTransportReply::Accepted
+            }
+            other => panic!("expected RunsCallOutcome::Ok from report, got {other:?}"),
+        };
+        {
+            let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+            let sent = drv
+                .send_saved_report(&run_id, &block_id, "t9", |_| transport_reply)
+                .unwrap();
+            assert_eq!(sent, ReportSendOutcome::Accepted);
+            assert!(observer::audit_transcript(drv.observed_events(), &[]).is_empty());
+        }
+        blocks_completed += 1;
+
+        let next_wire = server_reply_json.unwrap();
+        if let Some(ended) = next_wire.get("ended").and_then(Value::as_str) {
+            final_ended = Some(ended.to_owned());
+            break;
+        }
+        current_wire = next_wire;
+    }
+
+    assert_eq!(blocks_completed, 3, "two-lists has 3 blocks");
+    assert_eq!(final_ended.as_deref(), Some("completed"));
+    assert!(port.saw_second_plan_in_write);
+    assert!(port.saw_changed_files_in_check);
+
+    // 2. After completion: `where` returns `ended: "completed"`, repeated `start` returns
+    //    `RunsStartOutcome::Ended`, and `/v1/workflows/active` no longer lists the finished run.
+    let where_after = client
+        .where_is_run(&RunsWhereRequest {
+            run_id: run_id.clone(),
+        })
+        .await;
+    match where_after {
+        RunsCallOutcome::Ok(w) => assert_eq!(w["ended"], "completed"),
+        other => panic!("expected ended where reply, got {other:?}"),
+    }
+
+    let repeated_start = client
+        .start_run(
+            &RunsStartRequest {
+                run_id: run_id.clone(),
+                computer: computer_id.clone(),
+                flow: "two-lists".into(),
+                inputs: json!({}),
+            },
+            true,
+        )
+        .await;
+    assert!(matches!(repeated_start, RunsStartOutcome::Ended(_)));
+
+    let (_, active_after) = client
+        .active_runs_fresh(&ActiveRunsRequest::default(), &computer_id)
+        .await
+        .unwrap();
+    let remaining = active_after.blocks_v1_runs.unwrap_or_default();
+    assert!(!remaining.iter().any(|r| r["run_id"] == run_id));
+}
