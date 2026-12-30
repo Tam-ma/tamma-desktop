@@ -403,6 +403,10 @@ pub struct LocalRunExpectation {
     pub reported_block_routes: Option<serde_json::Map<String, Value>>,
     /// Names of inputs supplied when the run started; no key in `state` may collide with these.
     pub run_input_names: BTreeSet<String>,
+    /// Known input values supplied when the run started (for exact `if` branch evaluation).
+    pub run_inputs: serde_json::Map<String, Value>,
+    /// Known state field values at the time of the report (for exact `if` branch evaluation).
+    pub reported_state: serde_json::Map<String, Value>,
     /// Outer loop counters that this computer already observed in `at_limit`.
     pub exhausted_outer_counters: BTreeSet<String>,
     /// Optional set of outer loop counters known to belong to the returned block (when empty,
@@ -420,6 +424,45 @@ pub enum AnswerConsistencyOutcome {
     ContradictionShowMismatchCard { reason: String },
 }
 
+/// Outcome of the real checked send loop (`send_report_checked` / `start_run_checked` /
+/// `where_is_run_checked`), where EVERY 200 answer passes through `parse_blocks_v1_200_answer`,
+/// `raw_server_fingerprint`, `check_server_answer_against_local_record`, and
+/// `update_exhausted_outer_counters`, and `409 not_this_step` / `already_answered` automatically
+/// queries `POST /v1/runs/where`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CheckedServerOutcome {
+    /// Strict 200 parse and semantic consistency check both passed.
+    Accepted {
+        answer: Runs200Answer,
+        raw_fingerprint: String,
+    },
+    /// Report received `409 not_this_step` or `409 already_answered` -> queried `POST /v1/runs/where`
+    /// and received a consistent answer from `where`.
+    RecoveredFromWhere {
+        code: String,
+        answer: Runs200Answer,
+        raw_fingerprint: String,
+    },
+    /// Valid-form 200 answer contradicted local run knowledge: use nothing of the answer, keep
+    /// saved work + saved report, and show the `where_block_mismatch` card (never auto-end).
+    MismatchCard {
+        reason: String,
+        raw_fingerprint: String,
+    },
+    /// Transport retry, refusal, unknown run, 426, 401, 403, or unknown 200 shape.
+    Call(RunsCallOutcome),
+}
+
+/// Error/non-accepted outcome from [`BlocksV1Client::start_run_checked`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunsStartCheckedErr {
+    MismatchCard {
+        reason: String,
+        raw_fingerprint: String,
+    },
+    Start(RunsStartOutcome),
+}
+
 #[derive(Default)]
 struct RouteReach {
     allows_any_next_block: bool,
@@ -428,9 +471,36 @@ struct RouteReach {
     resets: BTreeSet<String>,
 }
 
+/// Evaluates a route `if` condition against `reported_state` and `run_inputs` using the server's
+/// exact semantics (`is` uses exact JSON equality so `1` is NOT `true`; `at_least` compares
+/// JSON numbers only, never booleans). Returns `None` when the referenced value is missing so
+/// both branches stay possible.
+fn eval_route_if_known(
+    cond: &Value,
+    reported_state: &serde_json::Map<String, Value>,
+    run_inputs: &serde_json::Map<String, Value>,
+) -> Option<bool> {
+    let field = cond.get("field").and_then(Value::as_str)?;
+    let val = reported_state
+        .get(field)
+        .or_else(|| run_inputs.get(field))?;
+    if let Some(expected) = cond.get("is") {
+        return Some(val == expected);
+    }
+    if let Some(at_least) = cond.get("at_least").and_then(Value::as_f64) {
+        if val.is_boolean() {
+            return Some(false);
+        }
+        return Some(val.as_f64().is_some_and(|n| n >= at_least));
+    }
+    None
+}
+
 fn collect_route_reach(
     val: &Value,
     exhausted_counters: &BTreeSet<String>,
+    reported_state: &serde_json::Map<String, Value>,
+    run_inputs: &serde_json::Map<String, Value>,
     out: &mut RouteReach,
     depth: u8,
 ) {
@@ -445,10 +515,75 @@ fn collect_route_reach(
             out.goto_blocks.insert(s.clone());
         }
         Value::Object(obj) => {
+            if let Some(cond) = obj.get("if") {
+                match eval_route_if_known(cond, reported_state, run_inputs) {
+                    Some(true) => {
+                        if let Some(then_v) = obj.get("then") {
+                            collect_route_reach(
+                                then_v,
+                                exhausted_counters,
+                                reported_state,
+                                run_inputs,
+                                out,
+                                depth + 1,
+                            );
+                        }
+                    }
+                    Some(false) => {
+                        if let Some(else_v) = obj.get("else") {
+                            collect_route_reach(
+                                else_v,
+                                exhausted_counters,
+                                reported_state,
+                                run_inputs,
+                                out,
+                                depth + 1,
+                            );
+                        }
+                    }
+                    None => {
+                        if let Some(then_v) = obj.get("then") {
+                            collect_route_reach(
+                                then_v,
+                                exhausted_counters,
+                                reported_state,
+                                run_inputs,
+                                out,
+                                depth + 1,
+                            );
+                        }
+                        if let Some(else_v) = obj.get("else") {
+                            collect_route_reach(
+                                else_v,
+                                exhausted_counters,
+                                reported_state,
+                                run_inputs,
+                                out,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+                return;
+            }
             if let Some(then_v) = obj.get("then") {
-                collect_route_reach(then_v, exhausted_counters, out, depth + 1);
+                collect_route_reach(
+                    then_v,
+                    exhausted_counters,
+                    reported_state,
+                    run_inputs,
+                    out,
+                    depth + 1,
+                );
                 if let Some(else_v) = obj.get("else") {
-                    collect_route_reach(else_v, exhausted_counters, out, depth + 1);
+                    collect_route_reach(
+                        else_v,
+                        exhausted_counters,
+                        reported_state,
+                        run_inputs,
+                        out,
+                        depth + 1,
+                    );
                 }
                 return;
             }
@@ -457,7 +592,14 @@ fn collect_route_reach(
                     // Counter is already at limit: ONLY `else` is reachable; `reset`/`goto`/`end`
                     // on this exhausted loop node are unreachable.
                     if let Some(else_v) = obj.get("else") {
-                        collect_route_reach(else_v, exhausted_counters, out, depth + 1);
+                        collect_route_reach(
+                            else_v,
+                            exhausted_counters,
+                            reported_state,
+                            run_inputs,
+                            out,
+                            depth + 1,
+                        );
                     }
                     return;
                 }
@@ -474,10 +616,86 @@ fn collect_route_reach(
                 out.end_words.insert(end.to_owned());
             }
             if let Some(else_v) = obj.get("else") {
-                collect_route_reach(else_v, exhausted_counters, out, depth + 1);
+                collect_route_reach(
+                    else_v,
+                    exhausted_counters,
+                    reported_state,
+                    run_inputs,
+                    out,
+                    depth + 1,
+                );
             }
         }
         _ => {}
+    }
+}
+
+/// Collects every outer counter name appearing in `definition["routes"]` of `block`.
+fn collect_block_route_counters(val: &Value, out: &mut BTreeSet<String>, depth: u8) {
+    if depth > 16 {
+        return;
+    }
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    if let Some(loop_name) = obj.get("loop").and_then(Value::as_str) {
+        out.insert(loop_name.to_owned());
+    }
+    if let Some(then_v) = obj.get("then") {
+        collect_block_route_counters(then_v, out, depth + 1);
+    }
+    if let Some(else_v) = obj.get("else") {
+        collect_block_route_counters(else_v, out, depth + 1);
+    }
+}
+
+/// Updates `local.exhausted_outer_counters` after an accepted server answer:
+/// 1. Removes every counter that ANY possible way of the reported result could have reset
+///    (including behind an `if` whose branch isn't known), so a reset counter is never left stuck
+///    in `exhausted_outer_counters` across intermediate blocks that don't name it.
+/// 2. For every outer counter named in `new_block["definition"]["routes"]`, sets its membership
+///    in `local.exhausted_outer_counters` to match `new_block["at_limit"]` exactly.
+pub fn update_exhausted_outer_counters(
+    local: &mut LocalRunExpectation,
+    reported_result: Option<&str>,
+    reported_block_routes: Option<&serde_json::Map<String, Value>>,
+    new_block: Option<&Value>,
+) {
+    if let (Some(res_word), Some(routes)) = (reported_result, reported_block_routes) {
+        if let Some(route_val) = routes.get(res_word) {
+            let mut possible_reach = RouteReach::default();
+            collect_route_reach(
+                route_val,
+                &local.exhausted_outer_counters,
+                &local.reported_state,
+                &local.run_inputs,
+                &mut possible_reach,
+                0,
+            );
+            for c in possible_reach.resets {
+                local.exhausted_outer_counters.remove(&c);
+            }
+        }
+    }
+    if let Some(b) = new_block {
+        let mut block_counters = BTreeSet::new();
+        if let Some(routes) = b.pointer("/definition/routes").and_then(Value::as_object) {
+            for r in routes.values() {
+                collect_block_route_counters(r, &mut block_counters, 0);
+            }
+        }
+        let at_limit: BTreeSet<&str> = b
+            .get("at_limit")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        for c in block_counters {
+            if at_limit.contains(c.as_str()) {
+                local.exhausted_outer_counters.insert(c);
+            } else {
+                local.exhausted_outer_counters.remove(&c);
+            }
+        }
     }
 }
 
@@ -572,7 +790,14 @@ pub fn check_server_answer_against_local_record(
             .as_ref()
             .and_then(|routes| routes.get(res_word))
         {
-            collect_route_reach(route_val, &local.exhausted_outer_counters, &mut reach, 0);
+            collect_route_reach(
+                route_val,
+                &local.exhausted_outer_counters,
+                &local.reported_state,
+                &local.run_inputs,
+                &mut reach,
+                0,
+            );
             match answer {
                 Runs200Answer::Ended(v) => {
                     let ended_word = v.get("ended").and_then(Value::as_str).unwrap_or("");
@@ -1121,6 +1346,178 @@ impl BlocksV1Client {
     pub async fn where_is_run(&self, req: &RunsWhereRequest) -> RunsCallOutcome {
         self.post_run_endpoint(runs_paths::WHERE, Runs200Endpoint::Where, req)
             .await
+    }
+
+    /// Calls `POST /v1/runs/start` through the single checked 200-answer gate
+    /// (`raw_server_fingerprint` + `check_server_answer_against_local_record` +
+    /// `update_exhausted_outer_counters`).
+    pub async fn start_run_checked(
+        &self,
+        req: &RunsStartRequest,
+        was_ever_sent: bool,
+        local: &mut LocalRunExpectation,
+    ) -> std::result::Result<(Runs200Answer, String), RunsStartCheckedErr> {
+        let mut check_local = local.clone();
+        check_local.reported_result = None;
+        if let Some(obj) = req.inputs.as_object() {
+            check_local.run_inputs = obj.clone();
+            check_local.run_input_names = obj.keys().cloned().collect();
+        }
+        match self.start_run(req, was_ever_sent).await {
+            RunsStartOutcome::Block(raw_val) => {
+                let raw_fingerprint = raw_server_fingerprint(&raw_val);
+                let parsed = Runs200Answer::Block(raw_val);
+                match check_server_answer_against_local_record(&parsed, &check_local) {
+                    AnswerConsistencyOutcome::ContradictionShowMismatchCard { reason } => {
+                        Err(RunsStartCheckedErr::MismatchCard {
+                            reason,
+                            raw_fingerprint,
+                        })
+                    }
+                    AnswerConsistencyOutcome::Consistent => {
+                        local.run_inputs = check_local.run_inputs;
+                        local.run_input_names = check_local.run_input_names;
+                        if let Runs200Answer::Block(ref b) = parsed {
+                            update_exhausted_outer_counters(local, None, None, Some(b));
+                        }
+                        Ok((parsed, raw_fingerprint))
+                    }
+                }
+            }
+            RunsStartOutcome::Ended(raw_val) => {
+                let raw_fingerprint = raw_server_fingerprint(&raw_val);
+                let parsed = Runs200Answer::Ended(raw_val);
+                match check_server_answer_against_local_record(&parsed, &check_local) {
+                    AnswerConsistencyOutcome::ContradictionShowMismatchCard { reason } => {
+                        Err(RunsStartCheckedErr::MismatchCard {
+                            reason,
+                            raw_fingerprint,
+                        })
+                    }
+                    AnswerConsistencyOutcome::Consistent => {
+                        local.run_inputs = check_local.run_inputs;
+                        local.run_input_names = check_local.run_input_names;
+                        Ok((parsed, raw_fingerprint))
+                    }
+                }
+            }
+            other => Err(RunsStartCheckedErr::Start(other)),
+        }
+    }
+
+    /// Calls `POST /v1/runs/report` through the single checked send loop:
+    /// 1. Computes `raw_server_fingerprint` on every raw 200 answer before any cleaning.
+    /// 2. Parses strictly via `parse_blocks_v1_200_answer` and checks semantic consistency via
+    ///    `check_server_answer_against_local_record` (contradiction -> `MismatchCard`, never
+    ///    auto-ending).
+    /// 3. Updates `local.exhausted_outer_counters` on accepted answers via
+    ///    `update_exhausted_outer_counters`.
+    /// 4. On `409 not_this_step` or `409 already_answered` (`AskWhere`), automatically queries
+    ///    `POST /v1/runs/where` and runs the same strict parse + fingerprint + semantic check.
+    pub async fn send_report_checked(
+        &self,
+        req: &RunsReportRequest,
+        local: &mut LocalRunExpectation,
+    ) -> CheckedServerOutcome {
+        let mut check_local = local.clone();
+        check_local.reported_result = Some(req.result.clone());
+        if let Some(obj) = req.state.as_object() {
+            check_local.reported_state = obj.clone();
+        }
+        match self.report_block(req).await {
+            RunsCallOutcome::Ok(raw_val) => {
+                let raw_fingerprint = raw_server_fingerprint(&raw_val);
+                let Ok(parsed) = parse_blocks_v1_200_answer(Runs200Endpoint::Report, &raw_val)
+                else {
+                    return CheckedServerOutcome::Call(RunsCallOutcome::UnknownAnswerShape);
+                };
+                match check_server_answer_against_local_record(&parsed, &check_local) {
+                    AnswerConsistencyOutcome::ContradictionShowMismatchCard { reason } => {
+                        CheckedServerOutcome::MismatchCard {
+                            reason,
+                            raw_fingerprint,
+                        }
+                    }
+                    AnswerConsistencyOutcome::Consistent => {
+                        let new_block = match &parsed {
+                            Runs200Answer::Block(b) => Some(b),
+                            _ => None,
+                        };
+                        let routes_snapshot = check_local.reported_block_routes.clone();
+                        local.reported_state = check_local.reported_state;
+                        update_exhausted_outer_counters(
+                            local,
+                            Some(&req.result),
+                            routes_snapshot.as_ref(),
+                            new_block,
+                        );
+                        CheckedServerOutcome::Accepted {
+                            answer: parsed,
+                            raw_fingerprint,
+                        }
+                    }
+                }
+            }
+            RunsCallOutcome::AskWhere { code } => {
+                let where_req = RunsWhereRequest {
+                    computer: req.computer.clone(),
+                    run_id: req.run_id.clone(),
+                };
+                match self.where_is_run_checked(&where_req, local).await {
+                    CheckedServerOutcome::Accepted {
+                        answer,
+                        raw_fingerprint,
+                    } => CheckedServerOutcome::RecoveredFromWhere {
+                        code,
+                        answer,
+                        raw_fingerprint,
+                    },
+                    other => other,
+                }
+            }
+            other => CheckedServerOutcome::Call(other),
+        }
+    }
+
+    /// Calls `POST /v1/runs/where` through the single checked 200-answer gate (`raw_server_fingerprint`
+    /// + `parse_blocks_v1_200_answer` + `check_server_answer_against_local_record` +
+    /// `update_exhausted_outer_counters`).
+    pub async fn where_is_run_checked(
+        &self,
+        req: &RunsWhereRequest,
+        local: &mut LocalRunExpectation,
+    ) -> CheckedServerOutcome {
+        let mut check_local = local.clone();
+        check_local.reported_result = None;
+        match self.where_is_run(req).await {
+            RunsCallOutcome::Ok(raw_val) => {
+                let raw_fingerprint = raw_server_fingerprint(&raw_val);
+                let Ok(parsed) = parse_blocks_v1_200_answer(Runs200Endpoint::Where, &raw_val)
+                else {
+                    return CheckedServerOutcome::Call(RunsCallOutcome::UnknownAnswerShape);
+                };
+                match check_server_answer_against_local_record(&parsed, &check_local) {
+                    AnswerConsistencyOutcome::ContradictionShowMismatchCard { reason } => {
+                        CheckedServerOutcome::MismatchCard {
+                            reason,
+                            raw_fingerprint,
+                        }
+                    }
+                    AnswerConsistencyOutcome::Consistent => {
+                        let new_block = match &parsed {
+                            Runs200Answer::Block(b) => Some(b),
+                            _ => None,
+                        };
+                        update_exhausted_outer_counters(local, None, None, new_block);
+                        CheckedServerOutcome::Accepted {
+                            answer: parsed,
+                            raw_fingerprint,
+                        }
+                    }
+                }
+            }
+            other => CheckedServerOutcome::Call(other),
+        }
     }
 
     /// Calls `POST /v1/runs/end`.

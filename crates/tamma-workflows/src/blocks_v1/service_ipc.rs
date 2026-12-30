@@ -84,7 +84,8 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             answered_words TEXT,
             late_no_needs_words INTEGER NOT NULL DEFAULT 0,
             answered_at TEXT,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            block_number INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_blocks_v1_open_cards_run
             ON blocks_v1_open_cards (run_id, answered, answered_at);
@@ -118,6 +119,10 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             "late_no_needs_words",
             "ALTER TABLE blocks_v1_open_cards ADD COLUMN late_no_needs_words INTEGER NOT NULL DEFAULT 0",
         ),
+        (
+            "block_number",
+            "ALTER TABLE blocks_v1_open_cards ADD COLUMN block_number INTEGER NOT NULL DEFAULT 0",
+        ),
     ] {
         if !existing_cols.contains(col) {
             conn.execute(ddl, [])?;
@@ -143,6 +148,10 @@ pub struct SavedCardButton {
     pub id: String,
     pub is_yes: bool,
     pub is_no: bool,
+    /// True iff this option is named by the `ask` stage's `"handover"` field (S10: never guessed
+    /// from an option literally named `"handover"`).
+    #[serde(default)]
+    pub is_handover: bool,
     /// `"none"`, `"may_stay_empty"`, or `"must_be_filled"`.
     pub takes_words: String,
     pub next_step: String,
@@ -360,6 +369,8 @@ struct SavedOpenCardRow {
     answered_is_no: bool,
     answered_words: Option<String>,
     late_no_needs_words: bool,
+    answered_at: Option<String>,
+    block_number: u64,
 }
 
 fn load_open_card(conn: &Connection, card_id: &str) -> Result<Option<SavedOpenCardRow>> {
@@ -369,7 +380,8 @@ fn load_open_card(conn: &Connection, card_id: &str) -> Result<Option<SavedOpenCa
                 shown_version, shown_digest, shown_open_points_json, work_showable,
                 offers_tick, buttons_json, block_json, card_display_json,
                 previous_driver_state_json, settled_point_ids_json,
-                answered, answered_choice, answered_is_no, answered_words, late_no_needs_words
+                answered, answered_choice, answered_is_no, answered_words, late_no_needs_words,
+                answered_at, block_number
          FROM blocks_v1_open_cards
          WHERE card_id = ?1",
     )?;
@@ -406,6 +418,8 @@ fn load_open_card(conn: &Connection, card_id: &str) -> Result<Option<SavedOpenCa
                 r.get::<_, i64>(22)? != 0,
                 r.get::<_, Option<String>>(23)?,
                 r.get::<_, i64>(24)? != 0,
+                r.get::<_, Option<String>>(25)?,
+                r.get::<_, i64>(26)?,
             ))
         })
         .optional()?;
@@ -435,6 +449,8 @@ fn load_open_card(conn: &Connection, card_id: &str) -> Result<Option<SavedOpenCa
         answered_is_no,
         answered_words,
         late_no_needs_words,
+        answered_at,
+        block_number_raw,
     )) = row
     else {
         return Ok(None);
@@ -484,6 +500,8 @@ fn load_open_card(conn: &Connection, card_id: &str) -> Result<Option<SavedOpenCa
         answered_is_no,
         answered_words,
         late_no_needs_words,
+        answered_at,
+        block_number: u64::try_from(block_number_raw).unwrap_or(0),
     }))
 }
 
@@ -662,7 +680,9 @@ pub fn persist_open_card_on_conn(
         Some((v, d)) => (v, d, spec.work_showable),
         None => (0, String::new(), false),
     };
-    let prev_state_json = driver::load_driver_state(conn, &spec.run_id)?
+    let prev_drv_opt = driver::load_driver_state(conn, &spec.run_id)?;
+    let card_block_number = prev_drv_opt.as_ref().map(|s| s.block_number).unwrap_or(0);
+    let prev_state_json = prev_drv_opt
         .map(|st| serde_json::to_string(&st))
         .transpose()
         .map_err(|e| WorkflowError::invalid(format!("serialize driver state: {e}")))?;
@@ -712,11 +732,11 @@ pub fn persist_open_card_on_conn(
                 offers_tick, buttons_json, block_json, card_display_json,
                 previous_driver_state_json, settled_point_ids_json,
                 answered, answered_choice, answered_is_no, answered_by,
-                answered_words, late_no_needs_words, answered_at, created_at
+                answered_words, late_no_needs_words, answered_at, created_at, block_number
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL,
-                0, NULL, 0, NULL, NULL, 0, NULL, ?20
+                0, NULL, 0, NULL, NULL, 0, NULL, ?20, ?21
             )",
             params![
                 spec.card_id,
@@ -739,6 +759,7 @@ pub fn persist_open_card_on_conn(
                 display_json,
                 prev_state_json,
                 now,
+                i64::try_from(card_block_number).unwrap_or(i64::MAX),
             ],
         )?;
         tx.commit()?;
@@ -860,6 +881,11 @@ fn reopen_card_with_fresh_snapshot_in_tx(
             }
         }
     }
+    let changed_files_json: Vec<Value> = old
+        .tracked_files
+        .iter()
+        .map(|p| json!({ "path": p, "diff_link": format!("diff://{p}") }))
+        .collect();
     let mut display_val: Value =
         serde_json::from_str(&old.card_display_json).unwrap_or_else(|_| json!({}));
     if let Some(obj) = display_val.as_object_mut() {
@@ -871,6 +897,7 @@ fn reopen_card_with_fresh_snapshot_in_tx(
         obj.insert("buttons".into(), Value::Array(buttons_display));
         obj.insert("work_items".into(), Value::Array(work_items_json));
         obj.insert("not_made_steps".into(), json!(not_made_steps));
+        obj.insert("changed_files".into(), Value::Array(changed_files_json));
         // Always clear prior sections before rebuilding so stale sections can never survive.
         obj.insert("sections".into(), Value::Array(Vec::new()));
         if effective_showable {
@@ -931,11 +958,11 @@ fn reopen_card_with_fresh_snapshot_in_tx(
             offers_tick, buttons_json, block_json, card_display_json,
             previous_driver_state_json, settled_point_ids_json,
             answered, answered_choice, answered_is_no, answered_by,
-            answered_words, late_no_needs_words, answered_at, created_at
+            answered_words, late_no_needs_words, answered_at, created_at, block_number
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
             ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL,
-            0, NULL, 0, NULL, NULL, 0, NULL, ?20
+            0, NULL, 0, NULL, NULL, 0, NULL, ?20, ?21
         )",
         params![
             new_card_id,
@@ -958,6 +985,7 @@ fn reopen_card_with_fresh_snapshot_in_tx(
             refreshed_display_json,
             prev_state_json,
             now,
+            i64::try_from(old.block_number).unwrap_or(i64::MAX),
         ],
     )?;
     Ok(new_card_id)
@@ -1009,11 +1037,21 @@ fn revert_last_answered_card_to_no_in_tx(
         for pid in ids {
             tx.execute(
                 "UPDATE blocks_v1_open_points
-                 SET settled_for_version = NULL, settled_for_good = 0
+                 SET settled_for_version = NULL, settled_for_good = 0, settled_at = NULL
                  WHERE run_id = ?1 AND point_id = ?2",
                 params![run_id, pid],
             )?;
         }
+    }
+    // S5 (CONTRACT line 95): ALSO reopen any open point that an app card ("Take it as it is",
+    // "Take the part", "Go on without it") settled AFTER this answer was given.
+    if let Some(ans_at) = last_card.answered_at.as_deref() {
+        tx.execute(
+            "UPDATE blocks_v1_open_points
+             SET settled_for_version = NULL, settled_for_good = 0, settled_at = NULL
+             WHERE run_id = ?1 AND settled_at IS NOT NULL AND settled_at >= ?2",
+            params![run_id, ans_at],
+        )?;
     }
     if let Some(withdrawn_w) = last_card.answered_words.as_deref() {
         tx.execute(
@@ -1062,10 +1100,7 @@ fn revert_last_answered_card_to_no_in_tx(
         params![run_id, now, last_card.card_id],
     )?;
 
-    let no_btn = last_card
-        .buttons
-        .iter()
-        .find(|b| b.is_no || b.id == "handover");
+    let no_btn = last_card.buttons.iter().find(|b| b.is_no || b.is_handover);
     if let Some(nb) = no_btn {
         if nb.takes_words == "must_be_filled" {
             tx.execute(
@@ -1445,11 +1480,33 @@ impl Workflows {
                                 &saved_card.card_display_json,
                             )
                             .unwrap_or_else(|_| json!({}));
-                            let report_may_be_out = display_val
-                                .get("report_may_be_out")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false)
+                            let target_card = display_val
+                                .get("target_card_id")
+                                .and_then(Value::as_str)
+                                .and_then(|cid| load_open_card(&tx, cid).ok().flatten())
+                                .or_else(|| {
+                                    load_last_answered_flow_card(&tx, &saved_card.run_id)
+                                        .ok()
+                                        .flatten()
+                                });
+                            let current_block_num =
+                                driver::load_driver_state(&tx, &saved_card.run_id)?
+                                    .map(|d| d.block_number)
+                                    .unwrap_or(0);
+                            let target_block_num = target_card
+                                .as_ref()
+                                .map(|c| c.block_number)
+                                .unwrap_or(current_block_num);
+                            // S1 & S4: recompute `report_may_be_out` LIVE from the target
+                            // question's block vs current block + live `one_move` state (never
+                            // trusting a stale `display_val` after a clear refusal, and never
+                            // reverting an earlier block that the server already closed!).
+                            let question_in_earlier_block =
+                                target_block_num > 0 && current_block_num > target_block_num;
+                            let report_may_be_out = question_in_earlier_block
                                 || st.report_in_flight
+                                || st.report_had_uncertain_send
+                                || st.report_may_be_out_block == Some(target_block_num)
                                 || matches!(
                                     st.begun,
                                     BegunState::ReportMayHaveGoneOut { .. }
@@ -1480,15 +1537,6 @@ impl Workflows {
                                         params![saved_card.run_id, sid, now],
                                     )?;
                                 }
-                                let target_card = display_val
-                                    .get("target_card_id")
-                                    .and_then(Value::as_str)
-                                    .and_then(|cid| load_open_card(&tx, cid).ok().flatten())
-                                    .or_else(|| {
-                                        load_last_answered_flow_card(&tx, &saved_card.run_id)
-                                            .ok()
-                                            .flatten()
-                                    });
                                 if let Some(last_card) = target_card {
                                     let (rev_outcome, applied_no) =
                                         revert_last_answered_card_to_no_in_tx(
@@ -1618,48 +1666,68 @@ impl Workflows {
                                 if sp.kind == OpenPointKind::UnreadableMessage {
                                     tx.execute(
                                         "UPDATE blocks_v1_open_points
-                                         SET settled_for_good = 1
+                                         SET settled_for_good = 1, settled_at = ?3
                                          WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
-                                        params![saved_card.run_id, sp.point_id],
+                                        params![saved_card.run_id, sp.point_id, now],
                                     )?;
                                 } else {
                                     tx.execute(
                                         "UPDATE blocks_v1_open_points
-                                         SET settled_for_version = subject_version
+                                         SET settled_for_version = subject_version, settled_at = ?3
                                          WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
-                                        params![saved_card.run_id, sp.point_id],
+                                        params![saved_card.run_id, sp.point_id, now],
                                     )?;
                                 }
                             }
                             ("action_applied", 1)
                         }
                         AppCardAction::WorkOnItAgain => {
-                            // Item 7 (CONTRACT line 62): restart the block at its first step with
-                            // fresh counters and carry open-point reasons into the next round's brief.
-                            if let Some(mut drv_st) =
-                                driver::load_driver_state(&tx, &saved_card.run_id)?
-                            {
-                                let first_stage = saved_card
-                                    .block_json
-                                    .as_deref()
-                                    .and_then(|raw| serde_json::from_str::<ServerBlock>(raw).ok())
-                                    .and_then(|blk| {
-                                        blk.definition
-                                            .pointer("/inside/stages/0/stage_id")
-                                            .and_then(Value::as_str)
-                                            .map(str::to_owned)
-                                    });
-                                if let Some(fs) = first_stage {
-                                    drv_st.frames = vec![DriverFrame {
-                                        map_name: "inside".to_owned(),
-                                        stage_id: fs,
-                                    }];
-                                }
-                                drv_st.loops.clear();
-                                drv_st.pending_end_result = None;
-                                drv_st.last_chosen_option = Some(action.as_str().to_owned());
-                                driver::save_driver_state_in_tx(&tx, &drv_st, &now)?;
+                            // Item 7 & M7 (CONTRACT line 62): require `block_json` and verify
+                            // single non-stopped result + no state fields; restart at stage 0
+                            // with fresh counters and carry open-point reasons + person refusals
+                            // into the next round's brief.
+                            let Some(raw_blk) = saved_card.block_json.as_deref() else {
+                                return Ok(json!({
+                                    "run_id": saved_card.run_id,
+                                    "card_id": saved_card.card_id,
+                                    "status": "unknown_button",
+                                    "message": "Work on it again cannot be verified without the block definition.",
+                                }));
+                            };
+                            let blk: ServerBlock = serde_json::from_str(raw_blk).map_err(|e| {
+                                WorkflowError::invalid(format!("corrupt block_json on card: {e}"))
+                            })?;
+                            if !BlockDriver::block_allows_give_direction(&blk) {
+                                return Ok(json!({
+                                    "run_id": saved_card.run_id,
+                                    "card_id": saved_card.card_id,
+                                    "status": "unknown_button",
+                                    "message": "Work on it again is not offered in a block with several results or state fields.",
+                                }));
                             }
+                            let first_stage = blk
+                                .definition
+                                .pointer("/inside/stages/0/stage_id")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    WorkflowError::invalid("block missing inside.stages[0]")
+                                })?
+                                .to_owned();
+                            let Some(mut drv_st) =
+                                driver::load_driver_state(&tx, &saved_card.run_id)?
+                            else {
+                                return Err(WorkflowError::invalid(
+                                    "cannot apply Work on it again without saved driver state",
+                                ));
+                            };
+                            drv_st.frames = vec![DriverFrame {
+                                map_name: "inside".to_owned(),
+                                stage_id: first_stage,
+                            }];
+                            drv_st.loops.clear();
+                            drv_st.pending_end_result = None;
+                            drv_st.last_chosen_option = Some(action.as_str().to_owned());
+                            driver::save_driver_state_in_tx(&tx, &drv_st, &now)?;
                             // Also reset persisted step retry counters for the fresh round.
                             tx.execute(
                                 "UPDATE blocks_v1_step_tries
@@ -1667,15 +1735,18 @@ impl Workflows {
                                  WHERE run_id = ?1",
                                 params![saved_card.run_id, now],
                             )?;
-                            let reasons: Vec<String> =
+                            let mut reasons: Vec<String> =
                                 open_points::list_points(&tx, &saved_card.run_id)?
                                     .into_iter()
                                     .filter(|pt| pt.is_open())
                                     .map(|pt| pt.reason)
                                     .collect();
+                            for r in refusals::list_refusals_for_run(&tx, &saved_card.run_id)? {
+                                reasons.push(format!("Refused ({}): {}", r.target, r.reason));
+                            }
                             if !reasons.is_empty() {
                                 let joined = format!(
-                                    "Work on it again — open points from previous round: {}",
+                                    "Work on it again — open points and refusals from previous round: {}",
                                     reasons.join("; ")
                                 );
                                 let wid = format!(
@@ -1761,10 +1832,10 @@ impl Workflows {
                                     )?;
                                 tx.execute(
                                     "UPDATE blocks_v1_open_points
-                                     SET settled_for_good = 1
+                                     SET settled_for_version = subject_version, settled_at = ?3
                                      WHERE run_id = ?1 AND subject_key = ?2
                                        AND kind IN ('failed', 'not_done')",
-                                    params![saved_card.run_id, saved_card.step_id],
+                                    params![saved_card.run_id, saved_card.step_id, now],
                                 )?;
                                 driver::save_driver_state_in_tx(&tx, &next_st, &now)?;
                             }
@@ -1853,45 +1924,36 @@ impl Workflows {
                             let display_val =
                                 serde_json::from_str::<Value>(&saved_card.card_display_json)
                                     .unwrap_or_else(|_| json!({}));
-                            let partial_opt = display_val
+                            // S9: NEVER guess `partial_option` from `partly[0]` or `"a_part"`.
+                            // Require the exact partial option recorded by the step on the card
+                            // display or `drv_st.last_partial_option`.
+                            let Some(partial_opt) = display_val
                                 .get("partial_option")
                                 .and_then(Value::as_str)
                                 .map(str::to_owned)
-                                .or_else(|| {
-                                    let top = drv_st.frames.last()?;
-                                    let stages = if top.map_name == "inside" {
-                                        blk.definition
-                                            .pointer("/inside/stages")
-                                            .and_then(Value::as_array)?
-                                    } else {
-                                        blk.parts
-                                            .get(&top.map_name)?
-                                            .get("stages")
-                                            .and_then(Value::as_array)?
-                                    };
-                                    let stage = stages.iter().find(|s| {
-                                        s.get("stage_id").and_then(Value::as_str)
-                                            == Some(top.stage_id.as_str())
-                                    })?;
-                                    stage
-                                        .get("partly")
-                                        .and_then(Value::as_array)
-                                        .and_then(|a| a.first())
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned)
-                                })
-                                .unwrap_or_else(|| "a_part".to_owned());
-                            let (next_st, _next_label, _target) =
+                                .or_else(|| drv_st.last_partial_option.clone())
+                            else {
+                                return Ok(json!({
+                                    "run_id": saved_card.run_id,
+                                    "card_id": saved_card.card_id,
+                                    "status": "missing_partial_option",
+                                    "message": "The step did not record which partial result it gave.",
+                                }));
+                            };
+                            let (mut next_st, _next_label, _target) =
                                 BlockDriver::compute_transition_for_state(
                                     &blk,
                                     &drv_st,
                                     &partial_opt,
                                 )?;
+                            next_st.last_partial_option = None;
+                            // M6: settle ONLY this partial version (not future failures/parts)
+                            // and record `settled_at` so S5 can reopen it on late-No.
                             tx.execute(
                                 "UPDATE blocks_v1_open_points
-                                 SET settled_for_good = 1
+                                 SET settled_for_version = subject_version, settled_at = ?3
                                  WHERE run_id = ?1 AND subject_key = ?2 AND kind = 'part'",
-                                params![saved_card.run_id, saved_card.step_id],
+                                params![saved_card.run_id, saved_card.step_id, now],
                             )?;
                             driver::save_driver_state_in_tx(&tx, &next_st, &now)?;
                             ("action_applied", 1)
@@ -2386,12 +2448,15 @@ impl Workflows {
                         "outcome": "no_previous_answer",
                     }));
                 };
-                // Item 2 (CONTRACT line 92): ONLY the true last answer may be taken back. If the
-                // last answer was a `no` or `handover`, nothing can be taken back — never skip to
-                // an older answer.
-                if last_card.answered_is_no
-                    || last_card.answered_choice.as_deref() == Some("handover")
-                {
+                // Item 2 & S10 (CONTRACT line 92): ONLY the true last answer may be taken back.
+                // Check `is_handover` from the stage's `"handover"` field (never option name!).
+                let answered_is_handover = last_card.answered_choice.as_deref().is_some_and(|ch| {
+                    last_card
+                        .buttons
+                        .iter()
+                        .any(|b| b.id == ch && b.is_handover)
+                });
+                if last_card.answered_is_no || answered_is_handover {
                     return Ok(json!({
                         "run_id": p.run_id,
                         "last_card_id": last_card.card_id,
@@ -2400,95 +2465,105 @@ impl Workflows {
                     }));
                 }
 
-                match &move_st.begun {
-                    BegunState::NotBegun => {
-                        let (outcome_str, applied_no_choice) =
-                            revert_last_answered_card_to_no_in_tx(
-                                &tx,
-                                &p.run_id,
-                                &last_card,
-                                &privs,
-                                &now,
-                            )?;
-                        tx.commit()?;
-                        let mut resp = json!({
-                            "run_id": p.run_id,
-                            "reopened_card_id": last_card.card_id,
-                            "outcome": outcome_str,
-                        });
-                        if let Some(choice) = applied_no_choice {
-                            resp["applied_no_choice"] = json!(choice);
-                        }
-                        Ok(resp)
+                let current_block_num = driver::load_driver_state(&tx, &p.run_id)?
+                    .map(|d| d.block_number)
+                    .unwrap_or(0);
+                // S1: if the last answered question belongs to an EARLIER block than the currently
+                // open block, the server has already taken that block's report — even if the new
+                // block's report hasn't gone out yet or an AI in the new block has started!
+                let question_in_earlier_block =
+                    last_card.block_number > 0 && current_block_num > last_card.block_number;
+                let report_may_be_out = question_in_earlier_block
+                    || move_st.report_in_flight
+                    || move_st.report_had_uncertain_send
+                    || move_st.report_may_be_out_block == Some(last_card.block_number)
+                    || matches!(
+                        move_st.begun,
+                        BegunState::ReportMayHaveGoneOut { .. } | BegunState::RunAlreadyFinished
+                    );
+
+                if !report_may_be_out && matches!(move_st.begun, BegunState::NotBegun) {
+                    let (outcome_str, applied_no_choice) = revert_last_answered_card_to_no_in_tx(
+                        &tx,
+                        &p.run_id,
+                        &last_card,
+                        &privs,
+                        &now,
+                    )?;
+                    tx.commit()?;
+                    let mut resp = json!({
+                        "run_id": p.run_id,
+                        "reopened_card_id": last_card.card_id,
+                        "outcome": outcome_str,
+                    });
+                    if let Some(choice) = applied_no_choice {
+                        resp["applied_no_choice"] = json!(choice);
                     }
-                    what_begun => {
-                        let report_may_be_out = matches!(
-                            what_begun,
-                            BegunState::ReportMayHaveGoneOut { .. }
-                                | BegunState::RunAlreadyFinished
-                        );
-                        let late_card_id =
-                            format!("late-no:{}:{}", p.run_id, uuid::Uuid::new_v4());
-                        let late_display = json!({
-                            "card_kind": "late_no",
-                            "target_card_id": last_card.card_id,
-                            "title": "Take back the last answer?",
-                            "report_may_be_out": report_may_be_out,
-                            "status_line": if report_may_be_out {
-                                "A report may already have gone out. Stop it ends the run."
-                            } else {
-                                "The next step has already started. Stop it stops that step and goes back to the question with No."
+                    Ok(resp)
+                } else {
+                    let late_card_id =
+                        format!("late-no:{}:{}", p.run_id, uuid::Uuid::new_v4());
+                    let late_display = json!({
+                        "card_kind": "late_no",
+                        "target_card_id": last_card.card_id,
+                        "target_block_number": last_card.block_number,
+                        "title": "Take back the last answer?",
+                        "report_may_be_out": report_may_be_out,
+                        "status_line": if report_may_be_out {
+                            "A report may already have gone out. Stop it ends the run."
+                        } else {
+                            "The next step has already started. Stop it stops that step and goes back to the question with No."
+                        },
+                        "buttons": [
+                            {
+                                "id": "stop_it",
+                                "label": if report_may_be_out { "Stop it — end the run" } else { "Stop it" }
                             },
-                            "buttons": [
-                                {
-                                    "id": "stop_it",
-                                    "label": if report_may_be_out { "Stop it — end the run" } else { "Stop it" }
-                                },
-                                { "id": "let_it_finish", "label": "Let it finish" },
-                            ],
-                        })
-                        .to_string();
-                        let mut st = move_st;
-                        st.late_no_hold = true;
-                        one_move::save_state(&tx, &st, &now)?;
-                        tx.execute(
-                            "UPDATE blocks_v1_open_cards
-                             SET answered = 1, answered_choice = '__superseded__', answered_at = ?2
-                             WHERE run_id = ?1 AND answered = 0",
-                            params![p.run_id, now],
-                        )?;
-                        tx.execute(
-                            "INSERT INTO blocks_v1_open_cards (
-                                card_id, run_id, card_kind, question_id, step_id,
-                                computer, flow, version, reads_json, tracked_files_json,
-                                shown_version, shown_digest, shown_open_points_json, work_showable,
-                                offers_tick, buttons_json, block_json, card_display_json,
-                                previous_driver_state_json, settled_point_ids_json,
-                                answered, answered_choice, answered_is_no, answered_by,
-                                answered_words, late_no_needs_words, answered_at, created_at
-                            ) VALUES (
-                                ?1, ?2, 'late_no', 'late_no', 'late_no',
-                                ?3, ?4, ?5, '[]', '[]', 0, '', '[]', 1, 0, '[]',
-                                NULL, ?6, NULL, NULL, 0, NULL, 0, NULL, NULL, 0, NULL, ?7
-                            )",
-                            params![
-                                late_card_id,
-                                p.run_id,
-                                last_card.computer,
-                                last_card.flow,
-                                last_card.version,
-                                late_display,
-                                now,
-                            ],
-                        )?;
-                        tx.commit()?;
-                        Ok(json!({
-                            "run_id": p.run_id,
-                            "card_id": late_card_id,
-                            "report_may_be_out": report_may_be_out,
-                            "outcome": "held_for_person_decision",
-                        }))
-                    }
+                            { "id": "let_it_finish", "label": "Let it finish" },
+                        ],
+                    })
+                    .to_string();
+                    let mut st = move_st;
+                    st.late_no_hold = true;
+                    one_move::save_state(&tx, &st, &now)?;
+                    tx.execute(
+                        "UPDATE blocks_v1_open_cards
+                         SET answered = 1, answered_choice = '__superseded__', answered_at = ?2
+                         WHERE run_id = ?1 AND answered = 0",
+                        params![p.run_id, now],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO blocks_v1_open_cards (
+                            card_id, run_id, card_kind, question_id, step_id,
+                            computer, flow, version, reads_json, tracked_files_json,
+                            shown_version, shown_digest, shown_open_points_json, work_showable,
+                            offers_tick, buttons_json, block_json, card_display_json,
+                            previous_driver_state_json, settled_point_ids_json,
+                            answered, answered_choice, answered_is_no, answered_by,
+                            answered_words, late_no_needs_words, answered_at, created_at, block_number
+                        ) VALUES (
+                            ?1, ?2, 'late_no', 'late_no', 'late_no',
+                            ?3, ?4, ?5, '[]', '[]', 0, '', '[]', 1, 0, '[]',
+                            NULL, ?6, NULL, NULL, 0, NULL, 0, NULL, NULL, 0, NULL, ?7, ?8
+                        )",
+                        params![
+                            late_card_id,
+                            p.run_id,
+                            last_card.computer,
+                            last_card.flow,
+                            last_card.version,
+                            late_display,
+                            now,
+                            i64::try_from(current_block_num).unwrap_or(i64::MAX),
+                        ],
+                    )?;
+                    tx.commit()?;
+                    Ok(json!({
+                        "run_id": p.run_id,
+                        "card_id": late_card_id,
+                        "report_may_be_out": report_may_be_out,
+                        "outcome": "held_for_person_decision",
+                    }))
                 }
             })
         })

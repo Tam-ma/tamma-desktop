@@ -887,3 +887,244 @@ fn semantic_200_checks_return_contradiction_card_and_raw_fingerprint_is_canonica
         ));
     }
 }
+
+#[tokio::test]
+async fn checked_send_loop_wires_semantic_200_ask_where_counter_reset_and_exact_if_eval() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tamma_brain_client::blocks_v1::{
+        check_server_answer_against_local_record, update_exhausted_outer_counters,
+        AnswerConsistencyOutcome, CheckedServerOutcome, LocalRunExpectation, Runs200Answer,
+        RunsReportRequest,
+    };
+
+    // 1. Exact `if` evaluation (`is` does NOT coerce 1 to true; `at_least` checks numbers; missing
+    //    field leaves both branches reachable).
+    let mut if_routes = serde_json::Map::new();
+    if_routes.insert(
+        "done".into(),
+        json!({
+            "if": { "field": "flag", "is": true },
+            "then": { "goto": "then_block" },
+            "else": { "goto": "else_block" }
+        }),
+    );
+    let make_blk = |name: &str, at_limit: Value, mentions_outer: bool| {
+        let def_routes = if mentions_outer {
+            json!({ "done": { "loop": "outer_a", "goto": "work", "else": { "end": "completed" } } })
+        } else {
+            json!({ "done": { "goto": "final_block" } })
+        };
+        Runs200Answer::Block(json!({
+            "run_id": "r-if",
+            "flow": "demo",
+            "version": "1.0.0",
+            "number": 2,
+            "block": name,
+            "definition": { "stage_id": name, "routes": def_routes, "inside": { "stages": [] } },
+            "parts": {},
+            "settings": {},
+            "texts": {},
+            "ends_as_done": ["done"],
+            "state": {},
+            "at_limit": at_limit,
+        }))
+    };
+
+    // `flag: 1` is NOT `true`, so ONLY `else_block` is reachable; `then_block` triggers mismatch!
+    let mut state_one = serde_json::Map::new();
+    state_one.insert("flag".into(), json!(1));
+    let exp_one = LocalRunExpectation {
+        reported_result: Some("done".into()),
+        reported_block_routes: Some(if_routes.clone()),
+        reported_state: state_one,
+        ..Default::default()
+    };
+    assert!(matches!(
+        check_server_answer_against_local_record(
+            &make_blk("then_block", json!([]), false),
+            &exp_one
+        ),
+        AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+    ));
+    assert_eq!(
+        check_server_answer_against_local_record(
+            &make_blk("else_block", json!([]), false),
+            &exp_one
+        ),
+        AnswerConsistencyOutcome::Consistent
+    );
+
+    // Missing `flag` leaves BOTH branches reachable.
+    let exp_missing = LocalRunExpectation {
+        reported_result: Some("done".into()),
+        reported_block_routes: Some(if_routes),
+        ..Default::default()
+    };
+    assert_eq!(
+        check_server_answer_against_local_record(
+            &make_blk("then_block", json!([]), false),
+            &exp_missing
+        ),
+        AnswerConsistencyOutcome::Consistent
+    );
+    assert_eq!(
+        check_server_answer_against_local_record(
+            &make_blk("else_block", json!([]), false),
+            &exp_missing
+        ),
+        AnswerConsistencyOutcome::Consistent
+    );
+
+    // 2. Counter lifecycle across intermediate block that doesn't name it:
+    //    used up -> reset on a way whose next block (`middle`) doesn't name `outer_a` ->
+    //    `outer_a` is used again two blocks later with `at_limit: []` -> NO mismatch card!
+    let mut reset_routes = serde_json::Map::new();
+    reset_routes.insert(
+        "done".into(),
+        json!({
+            "if": { "field": "unknown_branch", "is": true },
+            "then": { "reset": ["outer_a"], "goto": "middle" },
+            "else": { "goto": "middle" }
+        }),
+    );
+    let mut tracked = LocalRunExpectation {
+        exhausted_outer_counters: BTreeSet::from(["outer_a".to_owned()]),
+        ..Default::default()
+    };
+    let Runs200Answer::Block(middle_blk) = make_blk("middle", json!([]), false) else {
+        unreachable!()
+    };
+    update_exhausted_outer_counters(
+        &mut tracked,
+        Some("done"),
+        Some(&reset_routes),
+        Some(&middle_blk),
+    );
+    assert!(
+        !tracked.exhausted_outer_counters.contains("outer_a"),
+        "counter reset on any possible way must be removed from exhausted_outer_counters"
+    );
+    let mut middle_routes = serde_json::Map::new();
+    middle_routes.insert("done".into(), json!({ "goto": "later_uses_outer" }));
+    tracked.reported_result = Some("done".into());
+    tracked.reported_block_routes = Some(middle_routes);
+    assert_eq!(
+        check_server_answer_against_local_record(
+            &make_blk("later_uses_outer", json!([]), true),
+            &tracked
+        ),
+        AnswerConsistencyOutcome::Consistent,
+        "counter reset two blocks earlier must NOT trigger mismatch card when used again"
+    );
+
+    // 3. Real HTTP send loop (`send_report_checked`):
+    //    - Call 1 returns 409 `not_this_step` -> client automatically queries `POST /v1/runs/where`
+    //      and returns `RecoveredFromWhere` with `raw_fingerprint`.
+    //    - Call 2 returns a valid-form 200 whose `state` collides with a run input ->
+    //      `MismatchCard` (never auto-ends).
+    let report_calls = Arc::new(AtomicUsize::new(0));
+    let where_calls = Arc::new(AtomicUsize::new(0));
+    let rc = report_calls.clone();
+    let wc = where_calls.clone();
+    let app = Router::new()
+        .route(
+            "/v1/runs/report",
+            post(move || {
+                let rc = rc.clone();
+                async move {
+                    let n = rc.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        (
+                            StatusCode::CONFLICT,
+                            Json(json!({ "code": "not_this_step", "message": "already moved" })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "run_id": "r-loop",
+                                "flow": "demo",
+                                "version": "1.0.0",
+                                "number": 2,
+                                "block": "b2",
+                                "definition": { "stage_id": "b2", "routes": { "done": { "end": "completed" } }, "inside": { "stages": [] } },
+                                "parts": {},
+                                "settings": {},
+                                "texts": {},
+                                "ends_as_done": ["done"],
+                                "state": { "topic": "collides_with_input" },
+                                "at_limit": []
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/runs/where",
+            post(move || {
+                let wc = wc.clone();
+                async move {
+                    wc.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "run_id": "r-loop",
+                            "flow": "demo",
+                            "version": "1.0.0",
+                            "number": 2,
+                            "block": "b2",
+                            "definition": { "stage_id": "b2", "routes": { "done": { "end": "completed" } }, "inside": { "stages": [] } },
+                            "parts": {},
+                            "settings": {},
+                            "texts": {},
+                            "ends_as_done": ["done"],
+                            "state": {},
+                            "at_limit": []
+                        })),
+                    )
+                }
+            }),
+        );
+    let base = spawn(app).await;
+    let client = BlocksV1Client::new(base, None, 1).unwrap();
+    let mut routes_ok = serde_json::Map::new();
+    routes_ok.insert("done".into(), json!({ "goto": "b2" }));
+    let mut local = LocalRunExpectation {
+        reported_block_routes: Some(routes_ok),
+        run_input_names: BTreeSet::from(["topic".to_owned()]),
+        ..Default::default()
+    };
+    let req = RunsReportRequest {
+        computer: "comp-1".into(),
+        run_id: "r-loop".into(),
+        flow: "demo".into(),
+        version: "1.0.0".into(),
+        block: "b1".into(),
+        number: 1,
+        result: "done".into(),
+        state: json!({}),
+    };
+    let out1 = client.send_report_checked(&req, &mut local).await;
+    assert!(
+        matches!(
+            out1,
+            CheckedServerOutcome::RecoveredFromWhere { ref code, ref raw_fingerprint, .. }
+                if code == "not_this_step" && raw_fingerprint.len() == 64
+        ),
+        "expected RecoveredFromWhere after 409 not_this_step, got {out1:?}"
+    );
+    assert_eq!(where_calls.load(Ordering::SeqCst), 1);
+
+    let out2 = client.send_report_checked(&req, &mut local).await;
+    assert!(
+        matches!(
+            out2,
+            CheckedServerOutcome::MismatchCard { ref raw_fingerprint, .. }
+                if raw_fingerprint.len() == 64
+        ),
+        "expected MismatchCard on state/input collision, got {out2:?}"
+    );
+}

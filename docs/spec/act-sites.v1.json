@@ -6869,7 +6869,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 2,
+      "count": 3,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
       "function": "ensure_tables",
@@ -6896,7 +6896,7 @@
       "count": 2,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
-      "function": "step_once",
+      "function": "step_once_with_files",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -6907,6 +6907,14 @@
       "function": "apply_late_no",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/one_move.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute("
     },
     {
       "count": 1,
@@ -6921,6 +6929,14 @@
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/one_move.rs",
       "function": "save_state",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/open_points.rs",
+      "function": "ensure_tables",
       "kind": "durable_state",
       "site": "conn.execute("
     },
@@ -7277,7 +7293,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 7,
+      "count": 8,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "revert_last_answered_card_to_no_in_tx",
