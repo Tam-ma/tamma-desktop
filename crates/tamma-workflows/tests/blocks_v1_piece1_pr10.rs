@@ -753,3 +753,242 @@ async fn end_to_end_via_real_blocks_v1_answer_with_file_change_and_stop_it_with_
         other => panic!("server.py must accept stopped report with empty state, got {other:?}"),
     }
 }
+
+fn post_wrapper_fault(base_url: &str, body: &Value) {
+    use std::io::{Read, Write};
+    let addr = base_url
+        .strip_prefix("http://")
+        .expect("wrapper URL must start with http://");
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    let payload = body.to_string();
+    let req = format!(
+        "POST /__test/fault HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    assert!(
+        resp.starts_with("HTTP/1.0 200") || resp.starts_with("HTTP/1.1 200"),
+        "expected 200 from /__test/fault, got `{resp}`"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_faults_lost_report_reply_restart_between_save_and_send_and_where_mismatch() {
+    assert_eq!(SUPPORTED_BLOCKS_V1_PIECE, 0);
+    let (_guard, base_url) = spawn_reference_http_server("valid/two-steps-of-one-name.json");
+    let client = BlocksV1Client::new(&base_url, Some("reads_stages".into()), 1).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("faults.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        init_tables(&conn);
+    }
+
+    let run_id = Uuid::new_v4().to_string();
+    let computer_id = Uuid::new_v4().to_string();
+    let started = client
+        .start_run(
+            &RunsStartRequest {
+                run_id: run_id.clone(),
+                computer: computer_id.clone(),
+                flow: "two-lists".into(),
+                inputs: json!({}),
+            },
+            false,
+        )
+        .await;
+    let blk1_wire = match started {
+        RunsStartOutcome::Block(b) => b,
+        other => panic!("expected Block, got {other:?}"),
+    };
+    let blk1 = server_block_from_wire(&computer_id, &blk1_wire);
+    let blk1_id = blk1.definition["stage_id"].as_str().unwrap().to_owned();
+
+    // 1. Drive block 1 to saved report, then simulate APP RESTART (close & reopen SQLite)
+    //    between saving the report and sending it!
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        restart_recovery::upsert_local_run(&mut conn, &run_id, LocalRunState::Open, "t0").unwrap();
+        let mut port = FakeEndToEndPort {
+            make_list_calls: 0,
+            last_shown: None,
+            saw_second_plan_in_write: false,
+            saw_changed_files_in_check: false,
+        };
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let out = drv
+            .drive_block_to_report(
+                &blk1,
+                &mut port,
+                &[],
+                ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+                32,
+                "t1",
+            )
+            .unwrap();
+        assert!(matches!(out, DriverOutcome::BlockReportReady { .. }));
+    }
+
+    // 2. Inject a 502 HTML gateway page -> client returns `RetryAskAgain` (NEVER `Refused`!).
+    post_wrapper_fault(
+        &base_url,
+        &json!({
+            "next_report_raw": {
+                "status": 502,
+                "content_type": "text/html",
+                "body": "<html><body>502 Bad Gateway</body></html>"
+            }
+        }),
+    );
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let out = drv
+            .send_saved_report(&run_id, &blk1_id, "t2", |payload| {
+                let req: RunsReportRequest = serde_json::from_str(payload).unwrap();
+                let resp = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(client.report_block(&req))
+                });
+                assert!(
+                    matches!(resp, RunsCallOutcome::RetryAskAgain { .. }),
+                    "502 HTML page must map to RetryAskAgain, got {resp:?}"
+                );
+                ReportTransportReply::NoAnswerOrRetry
+            })
+            .unwrap();
+        assert_eq!(out, ReportSendOutcome::LeftInFlight);
+    }
+
+    // 3. Inject a LOST REPORT REPLY (server.py accepts block 1 report, then wrapper drops the
+    //    socket before writing HTTP response) -> `RetryAskAgain` -> verify server ALREADY
+    //    advanced to block 2 via `where` -> app keeps `report_in_flight` across restart ->
+    //    resending the EXACT same report returns block 2 idempotently!
+    post_wrapper_fault(&base_url, &json!({ "drop_next_report_reply": true }));
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let out = drv
+            .send_saved_report(&run_id, &blk1_id, "t3", |payload| {
+                let req: RunsReportRequest = serde_json::from_str(payload).unwrap();
+                let resp = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(client.report_block(&req))
+                });
+                assert!(
+                    matches!(resp, RunsCallOutcome::RetryAskAgain { .. }),
+                    "dropped socket must map to RetryAskAgain, got {resp:?}"
+                );
+                ReportTransportReply::NoAnswerOrRetry
+            })
+            .unwrap();
+        assert_eq!(out, ReportSendOutcome::LeftInFlight);
+    }
+    // Independently verify `server.py` ALREADY accepted block 1 and advanced to block 2 before
+    // the reply was dropped!
+    match client
+        .where_is_run(&RunsWhereRequest {
+            run_id: run_id.clone(),
+        })
+        .await
+    {
+        RunsCallOutcome::Ok(w) => assert_eq!(
+            w["number"], 2,
+            "server must have already advanced to block 2 before dropping the HTTP reply"
+        ),
+        other => panic!("expected Ok where after dropped report reply, got {other:?}"),
+    }
+
+    // Reopen SQLite (second restart) and resend the exact same saved report -> server returns
+    // block 2 idempotently!
+    let mut blk2_wire: Option<Value> = None;
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let out = drv
+            .send_saved_report(&run_id, &blk1_id, "t4", |payload| {
+                let req: RunsReportRequest = serde_json::from_str(payload).unwrap();
+                let resp = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(client.report_block(&req))
+                });
+                match resp {
+                    RunsCallOutcome::Ok(v) => {
+                        blk2_wire = Some(v);
+                        ReportTransportReply::Accepted
+                    }
+                    other => panic!("idempotent report resend must succeed, got {other:?}"),
+                }
+            })
+            .unwrap();
+        assert_eq!(out, ReportSendOutcome::Accepted);
+    }
+    let blk2 = server_block_from_wire(&computer_id, blk2_wire.as_ref().unwrap());
+    assert_eq!(blk2.number, 2);
+
+    // 4. Inject a mismatched block number (99) in `where` -> `init_or_resume_where_block`
+    //    returns `WhereBlockNumberMismatch`, does NOT end the run, and keeps local work intact!
+    post_wrapper_fault(&base_url, &json!({ "override_next_where_number": 99 }));
+    let where_wire = match client
+        .where_is_run(&RunsWhereRequest {
+            run_id: run_id.clone(),
+        })
+        .await
+    {
+        RunsCallOutcome::Ok(v) => v,
+        other => panic!("expected Ok where reply, got {other:?}"),
+    };
+    let mismatched_blk = server_block_from_wire(&computer_id, &where_wire);
+    assert_eq!(mismatched_blk.number, 99);
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        // Initialize block 2 locally first, then hand the mismatched `where` block (number 99).
+        let _ = drv.init_or_resume_block(&blk2, "t5").unwrap().unwrap();
+        let where_res = drv.init_or_resume_block(&mismatched_blk, "t6").unwrap();
+        assert!(
+            matches!(
+                where_res,
+                Err(DriverOutcome::WhereBlockNumberMismatch {
+                    saved_number: 2,
+                    server_number: 99,
+                })
+            ),
+            "expected WhereBlockNumberMismatch, got {where_res:?}"
+        );
+        // Run MUST remain Open (never auto-ended on mismatch!).
+        assert_eq!(
+            restart_recovery::get_local_run_state(&conn, &run_id).unwrap(),
+            Some(LocalRunState::Open)
+        );
+    }
+
+    // 5. `409 not_this_step` and `409 already_answered` map to `RunsCallOutcome::AskWhere`.
+    for code in ["not_this_step", "already_answered"] {
+        post_wrapper_fault(
+            &base_url,
+            &json!({
+                "next_report_raw": {
+                    "status": 409,
+                    "content_type": "application/json",
+                    "body": format!(r#"{{"code":"{code}"}}"#)
+                }
+            }),
+        );
+        let res = client
+            .report_block(&RunsReportRequest {
+                computer: computer_id.clone(),
+                run_id: run_id.clone(),
+                flow: "two-lists".into(),
+                version: "1.0.0".into(),
+                block: "plan".into(),
+                number: 1,
+                result: "done".into(),
+                state: json!({}),
+            })
+            .await;
+        assert_eq!(res, RunsCallOutcome::AskWhere { code: code.into() });
+    }
+}

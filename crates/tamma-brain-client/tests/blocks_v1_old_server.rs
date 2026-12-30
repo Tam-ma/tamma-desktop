@@ -616,3 +616,274 @@ fn strict_200_answer_parser_rejects_every_missing_null_wrong_type_extra_and_mixe
     )
     .is_err());
 }
+
+#[test]
+fn semantic_200_checks_return_contradiction_card_and_raw_fingerprint_is_canonical() {
+    use std::collections::BTreeSet;
+    use tamma_brain_client::blocks_v1::{
+        check_server_answer_against_local_record, raw_server_fingerprint, AnswerConsistencyOutcome,
+        LocalRunExpectation, Runs200Answer,
+    };
+
+    // Raw server fingerprint is canonical across key orderings (no private value stored).
+    let fp1 = raw_server_fingerprint(&json!({ "b": 2, "a": { "y": "secret", "x": 1 } }));
+    let fp2 = raw_server_fingerprint(&json!({ "a": { "x": 1, "y": "secret" }, "b": 2 }));
+    assert_eq!(fp1.len(), 64);
+    assert_eq!(fp1, fp2);
+    assert!(!fp1.contains("secret"));
+
+    let base_block = |block_name: &str, state: Value, at_limit: Value, with_partly: bool| {
+        let mut stage = json!({
+            "stage_id": "s_write",
+            "kind": "task",
+            "work": "write_text",
+            "options": ["done", "not_allowed"],
+            "routes": { "done": { "end": "done" }, "not_allowed": { "end": "stopped" } }
+        });
+        if with_partly {
+            stage["partly"] = json!([]);
+        }
+        Runs200Answer::Block(json!({
+            "run_id": "r1",
+            "flow": "demo",
+            "version": "1.0.0",
+            "number": 2,
+            "block": block_name,
+            "form_version": "4.0",
+            "piece": 1,
+            "definition": {
+                "stage_id": block_name,
+                "routes": {
+                    "done": {
+                        "loop": "outer_tries",
+                        "goto": block_name,
+                        "else": { "end": "stopped" }
+                    }
+                },
+                "inside": {
+                    "stages": [stage]
+                }
+            },
+            "app_parts": {},
+            "ends_as_done": ["done"],
+            "parts": {},
+            "settings": {},
+            "texts": {},
+            "state": state,
+            "at_limit": at_limit,
+        }))
+    };
+
+    // 1a. After `stopped`, a new Block is a contradiction (only Ended is allowed).
+    let mut routes = serde_json::Map::new();
+    routes.insert("done".into(), json!({ "goto": "review" }));
+    routes.insert(
+        "retry".into(),
+        json!({ "reset": ["outer_tries"], "goto": "write" }),
+    );
+    let exp_stopped = LocalRunExpectation {
+        reported_result: Some("stopped".into()),
+        reported_block_routes: Some(routes.clone()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        check_server_answer_against_local_record(
+            &base_block("review", json!({}), json!([]), true),
+            &exp_stopped
+        ),
+        AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+    ));
+    assert_eq!(
+        check_server_answer_against_local_record(
+            &Runs200Answer::Ended(json!({
+                "run_id": "r1", "flow": "demo", "version": "1.0.0",
+                "number": 1, "ended": "stopped", "state": {}
+            })),
+            &exp_stopped
+        ),
+        AnswerConsistencyOutcome::Consistent
+    );
+    // `stopped` cannot end with `"completed"`!
+    assert!(matches!(
+        check_server_answer_against_local_record(
+            &Runs200Answer::Ended(json!({
+                "run_id": "r1", "flow": "demo", "version": "1.0.0",
+                "number": 1, "ended": "completed", "state": {}
+            })),
+            &exp_stopped
+        ),
+        AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+    ));
+
+    // 1b. After `done` -> `goto: "review"`, jumping to `"other"` OR ending with unreachable
+    //     `"completed"` contradicts; `"review"` or `ended: "cancelled"` is consistent.
+    let exp_done = LocalRunExpectation {
+        reported_result: Some("done".into()),
+        reported_block_routes: Some(routes.clone()),
+        run_input_names: BTreeSet::from(["topic".to_owned()]),
+        exhausted_outer_counters: BTreeSet::from(["outer_tries".to_owned()]),
+        known_outer_counters_in_block: BTreeSet::new(),
+    };
+    assert!(matches!(
+        check_server_answer_against_local_record(
+            &base_block("other", json!({}), json!(["outer_tries"]), true),
+            &exp_done
+        ),
+        AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+    ));
+    assert!(matches!(
+        check_server_answer_against_local_record(
+            &Runs200Answer::Ended(json!({
+                "run_id": "r1", "flow": "demo", "version": "1.0.0",
+                "number": 1, "ended": "completed", "state": {}
+            })),
+            &exp_done
+        ),
+        AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+    ));
+    assert_eq!(
+        check_server_answer_against_local_record(
+            &Runs200Answer::Ended(json!({
+                "run_id": "r1", "flow": "demo", "version": "1.0.0",
+                "number": 1, "ended": "cancelled", "state": {}
+            })),
+            &exp_done
+        ),
+        AnswerConsistencyOutcome::Consistent
+    );
+
+    // 2. State key colliding with a run input (`topic`) -> contradiction.
+    assert!(matches!(
+        check_server_answer_against_local_record(
+            &base_block(
+                "review",
+                json!({ "topic": "hijacked" }),
+                json!(["outer_tries"]),
+                true
+            ),
+            &exp_done
+        ),
+        AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+    ));
+
+    // 3. Writing task missing `partly` -> contradiction.
+    assert!(matches!(
+        check_server_answer_against_local_record(
+            &base_block("review", json!({}), json!(["outer_tries"]), false),
+            &exp_done
+        ),
+        AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+    ));
+
+    // 4. Exhausted outer counter missing from `at_limit` without reset -> contradiction; with
+    //    `reset` on the taken route (`retry`) -> consistent!
+    assert!(matches!(
+        check_server_answer_against_local_record(
+            &base_block("review", json!({}), json!([]), true),
+            &exp_done
+        ),
+        AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+    ));
+    assert_eq!(
+        check_server_answer_against_local_record(
+            &base_block("review", json!({}), json!(["outer_tries"]), true),
+            &exp_done
+        ),
+        AnswerConsistencyOutcome::Consistent
+    );
+    let exp_reset = LocalRunExpectation {
+        reported_result: Some("retry".into()),
+        reported_block_routes: Some(routes),
+        exhausted_outer_counters: BTreeSet::from(["outer_tries".to_owned()]),
+        ..Default::default()
+    };
+    assert_eq!(
+        check_server_answer_against_local_record(
+            &base_block("write", json!({}), json!([]), true),
+            &exp_reset
+        ),
+        AnswerConsistencyOutcome::Consistent
+    );
+    // Unreachable reset on an already-exhausted loop node MUST NOT excuse missing `at_limit`!
+    let mut exhausted_loop_routes = serde_json::Map::new();
+    exhausted_loop_routes.insert(
+        "loop_again".into(),
+        json!({
+            "loop": "outer_tries",
+            "reset": ["outer_tries"],
+            "goto": "write",
+            "else": { "goto": "review" }
+        }),
+    );
+    let exp_exhausted_loop = LocalRunExpectation {
+        reported_result: Some("loop_again".into()),
+        reported_block_routes: Some(exhausted_loop_routes),
+        exhausted_outer_counters: BTreeSet::from(["outer_tries".to_owned()]),
+        ..Default::default()
+    };
+    assert!(matches!(
+        check_server_answer_against_local_record(
+            &base_block("review", json!({}), json!([]), true),
+            &exp_exhausted_loop
+        ),
+        AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+    ));
+
+    // Missing `reported_block_routes` or existing route map lacking the reported result fails
+    // closed for both `Ended` (other than `cancelled`) and `Block`, while `ended: "cancelled"`
+    // still enforces Check 2 (`state` vs `run_input_names`).
+    let mut partial_routes = serde_json::Map::new();
+    partial_routes.insert("other_result".into(), json!({ "goto": "review" }));
+    for exp_missing in [
+        LocalRunExpectation {
+            reported_result: Some("unknown_res".into()),
+            reported_block_routes: None,
+            run_input_names: BTreeSet::from(["topic".to_owned()]),
+            ..Default::default()
+        },
+        LocalRunExpectation {
+            reported_result: Some("unknown_res".into()),
+            reported_block_routes: Some(partial_routes),
+            run_input_names: BTreeSet::from(["topic".to_owned()]),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            check_server_answer_against_local_record(
+                &Runs200Answer::Ended(json!({
+                    "run_id": "r1", "flow": "demo", "version": "1.0.0",
+                    "number": 1, "ended": "completed", "state": {}
+                })),
+                &exp_missing
+            ),
+            AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+        ));
+        assert!(matches!(
+            check_server_answer_against_local_record(
+                &base_block("review", json!({}), json!([]), true),
+                &exp_missing
+            ),
+            AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+        ));
+        assert_eq!(
+            check_server_answer_against_local_record(
+                &Runs200Answer::Ended(json!({
+                    "run_id": "r1", "flow": "demo", "version": "1.0.0",
+                    "number": 1, "ended": "cancelled", "state": {}
+                })),
+                &exp_missing
+            ),
+            AnswerConsistencyOutcome::Consistent
+        );
+        assert!(matches!(
+            check_server_answer_against_local_record(
+                &Runs200Answer::Ended(json!({
+                    "run_id": "r1", "flow": "demo", "version": "1.0.0",
+                    "number": 1, "ended": "cancelled", "state": { "topic": "hijacked" }
+                })),
+                &exp_missing
+            ),
+            AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+        ));
+    }
+}
