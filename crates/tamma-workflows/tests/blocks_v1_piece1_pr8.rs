@@ -24,7 +24,9 @@ use tamma_workflows::blocks_v1::one_move::{self, BegunState, OutboundAction};
 use tamma_workflows::blocks_v1::open_points;
 use tamma_workflows::blocks_v1::open_wish;
 use tamma_workflows::blocks_v1::orchestrator_boundary;
-use tamma_workflows::blocks_v1::pre_start::{self, PreStartDecision, StartCardButton};
+use tamma_workflows::blocks_v1::pre_start::{
+    self, PreStartDecision, PreStartInput, ProgramVerification, StartCardButton,
+};
 use tamma_workflows::blocks_v1::refusals;
 use tamma_workflows::blocks_v1::restart_recovery::{
     self, LocalRunState, RestartDecision, ServerCapabilitiesState,
@@ -79,7 +81,45 @@ impl HappyMockPort {
     }
 }
 
+fn test_pre_start(run_id: &str, stage: &Value) -> PreStartInput {
+    PreStartInput {
+        run_id: run_id.to_owned(),
+        project_id: "proj-test".into(),
+        step_id: stage
+            .get("stage_id")
+            .and_then(Value::as_str)
+            .unwrap_or("step")
+            .to_owned(),
+        work_kind: stage
+            .get("work")
+            .and_then(Value::as_str)
+            .unwrap_or("write")
+            .to_owned(),
+        is_orchestrator: false,
+        step_allows_web: false,
+        account_id: Some("acct-test".into()),
+        permission_revoked: false,
+        over_spending_limit: false,
+        message_waiting: false,
+        brief_too_long_for_ai: false,
+        has_other_ai_with_larger_window: false,
+        program: Some(ProgramVerification {
+            program: "claude".into(),
+            version: "2.1.358".into(),
+            version_tried: true,
+            enforces_tools: true,
+            disables_builtin_web_tools: true,
+            has_unseen_egress: false,
+            has_unseen_local_reads: false,
+        }),
+    }
+}
+
 impl DriverPort for HappyMockPort {
+    fn pre_start_input(&mut self, run_id: &str, stage: &Value) -> Option<PreStartInput> {
+        Some(test_pre_start(run_id, stage))
+    }
+
     fn run_task(&mut self, stage: &Value, _brief: &str) -> (AiStepReply, Option<String>) {
         let opt = Self::pick_option(stage);
         (
@@ -286,7 +326,10 @@ fn driver_walks_loops_if_set_reset_look_record_and_resumes_cleanly_after_restart
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("driver_restart.sqlite");
 
-    // Custom block exercising: look -> record -> loop counter (max 2) -> set state -> if -> task -> end.
+    let mut loop_settings = Map::new();
+    loop_settings.insert("max_retries".into(), json!({ "default": 2 }));
+
+    // Custom block exercising: look -> record -> loop counter (max via setting) -> set state -> if -> task -> end.
     let block = ServerBlock {
         run_id: "run-loop".into(),
         computer: "comp-1".into(),
@@ -300,10 +343,12 @@ fn driver_walks_loops_if_set_reset_look_record_and_resumes_cleanly_after_restart
                 "done": { "end": "completed" },
                 "stopped": { "end": "stopped" }
             },
-            "state": {},
+            "state": {
+                "checked": { "type": "bool", "default": false }
+            },
             "inside": {
                 "loops": {
-                    "retries": { "max": 2 }
+                    "retries": { "max": { "setting": "max_retries" } }
                 },
                 "stages": [
                     {
@@ -334,18 +379,21 @@ fn driver_walks_loops_if_set_reset_look_record_and_resumes_cleanly_after_restart
                     {
                         "stage_id": "s_task",
                         "kind": "task",
+                        "work": "write",
+                        "partly": [],
                         "brief": "Final task",
                         "allowed_tools": ["read"],
-                        "options": ["done"],
+                        "options": ["done", "not_allowed"],
                         "routes": {
-                            "done": { "end": "done" }
+                            "done": { "end": "done" },
+                            "not_allowed": { "end": "stopped" }
                         }
                     }
                 ]
             }
         }),
         parts: Map::new(),
-        settings: Map::new(),
+        settings: loop_settings,
         texts: Map::new(),
         ends_as_done: vec!["done".into()],
         inputs: Map::new(),
@@ -719,6 +767,8 @@ fn stop_button_vs_late_no_stop_it_and_unreadable_refusals_card_through_driver() 
                 "stages": [{
                     "stage_id": "s_ai",
                     "kind": "task",
+                    "work": "write",
+                    "partly": [],
                     "brief": "Write summary",
                     "allowed_tools": [],
                     "options": ["done", "not_allowed"],
@@ -952,6 +1002,8 @@ fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swal
                     {
                         "stage_id": "s_task",
                         "kind": "task",
+                        "work": "write",
+                        "partly": [],
                         "brief": format!("Write about {secret_a} and {secret_b}"),
                         "allowed_tools": [],
                         "options": ["done", "not_allowed"],
@@ -963,12 +1015,14 @@ fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swal
                     {
                         "stage_id": "s_ask",
                         "kind": "ask",
+                        "who": "person",
                         "question": format!("Approve {secret_a}?"),
                         "title": format!("Title {secret_a}"),
-                        "more": format!("Details for {secret_b}"),
-                        "sections": [format!("Section {secret_a}"), format!("Section {secret_b}")],
-                        "options": ["yes"],
-                        "routes": { "yes": { "end": "done" } }
+                        "brief": format!("Details for {secret_b}"),
+                        "reads": ["s_task"],
+                        "no": "no",
+                        "options": ["yes", "no"],
+                        "routes": { "yes": { "end": "done" }, "no": { "end": "done" } }
                     }
                 ]
             }
@@ -985,6 +1039,9 @@ fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swal
         saw_ask: bool,
     }
     impl DriverPort for LeakCheckingPort {
+        fn pre_start_input(&mut self, run_id: &str, stage: &Value) -> Option<PreStartInput> {
+            Some(test_pre_start(run_id, stage))
+        }
         fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>) {
             for s in &self.secrets {
                 assert!(
@@ -1126,13 +1183,17 @@ fn atomic_step_writes_survive_crash_at_every_step_kind_and_planted_split_fault_i
                     {
                         "stage_id": "s_ask",
                         "kind": "ask",
+                        "who": "person",
                         "question": "q_proceed",
-                        "options": ["yes"],
-                        "routes": { "yes": { "goto": "s_task" } }
+                        "no": "no",
+                        "options": ["yes", "no"],
+                        "routes": { "yes": { "goto": "s_task" }, "no": { "end": "done" } }
                     },
                     {
                         "stage_id": "s_task",
                         "kind": "task",
+                        "work": "write",
+                        "partly": [],
                         "brief": "Finish work",
                         "allowed_tools": [],
                         "options": ["done", "not_allowed"],
@@ -1156,6 +1217,9 @@ fn atomic_step_writes_survive_crash_at_every_step_kind_and_planted_split_fault_i
         task_calls: usize,
     }
     impl DriverPort for CountingPort {
+        fn pre_start_input(&mut self, run_id: &str, stage: &Value) -> Option<PreStartInput> {
+            Some(test_pre_start(run_id, stage))
+        }
         fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>) {
             self.task_calls += 1;
             HappyMockPort.run_task(stage, brief)
@@ -1362,6 +1426,8 @@ fn points_card_persists_pending_end_result_and_resumes_directly_to_same_report_w
                 "stages": [{
                     "stage_id": "s_partial",
                     "kind": "task",
+                    "work": "write",
+                    "partly": ["a_part"],
                     "brief": "Draft document",
                     "allowed_tools": [],
                     "options": ["done", "a_part", "not_allowed"],
@@ -1385,6 +1451,9 @@ fn points_card_persists_pending_end_result_and_resumes_directly_to_same_report_w
         task_calls: usize,
     }
     impl DriverPort for PartialOncePort {
+        fn pre_start_input(&mut self, run_id: &str, stage: &Value) -> Option<PreStartInput> {
+            Some(test_pre_start(run_id, stage))
+        }
         fn run_task(&mut self, _stage: &Value, _brief: &str) -> (AiStepReply, Option<String>) {
             self.task_calls += 1;
             (

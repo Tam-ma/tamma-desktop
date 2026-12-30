@@ -15,11 +15,13 @@ use serde_json::{Map, Value};
 
 use crate::error::{Result, WorkflowError};
 
-use super::approvals::{AnswerOutcome, Answerer, CardAnswer, LiveWorkSnapshot, ShownCard};
+use super::approvals::{
+    AnswerOutcome, Answerer, CardAnswer, LiveWorkSnapshot, OpenPointSnapshot, ShownCard,
+};
 use super::observer::ObservedEvent;
 use super::one_move::global_run_locks;
 use super::open_points;
-use super::pre_start::{PreStartDecision, PreStartInput, ProgramVerification};
+use super::pre_start::{PreStartDecision, PreStartInput, StartCard, StartCardButton};
 use super::restart_recovery::{RestartDecision, ServerCapabilitiesState};
 use super::runner::{AiStepReply, BlockReportMeta, BlockRunner, RunnerFaults, RunnerStepOutcome};
 use super::step_progress;
@@ -114,6 +116,22 @@ pub struct ServerBlock {
 
 /// External IO / UI port implemented by production daemon adapters or deterministic test doubles.
 pub trait DriverPort {
+    /// Supplies the live pre-start facts (account, verified program, spend/permission state,
+    /// project id) before an AI `task` starts. Returning `None` (unknown) fails closed and refuses
+    /// launching the AI.
+    fn pre_start_input(&mut self, _run_id: &str, _stage: &Value) -> Option<PreStartInput> {
+        None
+    }
+    /// Optionally supplies the live work snapshot right after `answer_question` returns (to detect
+    /// unshown changes between card display and answer). Returning `None` reads live state from
+    /// SQLite.
+    fn live_work_snapshot(&mut self, _run_id: &str, _stage: &Value) -> Option<LiveWorkSnapshot> {
+        None
+    }
+    /// Whether the work shown on an `ask` card is showable (`false` strips every `yes` option).
+    fn work_is_showable(&mut self, _run_id: &str, _stage: &Value) -> bool {
+        true
+    }
     /// Executes an AI `task` or `check` step and returns its reply + chosen option word.
     fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>);
     /// Presents an `ask` card and returns the person's (or level/orchestrator's) answer.
@@ -129,6 +147,20 @@ pub trait DriverPort {
 pub enum DriverOutcome {
     /// Advanced one step and persisted the new frame cursor.
     Stepped { next_stage_id: String },
+    /// A `task` failed or lacked a required document, but retry budget remains -> stay on
+    /// `stage_id` and retry.
+    StepRetryScheduled { stage_id: String, try_count: u32 },
+    /// A `task` exhausted its retry cap -> show the app's own failed-step card.
+    NeedsFailedStepCard { stage_id: String, try_count: u32 },
+    /// Assembled step brief exceeded the AI context window without silent truncation.
+    BriefTooLong {
+        total_bytes: usize,
+        max_bytes: usize,
+    },
+    /// AI returned after a withdrawal was saved -> result ignored, saved work kept.
+    ResultIgnoredAfterWithdrawal {
+        saved_artifacts_summary: Option<String>,
+    },
     /// Reached a block exit and saved the durable block report.
     BlockReportReady {
         result: String,
@@ -335,12 +367,10 @@ impl<'a> BlockDriver<'a> {
         if let Err(err) =
             validator::validate_block_for_piece(&block.definition, "block", self.supported_piece)
         {
-            if err.code == "not_built_yet" || err.code == "other_form_version" {
-                return Ok(Err(DriverOutcome::ValidationRejected {
-                    code: err.code,
-                    message: err.message,
-                }));
-            }
+            return Ok(Err(DriverOutcome::ValidationRejected {
+                code: err.code,
+                message: err.message,
+            }));
         }
 
         if let Some(existing) = load_driver_state(self.conn, &block.run_id)? {
@@ -788,32 +818,34 @@ impl<'a> BlockDriver<'a> {
                 let reads_refs: Vec<&str> = reads_owned.iter().map(String::as_str).collect();
                 let done_when_doc =
                     stage.get("done_when").and_then(Value::as_str) == Some("document");
-                let pre = PreStartInput {
-                    run_id: block.run_id.clone(),
-                    project_id: "proj-driver".into(),
-                    step_id: top_frame.stage_id.clone(),
-                    work_kind: stage
-                        .get("work")
-                        .and_then(Value::as_str)
-                        .unwrap_or("write")
-                        .to_owned(),
-                    is_orchestrator: false,
-                    step_allows_web: false,
-                    account_id: Some("acct-driver".into()),
-                    permission_revoked: false,
-                    over_spending_limit: false,
-                    message_waiting: false,
-                    brief_too_long_for_ai: false,
-                    has_other_ai_with_larger_window: false,
-                    program: Some(ProgramVerification {
-                        program: "claude".into(),
-                        version: "2.1.358".into(),
-                        version_tried: true,
-                        enforces_tools: true,
-                        disables_builtin_web_tools: true,
-                        has_unseen_egress: false,
-                        has_unseen_local_reads: false,
-                    }),
+                let max_tries = block
+                    .settings
+                    .get("max_tries")
+                    .and_then(|s| s.get("default"))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(3);
+                let stage_brief = stage.get("brief").and_then(Value::as_str);
+
+                // Clean the stage JSON through the single outbound cleaner BEFORE handing it to
+                // the port (for both pre-start lookup and task execution).
+                let cleaned_stage =
+                    super::safety::clean_json_value_everywhere(stage, private_values)?;
+
+                // Pull real pre-start facts from the port; unknown (`None`) fails closed directly
+                // without constructing any synthetic `PreStartInput`.
+                let Some(pre) = port.pre_start_input(&block.run_id, &cleaned_stage) else {
+                    return Ok(DriverOutcome::PreStartBlocked(
+                        PreStartDecision::ShowStartCard(StartCard {
+                            reason: "pre-start facts are unavailable for this AI step".to_owned(),
+                            buttons: vec![
+                                StartCardButton::ChooseAnotherAi,
+                                StartCardButton::EndTheRun,
+                            ],
+                            cannot_be_allowed: true,
+                        }),
+                    ));
                 };
 
                 let split_fault = self.faults.split_driver_state_write;
@@ -832,9 +864,10 @@ impl<'a> BlockDriver<'a> {
                         &block.run_id,
                         &start_id,
                         &pre,
+                        stage_brief,
                         &reads_refs,
                         done_when_doc,
-                        3,
+                        max_tries,
                         &[],
                         None,
                         private_values,
@@ -843,7 +876,7 @@ impl<'a> BlockDriver<'a> {
                         old_ai_confirmed_gone,
                         now,
                         |brief| {
-                            let (reply, opt) = port.run_task(stage, brief);
+                            let (reply, opt) = port.run_task(&cleaned_stage, brief);
                             *chosen_override.borrow_mut() = opt;
                             reply
                         },
@@ -880,9 +913,35 @@ impl<'a> BlockDriver<'a> {
                     RunnerStepOutcome::PreStartBlocked(dec) => {
                         Ok(DriverOutcome::PreStartBlocked(dec))
                     }
-                    RunnerStepOutcome::StepSaved { .. }
-                    | RunnerStepOutcome::StepBlocked { .. }
-                    | RunnerStepOutcome::StepRetryOrFailedCard { .. } => {
+                    RunnerStepOutcome::BriefTooLong {
+                        total_bytes,
+                        max_bytes,
+                    } => Ok(DriverOutcome::BriefTooLong {
+                        total_bytes,
+                        max_bytes,
+                    }),
+                    RunnerStepOutcome::ResultIgnoredAfterWithdrawal {
+                        saved_artifacts_summary,
+                    } => Ok(DriverOutcome::ResultIgnoredAfterWithdrawal {
+                        saved_artifacts_summary,
+                    }),
+                    RunnerStepOutcome::StepRetryOrFailedCard {
+                        try_count,
+                        cap_reached,
+                    } => {
+                        if cap_reached {
+                            Ok(DriverOutcome::NeedsFailedStepCard {
+                                stage_id: top_frame.stage_id,
+                                try_count,
+                            })
+                        } else {
+                            Ok(DriverOutcome::StepRetryScheduled {
+                                stage_id: top_frame.stage_id,
+                                try_count,
+                            })
+                        }
+                    }
+                    RunnerStepOutcome::StepSaved { .. } | RunnerStepOutcome::StepBlocked { .. } => {
                         if split_fault {
                             return Err(WorkflowError::invalid(
                                 "simulated crash between task result write and driver state write",
@@ -901,27 +960,9 @@ impl<'a> BlockDriver<'a> {
                             }
                         }
                     }
-                    _ => {
-                        let (next_st, _label, target) = Self::compute_transition(
-                            block,
-                            st,
-                            map,
-                            &top_frame.map_name,
-                            stage_idx,
-                            stage,
-                            "not_allowed",
-                        )?;
-                        save_driver_state(self.conn, &next_st, now)?;
-                        *st = next_st;
-                        match target {
-                            TransitionTarget::NextStage(next_id) => Ok(DriverOutcome::Stepped {
-                                next_stage_id: next_id,
-                            }),
-                            TransitionTarget::EndBlock(res) => {
-                                self.finish_block_with_result(block, st, &res, private_values, now)
-                            }
-                        }
-                    }
+                    other => Err(WorkflowError::invalid(format!(
+                        "unexpected task step outcome: {other:?}"
+                    ))),
                 }
             }
             "ask" => {
@@ -959,45 +1000,100 @@ impl<'a> BlockDriver<'a> {
                     .and_then(Value::as_str)
                     .map(|s| vec![s.to_owned()])
                     .unwrap_or_default();
+
+                // Read REAL open points from SQLite; if unreadable, fail closed with the
+                // "Try again" / "End the run" card rather than silently assuming none are open.
+                let shown_open_points: Vec<OpenPointSnapshot> =
+                    match open_points::list_points(self.conn, &block.run_id) {
+                        Ok(pts) => pts
+                            .into_iter()
+                            .filter(|p| p.is_open())
+                            .map(|p| OpenPointSnapshot {
+                                point_id: p.point_id,
+                                kind: p.kind,
+                                version: p.subject_version,
+                            })
+                            .collect(),
+                        Err(_) => {
+                            return Ok(DriverOutcome::PreStartBlocked(
+                                PreStartDecision::ShowStartCard(StartCard {
+                                    reason: "open points cannot be read right now".to_owned(),
+                                    buttons: vec![
+                                        StartCardButton::TryAgain,
+                                        StartCardButton::EndTheRun,
+                                    ],
+                                    cannot_be_allowed: false,
+                                }),
+                            ));
+                        }
+                    };
+
+                // Load REAL shown version/digest across ALL `reads` steps (so a change to ANY
+                // read step invalidates the approval) and extract REAL markdown headings from
+                // their saved texts.
+                let reads_owned: Vec<String> = stage
+                    .get("reads")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut headings_in_work: Vec<(String, String)> = Vec::new();
+                let (shown_version, shown_digest) = Self::compute_reads_snapshot(
+                    self.conn,
+                    &block.run_id,
+                    &reads_owned,
+                    Some(&mut headings_in_work),
+                )?;
+
+                let mut cleaned_stage =
+                    super::safety::clean_json_value_everywhere(stage, private_values)?;
+                let work_showable = port.work_is_showable(&block.run_id, &cleaned_stage);
                 let card = ShownCard {
                     run_id: block.run_id.clone(),
                     question_id: qid.clone(),
                     step_id: top_frame.stage_id.clone(),
-                    shown_version: 1,
-                    shown_digest: "d1".into(),
-                    work_showable: true,
-                    open_points: vec![],
+                    shown_version,
+                    shown_digest,
+                    work_showable,
+                    open_points: shown_open_points,
                     is_points_card: false,
                     tick_default: false,
                 };
-                let live = LiveWorkSnapshot {
-                    version: 1,
-                    digest: "d1".into(),
-                    open_points: vec![],
-                };
-                // Clean every flow-supplied card surface field AND the stage passed to the UI port
-                // through the single outbound cleaner BEFORE showing the card, and emit
-                // `OutboundSurfaceObserved`.
-                let requested_sections: Vec<&str> = stage
-                    .get("sections")
+
+                // Read `sections` and `more` from `block.texts[raw_qid]` (where valid flows define
+                // them), look up sections by ORIGINAL headings from saved `reads` texts, clean both
+                // heading and body, and deliver the cleaned sections to BOTH the observer and the
+                // UI port (`cleaned_stage["rendered_sections"]`).
+                let text_entry = block.texts.get(raw_qid);
+                let requested_sections: Vec<&str> = text_entry
+                    .and_then(|t| t.get("sections"))
                     .and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(Value::as_str).collect())
                     .unwrap_or_default();
                 let cleaned_sections = super::safety::lookup_and_clean_sections(
                     &requested_sections,
-                    &[],
+                    &headings_in_work,
                     private_values,
                 )?;
-                let cleaned_stage =
-                    super::safety::clean_json_value_everywhere(stage, private_values)?;
+                let rendered_sections_val: Value = cleaned_sections
+                    .iter()
+                    .map(|(h, b)| serde_json::json!({ "heading": h, "body": b }))
+                    .collect();
+                if let Some(obj) = cleaned_stage.as_object_mut() {
+                    obj.insert("rendered_sections".into(), rendered_sections_val.clone());
+                }
                 let raw_card_surface = serde_json::json!({
                     "stage_id": top_frame.stage_id,
                     "question": qid,
                     "title": stage.get("title").cloned().unwrap_or(Value::Null),
-                    "more": stage.get("more").cloned().unwrap_or(Value::Null),
+                    "more": text_entry.and_then(|t| t.get("more")).cloned().unwrap_or(Value::Null),
                     "options": stage.get("options").cloned().unwrap_or(Value::Null),
                     "settings": block.settings,
-                    "sections": cleaned_sections,
+                    "sections": rendered_sections_val,
                 });
                 let cleaned_card_surface =
                     super::safety::clean_json_value_everywhere(&raw_card_surface, private_values)?;
@@ -1007,6 +1103,46 @@ impl<'a> BlockDriver<'a> {
                 });
 
                 let ans = port.answer_question(&cleaned_stage, &card);
+
+                // Read LIVE work snapshot AFTER the answer arrives across ALL `reads` steps; if
+                // open points become unreadable, fail closed with the recovery card.
+                let live = if let Some(from_port) =
+                    port.live_work_snapshot(&block.run_id, &cleaned_stage)
+                {
+                    from_port
+                } else {
+                    let live_open_points: Vec<OpenPointSnapshot> =
+                        match open_points::list_points(self.conn, &block.run_id) {
+                            Ok(pts) => pts
+                                .into_iter()
+                                .filter(|p| p.is_open())
+                                .map(|p| OpenPointSnapshot {
+                                    point_id: p.point_id,
+                                    kind: p.kind,
+                                    version: p.subject_version,
+                                })
+                                .collect(),
+                            Err(_) => {
+                                return Ok(DriverOutcome::PreStartBlocked(
+                                    PreStartDecision::ShowStartCard(StartCard {
+                                        reason: "open points cannot be read right now".to_owned(),
+                                        buttons: vec![
+                                            StartCardButton::TryAgain,
+                                            StartCardButton::EndTheRun,
+                                        ],
+                                        cannot_be_allowed: false,
+                                    }),
+                                ));
+                            }
+                        };
+                    let (live_ver, live_dig) =
+                        Self::compute_reads_snapshot(self.conn, &block.run_id, &reads_owned, None)?;
+                    LiveWorkSnapshot {
+                        version: live_ver,
+                        digest: live_dig,
+                        open_points: live_open_points,
+                    }
+                };
                 let (next_st, real_next_step, target) = Self::compute_transition(
                     block,
                     st,
@@ -1093,7 +1229,9 @@ impl<'a> BlockDriver<'a> {
                 if let Some(RunnerStepOutcome::BlockedByGate(dec)) = gate_blocked {
                     return Ok(DriverOutcome::BlockedByGate(dec));
                 }
-                let opt = port.run_look(stage);
+                let cleaned_stage =
+                    super::safety::clean_json_value_everywhere(stage, private_values)?;
+                let opt = port.run_look(&cleaned_stage);
                 let (next_st, _label, target) = Self::compute_transition(
                     block,
                     st,
@@ -1136,7 +1274,9 @@ impl<'a> BlockDriver<'a> {
                 if let Some(RunnerStepOutcome::BlockedByGate(dec)) = gate_blocked {
                     return Ok(DriverOutcome::BlockedByGate(dec));
                 }
-                let (note, opt) = port.run_record(stage);
+                let cleaned_stage =
+                    super::safety::clean_json_value_everywhere(stage, private_values)?;
+                let (note, opt) = port.run_record(&cleaned_stage);
                 let (next_st, _label, target) = Self::compute_transition(
                     block,
                     st,
@@ -1215,11 +1355,78 @@ impl<'a> BlockDriver<'a> {
                 old_ai_confirmed_gone,
                 now,
             )? {
-                DriverOutcome::Stepped { .. } => continue,
+                DriverOutcome::Stepped { .. } | DriverOutcome::StepRetryScheduled { .. } => {
+                    continue
+                }
                 terminal => return Ok(terminal),
             }
         }
         Ok(DriverOutcome::CircleLimitReached)
+    }
+
+    /// Computes an aggregate `(version_sum, digest)` covering EVERY step in `reads_steps` so a
+    /// change to ANY read step invalidates a pending `yes`, optionally collecting markdown
+    /// headings from each saved step text.
+    fn compute_reads_snapshot(
+        conn: &Connection,
+        run_id: &str,
+        reads_steps: &[String],
+        mut headings_out: Option<&mut Vec<(String, String)>>,
+    ) -> Result<(u32, String)> {
+        let mut version_sum = 0u32;
+        let mut digest_input = String::new();
+        for rstep in reads_steps {
+            if let Some(saved) = super::safety::latest_version(conn, run_id, rstep)? {
+                version_sum = version_sum.saturating_add(saved.version);
+                digest_input.push_str(rstep);
+                digest_input.push(':');
+                digest_input.push_str(&saved.version.to_string());
+                digest_input.push(':');
+                digest_input.push_str(&saved.sha256);
+                digest_input.push('\n');
+                if let Some(ref mut out) = headings_out {
+                    out.extend(Self::extract_markdown_headings(&saved.text));
+                }
+            }
+        }
+        let digest = if digest_input.is_empty() {
+            String::new()
+        } else {
+            super::safety::sha256_hex(digest_input.as_bytes())
+        };
+        Ok((version_sum, digest))
+    }
+
+    /// Extracts markdown `#` / `##` / `###` heading sections from saved step text so `sections`
+    /// lookups find real section bodies before cleaning.
+    pub fn extract_markdown_headings(text: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut current_heading: Option<String> = None;
+        let mut current_body = String::new();
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix('#') {
+                let heading_text = rest.trim_start_matches('#').trim();
+                if !heading_text.is_empty() {
+                    if let Some(prev_h) = current_heading.take() {
+                        out.push((prev_h, current_body.trim().to_owned()));
+                        current_body.clear();
+                    }
+                    current_heading = Some(heading_text.to_owned());
+                    continue;
+                }
+            }
+            if current_heading.is_some() {
+                if !current_body.is_empty() {
+                    current_body.push('\n');
+                }
+                current_body.push_str(line);
+            }
+        }
+        if let Some(prev_h) = current_heading {
+            out.push((prev_h, current_body.trim().to_owned()));
+        }
+        out
     }
 
     /// Persists `report_in_flight = true` ("the report may be out") BEFORE calling `send_fn`,
