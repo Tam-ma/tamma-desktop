@@ -704,13 +704,20 @@ fn reopen_card_with_fresh_snapshot_in_tx(
         obj.insert("shown_digest".into(), json!(shown_dig));
         obj.insert("offers_tick".into(), json!(fresh_offers_tick));
         obj.insert("open_points".into(), json!(stored_pts));
-        if !effective_showable {
-            obj.insert("sections".into(), Value::Array(Vec::new()));
-        } else if !old.reads.is_empty() {
+        // Always clear prior sections before rebuilding so stale sections can never survive.
+        obj.insert("sections".into(), Value::Array(Vec::new()));
+        if effective_showable {
             let mut headings_in_work: Vec<(String, String)> = Vec::new();
-            for step in &old.reads {
-                if let Some(saved) = safety::latest_version(tx, &old.run_id, step)? {
+            if old.reads.is_empty() {
+                for saved in safety::list_all_latest_versions_oldest_first(tx, &old.run_id)? {
                     headings_in_work.extend(BlockDriver::extract_markdown_headings(&saved.text));
+                }
+            } else {
+                for step in &old.reads {
+                    if let Some(saved) = safety::latest_version(tx, &old.run_id, step)? {
+                        headings_in_work
+                            .extend(BlockDriver::extract_markdown_headings(&saved.text));
+                    }
                 }
             }
             let requested_sections: Vec<String> = old
@@ -725,9 +732,7 @@ fn reopen_card_with_fresh_snapshot_in_tx(
                         .collect()
                 })
                 .unwrap_or_default();
-            if requested_sections.is_empty() {
-                obj.insert("sections".into(), Value::Array(Vec::new()));
-            } else {
+            if !requested_sections.is_empty() {
                 let req_refs: Vec<&str> = requested_sections.iter().map(String::as_str).collect();
                 let cleaned_sections = safety::lookup_and_clean_sections(
                     &req_refs,
