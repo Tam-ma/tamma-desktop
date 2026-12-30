@@ -1165,7 +1165,29 @@ fn play_what_a_step_gets(name: &str, exp: &str) -> Result<CaseDisposition, Strin
     let tmp = tempfile::tempdir().unwrap();
     let _wf = open_wf(tmp.path());
     let db_path = tmp.path().join("workflows.sqlite");
-    let conn = Connection::open(&db_path).unwrap();
+    let mut conn = Connection::open(&db_path).unwrap();
+    if name == "a message beside the run is open" {
+        let mut ms = one_move::load_state(&conn, "r-ws").unwrap();
+        ms.pending_message = Some("hold on, check this first".into());
+        one_move::save_state(&conn, &ms, "t0").unwrap();
+        let pre = make_pre_start_input("r-ws", "b1/write");
+        let dec = pre_start::check_and_record_ai_start(&mut conn, &pre, "s-ws-msg", "t1").unwrap();
+        if dec
+            != (PreStartDecision::DeferredToEvent {
+                reason: "message_waiting",
+            })
+        {
+            return Err(format!(
+                "what-a-step-gets / `{name}`: expected DeferredToEvent(message_waiting), got {dec:?}"
+            ));
+        }
+        if exp != "[]" {
+            return Err(format!(
+                "what-a-step-gets / `{name}`: expected empty sees `[]`, got `{exp}`"
+            ));
+        }
+        return Ok(CaseDisposition::Played);
+    }
     safety::save_cleaned_version(&conn, "r-ws", "b0/look_around", "Look result", &[], "t0")
         .unwrap();
     safety::save_cleaned_version(&conn, "r-ws", "b1/collect", "Collect result", &[], "t1").unwrap();
@@ -1517,10 +1539,23 @@ fn play_old_or_unknown(name: &str, exp: &str) -> Result<CaseDisposition, String>
         let tmp = tempfile::tempdir().unwrap();
         let _wf = open_wf(tmp.path());
         let db_path = tmp.path().join("workflows.sqlite");
-        let mut conn = Connection::open(&db_path).unwrap();
         let blk = make_demo_block("r-ok-block");
-        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
-        let _ = drv.init_or_resume_block(&blk, "t0").unwrap().unwrap();
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+            let _ = drv.init_or_resume_block(&blk, "t0").unwrap().unwrap();
+        }
+        if name.contains("after a restart") {
+            let mut conn = Connection::open(&db_path).unwrap();
+            let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+            let resumed = drv.init_or_resume_block(&blk, "t1").unwrap().unwrap();
+            if resumed.block_number != blk.number {
+                return Err(format!(
+                    "old-or-unknown / `{name}`: resumed block_number mismatch {}",
+                    resumed.block_number
+                ));
+            }
+        }
         return Ok(CaseDisposition::Played);
     }
     let err = validator::validate_flow_for_piece(
