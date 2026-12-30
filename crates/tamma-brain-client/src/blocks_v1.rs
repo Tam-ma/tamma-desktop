@@ -1525,9 +1525,9 @@ impl BlocksV1Client {
         }
     }
 
-    /// Calls `POST /v1/runs/where` through the single checked 200-answer gate (`raw_server_fingerprint`
-    /// + `parse_blocks_v1_200_answer` + `check_server_answer_against_local_record` +
-    /// `update_exhausted_outer_counters`).
+    /// Calls `POST /v1/runs/where` through the single checked 200-answer gate:
+    /// `raw_server_fingerprint`, `parse_blocks_v1_200_answer`,
+    /// `check_server_answer_against_local_record`, and `update_exhausted_outer_counters`.
     pub async fn where_is_run_checked(
         &self,
         req: &RunsWhereRequest,
