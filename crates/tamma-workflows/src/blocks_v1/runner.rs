@@ -317,6 +317,7 @@ impl<'a> BlockRunner<'a> {
             run_id,
             start_id,
             pre_start_input,
+            None,
             reads_steps,
             done_when_document,
             max_tries,
@@ -332,15 +333,17 @@ impl<'a> BlockRunner<'a> {
         )
     }
 
-    /// Same as [`Self::run_ai_task_step`], but runs `after_save_in_tx(&tx, next_route_key)` inside
-    /// the SAME `IMMEDIATE` transaction as saving the cleaned result and open point so the driver
-    /// persists result + choice + counters + state + next step in ONE atomic write.
+    /// Same as [`Self::run_ai_task_step`], but includes the flow stage's own `stage_brief` in the
+    /// assembled brief (cleaned through the single outbound cleaner) and runs
+    /// `after_save_in_tx(&tx, next_route_key)` inside the SAME `IMMEDIATE` transaction as saving
+    /// the cleaned result/progress/open point.
     #[allow(clippy::too_many_arguments)]
     pub fn run_ai_task_step_with_tx_hook<F, H>(
         &mut self,
         run_id: &str,
         start_id: &str,
         pre_start_input: &PreStartInput,
+        stage_brief: Option<&str>,
         reads_steps: &[&str],
         done_when_document: bool,
         max_tries: u32,
@@ -399,7 +402,20 @@ impl<'a> BlockRunner<'a> {
             },
         )?;
         let brief_text = match brief {
-            AssembledBrief::Ready { text } => text,
+            AssembledBrief::Ready { text } => {
+                let full = if let Some(sb) = stage_brief.map(str::trim).filter(|s| !s.is_empty()) {
+                    format!("## Step Brief\n{sb}\n\n{text}")
+                } else {
+                    text
+                };
+                if full.len() > 128_000 {
+                    return Ok(RunnerStepOutcome::BriefTooLong {
+                        total_bytes: full.len(),
+                        max_bytes: 128_000,
+                    });
+                }
+                full
+            }
             AssembledBrief::TooLongForAi {
                 total_bytes,
                 max_bytes,
@@ -473,7 +489,6 @@ impl<'a> BlockRunner<'a> {
                                 max_tries,
                                 now,
                             )?;
-                            after_save_in_tx(&tx, "failed")?;
                             tx.commit()?;
                             Ok(attempt)
                         })?;
@@ -624,7 +639,6 @@ impl<'a> BlockRunner<'a> {
                             max_tries,
                             now,
                         )?;
-                        after_save_in_tx(&tx, "failed")?;
                         tx.commit()?;
                         Ok(attempt)
                     })?;

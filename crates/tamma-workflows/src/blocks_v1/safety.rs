@@ -67,9 +67,10 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
 ///
 /// Fails closed with [`UncleanableText`] if `raw` contains NUL bytes (corrupt/binary) so raw
 /// uncleaned text is never saved, forwarded, or shown.
-pub fn scan_and_clean(
+fn scan_and_clean_inner(
     raw: &str,
     private_values: &[String],
+    depth: u8,
 ) -> std::result::Result<CleanedText, UncleanableText> {
     if raw.contains('\0') {
         return Err(UncleanableText {
@@ -80,18 +81,86 @@ pub fn scan_and_clean(
     let mut out = raw.to_owned();
     let mut redacted_count = 0usize;
 
-    // 1. Caller-supplied private values (longest first to avoid partial substring leaks).
+    // 1. Caller-supplied private values (longest first to avoid partial substring leaks),
+    //    checking both literal form and JSON-escaped body form (e.g. `\n`, `\"`, `\\`).
     let mut sorted: Vec<&str> = private_values
         .iter()
         .map(String::as_str)
         .filter(|v| !v.is_empty())
         .collect();
     sorted.sort_by_key(|a| std::cmp::Reverse(a.len()));
-    for secret in sorted {
+    for &secret in &sorted {
         if out.contains(secret) {
             let hits = out.matches(secret).count();
             out = out.replace(secret, "[REDACTED]");
             redacted_count += hits;
+        }
+        if let Ok(json_quoted) = serde_json::to_string(secret) {
+            let escaped_body = &json_quoted[1..json_quoted.len() - 1];
+            if escaped_body != secret && out.contains(escaped_body) {
+                let hits = out.matches(escaped_body).count();
+                out = out.replace(escaped_body, "[REDACTED]");
+                redacted_count += hits;
+            }
+        }
+    }
+
+    // 1b. JSON-written string literals embedded anywhere inside `out` (e.g. `["my\u002dvalue"]`,
+    //     `\/`, `\"`, `\n`). Unwraps nested JSON string encoding up to 64 levels; only spans whose
+    //     decoded content actually triggers redaction are rewritten so untouched text stays
+    //     byte-for-byte identical.
+    if depth < 64 && out.contains('\\') && out.contains('"') {
+        let mut rebuilt = String::with_capacity(out.len());
+        let bytes = out.as_bytes();
+        let mut i = 0usize;
+        let mut changed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                let start = i;
+                i += 1;
+                let mut escaped = false;
+                let mut closed = None;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        closed = Some(i);
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                if let Some(end) = closed {
+                    let literal = &out[start..=end];
+                    if literal.contains('\\') {
+                        if let Ok(decoded) = serde_json::from_str::<String>(literal) {
+                            let cleaned =
+                                scan_and_clean_inner(&decoded, private_values, depth + 1)?;
+                            if cleaned.redacted_count > 0 {
+                                let reencoded = serde_json::to_string(&cleaned.text)
+                                    .unwrap_or_else(|_| "\"[REDACTED]\"".to_owned());
+                                rebuilt.push_str(&reencoded);
+                                redacted_count += cleaned.redacted_count;
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                    rebuilt.push_str(literal);
+                    continue;
+                }
+                rebuilt.push_str(&out[start..]);
+                break;
+            }
+            let ch = out[i..].chars().next().unwrap_or('\0');
+            rebuilt.push(ch);
+            i += ch.len_utf8();
+        }
+        if changed {
+            out = rebuilt;
         }
     }
 
@@ -113,7 +182,7 @@ pub fn scan_and_clean(
             let start = search_from + rel;
             let end = out[start..]
                 .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}')
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}' | '\\')
                 })
                 .map_or(out.len(), |off| start + off);
             if end - start < prefix.len() + 6 {
@@ -126,7 +195,7 @@ pub fn scan_and_clean(
         }
     }
 
-    // 3. PEM private key blocks.
+    // 3. PEM private key blocks (both real newlines and literal `\n`-escaped single-line blocks).
     while let Some(start) = out.find("-----BEGIN ") {
         let Some(rel_end) = out[start..].find("-----END ") else {
             return Err(UncleanableText {
@@ -134,10 +203,21 @@ pub fn scan_and_clean(
             });
         };
         let end_line_start = start + rel_end;
-        let end = out[end_line_start..]
-            .find('\n')
-            .map_or(out.len(), |off| end_line_start + off + 1);
-        out.replace_range(start..end, "[REDACTED_KEY]\n");
+        let after_end_prefix = end_line_start + "-----END ".len();
+        let Some(closing_dashes) = out[after_end_prefix..].find("-----") else {
+            return Err(UncleanableText {
+                reason: "unterminated private key block cannot be cleaned safely".into(),
+            });
+        };
+        let mut end = after_end_prefix + closing_dashes + "-----".len();
+        let mut replacement = "[REDACTED_KEY]";
+        if out[end..].starts_with('\n') {
+            end += 1;
+            replacement = "[REDACTED_KEY]\n";
+        } else if out[end..].starts_with("\\n") {
+            end += 2;
+        }
+        out.replace_range(start..end, replacement);
         redacted_count += 1;
     }
 
@@ -147,6 +227,19 @@ pub fn scan_and_clean(
         sha256,
         redacted_count,
     })
+}
+
+/// Scans `raw` for private values (both caller-supplied `private_values` in literal or
+/// JSON-escaped forms, built-in secret token prefixes, and PEM private key blocks with real or
+/// `\n`-escaped newlines), replacing matches with `[REDACTED]`.
+///
+/// Text without any private value stays byte-for-byte identical. Fails closed with
+/// [`UncleanableText`] if `raw` contains NUL bytes or an unterminated PEM block.
+pub fn scan_and_clean(
+    raw: &str,
+    private_values: &[String],
+) -> std::result::Result<CleanedText, UncleanableText> {
+    scan_and_clean_inner(raw, private_values, 0)
 }
 
 /// Builds an AI brief from `base_brief` (including flow text) after scrubbing private values,
