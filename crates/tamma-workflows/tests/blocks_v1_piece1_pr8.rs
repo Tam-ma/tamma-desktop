@@ -209,12 +209,21 @@ fn driver_plays_all_91_piece_1_valid_and_held_flows_with_zero_observer_violation
                 .get("stages")
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len);
+            assert!(
+                num_blocks > 0,
+                "piece-1 flow {} must have at least one block",
+                path.display()
+            );
+            let mut blocks_reported = 0usize;
             let mut port = HappyMockPort;
             let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
             for block_idx in 0..num_blocks {
-                let Some(block) = block_from_flow(&run_id, flow, block_idx) else {
-                    continue;
-                };
+                let block = block_from_flow(&run_id, flow, block_idx).unwrap_or_else(|| {
+                    panic!(
+                        "failed to convert block {block_idx} of piece-1 flow {}",
+                        path.display()
+                    )
+                });
                 let block_id = block.definition["stage_id"]
                     .as_str()
                     .unwrap_or("b")
@@ -239,15 +248,21 @@ fn driver_plays_all_91_piece_1_valid_and_held_flows_with_zero_observer_violation
                             })
                             .unwrap();
                         assert_eq!(sent, ReportSendOutcome::Accepted);
+                        blocks_reported += 1;
                     }
-                    DriverOutcome::NeedsPointsCard { .. } => {}
                     other => panic!(
-                        "unexpected outcome for {} block {}: {other:?}",
+                        "expected BlockReportReady for {} block {}, got {other:?}",
                         path.display(),
                         block_idx
                     ),
                 }
             }
+            assert_eq!(
+                blocks_reported,
+                num_blocks,
+                "every block of {} must report and be accepted",
+                path.display()
+            );
             assert!(
                 observer::audit_transcript(drv.observed_events(), &secrets).is_empty(),
                 "observer violation while playing {}",
