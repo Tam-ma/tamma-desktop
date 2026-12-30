@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { plainText } from '../text-entry';
   import {
     cardShowsTick,
     deriveLastAnswerButton,
@@ -129,6 +130,7 @@
         {#if opt.takesWords !== 'none'}
           <input
             type="text"
+            {...plainText}
             aria-label={`Words for ${opt.label}`}
             placeholder={opt.takesWords === 'must_be_filled' ? 'Write your direction (required)' : 'Optional note'}
             value={wordsByOption[opt.id] ?? ''}
