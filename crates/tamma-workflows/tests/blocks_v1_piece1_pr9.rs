@@ -148,7 +148,7 @@ fn workflows_blocks_v1_ipc_methods_gate_start_and_enforce_fail_closed_answer_and
     assert!(wf.blocks_v1_start(json!({})).is_err());
 
     // 2. answer fails closed by default (`work_showable` defaults to false, and missing live
-    //    snapshot rejects `yes`).
+    //    snapshot or missing shown_open_points rejects `yes` even at u32::MAX).
     let refused = wf
         .blocks_v1_answer(json!({
             "run_id": "ipc-run-1",
@@ -162,6 +162,21 @@ fn workflows_blocks_v1_ipc_methods_gate_start_and_enforce_fail_closed_answer_and
         .unwrap();
     assert_eq!(refused["status"], "refused_unshowable");
 
+    let missing_live_at_max = wf
+        .blocks_v1_answer(json!({
+            "run_id": "ipc-run-1",
+            "question_id": "q1",
+            "step_id": "b1/s1",
+            "choice": "yes",
+            "is_yes": true,
+            "work_showable": true,
+            "shown_version": u32::MAX,
+            "shown_digest": "live-work-snapshot-unavailable",
+            "shown_open_points": []
+        }))
+        .unwrap();
+    assert_eq!(missing_live_at_max["status"], "void_reask");
+
     let accepted = wf
         .blocks_v1_answer(json!({
             "run_id": "ipc-run-1",
@@ -172,12 +187,42 @@ fn workflows_blocks_v1_ipc_methods_gate_start_and_enforce_fail_closed_answer_and
             "work_showable": true,
             "shown_version": 1,
             "shown_digest": "d1",
+            "shown_open_points": [],
             "live_version": 1,
             "live_digest": "d1",
-            "words": "Keep it concise"
+            "words": "Keep priv-ipc-99 concise",
+            "private_values": ["priv-ipc-99"]
         }))
         .unwrap();
     assert_eq!(accepted["status"], "accepted");
+
+    // 2b. Unseen open point added after card display MUST cause `void_reask` when card was shown
+    //     with `shown_open_points: []`.
+    let msg_before = wf
+        .blocks_v1_message(json!({
+            "run_id": "ipc-run-1",
+            "wish_id": "w-unseen",
+            "text": "New requirement added after display"
+        }))
+        .unwrap();
+    assert_eq!(msg_before["held_during_report"], false);
+    let unseen_point_rejected = wf
+        .blocks_v1_answer(json!({
+            "run_id": "ipc-run-1",
+            "question_id": "q2",
+            "step_id": "b1/s1",
+            "choice": "yes",
+            "is_yes": true,
+            "tick_checked": true,
+            "work_showable": true,
+            "shown_version": 1,
+            "shown_digest": "d1",
+            "shown_open_points": [],
+            "live_version": 1,
+            "live_digest": "d1"
+        }))
+        .unwrap();
+    assert_eq!(unseen_point_rejected["status"], "void_reask");
 
     // 3. message, stop, list, and report all succeed cleanly.
     let msg = wf

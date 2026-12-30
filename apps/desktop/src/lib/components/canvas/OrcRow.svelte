@@ -80,6 +80,46 @@
     }
   }
   let actionText = $state("");
+  let openedCheckText = $state<string | null>(null);
+  async function handleBlocksV1Choose(
+    runId: string,
+    card: import("../../workflows/blocks-v1").BlocksV1CardModel,
+    optionId: string,
+    payload: { tickChecked: boolean; words?: string },
+  ) {
+    if (optionId === "end_the_run") {
+      await daemon.call({ op: "blocks_v1_stop", run_id: runId });
+      return;
+    }
+    const opt = card.options.find((o) => o.id === optionId);
+    await daemon.call({
+      op: "blocks_v1_answer",
+      run_id: runId,
+      question_id: card.cardId,
+      step_id: card.workItems?.[0]?.stepId ?? card.cardId,
+      choice: optionId,
+      is_yes: opt?.isYes ?? false,
+      tick_checked: payload.tickChecked,
+      ...(payload.words !== undefined ? { words: payload.words } : {}),
+      work_showable: card.workShowable,
+    });
+  }
+  async function handleBlocksV1LastAnswer(runId: string, action: "end_the_run" | "no_not_this") {
+    if (action === "end_the_run") {
+      await daemon.call({ op: "blocks_v1_stop", run_id: runId });
+      return;
+    }
+    await daemon.call({
+      op: "blocks_v1_answer",
+      run_id: runId,
+      question_id: "late_no",
+      step_id: "late_no",
+      choice: "no_not_this",
+      is_yes: false,
+      tick_checked: false,
+      work_showable: false,
+    });
+  }
   let busy = $state(false);
   let openAttachmentId = $state<string | null>(null);
   async function openAction() {
@@ -253,11 +293,32 @@
   <div class="thread-col py-0.5"><InterventionCard card={item} /></div>
 {:else if item.kind === "blocks_v1_card"}
   <div class="thread-col py-1.5" data-testid="orc-row-blocks-v1-card">
-    <BlocksV1Card card={item.card} {...(item.lastAnswerState ? { lastAnswerState: item.lastAnswerState } : {})} />
+    <BlocksV1Card
+      card={item.card}
+      {...(item.lastAnswerState ? { lastAnswerState: item.lastAnswerState } : {})}
+      onChoose={(optionId, payload) => {
+        if (item.kind === "blocks_v1_card") {
+          void handleBlocksV1Choose(item.runId, item.card, optionId, payload);
+        }
+      }}
+      onLastAnswerAction={(action) => {
+        if (item.kind === "blocks_v1_card") {
+          void handleBlocksV1LastAnswer(item.runId, action);
+        }
+      }}
+    />
   </div>
 {:else if item.kind === "blocks_v1_end_report"}
   <div class="thread-col py-1.5" data-testid="orc-row-blocks-v1-end-report">
-    <BlocksV1EndReport report={item.report} />
+    <BlocksV1EndReport
+      report={item.report}
+      onOpenCheckText={(entry) => {
+        openedCheckText = `${entry.checkStepId} (v${entry.versionShown}) · ${entry.checkerLabel} · ${entry.checkTextId}`;
+      }}
+    />
+    {#if openedCheckText}
+      <p class="mt-2 text-xs text-muted" data-testid="orc-row-blocks-v1-check-text">{openedCheckText}</p>
+    {/if}
   </div>
 {:else if item.kind === "decision"}
   {@const decision = daemon.state.decisions.find(d => item.kind === "decision" && d.id === item.decisionId)}

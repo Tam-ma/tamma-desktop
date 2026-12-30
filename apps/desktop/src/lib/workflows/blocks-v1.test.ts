@@ -298,13 +298,15 @@ describe('blocks.v1 screens (PR 6)', () => {
       'Take these as they are',
     );
 
-    // All 4 CONTRACT line 94 last-answer labels:
+    // All 4 CONTRACT line 94 last-answer labels + summary & author rendered beside the button:
     const baseState = {
       hasLastAnswer: true,
       runEnded: false,
       endedFromAnotherComputer: false,
       stopPressedWhileReportMayBeOut: false,
       serverAnsweredEnd: false,
+      lastAnswerSummary: 'Ship this draft',
+      lastAnswerAuthor: 'You',
     };
     expect(deriveLastAnswerButton({ ...baseState, effect: 'default' })?.label).toBe('No, not this');
     expect(deriveLastAnswerButton({ ...baseState, effect: 'end_the_run' })?.label).toBe(
@@ -317,7 +319,32 @@ describe('blocks.v1 screens (PR 6)', () => {
       'No, not this: ask me',
     );
 
-    // All 8 app cards including `where_block_mismatch`:
+    render(BlocksV1Card, {
+      props: {
+        card: sampleQuestionCard({ cardId: 'card-meta' }),
+        lastAnswerState: { ...baseState, effect: 'work_on_it_again' },
+      },
+    });
+    expect(screen.getByTestId('blocks-v1-last-answer-meta').textContent).toContain('You');
+    expect(screen.getByTestId('blocks-v1-last-answer-meta').textContent).toContain(
+      'Ship this draft',
+    );
+
+    // Required choices on `unreadable_message`, `who_checks`, and `where_block_mismatch`:
+    const unreadableMsg = buildAppCardModel('unreadable_message', 'c-um', 'Unreadable');
+    expect(unreadableMsg.options.map((o) => o.label)).toEqual([
+      'Try again',
+      'Go on without it',
+      'End the run',
+    ]);
+    const whoChecks = buildAppCardModel('who_checks', 'c-wc', 'Checker policy');
+    expect(whoChecks.options.map((o) => o.label)).toEqual([
+      'Choose another AI',
+      'Use the same model (fresh start)',
+      'Let the same AI check',
+      'Wait',
+      'End the run',
+    ]);
     const mismatch = buildAppCardModel('where_block_mismatch', 'c-mis', 'Saved 1, server 2');
     expect(mismatch.question).toBe(
       'The server is at another place in this run than this computer',

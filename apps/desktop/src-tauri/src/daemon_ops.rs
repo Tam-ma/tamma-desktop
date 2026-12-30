@@ -304,6 +304,25 @@ pub enum DaemonOp {
     WorkflowCancel {
         workflow_id: String,
     },
+    /// Records a person's answer to a `blocks.v1` card (`blocks_v1.answer`).
+    BlocksV1Answer {
+        run_id: String,
+        question_id: String,
+        step_id: String,
+        choice: String,
+        #[serde(default)]
+        is_yes: bool,
+        #[serde(default)]
+        tick_checked: bool,
+        #[serde(default)]
+        words: Option<String>,
+        #[serde(default)]
+        work_showable: bool,
+    },
+    /// Stops a `blocks.v1` run (`blocks_v1.stop`).
+    BlocksV1Stop {
+        run_id: String,
+    },
     WorkflowResume {
         workflow_id: String,
         #[serde(default)]
@@ -2681,6 +2700,32 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::WorkflowCancel { workflow_id } => {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
             "workflow.cancel"
+        }
+        DaemonOp::BlocksV1Answer {
+            run_id,
+            question_id,
+            step_id,
+            choice,
+            is_yes,
+            tick_checked,
+            words,
+            work_showable,
+        } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            m.insert("question_id".into(), json!(id("question_id", question_id)?));
+            m.insert("step_id".into(), json!(id("step_id", step_id)?));
+            m.insert("choice".into(), json!(id("choice", choice)?));
+            m.insert("is_yes".into(), json!(is_yes));
+            m.insert("tick_checked".into(), json!(tick_checked));
+            if let Some(w) = words {
+                m.insert("words".into(), json!(w));
+            }
+            m.insert("work_showable".into(), json!(work_showable));
+            "blocks_v1.answer"
+        }
+        DaemonOp::BlocksV1Stop { run_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            "blocks_v1.stop"
         }
         DaemonOp::WorkflowResume {
             workflow_id,

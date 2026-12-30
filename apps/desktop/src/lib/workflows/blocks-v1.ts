@@ -96,12 +96,18 @@ export interface LastAnswerButtonState {
   stopPressedWhileReportMayBeOut: boolean;
   serverAnsweredEnd: boolean;
   effect?: LastAnswerEffect;
+  /** Short text of the last answer shown directly beside the button (CONTRACT line 94). */
+  lastAnswerSummary?: string;
+  /** Who gave the last answer ("You", "Level", "Orchestrator") shown beside the button. */
+  lastAnswerAuthor?: string;
 }
 
 export interface LastAnswerButtonView {
   action: 'end_the_run' | 'no_not_this';
   label: string;
   endsRun: boolean;
+  summary?: string;
+  author?: string;
 }
 
 /**
@@ -125,11 +131,16 @@ export function deriveLastAnswerButton(
   if (state.runEnded || state.endedFromAnotherComputer) {
     return null;
   }
+  const meta = {
+    ...(state.lastAnswerSummary ? { summary: state.lastAnswerSummary } : {}),
+    ...(state.lastAnswerAuthor ? { author: state.lastAnswerAuthor } : {}),
+  };
   if (state.stopPressedWhileReportMayBeOut && !state.serverAnsweredEnd) {
     return {
       action: 'end_the_run',
       label: 'No, not this: end the run',
       endsRun: true,
+      ...meta,
     };
   }
   switch (state.effect) {
@@ -138,24 +149,28 @@ export function deriveLastAnswerButton(
         action: 'end_the_run',
         label: 'No, not this: end the run',
         endsRun: true,
+        ...meta,
       };
     case 'work_on_it_again':
       return {
         action: 'no_not_this',
         label: 'No, not this: work on it again',
         endsRun: false,
+        ...meta,
       };
     case 'ask_me':
       return {
         action: 'no_not_this',
         label: 'No, not this: ask me',
         endsRun: false,
+        ...meta,
       };
     default:
       return {
         action: 'no_not_this',
         label: 'No, not this',
         endsRun: false,
+        ...meta,
       };
   }
 }
@@ -244,6 +259,19 @@ export function buildAppCardModel(
         statusLine: detail,
         options: [
           { id: 'choose_another_ai', label: 'Choose another AI', isYes: false, takesWords: 'none' },
+          {
+            id: 'same_model_fresh',
+            label: 'Use the same model (fresh start)',
+            isYes: false,
+            takesWords: 'none',
+          },
+          {
+            id: 'let_same_ai_check',
+            label: 'Let the same AI check',
+            isYes: false,
+            takesWords: 'none',
+          },
+          { id: 'wait', label: 'Wait', isYes: false, takesWords: 'none' },
           { id: 'end_the_run', label: 'End the run', isYes: false, takesWords: 'none' },
         ],
       };
@@ -255,6 +283,7 @@ export function buildAppCardModel(
         statusLine: detail,
         options: [
           { id: 'try_again', label: 'Try again', isYes: false, takesWords: 'none' },
+          { id: 'go_on_without_it', label: 'Go on without it', isYes: false, takesWords: 'none' },
           { id: 'end_the_run', label: 'End the run', isYes: false, takesWords: 'none' },
         ],
       };

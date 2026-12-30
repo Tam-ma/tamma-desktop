@@ -53,6 +53,13 @@ struct ReportParams {
 }
 
 #[derive(Debug, Deserialize)]
+struct ShownOpenPointParam {
+    point_id: String,
+    kind: String,
+    version: u32,
+}
+
+#[derive(Debug, Deserialize)]
 struct AnswerParams {
     run_id: String,
     question_id: String,
@@ -68,6 +75,8 @@ struct AnswerParams {
     shown_version: u32,
     #[serde(default)]
     shown_digest: String,
+    #[serde(default)]
+    shown_open_points: Option<Vec<ShownOpenPointParam>>,
     #[serde(default)]
     live_version: Option<u32>,
     #[serde(default)]
@@ -162,11 +171,60 @@ impl Workflows {
         })
     }
 
-    /// `blocks_v1.answer`: validates and durably records a person's answer (plus optional words).
+    /// `blocks_v1.answer`: validates and durably records a person's answer (plus optional cleaned
+    /// words). Fails closed whenever `work_showable` is false or the live/shown snapshots are
+    /// missing for a `yes` or checked tick.
     pub fn blocks_v1_answer(&self, raw: Value) -> Result<Value> {
         let p: AnswerParams = serde_json::from_value(raw)
             .map_err(|e| WorkflowError::invalid(format!("invalid blocks_v1.answer params: {e}")))?;
         let now = now_iso();
+
+        // Clean any supplied words BEFORE writing anything so raw private values can never land
+        // in `blocks_v1_answers` and a cleaning failure aborts cleanly before any DB write.
+        let cleaned_words = match p.words.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+            Some(raw_w) => Some(
+                safety::scan_and_clean(raw_w, &p.private_values)
+                    .map_err(|e| WorkflowError::invalid(e.reason))?
+                    .text,
+            ),
+            None => None,
+        };
+
+        // Explicit fail-closed rejection when `yes` or a checked tick arrives without a live work
+        // snapshot or without the shown open-point snapshot (never rely on u32::MAX wraparound).
+        let missing_live = p.live_version.is_none() || p.live_digest.is_none();
+        let missing_shown_points = p.shown_open_points.is_none();
+        if (p.is_yes || p.tick_checked) && !p.work_showable {
+            return Ok(json!({
+                "run_id": p.run_id,
+                "question_id": p.question_id,
+                "status": "refused_unshowable",
+            }));
+        }
+        if (p.is_yes || p.tick_checked) && (missing_live || missing_shown_points) {
+            return Ok(json!({
+                "run_id": p.run_id,
+                "question_id": p.question_id,
+                "status": "void_reask",
+            }));
+        }
+
+        let shown_open_points: Vec<approvals::OpenPointSnapshot> = p
+            .shown_open_points
+            .unwrap_or_default()
+            .into_iter()
+            .map(|pt| {
+                let kind = open_points::parse_kind(&pt.kind).ok_or_else(|| {
+                    WorkflowError::invalid(format!("unknown open point kind `{}`", pt.kind))
+                })?;
+                Ok(approvals::OpenPointSnapshot {
+                    point_id: pt.point_id,
+                    kind,
+                    version: pt.version,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         self.with_conn_mut(|conn| {
             let live_open_points: Vec<approvals::OpenPointSnapshot> =
                 open_points::list_points(conn, &p.run_id)?
@@ -185,21 +243,13 @@ impl Workflows {
                 shown_version: p.shown_version,
                 shown_digest: p.shown_digest.clone(),
                 work_showable: p.work_showable,
-                open_points: live_open_points.clone(),
+                open_points: shown_open_points,
                 is_points_card: false,
                 tick_default: false,
             };
-            let (live_ver, live_dig) = match (p.live_version, p.live_digest.clone()) {
-                (Some(v), Some(d)) => (v, d),
-                _ if p.is_yes || p.tick_checked => (
-                    p.shown_version.saturating_add(1),
-                    "live-work-snapshot-unavailable".to_owned(),
-                ),
-                _ => (p.shown_version, p.shown_digest.clone()),
-            };
             let live = LiveWorkSnapshot {
-                version: live_ver,
-                digest: live_dig,
+                version: p.live_version.unwrap_or(p.shown_version),
+                digest: p.live_digest.unwrap_or_else(|| p.shown_digest.clone()),
                 open_points: live_open_points,
             };
             let ans = CardAnswer {
@@ -207,7 +257,7 @@ impl Workflows {
                 choice: p.choice.clone(),
                 is_yes: p.is_yes,
                 tick_checked: p.tick_checked,
-                words: p.words.clone(),
+                words: cleaned_words.clone(),
                 answered_by: Answerer::Person,
                 opens_new_point: false,
             };
@@ -218,11 +268,13 @@ impl Workflows {
             };
             let outcome =
                 approvals::validate_and_record_answer(conn, &card, &ans, &live, next_step, &now)?;
+            let content_changed_before_handling =
+                matches!(outcome, AnswerOutcome::VoidReask { .. });
             if matches!(
                 outcome,
                 AnswerOutcome::Accepted { .. } | AnswerOutcome::VoidReask { .. }
             ) {
-                if let Some(words) = p.words.as_deref().filter(|w| !w.trim().is_empty()) {
+                if let Some(words) = cleaned_words.as_deref() {
                     let _ = choice_with_words::handle_choice_with_words(
                         conn,
                         &p.run_id,
@@ -233,7 +285,7 @@ impl Workflows {
                         WordsRequirement::MayStayEmpty,
                         Some(words),
                         Answerer::Person,
-                        false,
+                        content_changed_before_handling,
                         &p.private_values,
                         &now,
                     )?;

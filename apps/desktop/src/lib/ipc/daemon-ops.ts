@@ -130,6 +130,18 @@ export type DaemonOp =
   | { op: "workflow_status_answer"; project_id: string }
   | { op: "workflow_resume"; workflow_id: string; force_retest?: boolean; wait?: boolean }
   | { op: "workflow_cancel"; workflow_id: string }
+  | {
+      op: "blocks_v1_answer";
+      run_id: string;
+      question_id: string;
+      step_id: string;
+      choice: string;
+      is_yes?: boolean;
+      tick_checked?: boolean;
+      words?: string;
+      work_showable?: boolean;
+    }
+  | { op: "blocks_v1_stop"; run_id: string }
   | { op: "thread_send"; thread_id: string; text: string }
   | { op: "orc_steer_mirror"; project_id: string; sub_thread_id: string; text: string; source_message_id?: string }
   | { op: "provider_turn_list" }
