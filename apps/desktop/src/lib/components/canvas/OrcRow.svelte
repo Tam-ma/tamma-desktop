@@ -231,15 +231,18 @@
     };
   }
 
-  async function refreshBlocksV1OpenCard(runId: string) {
+  async function refreshBlocksV1OpenCard(runId: string, clearIfNull = false) {
     try {
       const res = (await daemon.call({
         op: "blocks_v1_open_card",
         run_id: runId,
       })) as { card?: unknown } | undefined;
       if (res && "card" in res) {
-        blocksV1DaemonLoaded = true;
-        blocksV1DaemonCard = mapDaemonOpenCard(res.card);
+        const mapped = mapDaemonOpenCard(res.card);
+        if (mapped !== null || clearIfNull) {
+          blocksV1DaemonLoaded = true;
+          blocksV1DaemonCard = mapped;
+        }
       }
     } catch {
       // Keep current card if daemon open-card query is unavailable.
@@ -275,7 +278,7 @@
         res?.status === "action_queued" ||
         res?.status === "void_reask"
       ) {
-        await refreshBlocksV1OpenCard(runId);
+        await refreshBlocksV1OpenCard(runId, true);
       }
       if (typeof res?.message === "string" && res.message.length > 0) {
         blocksV1Feedback = res.message;
@@ -326,10 +329,10 @@
         };
       } else if (res?.outcome === "reverted_to_question_with_no") {
         blocksV1Feedback = "Last answer taken back.";
-        await refreshBlocksV1OpenCard(runId);
+        await refreshBlocksV1OpenCard(runId, true);
       } else if (res?.outcome === "needs_words_for_no") {
         blocksV1Feedback = "Please write your direction for this no.";
-        await refreshBlocksV1OpenCard(runId);
+        await refreshBlocksV1OpenCard(runId, true);
       } else if (typeof res?.outcome === "string") {
         blocksV1Feedback = res.outcome;
       }
@@ -531,7 +534,7 @@
     <div class="thread-col py-1.5" data-testid="orc-row-blocks-v1-card">
       <BlocksV1Card
         card={activeBlocksV1Card}
-        {...(!blocksV1DaemonCard && item.lastAnswerState ? { lastAnswerState: item.lastAnswerState } : {})}
+        {...(activeBlocksV1Card.kind !== "late_no" && item.lastAnswerState ? { lastAnswerState: item.lastAnswerState } : {})}
         submitting={blocksV1Submitting}
         feedbackMessage={blocksV1Feedback}
         onChoose={(optionId, payload) => {
