@@ -395,9 +395,14 @@ pub fn apply_late_no(
 ///   resets `begun = BegunState::NotBegun` and `report_may_be_out_block = None` so a later no can
 ///   still return to the question (if an earlier attempt had no answer, `begun` stays
 ///   `ReportMayHaveGoneOut`).
+/// - R5: Keeps `pending_report` beside `late_no_hold` (`next_outbound_action` holds while
+///   `late_no_hold` is true, so "Let it finish" still has the same report to send, also across a
+///   restart; only going back to the question clears it, or "Stop it" replaces it with `stopped`).
+/// - R6: When `!report_had_uncertain_send` and a `late_no` card is open for the same block,
+///   rewrites that open card in the SAME transaction so its text and `"Stop it"` button reflect
+///   that the server did not take the report (an earlier-block card stays unchanged).
 /// - If `late_no_stop_pressed` was recorded, rewrites `pending_report` to `result: "stopped"` and
-///   `state: {}`. If only `late_no_hold` was set (and not `late_no_stop_pressed`), takes back the
-///   refused report so it is not resent while the person decides on the card.
+///   `state: {}`.
 pub fn on_report_clearly_refused(
     conn: &mut Connection,
     run_id: &str,
@@ -425,10 +430,115 @@ pub fn on_report_clearly_refused(
                     }
                 }
             }
-        } else if st.late_no_hold {
-            st.pending_report = None;
         }
         save_state(tx, &st, now)?;
+
+        // R6: if `!report_had_uncertain_send` and a `late_no` card is open for the SAME block,
+        // rewrite that card in the same transaction so the window immediately reflects that the
+        // report was refused and "Stop it" goes back to the question (not end the run).
+        if !st.report_had_uncertain_send {
+            let has_cards_table: bool = tx
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM sqlite_master
+                     WHERE type = 'table' AND name = 'blocks_v1_open_cards'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if has_cards_table {
+                let open_late_no: Option<(String, String, String)> = tx
+                    .query_row(
+                        "SELECT card_id, card_display_json, buttons_json
+                         FROM blocks_v1_open_cards
+                         WHERE run_id = ?1 AND card_kind = 'late_no' AND answered = 0
+                         ORDER BY created_at DESC, rowid DESC
+                         LIMIT 1",
+                        params![run_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                if let Some((card_id, disp_raw, btns_raw)) = open_late_no {
+                    let mut disp_val = serde_json::from_str::<serde_json::Value>(&disp_raw)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    let target_block: i64 = disp_val
+                        .get("target_card_id")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|tid| {
+                            tx.query_row(
+                                "SELECT block_number FROM blocks_v1_open_cards WHERE card_id = ?1",
+                                params![tid],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                        })
+                        .unwrap_or(0);
+                    let has_driver_table: bool = tx
+                        .query_row(
+                            "SELECT COUNT(*) > 0 FROM sqlite_master
+                             WHERE type = 'table' AND name = 'blocks_v1_driver_state'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(false);
+                    let current_block: i64 = if has_driver_table {
+                        tx.query_row(
+                            "SELECT block_number FROM blocks_v1_driver_state WHERE run_id = ?1",
+                            params![run_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let in_earlier_block = target_block > 0 && current_block > target_block;
+                    if !in_earlier_block {
+                        if let Some(obj) = disp_val.as_object_mut() {
+                            obj.insert("report_may_be_out".into(), serde_json::Value::Bool(false));
+                            obj.insert(
+                                "question".into(),
+                                serde_json::Value::String(
+                                    "The server did not take the report. What do you want to do?"
+                                        .into(),
+                                ),
+                            );
+                            obj.insert(
+                                "status_line".into(),
+                                serde_json::Value::String(
+                                    "The server did not take the report. Stop it goes back to the question with No."
+                                        .into(),
+                                ),
+                            );
+                        }
+                        let mut btns_val = serde_json::from_str::<serde_json::Value>(&btns_raw)
+                            .unwrap_or_else(|_| serde_json::json!([]));
+                        if let Some(arr) = btns_val.as_array_mut() {
+                            for btn in arr {
+                                if btn.get("id").and_then(serde_json::Value::as_str)
+                                    == Some("stop_it")
+                                {
+                                    if let Some(bobj) = btn.as_object_mut() {
+                                        bobj.insert(
+                                            "label".into(),
+                                            serde_json::Value::String("Stop it".into()),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        tx.execute(
+                            "UPDATE blocks_v1_open_cards
+                             SET card_display_json = ?2, buttons_json = ?3
+                             WHERE card_id = ?1",
+                            params![card_id, disp_val.to_string(), btns_val.to_string()],
+                        )?;
+                    }
+                }
+            }
+        }
+
         Ok(st)
     })
 }

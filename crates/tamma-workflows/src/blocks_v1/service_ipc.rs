@@ -532,10 +532,69 @@ fn load_last_answered_flow_card(
 }
 
 /// Computes a live `(version_sum, digest)` directly from SQLite step texts AND real on-disk
-/// `tracked_files`. If any tracked file cannot be read on disk, returns `Ok(None)` (fail closed).
-/// A step in `reads` that made nothing yet in this run is hashed as `step:<step>:not_made\n`
-/// (CONTRACT line 171: `"not made"` alone does NOT block answers, and a later first version
-/// changes the digest).
+/// Builds cleaned display entries for every tracked file, distinguishing `"modified"` (UTF-8
+/// text), `"deleted"` (`ErrorKind::NotFound`), and `"binary"` (non-UTF-8 bytes). Any unreadable
+/// I/O error (e.g. permission denied or directory) returns `Ok(None)` so callers fail closed.
+pub(crate) fn build_changed_files_display(
+    tracked_files: &[String],
+    private_values: &[String],
+) -> Result<Option<Vec<Value>>> {
+    let mut out = Vec::with_capacity(tracked_files.len());
+    for file_path in tracked_files {
+        let cleaned_path = safety::scan_and_clean(file_path, private_values)
+            .map_err(|e| WorkflowError::invalid(e.reason))?
+            .text;
+        match std::fs::read(Path::new(file_path)) {
+            Ok(bytes) => {
+                let sha = safety::sha256_hex(&bytes);
+                match std::str::from_utf8(&bytes) {
+                    Ok(text) => {
+                        let cleaned_text = safety::scan_and_clean(text, private_values)
+                            .map_err(|e| WorkflowError::invalid(e.reason))?
+                            .text;
+                        out.push(json!({
+                            "path": cleaned_path,
+                            "state": "modified",
+                            "content": cleaned_text,
+                            "sha256": sha,
+                            "diff_link": format!("diff://{cleaned_path}"),
+                        }));
+                    }
+                    Err(_) => {
+                        out.push(json!({
+                            "path": cleaned_path,
+                            "state": "binary",
+                            "size_bytes": bytes.len(),
+                            "sha256": sha,
+                            "summary": format!("Binary file ({} bytes)", bytes.len()),
+                            "diff_link": format!("diff://{cleaned_path}"),
+                        }));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                out.push(json!({
+                    "path": cleaned_path,
+                    "state": "deleted",
+                    "summary": "Deleted",
+                    "diff_link": format!("diff://{cleaned_path}"),
+                }));
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Computes live `(version_sum, digest)` directly from `blocks_v1_texts` and on-disk
+/// `tracked_files`.
+/// - Deleted tracked files (`ErrorKind::NotFound`) have their own `"deleted"` digest state so a
+///   run that deleted a file can still be shown and accepted (R7).
+/// - Non-UTF-8 tracked files have their own `"binary"` digest state.
+/// - Any other I/O error (e.g. permission denied or directory) returns `Ok(None)` (fail closed).
+/// - A step in `reads` that made nothing yet in this run is hashed as `step:<step>:not_made\n`
+///   (CONTRACT line 171: `"not made"` alone does NOT block answers, and a later first version
+///   changes the digest).
 pub(crate) fn compute_live_work_from_store_and_disk(
     conn: &Connection,
     run_id: &str,
@@ -576,15 +635,30 @@ pub(crate) fn compute_live_work_from_store_and_disk(
         }
     }
     for file_path in tracked_files {
-        let Ok(bytes) = std::fs::read(Path::new(file_path)) else {
-            return Ok(None);
-        };
-        ver_sum = ver_sum.saturating_add(1);
-        digest_input.push_str("file:");
-        digest_input.push_str(file_path);
-        digest_input.push(':');
-        digest_input.push_str(&safety::sha256_hex(&bytes));
-        digest_input.push('\n');
+        match std::fs::read(Path::new(file_path)) {
+            Ok(bytes) => {
+                ver_sum = ver_sum.saturating_add(1);
+                let kind = if std::str::from_utf8(&bytes).is_ok() {
+                    "text"
+                } else {
+                    "binary"
+                };
+                digest_input.push_str("file:");
+                digest_input.push_str(file_path);
+                digest_input.push(':');
+                digest_input.push_str(kind);
+                digest_input.push(':');
+                digest_input.push_str(&safety::sha256_hex(&bytes));
+                digest_input.push('\n');
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ver_sum = ver_sum.saturating_add(1);
+                digest_input.push_str("file:");
+                digest_input.push_str(file_path);
+                digest_input.push_str(":deleted\n");
+            }
+            Err(_) => return Ok(None),
+        }
     }
     let dig = if digest_input.is_empty() {
         String::new()
@@ -881,11 +955,8 @@ fn reopen_card_with_fresh_snapshot_in_tx(
             }
         }
     }
-    let changed_files_json: Vec<Value> = old
-        .tracked_files
-        .iter()
-        .map(|p| json!({ "path": p, "diff_link": format!("diff://{p}") }))
-        .collect();
+    let changed_files_json: Vec<Value> =
+        build_changed_files_display(&old.tracked_files, private_values)?.unwrap_or_default();
     let mut display_val: Value =
         serde_json::from_str(&old.card_display_json).unwrap_or_else(|_| json!({}));
     if let Some(obj) = display_val.as_object_mut() {

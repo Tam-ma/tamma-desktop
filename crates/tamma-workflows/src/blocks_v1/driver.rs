@@ -1280,9 +1280,13 @@ impl<'a> BlockDriver<'a> {
             &canonical_step,
         )?;
         let stage_who = stage.get("who").and_then(Value::as_str).unwrap_or("person");
-        let tracked_files_readable = tracked_files
-            .iter()
-            .all(|p| std::fs::read(std::path::Path::new(p)).is_ok());
+        let tracked_files_readable = super::service_ipc::compute_live_work_from_store_and_disk(
+            self.conn,
+            &block.run_id,
+            &reads_owned,
+            tracked_files,
+        )?
+        .is_some();
         let work_showable_for_stage =
             port.work_is_showable(&block.run_id, stage) && tracked_files_readable;
 
@@ -1303,11 +1307,79 @@ impl<'a> BlockDriver<'a> {
             });
         }
 
-        // Item 10 + S6: if this ask stage is marked `who: "by_level"` or `who: "orchestrator"`
-        // and the work is showable, route through `step_once_with_files` using the EXACT SAME
-        // `tracked_files` as the person card so both classify buttons and compute digests
-        // identically!
-        if matches!(stage_who, "by_level" | "orchestrator") && work_showable_for_stage {
+        // Item 10, S6 & R8:
+        // - `by_level`: route through `step_once_with_files` using the exact same `tracked_files`;
+        //   if refused (`RefusedNeedsPerson`), fall through and open the person card for this step.
+        // - `orchestrator` (R8): a person card with the Orchestrator's choices is NOT in the form.
+        //   When work is unshowable, already handed over, or an open point blocks the Orchestrator's
+        //   non-going-back choice, ALWAYS take the stage's `handover` route to the person's own
+        //   question (never open a person card with the Orchestrator's choices).
+        if stage_who == "orchestrator" {
+            let mut take_handover_now = !work_showable_for_stage
+                || super::orchestrator_boundary::is_handed_over(self.conn, &block.run_id)?;
+            if !take_handover_now {
+                match self.step_once_with_files(
+                    block,
+                    st,
+                    port,
+                    tracked_files,
+                    private_values,
+                    server_caps,
+                    where_checked_this_session,
+                    old_ai_confirmed_gone,
+                    now,
+                )? {
+                    DriverOutcome::AskNotAccepted(
+                        AnswerOutcome::RefusedNeedsPerson { .. } | AnswerOutcome::RefusedUnshowable,
+                    ) => {
+                        take_handover_now = true;
+                    }
+                    other => return Ok(other),
+                }
+            }
+            if take_handover_now {
+                let handover_opt =
+                    stage
+                        .get("handover")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            WorkflowError::invalid(
+                                "orchestrator ask stage missing `handover` route for handover",
+                            )
+                        })?;
+                let (next_st, _label, target) = Self::compute_transition(
+                    block,
+                    st,
+                    map,
+                    &top_frame.map_name,
+                    stage_idx,
+                    stage,
+                    handover_opt,
+                )?;
+                global_run_locks().with_lock(&block.run_id, || -> Result<()> {
+                    let tx = self
+                        .conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO blocks_v1_orc_handovers (run_id, reason, handed_over_at)
+                         VALUES (?1, 'handover', ?2)",
+                        params![block.run_id, now],
+                    )?;
+                    save_driver_state_in_tx(&tx, &next_st, now)?;
+                    tx.commit()?;
+                    Ok(())
+                })?;
+                *st = next_st;
+                return match target {
+                    TransitionTarget::NextStage(next_id) => Ok(DriverOutcome::Stepped {
+                        next_stage_id: next_id,
+                    }),
+                    TransitionTarget::EndBlock(res) => {
+                        self.finish_block_with_result(block, st, &res, private_values, now)
+                    }
+                };
+            }
+        } else if stage_who == "by_level" && work_showable_for_stage {
             match self.step_once_with_files(
                 block,
                 st,
@@ -1422,16 +1494,11 @@ impl<'a> BlockDriver<'a> {
                 }
             }
         }
-        // S8: every tracked file hashed into the digest is ALSO listed on the card with a diff link!
-        let changed_files_json: Vec<Value> = tracked_files
-            .iter()
-            .map(|p| {
-                serde_json::json!({
-                    "path": p,
-                    "diff_link": format!("diff://{p}"),
-                })
-            })
-            .collect();
+        // R7 / S8: every tracked file hashed into the digest is ALSO listed on the card with its
+        // real state (`modified`, `deleted`, or `binary`) and diff link!
+        let changed_files_json: Vec<Value> =
+            super::service_ipc::build_changed_files_display(tracked_files, private_values)?
+                .unwrap_or_default();
 
         let live_points_full: Vec<open_points::OpenPoint> =
             open_points::list_points(self.conn, &block.run_id)?
@@ -1974,6 +2041,7 @@ impl<'a> BlockDriver<'a> {
                     std::cell::RefCell::new(None);
                 let mut committed_transition: Option<(PersistedDriverState, TransitionTarget)> =
                     None;
+                let mut partial_st_saved: Option<PersistedDriverState> = None;
 
                 let step_out = {
                     let mut runner = BlockRunner::with_piece_and_faults(
@@ -2061,6 +2129,20 @@ impl<'a> BlockDriver<'a> {
                             } else {
                                 default_route_key
                             };
+                            if default_route_key == "a_part" {
+                                // R4 (CONTRACT lines 180–182): NEVER advance on `OnlyAPart`.
+                                // Stay at this exact step with `last_partial_option` persisted so
+                                // the step retries once by itself and only `"Take the part"` on
+                                // the card takes `opt`'s route from this step.
+                                let mut stayed_st = st.clone();
+                                stayed_st.last_partial_option =
+                                    Some(format!("{canonical_step}::{opt}"));
+                                if !split_fault {
+                                    save_driver_state_in_tx(tx, &stayed_st, now)?;
+                                }
+                                partial_st_saved = Some(stayed_st);
+                                return Ok(());
+                            }
                             let (mut next_st, _label, target) = Self::compute_transition(
                                 block,
                                 st,
@@ -2070,12 +2152,7 @@ impl<'a> BlockDriver<'a> {
                                 stage,
                                 opt,
                             )?;
-                            if default_route_key == "a_part" {
-                                next_st.last_partial_option =
-                                    Some(format!("{canonical_step}::{opt}"));
-                            } else {
-                                next_st.last_partial_option = None;
-                            }
+                            next_st.last_partial_option = None;
                             if !split_fault {
                                 save_driver_state_in_tx(tx, &next_st, now)?;
                             }
@@ -2093,6 +2170,7 @@ impl<'a> BlockDriver<'a> {
                     && matches!(
                         step_out,
                         RunnerStepOutcome::StepSaved { .. }
+                            | RunnerStepOutcome::StepPartialRetryOrCard { .. }
                             | RunnerStepOutcome::StepBlocked { .. }
                             | RunnerStepOutcome::StepRetryOrFailedCard { .. }
                     )
@@ -2121,6 +2199,32 @@ impl<'a> BlockDriver<'a> {
                     } => Ok(DriverOutcome::ResultIgnoredAfterWithdrawal {
                         saved_artifacts_summary,
                     }),
+                    RunnerStepOutcome::StepPartialRetryOrCard {
+                        try_count,
+                        cap_reached,
+                        ..
+                    } => {
+                        if split_fault {
+                            return Err(WorkflowError::invalid(
+                                "simulated crash between partial result write and driver state write",
+                            ));
+                        }
+                        if let Some(stayed) = partial_st_saved {
+                            *st = stayed;
+                        }
+                        if cap_reached {
+                            Ok(DriverOutcome::NeedsFailedStepCard {
+                                stage_id: canonical_step,
+                                try_count,
+                                last_reason: Some("step made only a part".to_owned()),
+                            })
+                        } else {
+                            Ok(DriverOutcome::StepRetryScheduled {
+                                stage_id: canonical_step,
+                                try_count,
+                            })
+                        }
+                    }
                     RunnerStepOutcome::StepRetryOrFailedCard {
                         try_count,
                         cap_reached,
@@ -2342,6 +2446,29 @@ impl<'a> BlockDriver<'a> {
                     )));
                 };
                 ans.is_yes = matched_btn.is_yes;
+
+                // R8: when the Orchestrator answers a question while any open point exists, it
+                // may ONLY take a choice that goes back (`app_word == "Work on it again"`, not
+                // `is_yes`, no words). Any other choice (including `"Goes on"`, `"Yes"`, or
+                // ending the run) is refused so the caller takes `handover` to the person's own
+                // question (never a person card with the Orchestrator's choices).
+                let stage_who = stage.get("who").and_then(Value::as_str).unwrap_or("person");
+                if (stage_who == "orchestrator" || ans.answered_by == Answerer::Orchestrator)
+                    && !card.open_points.is_empty()
+                {
+                    let goes_back_cleanly = matched_btn.app_word == "Work on it again"
+                        && !matched_btn.is_yes
+                        && !matched_btn.is_handover
+                        && matched_btn.takes_words == "none";
+                    if !goes_back_cleanly {
+                        return Ok(DriverOutcome::AskNotAccepted(
+                            AnswerOutcome::RefusedNeedsPerson {
+                                reason: "orchestrator may only go back while an open point remains; take handover"
+                                    .to_owned(),
+                            },
+                        ));
+                    }
+                }
 
                 // Read LIVE work snapshot AFTER the answer arrives across ALL `reads` steps.
                 // When the port cannot supply a live work snapshot (`None`), unknown MUST take

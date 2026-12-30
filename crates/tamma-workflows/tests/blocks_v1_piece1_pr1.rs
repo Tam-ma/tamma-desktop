@@ -702,10 +702,18 @@ fn one_move_enforces_priority_stop_before_report_and_late_no_begun_border() {
         ));
         let reverted =
             one_move::on_report_clearly_refused(&mut conn, "run-late-clear", "t6c").unwrap();
-        // S2 & S3: `late_no_hold` stays true until the person answers the open late-no card;
-        // the refused report is taken back and `begun` returns to `NotBegun`.
+        // S2, S3 & R5: `late_no_hold` stays true until the person answers the open late-no card,
+        // `begun` returns to `NotBegun`, and `pending_report` stays saved beside the hold so
+        // "Let it finish" can still resend it (while `next_outbound_action` holds for the card).
         assert!(reverted.late_no_hold);
-        assert_eq!(reverted.pending_report, None);
+        assert_eq!(
+            reverted.pending_report.as_deref(),
+            Some("{\"result\":\"done\"}")
+        );
+        assert_eq!(
+            one_move::next_outbound_action(&reverted),
+            OutboundAction::HoldForLateNoCard
+        );
         assert_eq!(reverted.begun, BegunState::NotBegun);
     }
     {
