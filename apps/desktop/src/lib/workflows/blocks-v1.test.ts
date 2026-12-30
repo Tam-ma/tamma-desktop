@@ -1,0 +1,276 @@
+import { render, screen, fireEvent } from '@testing-library/svelte';
+import { describe, expect, it, vi } from 'vitest';
+
+import BlocksV1Card from './BlocksV1Card.svelte';
+import BlocksV1EndReport from './BlocksV1EndReport.svelte';
+import {
+  deriveBlocksV1RunRow,
+  deriveLastAnswerButton,
+  type BlocksV1CardModel,
+  type BlocksV1EndReportModel,
+} from './blocks-v1';
+
+function sampleQuestionCard(overrides: Partial<BlocksV1CardModel> = {}): BlocksV1CardModel {
+  return {
+    cardId: 'card-1',
+    kind: 'flow_question',
+    question: 'Ship this draft?',
+    statusLine: 'Nothing is open',
+    more: 'Extra explanation shown folded.',
+    sections: [
+      { heading: 'Summary', sourceStep: 'draft', body: 'Draft summary.' },
+      { heading: 'Summary', sourceStep: 'review', body: 'Review summary.' },
+      { heading: 'Risks', sourceStep: 'draft', body: null },
+    ],
+    openPointsUnreadable: false,
+    workShowable: true,
+    openPoints: [],
+    partialSteps: [],
+    offersTick: false,
+    options: [
+      { id: 'yes', label: 'Yes', isYes: true, takesWords: 'none' },
+      { id: 'revise', label: 'Revise', isYes: false, takesWords: 'must_be_filled' },
+    ],
+    ...overrides,
+  };
+}
+
+describe('blocks.v1 screens (PR 6)', () => {
+  it('renders unfolded status line directly under question, folded more, duplicate headings, and missing-heading notice', () => {
+    render(BlocksV1Card, { props: { card: sampleQuestionCard() } });
+
+    const status = screen.getByTestId('blocks-v1-status-line');
+    expect(status.textContent).toBe('Nothing is open');
+    // Unfolded status line must NOT sit inside <details>.
+    expect(status.closest('details')).toBeNull();
+
+    const more = screen.getByTestId('blocks-v1-more');
+    expect(more.tagName).toBe('DETAILS');
+    expect(more.hasAttribute('open')).toBe(false);
+
+    const sections = screen.getAllByTestId('blocks-v1-section');
+    expect(sections).toHaveLength(3);
+    expect(screen.getByTestId('blocks-v1-missing-section').textContent).toContain('Risks');
+  });
+
+  it('hides tick and last-answer button and offers only Try again + End the run when open points are unreadable', () => {
+    render(BlocksV1Card, {
+      props: {
+        card: sampleQuestionCard({
+          statusLine: "It can't be read what is open",
+          openPointsUnreadable: true,
+          offersTick: true,
+        }),
+        lastAnswerState: {
+          hasLastAnswer: true,
+          runEnded: false,
+          endedFromAnotherComputer: false,
+          stopPressedWhileReportMayBeOut: false,
+          serverAnsweredEnd: false,
+        },
+      },
+    });
+
+    expect(screen.queryByTestId('blocks-v1-tick')).toBeNull();
+    expect(screen.queryByTestId('blocks-v1-last-answer-button')).toBeNull();
+    expect(screen.getByTestId('blocks-v1-option-try_again')).toBeTruthy();
+    expect(screen.getByTestId('blocks-v1-option-end_the_run')).toBeTruthy();
+    expect(screen.queryByTestId('blocks-v1-option-yes')).toBeNull();
+  });
+
+  it('resets tick and typed words when cardId changes without remounting', async () => {
+    const { rerender } = render(BlocksV1Card, {
+      props: {
+        card: sampleQuestionCard({ cardId: 'card-a', offersTick: true }),
+      },
+    });
+
+    const tick = screen.getByTestId('blocks-v1-tick') as HTMLInputElement;
+    await fireEvent.click(tick);
+    expect(tick.checked).toBe(true);
+
+    const input = screen.getByTestId('blocks-v1-words-revise') as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: 'Old card direction' } });
+    expect(input.value).toBe('Old card direction');
+
+    await rerender({
+      card: sampleQuestionCard({ cardId: 'card-b', offersTick: true }),
+    });
+
+    expect((screen.getByTestId('blocks-v1-tick') as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByTestId('blocks-v1-words-revise') as HTMLInputElement).value).toBe('');
+  });
+
+  it('removes yes options and hides tick when work cannot be shown', () => {
+    render(BlocksV1Card, {
+      props: {
+        card: sampleQuestionCard({
+          workShowable: false,
+          unshowableReason: 'Work contains unreadable binary data.',
+          offersTick: true,
+        }),
+      },
+    });
+
+    expect(screen.queryByTestId('blocks-v1-option-yes')).toBeNull();
+    expect(screen.queryByTestId('blocks-v1-tick')).toBeNull();
+    expect(screen.getByTestId('blocks-v1-unshowable').textContent).toContain('unreadable binary');
+  });
+
+  it('requires non-empty words for must_be_filled choices', async () => {
+    const onChoose = vi.fn();
+    render(BlocksV1Card, { props: { card: sampleQuestionCard(), onChoose } });
+
+    const btn = screen.getByTestId('blocks-v1-option-revise') as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+
+    const input = screen.getByTestId('blocks-v1-words-revise');
+    await fireEvent.input(input, { target: { value: 'Tighten error handling' } });
+    expect(btn.disabled).toBe(false);
+
+    await fireEvent.click(btn);
+    expect(onChoose).toHaveBeenCalledWith('revise', {
+      tickChecked: false,
+      words: 'Tighten error handling',
+    });
+  });
+
+  it('last-answer button keeps saying End the run until server answers end after stop-while-report-out', () => {
+    // Rule 1: stop pressed while report may be out, server has not answered `end` yet ->
+    // button STILL says it ends the run (not only "No, not this").
+    const pendingStop = deriveLastAnswerButton({
+      hasLastAnswer: true,
+      runEnded: false,
+      endedFromAnotherComputer: false,
+      stopPressedWhileReportMayBeOut: true,
+      serverAnsweredEnd: false,
+    });
+    expect(pendingStop).toEqual({
+      action: 'end_the_run',
+      label: 'End the run',
+      endsRun: true,
+    });
+
+    render(BlocksV1Card, {
+      props: {
+        card: sampleQuestionCard(),
+        lastAnswerState: {
+          hasLastAnswer: true,
+          runEnded: false,
+          endedFromAnotherComputer: false,
+          stopPressedWhileReportMayBeOut: true,
+          serverAnsweredEnd: false,
+        },
+      },
+    });
+    const btn = screen.getByTestId('blocks-v1-last-answer-button');
+    expect(btn.textContent?.trim()).toBe('End the run');
+    expect(btn.getAttribute('data-ends-run')).toBe('true');
+  });
+
+  it('last-answer button disappears immediately when run has ended (including from another computer)', () => {
+    // Rule 2a: ended locally -> gone immediately without waiting for end report page.
+    expect(
+      deriveLastAnswerButton({
+        hasLastAnswer: true,
+        runEnded: true,
+        endedFromAnotherComputer: false,
+        stopPressedWhileReportMayBeOut: false,
+        serverAnsweredEnd: true,
+      }),
+    ).toBeNull();
+
+    // Rule 2b: ended from another computer -> gone immediately.
+    expect(
+      deriveLastAnswerButton({
+        hasLastAnswer: true,
+        runEnded: false,
+        endedFromAnotherComputer: true,
+        stopPressedWhileReportMayBeOut: false,
+        serverAnsweredEnd: false,
+      }),
+    ).toBeNull();
+
+    render(BlocksV1Card, {
+      props: {
+        card: sampleQuestionCard(),
+        lastAnswerState: {
+          hasLastAnswer: true,
+          runEnded: false,
+          endedFromAnotherComputer: true,
+          stopPressedWhileReportMayBeOut: false,
+          serverAnsweredEnd: false,
+        },
+      },
+    });
+    expect(screen.queryByTestId('blocks-v1-last-answer-button')).toBeNull();
+  });
+
+  it('derives run list rows for rollback and other-computer runs', () => {
+    expect(
+      deriveBlocksV1RunRow({
+        runId: 'r1',
+        flow: 'demo',
+        version: '1.0.0',
+        block: 'b1',
+        onThisComputer: true,
+        hasLocalRecord: true,
+        serverCannotAskNow: true,
+      }),
+    ).toEqual({
+      runId: 'r1',
+      statusText: "can't be asked at the moment",
+      canContinue: false,
+      canEndOnly: false,
+    });
+
+    expect(
+      deriveBlocksV1RunRow({
+        runId: 'r2',
+        flow: 'demo',
+        version: '1.0.0',
+        block: 'b1',
+        onThisComputer: false,
+        hasLocalRecord: false,
+        serverCannotAskNow: false,
+      }),
+    ).toEqual({
+      runId: 'r2',
+      statusText: 'Belongs to another computer',
+      canContinue: false,
+      canEndOnly: true,
+    });
+  });
+
+  it('renders end report with partial steps, outside changes, and who-checked links to exact version text', async () => {
+    const onOpenCheckText = vi.fn();
+    const report: BlocksV1EndReportModel = {
+      runId: 'r-end',
+      outcome: 'completed',
+      partialSteps: ['draft_step'],
+      missingSteps: ['polish_step'],
+      outsideChanges: ['a file was changed from outside (name hidden; content hidden)'],
+      whoChecked: [
+        {
+          checkStepId: 'review_doc',
+          checkerLabel: 'Independent reviewer',
+          versionShown: 2,
+          checkTextId: 'txt-review-v2',
+          status: 'passed',
+        },
+      ],
+    };
+
+    render(BlocksV1EndReport, { props: { report, onOpenCheckText } });
+
+    expect(screen.getByTestId('blocks-v1-report-partials').textContent).toContain('draft_step');
+    expect(screen.getByTestId('blocks-v1-report-missing').textContent).toContain('polish_step');
+    expect(screen.getByTestId('blocks-v1-report-outside').textContent).toContain('name hidden');
+
+    const linkBtn = screen.getByTestId('blocks-v1-check-link-review_doc');
+    expect(linkBtn.getAttribute('data-version')).toBe('2');
+    expect(linkBtn.getAttribute('data-check-text-id')).toBe('txt-review-v2');
+    await fireEvent.click(linkBtn);
+    expect(onOpenCheckText).toHaveBeenCalledWith(report.whoChecked[0]);
+  });
+});

@@ -436,9 +436,9 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-brain-client/src/blocks_v1.rs",
-      "function": "new",
+      "function": "parse_retry_after_ms",
       "kind": "network",
-      "site": "http: reqwest::Client::new(),"
+      "site": "fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {"
     },
     {
       "count": 1,

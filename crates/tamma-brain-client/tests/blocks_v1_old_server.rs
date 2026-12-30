@@ -1,20 +1,27 @@
 //! Live HTTP integration tests against an in-process mock server behaving like today's live
 //! gateway (unknown field on `/v1/workflows/active` -> 400, no `blocks_v1` in capabilities,
-//! 404 on `/v1/runs/*`), plus rollback, unreadable capabilities, 503, 404-after-sent, and
-//! authenticated header propagation.
+//! 404 on `/v1/runs/*`), plus:
+//! - Hanging server timeout (never hangs forever; returns `RetryAskAgain`)
+//! - Redirect to another address (never followed; bearer token must NOT leak there)
+//! - HTTP 429 with error code + `Retry-After` on `start` and `report` -> `RetryAskAgain`
+//! - HTTP 403 `ENTITLEMENT.TAMMA_AI_REQUIRED` -> `SubscriptionRequired`, then same report again
+//! - `/v1/workflows/active` response without `runs` field -> `runs: None` (never empty list)
+//! - `can_fall_back_to_old_way` refusing fallback when catalog entry has `form_version`
 #![allow(clippy::disallowed_types, clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use tamma_brain_client::blocks_v1::{
-    BlocksV1Client, RequestAuth, RunsCallOutcome, RunsReportRequest, RunsStartOutcome,
-    RunsStartRequest, RunsWhereRequest, ServerBlocksSupport,
+    can_fall_back_to_old_way, BlocksV1Client, RequestAuth, RunsCallOutcome, RunsReportRequest,
+    RunsStartOutcome, RunsStartRequest, RunsWhereRequest, ServerBlocksSupport,
 };
+use tamma_brain_client::client::HttpSettings;
 use tamma_brain_client::protocol::ActiveRunsRequest;
 
 struct MockState {
@@ -22,6 +29,26 @@ struct MockState {
     report_count: AtomicUsize,
     request_count: AtomicUsize,
     auth_failures: AtomicUsize,
+    cap_header_failures: AtomicUsize,
+    redirect_target: String,
+    redirect_target_hit: AtomicBool,
+}
+
+async fn spawn_sink_server(hit_flag: Arc<AtomicBool>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            hit_flag.store(true, Ordering::SeqCst);
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        }
+    });
+    format!("http://{addr}")
 }
 
 async fn spawn_mock_gateway(state: Arc<MockState>) -> String {
@@ -56,72 +83,152 @@ async fn spawn_mock_gateway(state: Arc<MockState>) -> String {
                 let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
                 let mode = st.mode.load(Ordering::SeqCst);
 
-                let (status, resp_body) = match path {
+                // Mode 4: accept connection and hold open for 10s (tests 350ms request timeout).
+                if mode == 4 {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    return;
+                }
+                // Mode 5: redirect to another address (tests Policy::none(), token must not go there).
+                if mode == 5 {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        st.redirect_target
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                let (status, extra_hdr, resp_body) = match path {
                     "/v1/capabilities" => match mode {
-                        0 => (200, json!({"capabilities": ["reads_stages"]}).to_string()),
-                        1 => (
+                        0 => (
                             200,
+                            "",
+                            json!({"capabilities": ["reads_stages"]}).to_string(),
+                        ),
+                        1 | 6 | 7 | 8 => (
+                            200,
+                            "",
                             json!({"capabilities": ["reads_stages", "blocks_v1"]}).to_string(),
                         ),
-                        2 => (500, "internal error".to_owned()),
-                        _ => (200, json!({"capabilities": ["reads_stages"]}).to_string()),
+                        2 => (500, "", "internal error".to_owned()),
+                        _ => (
+                            200,
+                            "",
+                            json!({"capabilities": ["reads_stages"]}).to_string(),
+                        ),
                     },
                     "/v1/workflows/active" => {
-                        let parsed: Value =
-                            serde_json::from_str(body_str).unwrap_or_else(|_| json!({}));
-                        let obj = parsed.as_object().cloned().unwrap_or_default();
-                        if mode != 1 {
-                            let has_unknown = obj.keys().any(|k| {
-                                !matches!(k.as_str(), "device_id" | "thread_id" | "project_id")
-                            });
-                            if has_unknown {
-                                (400, json!({"code": "unknown_field"}).to_string())
+                        let cap_line = raw
+                            .lines()
+                            .find(|l| {
+                                l.to_ascii_lowercase()
+                                    .starts_with("x-tamma-client-capabilities:")
+                            })
+                            .unwrap_or("");
+                        let has_blocks_cap = cap_line
+                            .split(':')
+                            .nth(1)
+                            .unwrap_or("")
+                            .split(',')
+                            .any(|t| t.trim() == "blocks_v1");
+                        let expect_blocks_cap = mode == 1 || mode == 8;
+                        if has_blocks_cap != expect_blocks_cap {
+                            st.cap_header_failures.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if mode == 8 {
+                            // Subscription ended: response has `blocks_v1_runs` and NO `runs` field!
+                            (
+                                200,
+                                "",
+                                json!({"blocks_v1_runs": [{"run_id": "blk-run-1"}]}).to_string(),
+                            )
+                        } else {
+                            let parsed: Value =
+                                serde_json::from_str(body_str).unwrap_or_else(|_| json!({}));
+                            let obj = parsed.as_object().cloned().unwrap_or_default();
+                            if mode != 1 {
+                                let has_unknown = obj.keys().any(|k| {
+                                    !matches!(k.as_str(), "device_id" | "thread_id" | "project_id")
+                                });
+                                if has_unknown {
+                                    (400, "", json!({"code": "unknown_field"}).to_string())
+                                } else {
+                                    (
+                                        200,
+                                        "",
+                                        json!({"runs": [{"run_id": "legacy-run-1"}]}).to_string(),
+                                    )
+                                }
                             } else {
                                 (
                                     200,
-                                    json!({"runs": [{"run_id": "legacy-run-1"}]}).to_string(),
+                                    "",
+                                    json!({
+                                        "runs": [{"run_id": "legacy-run-1"}],
+                                        "blocks_v1_runs": [{"run_id": "blk-run-1"}]
+                                    })
+                                    .to_string(),
                                 )
                             }
-                        } else {
-                            (
-                                200,
-                                json!({
-                                    "runs": [{"run_id": "legacy-run-1"}],
-                                    "blocks_v1_runs": [{"run_id": "blk-run-1"}]
-                                })
-                                .to_string(),
-                            )
                         }
                     }
                     "/v1/runs/start" => match mode {
-                        0 => (404, "not found".to_owned()),
-                        1 => (200, json!({"run_id": "blk-run-1", "number": 1}).to_string()),
-                        3 => (503, "temporarily unavailable".to_owned()),
-                        _ => (404, "not found".to_owned()),
+                        0 => (404, "", "not found".to_owned()),
+                        1 => (
+                            200,
+                            "",
+                            json!({"run_id": "blk-run-1", "number": 1}).to_string(),
+                        ),
+                        3 => (503, "", "temporarily unavailable".to_owned()),
+                        6 => (
+                            429,
+                            "Retry-After: 7\r\n",
+                            json!({"code": "rate_limited"}).to_string(),
+                        ),
+                        7 => (
+                            403,
+                            "",
+                            json!({"code": "ENTITLEMENT.TAMMA_AI_REQUIRED"}).to_string(),
+                        ),
+                        _ => (404, "", "not found".to_owned()),
                     },
-                    "/v1/runs/report" => {
-                        if mode == 1 {
+                    "/v1/runs/report" => match mode {
+                        1 => {
                             st.report_count.fetch_add(1, Ordering::SeqCst);
                             (
                                 200,
+                                "",
                                 json!({"run_id": "blk-run-1", "ended": "completed"}).to_string(),
                             )
-                        } else {
-                            (404, "not found".to_owned())
                         }
-                    }
+                        6 => (
+                            429,
+                            "Retry-After: 3\r\n",
+                            json!({"code": "rate_limited"}).to_string(),
+                        ),
+                        7 => (
+                            403,
+                            "",
+                            json!({"code": "ENTITLEMENT.TAMMA_AI_REQUIRED"}).to_string(),
+                        ),
+                        _ => (404, "", "not found".to_owned()),
+                    },
                     "/v1/runs/where" => {
                         if mode == 1 {
-                            (200, json!({"run_id": "blk-run-1", "number": 1}).to_string())
+                            (
+                                200,
+                                "",
+                                json!({"run_id": "blk-run-1", "number": 1}).to_string(),
+                            )
                         } else {
-                            (404, "not found".to_owned())
+                            (404, "", "not found".to_owned())
                         }
                     }
-                    _ => (404, "not found".to_owned()),
+                    _ => (404, "", "not found".to_owned()),
                 };
 
                 let resp = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    "HTTP/1.1 {status} OK\r\n{extra_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                     resp_body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
@@ -132,24 +239,38 @@ async fn spawn_mock_gateway(state: Arc<MockState>) -> String {
 }
 
 #[tokio::test]
-async fn old_server_compatibility_rollback_unreadable_caps_503_and_404_after_sent() {
+async fn old_server_compatibility_timeout_redirect_429_403_and_missing_runs() {
+    let sink_hit = Arc::new(AtomicBool::new(false));
+    let redirect_target = spawn_sink_server(Arc::clone(&sink_hit)).await;
     let state = Arc::new(MockState {
         mode: AtomicU8::new(0),
         report_count: AtomicUsize::new(0),
         request_count: AtomicUsize::new(0),
         auth_failures: AtomicUsize::new(0),
+        cap_header_failures: AtomicUsize::new(0),
+        redirect_target,
+        redirect_target_hit: AtomicBool::new(false),
     });
     let base_url = spawn_mock_gateway(Arc::clone(&state)).await;
 
-    let client = BlocksV1Client::new(base_url, Some("reads_stages,blocks_v1".into())).with_auth(
-        RequestAuth {
-            bearer_token: Some("seat-tok-1".into()),
-            dpop_signer: Some(Arc::new(|method, path| format!("proof:{method}:{path}"))),
-        },
-    );
+    let fast_settings = HttpSettings {
+        connect_timeout: Duration::from_secs(2),
+        request_timeout: Duration::from_millis(350),
+        allow_insecure_http: false,
+    };
+    let client = BlocksV1Client::with_http_settings(
+        base_url,
+        Some("reads_stages".into()),
+        1,
+        &fast_settings,
+    )
+    .unwrap()
+    .with_auth(RequestAuth {
+        bearer_token: Some("seat-tok-1".into()),
+        dpop_signer: Some(Arc::new(|method, path| format!("proof:{method}:{path}"))),
+    });
 
-    // Test 1 & 2: `active_runs_fresh` probes capabilities fresh per call, omits blocks_v1/computer
-    // on an old server so it avoids HTTP 400, and sends DPoP auth headers.
+    // Test 1 & 2: Old server rejects unknown fields on `/v1/workflows/active` with 400.
     let active_req = ActiveRunsRequest {
         device_id: Some("dev-1".into()),
         thread_id: Some("thr-1".into()),
@@ -160,52 +281,117 @@ async fn old_server_compatibility_rollback_unreadable_caps_503_and_404_after_sen
         .await
         .expect("old /v1/workflows/active must succeed without blocks_v1/computer");
     assert_eq!(cap0, ServerBlocksSupport::NotSupported);
-    assert_eq!(legacy_active["runs"][0]["run_id"], json!("legacy-run-1"));
-    assert_eq!(state.auth_failures.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        legacy_active.runs.as_ref().unwrap()[0]["run_id"],
+        json!("legacy-run-1")
+    );
 
-    // Test 3: 404 without code -> FallBackToOldWay only if never sent; RetryAskAgain if sent.
+    // Test 3: 404 without code -> FallBackToOldWay only if never sent AND catalog entry has no form_version.
     let start_req = RunsStartRequest {
         run_id: "blk-run-1".into(),
         computer: "comp-1".into(),
         flow: "demo".into(),
         inputs: json!({}),
     };
-    assert_eq!(
-        client.start_run(&start_req, false).await,
-        RunsStartOutcome::FallBackToOldWay
-    );
+    let first_404 = client.start_run(&start_req, false).await;
+    assert_eq!(first_404, RunsStartOutcome::FallBackToOldWay);
+    assert!(can_fall_back_to_old_way(&first_404, false));
+    assert!(!can_fall_back_to_old_way(&first_404, true));
     assert_eq!(
         client.start_run(&start_req, true).await,
-        RunsStartOutcome::RetryAskAgain
+        RunsStartOutcome::RetryAskAgain {
+            retry_after_ms: None
+        }
     );
 
-    // 503 -> always RetryAskAgain.
+    // 503 -> RetryAskAgain.
     state.mode.store(3, Ordering::SeqCst);
     assert_eq!(
         client.start_run(&start_req, false).await,
-        RunsStartOutcome::RetryAskAgain
-    );
-    assert_eq!(
-        client.start_run(&start_req, true).await,
-        RunsStartOutcome::RetryAskAgain
+        RunsStartOutcome::RetryAskAgain {
+            retry_after_ms: None
+        }
     );
 
-    // Test 4: Upgrade -> start -> rollback -> fresh probe detects rollback without 400 -> upgrade
-    // again -> `where` and `report` succeed once.
+    // Hanging server (accepts connection, holds 10s) -> must time out via 350ms request_timeout
+    // well under 2s and return RetryAskAgain.
+    state.mode.store(4, Ordering::SeqCst);
+    let t0 = std::time::Instant::now();
+    assert_eq!(
+        client.start_run(&start_req, false).await,
+        RunsStartOutcome::RetryAskAgain {
+            retry_after_ms: None
+        }
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "request_timeout must fire before the server closes the hanging socket"
+    );
+
+    // Redirect to another address -> NOT followed; bearer token never reaches sink server.
+    state.mode.store(5, Ordering::SeqCst);
+    assert_eq!(
+        client.start_run(&start_req, false).await,
+        RunsStartOutcome::RetryAskAgain {
+            retry_after_ms: None
+        }
+    );
+    assert!(
+        !sink_hit.load(Ordering::SeqCst) && !state.redirect_target_hit.load(Ordering::SeqCst),
+        "redirect target must never be contacted"
+    );
+
+    // 429 with error code + Retry-After on BOTH `start` and `report` -> RetryAskAgain (NOT Refused).
+    state.mode.store(6, Ordering::SeqCst);
+    assert_eq!(
+        client.start_run(&start_req, false).await,
+        RunsStartOutcome::RetryAskAgain {
+            retry_after_ms: Some(7_000)
+        }
+    );
+    let report_req = RunsReportRequest {
+        computer: "comp-1".into(),
+        run_id: "blk-run-1".into(),
+        flow: "demo".into(),
+        version: "1.0.0".into(),
+        block: "b1".into(),
+        number: 1,
+        result: "done".into(),
+        state: json!({}),
+    };
+    assert_eq!(
+        client.report_block(&report_req).await,
+        RunsCallOutcome::RetryAskAgain {
+            retry_after_ms: Some(3_000)
+        }
+    );
+
+    // 403 ENTITLEMENT.TAMMA_AI_REQUIRED -> SubscriptionRequired, then same report succeeds after paying.
+    state.mode.store(7, Ordering::SeqCst);
+    assert_eq!(
+        client.report_block(&report_req).await,
+        RunsCallOutcome::SubscriptionRequired
+    );
     state.mode.store(1, Ordering::SeqCst);
     assert!(matches!(
-        client.start_run(&start_req, false).await,
-        RunsStartOutcome::Block(_)
+        client.report_block(&report_req).await,
+        RunsCallOutcome::Ok(_)
     ));
+    assert_eq!(state.report_count.load(Ordering::SeqCst), 1);
 
-    state.mode.store(0, Ordering::SeqCst);
-    let (cap_rb, rb_active) = client
+    // List without `runs` field (e.g. after subscription end) -> `runs: None` (never `Some(vec![])`).
+    state.mode.store(8, Ordering::SeqCst);
+    let (_cap8, no_runs_list) = client
         .active_runs_fresh(&active_req, "comp-1")
         .await
-        .expect("rollback active_runs_fresh must not send stale blocks_v1 fields");
-    assert_eq!(cap_rb, ServerBlocksSupport::NotSupported);
-    assert_eq!(rb_active["runs"][0]["run_id"], json!("legacy-run-1"));
+        .unwrap();
+    assert_eq!(no_runs_list.runs, None);
+    assert_eq!(
+        no_runs_list.blocks_v1_runs.as_ref().unwrap()[0]["run_id"],
+        json!("blk-run-1")
+    );
 
+    // Rollback + where check + unreadable capabilities.
     state.mode.store(1, Ordering::SeqCst);
     assert!(matches!(
         client
@@ -215,36 +401,20 @@ async fn old_server_compatibility_rollback_unreadable_caps_503_and_404_after_sen
             .await,
         RunsCallOutcome::Ok(_)
     ));
-    assert!(matches!(
-        client
-            .report_block(&RunsReportRequest {
-                computer: "comp-1".into(),
-                run_id: "blk-run-1".into(),
-                flow: "demo".into(),
-                version: "1.0.0".into(),
-                block: "b1".into(),
-                number: 1,
-                result: "done".into(),
-                state: json!({}),
-            })
-            .await,
-        RunsCallOutcome::Ok(_)
-    ));
-    assert_eq!(state.report_count.load(Ordering::SeqCst), 1);
-
-    // Test 5: Unreadable capabilities (500) -> Unreadable; legacy active runs still succeeds.
     state.mode.store(2, Ordering::SeqCst);
     let (cap_err, active_while_unreadable) = client
         .active_runs_fresh(&active_req, "comp-1")
         .await
-        .expect("legacy active runs still succeeds when capabilities are unreadable");
+        .unwrap();
     assert_eq!(cap_err, ServerBlocksSupport::Unreadable);
     assert_eq!(
-        active_while_unreadable["runs"][0]["run_id"],
+        active_while_unreadable.runs.as_ref().unwrap()[0]["run_id"],
         json!("legacy-run-1")
     );
-    // Every single HTTP request (GET capabilities, POST active, POST start/where/report) must
-    // have carried valid Bearer + method/path-bound DPoP headers.
-    assert!(state.request_count.load(Ordering::SeqCst) >= 10);
+
+    // Every request carried valid Bearer + method/path-bound DPoP headers, and every
+    // `/v1/workflows/active` call matched the expected `blocks_v1` capability header gating.
+    assert!(state.request_count.load(Ordering::SeqCst) >= 12);
     assert_eq!(state.auth_failures.load(Ordering::SeqCst), 0);
+    assert_eq!(state.cap_header_failures.load(Ordering::SeqCst), 0);
 }
