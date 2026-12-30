@@ -1460,7 +1460,6 @@ impl BlocksV1Client {
             }
             RunsCallOutcome::AskWhere { code } => {
                 let where_req = RunsWhereRequest {
-                    computer: req.computer.clone(),
                     run_id: req.run_id.clone(),
                 };
                 match self.where_is_run(&where_req).await {
