@@ -214,6 +214,13 @@ pub enum DriverOutcome {
     CircleLimitReached,
     /// Flow/block rejected by validator.
     ValidationRejected { code: &'static str, message: String },
+    /// After a restart with no report waiting, `where` named a different block number than the
+    /// one saved locally: do not auto-end, keep local work, and show the mismatch card
+    /// ("Look again" / "End the run").
+    WhereBlockNumberMismatch {
+        saved_number: u64,
+        server_number: u64,
+    },
 }
 
 /// Loads persisted driver state for `run_id`, if any.
@@ -400,10 +407,19 @@ impl<'a> BlockDriver<'a> {
         }
 
         if let Some(existing) = load_driver_state(self.conn, &block.run_id)? {
-            if existing.block_number == block.number
-                && (!existing.frames.is_empty() || existing.pending_end_result.is_some())
-            {
+            let has_unfinished_local_block =
+                !existing.frames.is_empty() || existing.pending_end_result.is_some();
+            if existing.block_number == block.number && has_unfinished_local_block {
                 return Ok(Ok(existing));
+            }
+            if existing.block_number != block.number && has_unfinished_local_block {
+                let move_state = super::one_move::load_state(self.conn, &block.run_id)?;
+                if move_state.pending_report.is_none() {
+                    return Ok(Err(DriverOutcome::WhereBlockNumberMismatch {
+                        saved_number: existing.block_number,
+                        server_number: block.number,
+                    }));
+                }
             }
         }
 

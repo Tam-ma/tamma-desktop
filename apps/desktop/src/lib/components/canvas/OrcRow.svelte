@@ -31,6 +31,8 @@
   import QuestionCard from "./QuestionCard.svelte";
   import RunCompletionCard from "./RunCompletionCard.svelte";
   import StartProposalCard from "./StartProposalCard.svelte";
+  import BlocksV1Card from "../../workflows/BlocksV1Card.svelte";
+  import BlocksV1EndReport from "../../workflows/BlocksV1EndReport.svelte";
 
   let { item }: { item: OrcItem } = $props();
 
@@ -78,6 +80,65 @@
     }
   }
   let actionText = $state("");
+  let openedCheckText = $state<string | null>(null);
+  async function handleBlocksV1Choose(
+    runId: string,
+    card: import("../../workflows/blocks-v1").BlocksV1CardModel,
+    optionId: string,
+    payload: { tickChecked: boolean; words?: string },
+  ) {
+    if (optionId === "end_the_run") {
+      await daemon.call({ op: "blocks_v1_stop", run_id: runId });
+      return;
+    }
+    const opt = card.options.find((o) => o.id === optionId);
+    await daemon.call({
+      op: "blocks_v1_answer",
+      run_id: runId,
+      question_id: card.cardId,
+      step_id: card.workItems?.[0]?.stepId ?? card.cardId,
+      choice: optionId,
+      is_yes: opt?.isYes ?? false,
+      tick_checked: payload.tickChecked,
+      ...(payload.words !== undefined ? { words: payload.words } : {}),
+      work_showable: card.workShowable,
+      ...(card.shownVersion !== undefined ? { shown_version: card.shownVersion } : {}),
+      ...(card.shownDigest !== undefined ? { shown_digest: card.shownDigest } : {}),
+      ...(card.shownOpenPoints !== undefined ? { shown_open_points: card.shownOpenPoints } : {}),
+      ...(card.liveVersion !== undefined ? { live_version: card.liveVersion } : {}),
+      ...(card.liveDigest !== undefined ? { live_digest: card.liveDigest } : {}),
+    });
+  }
+  async function handleBlocksV1LastAnswer(
+    runId: string,
+    cardId: string,
+    action: "end_the_run" | "no_not_this",
+  ) {
+    if (action === "end_the_run") {
+      await daemon.call({ op: "blocks_v1_stop", run_id: runId });
+      return;
+    }
+    await daemon.call({
+      op: "blocks_v1_late_no",
+      run_id: runId,
+      last_question_id: cardId,
+    });
+  }
+  async function handleBlocksV1OpenCheckText(
+    runId: string,
+    entry: import("../../workflows/blocks-v1").WhoCheckedLink,
+  ) {
+    const res = (await daemon.call({
+      op: "blocks_v1_check_text",
+      run_id: runId,
+      step_id: entry.checkStepId,
+      version: entry.versionShown,
+    })) as { found?: boolean; text?: string | null };
+    openedCheckText =
+      res?.found && typeof res.text === "string"
+        ? res.text
+        : `${entry.checkStepId} (v${entry.versionShown}) — check text unavailable`;
+  }
   let busy = $state(false);
   let openAttachmentId = $state<string | null>(null);
   async function openAction() {
@@ -249,6 +310,37 @@
   <div class="thread-col py-1.5"><div class="thread-measure"><PeerMessageRow {item} /></div></div>
 {:else if item.kind === "intervention"}
   <div class="thread-col py-0.5"><InterventionCard card={item} /></div>
+{:else if item.kind === "blocks_v1_card"}
+  <div class="thread-col py-1.5" data-testid="orc-row-blocks-v1-card">
+    <BlocksV1Card
+      card={item.card}
+      {...(item.lastAnswerState ? { lastAnswerState: item.lastAnswerState } : {})}
+      onChoose={(optionId, payload) => {
+        if (item.kind === "blocks_v1_card") {
+          void handleBlocksV1Choose(item.runId, item.card, optionId, payload);
+        }
+      }}
+      onLastAnswerAction={(action) => {
+        if (item.kind === "blocks_v1_card") {
+          void handleBlocksV1LastAnswer(item.runId, item.card.cardId, action);
+        }
+      }}
+    />
+  </div>
+{:else if item.kind === "blocks_v1_end_report"}
+  <div class="thread-col py-1.5" data-testid="orc-row-blocks-v1-end-report">
+    <BlocksV1EndReport
+      report={item.report}
+      onOpenCheckText={(entry) => {
+        if (item.kind === "blocks_v1_end_report") {
+          void handleBlocksV1OpenCheckText(item.runId, entry);
+        }
+      }}
+    />
+    {#if openedCheckText}
+      <p class="mt-2 text-xs text-muted" data-testid="orc-row-blocks-v1-check-text">{openedCheckText}</p>
+    {/if}
+  </div>
 {:else if item.kind === "decision"}
   {@const decision = daemon.state.decisions.find(d => item.kind === "decision" && d.id === item.decisionId)}
   {@const decided = decision ? decidedRowLabel(decision) : null}

@@ -971,10 +971,18 @@ fn validate_step_for_piece(step: &Value, at: &str) -> Result<(), ValidationError
         return Err(ValidationError::not_built_yet(format!("{at}.options")));
     }
 
-    if let Some(routes) = obj.get("routes").and_then(Value::as_object) {
-        for (rk, rv) in routes {
-            validate_way_for_piece(rv, &format!("{at}.routes.{rk}"), false, 0)?;
-        }
+    let routes = obj
+        .get("routes")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            ValidationError::new(
+                "missing_field",
+                format!("{at}.routes"),
+                "missing step routes",
+            )
+        })?;
+    for (rk, rv) in routes {
+        validate_way_for_piece(rv, &format!("{at}.routes.{rk}"), false, 0)?;
     }
     if let Some(without_it) = obj.get("without_it") {
         validate_way_for_piece(without_it, &format!("{at}.without_it"), false, 0)?;

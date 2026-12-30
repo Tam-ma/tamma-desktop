@@ -17,6 +17,7 @@ pub mod refusals;
 pub mod restart_recovery;
 pub mod runner;
 pub mod safety;
+pub mod service_ipc;
 pub mod step_progress;
 pub mod taken_back;
 pub mod validator;

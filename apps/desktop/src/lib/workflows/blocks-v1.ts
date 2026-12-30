@@ -17,9 +17,25 @@ export type BlocksV1CardKind =
   | 'failed_step'
   | 'points_card'
   | 'late_no'
-  | 'circle_limit';
+  | 'circle_limit'
+  | 'run_damaged'
+  | 'unreadable_store'
+  | 'private_value_found'
+  | 'old_ai_running'
+  | 'waiting_for_provider'
+  | 'who_checks'
+  | 'unreadable_message'
+  | 'where_block_mismatch';
 
 export type WordsRequirement = 'none' | 'may_stay_empty' | 'must_be_filled';
+
+export interface BlocksV1WorkItem {
+  stepId: string;
+  title: string;
+  content: string;
+  version: number;
+  isOnlyAPart?: boolean;
+}
 
 export interface BlocksV1CardOption {
   id: string;
@@ -43,14 +59,28 @@ export interface BlocksV1OpenPointItem {
   takenAsIs?: boolean;
 }
 
+export interface BlocksV1ShownOpenPointWire {
+  point_id: string;
+  kind: string;
+  version: number;
+}
+
 export interface BlocksV1CardModel {
   cardId: string;
   kind: BlocksV1CardKind;
   question: string;
+  /** Snapshot metadata captured when this card was shown, forwarded on approval submission. */
+  shownVersion?: number;
+  shownDigest?: string;
+  shownOpenPoints?: BlocksV1ShownOpenPointWire[];
+  liveVersion?: number;
+  liveDigest?: string;
   /** App-generated unfolded status line ("Still open: …", "Nothing is open", or "It can't be read what is open"). */
   statusLine: string;
   /** Optional explanation shown folded inside `<details>` — never hides chapter-1 items. */
   more?: string;
+  /** The work itself shown on this card so a `yes` always covers shown work. */
+  workItems?: BlocksV1WorkItem[];
   /** Headings extracted from shown texts (duplicate headings from two texts are both listed). */
   sections: BlocksV1RenderedSection[];
   /** True when open points could not be read: no tick, only "Try again" and "End the run". */
@@ -69,26 +99,40 @@ export interface BlocksV1CardModel {
   options: BlocksV1CardOption[];
 }
 
+export type LastAnswerEffect = 'default' | 'end_the_run' | 'work_on_it_again' | 'ask_me';
+
 export interface LastAnswerButtonState {
   hasLastAnswer: boolean;
   runEnded: boolean;
   endedFromAnotherComputer: boolean;
   stopPressedWhileReportMayBeOut: boolean;
   serverAnsweredEnd: boolean;
+  effect?: LastAnswerEffect;
+  /** Short text of the last answer shown directly beside the button (CONTRACT line 94). */
+  lastAnswerSummary?: string;
+  /** Who gave the last answer ("You", "Level", "Orchestrator") shown beside the button. */
+  lastAnswerAuthor?: string;
 }
 
 export interface LastAnswerButtonView {
   action: 'end_the_run' | 'no_not_this';
   label: string;
   endsRun: boolean;
+  summary?: string;
+  author?: string;
 }
 
 /**
- * Derives the button beside the person's last answer (r18 chapter 1):
+ * Derives the button beside the person's last answer (r18 chapter 1, CONTRACT line 94 & 98):
  * 1. As soon as the app knows the run has ended (including ended from another computer), the
  *    button is gone immediately — it never waits for the end report page.
  * 2. If the person pressed stop while a report may already be with the server, until the server
- *    answers `end`, the button STILL says that it ends the run (not only "No, not this").
+ *    answers `end`, the button STILL says that it ends the run ("No, not this: end the run").
+ * 3. Otherwise uses the four CONTRACT line 94 labels:
+ *    - "No, not this"
+ *    - "No, not this: end the run"
+ *    - "No, not this: work on it again"
+ *    - "No, not this: ask me"
  */
 export function deriveLastAnswerButton(
   state: LastAnswerButtonState,
@@ -99,18 +143,174 @@ export function deriveLastAnswerButton(
   if (state.runEnded || state.endedFromAnotherComputer) {
     return null;
   }
+  const meta = {
+    ...(state.lastAnswerSummary ? { summary: state.lastAnswerSummary } : {}),
+    ...(state.lastAnswerAuthor ? { author: state.lastAnswerAuthor } : {}),
+  };
   if (state.stopPressedWhileReportMayBeOut && !state.serverAnsweredEnd) {
     return {
       action: 'end_the_run',
-      label: 'End the run',
+      label: 'No, not this: end the run',
       endsRun: true,
+      ...meta,
     };
   }
-  return {
-    action: 'no_not_this',
-    label: 'No, not this',
-    endsRun: false,
+  switch (state.effect) {
+    case 'end_the_run':
+      return {
+        action: 'end_the_run',
+        label: 'No, not this: end the run',
+        endsRun: true,
+        ...meta,
+      };
+    case 'work_on_it_again':
+      return {
+        action: 'no_not_this',
+        label: 'No, not this: work on it again',
+        endsRun: false,
+        ...meta,
+      };
+    case 'ask_me':
+      return {
+        action: 'no_not_this',
+        label: 'No, not this: ask me',
+        endsRun: false,
+        ...meta,
+      };
+    default:
+      return {
+        action: 'no_not_this',
+        label: 'No, not this',
+        endsRun: false,
+        ...meta,
+      };
+  }
+}
+
+/** Builds one of the standard app cards with its required buttons and status line. */
+export function buildAppCardModel(
+  kind:
+    | 'run_damaged'
+    | 'unreadable_store'
+    | 'private_value_found'
+    | 'old_ai_running'
+    | 'waiting_for_provider'
+    | 'who_checks'
+    | 'unreadable_message'
+    | 'where_block_mismatch',
+  cardId: string,
+  detail: string,
+): BlocksV1CardModel {
+  const base: Omit<BlocksV1CardModel, 'kind' | 'question' | 'statusLine' | 'options'> = {
+    cardId,
+    sections: [],
+    openPointsUnreadable: kind === 'unreadable_store',
+    workShowable: true,
+    openPoints: [],
+    partialSteps: [],
+    offersTick: false,
   };
+  switch (kind) {
+    case 'run_damaged':
+      return {
+        ...base,
+        kind,
+        question: 'This run cannot continue because its record is damaged.',
+        statusLine: detail,
+        options: [{ id: 'end_the_run', label: 'End the run', isYes: false, takesWords: 'none' }],
+      };
+    case 'unreadable_store':
+      return {
+        ...base,
+        kind,
+        question: detail || 'A required record could not be read right now.',
+        statusLine: "It can't be read what is open",
+        options: [
+          { id: 'try_again', label: 'Try again', isYes: false, takesWords: 'none' },
+          { id: 'end_the_run', label: 'End the run', isYes: false, takesWords: 'none' },
+        ],
+      };
+    case 'private_value_found':
+      return {
+        ...base,
+        kind,
+        question: 'A private value was found and kept off this card.',
+        statusLine: detail,
+        options: [
+          { id: 'continue_cleaned', label: 'Continue without it', isYes: false, takesWords: 'none' },
+          { id: 'end_the_run', label: 'End the run', isYes: false, takesWords: 'none' },
+        ],
+      };
+    case 'old_ai_running':
+      return {
+        ...base,
+        kind,
+        question: 'An earlier AI step may still be running.',
+        statusLine: detail,
+        options: [
+          { id: 'look_again', label: 'Look again', isYes: false, takesWords: 'none' },
+          { id: 'end_the_run', label: 'End the run', isYes: false, takesWords: 'none' },
+        ],
+      };
+    case 'waiting_for_provider':
+      return {
+        ...base,
+        kind,
+        question: 'Waiting for an AI provider.',
+        statusLine: detail,
+        options: [
+          { id: 'choose_another_ai', label: 'Choose another AI', isYes: false, takesWords: 'none' },
+          { id: 'end_the_run', label: 'End the run', isYes: false, takesWords: 'none' },
+        ],
+      };
+    case 'who_checks':
+      return {
+        ...base,
+        kind,
+        question: 'Who may check this work?',
+        statusLine: detail,
+        options: [
+          { id: 'choose_another_ai', label: 'Choose another AI', isYes: false, takesWords: 'none' },
+          {
+            id: 'same_model_fresh',
+            label: 'Use the same model (fresh start)',
+            isYes: false,
+            takesWords: 'none',
+          },
+          {
+            id: 'let_same_ai_check',
+            label: 'Let the same AI check',
+            isYes: false,
+            takesWords: 'none',
+          },
+          { id: 'wait', label: 'Wait', isYes: false, takesWords: 'none' },
+          { id: 'end_the_run', label: 'End the run', isYes: false, takesWords: 'none' },
+        ],
+      };
+    case 'unreadable_message':
+      return {
+        ...base,
+        kind,
+        question: 'The words of a message could not be read.',
+        statusLine: detail,
+        options: [
+          { id: 'try_again', label: 'Try again', isYes: false, takesWords: 'none' },
+          { id: 'go_on_without_it', label: 'Go on without it', isYes: false, takesWords: 'none' },
+          { id: 'end_the_run', label: 'End the run', isYes: false, takesWords: 'none' },
+        ],
+      };
+    case 'where_block_mismatch':
+      return {
+        ...base,
+        kind,
+        question: 'The server is at another place in this run than this computer',
+        statusLine: detail,
+        options: [
+          { id: 'look_again', label: 'Look again', isYes: false, takesWords: 'none' },
+          { id: 'end_the_run', label: 'End the run', isYes: false, takesWords: 'none' },
+        ],
+      };
+  }
 }
 
 /**
