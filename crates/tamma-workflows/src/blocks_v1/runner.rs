@@ -43,6 +43,9 @@ pub struct RunnerFaults {
     pub omit_open_points_from_card: bool,
     pub leak_private_text_on_wire: bool,
     pub send_report_before_persisting_in_flight: bool,
+    /// Planted fault: commits step result/answer/note BEFORE saving driver state (and aborts
+    /// before the second write) so crash-recovery tests catch non-atomic step transitions.
+    pub split_driver_state_write: bool,
 }
 
 impl RunnerFaults {
@@ -54,6 +57,7 @@ impl RunnerFaults {
             omit_open_points_from_card: false,
             leak_private_text_on_wire: false,
             send_report_before_persisting_in_flight: false,
+            split_driver_state_write: false,
         }
     }
 }
@@ -309,6 +313,51 @@ impl<'a> BlockRunner<'a> {
     where
         F: FnOnce(&str) -> AiStepReply,
     {
+        self.run_ai_task_step_with_tx_hook(
+            run_id,
+            start_id,
+            pre_start_input,
+            reads_steps,
+            done_when_document,
+            max_tries,
+            person_words,
+            project_areas_summary,
+            private_values,
+            server_caps,
+            where_checked_this_session,
+            old_ai_confirmed_gone,
+            now,
+            invoke_ai,
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Same as [`Self::run_ai_task_step`], but runs `after_save_in_tx(&tx, next_route_key)` inside
+    /// the SAME `IMMEDIATE` transaction as saving the cleaned result and open point so the driver
+    /// persists result + choice + counters + state + next step in ONE atomic write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_ai_task_step_with_tx_hook<F, H>(
+        &mut self,
+        run_id: &str,
+        start_id: &str,
+        pre_start_input: &PreStartInput,
+        reads_steps: &[&str],
+        done_when_document: bool,
+        max_tries: u32,
+        person_words: &[String],
+        project_areas_summary: Option<&str>,
+        private_values: &[String],
+        server_caps: ServerCapabilitiesState,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+        now: &str,
+        invoke_ai: F,
+        after_save_in_tx: H,
+    ) -> Result<RunnerStepOutcome>
+    where
+        F: FnOnce(&str) -> AiStepReply,
+        H: FnOnce(&Connection, &str) -> Result<()>,
+    {
         if let Some(blocked) = self.pre_step_gate(
             run_id,
             &pre_start_input.step_id,
@@ -408,22 +457,26 @@ impl<'a> BlockRunner<'a> {
         match reply {
             AiStepReply::Done { text, has_document } => {
                 if done_when_document && !has_document {
-                    // `077-failure-back`: durably persist missing-document wait keyed by (run_id, step_id).
-                    step_progress::set_awaiting_missing_document(
-                        self.conn,
-                        run_id,
-                        &pre_start_input.step_id,
-                        true,
-                        now,
-                    )?;
-                    let attempt = step_progress::record_step_try(
-                        self.conn,
-                        run_id,
-                        &pre_start_input.step_id,
-                        None,
-                        max_tries,
-                        now,
-                    )?;
+                    // `077-failure-back`: atomically persist missing-document flag, try count, and
+                    // driver state transition in ONE immediate transaction.
+                    let attempt =
+                        global_run_locks().with_lock(run_id, || -> Result<TryAttemptOutcome> {
+                            let tx = self
+                                .conn
+                                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                            let attempt = step_progress::record_step_try_in_tx(
+                                &tx,
+                                run_id,
+                                &pre_start_input.step_id,
+                                None,
+                                Some(true),
+                                max_tries,
+                                now,
+                            )?;
+                            after_save_in_tx(&tx, "failed")?;
+                            tx.commit()?;
+                            Ok(attempt)
+                        })?;
                     let (try_count, cap_reached) = match attempt {
                         TryAttemptOutcome::NoProgress {
                             try_count,
@@ -437,7 +490,9 @@ impl<'a> BlockRunner<'a> {
                     });
                 }
 
-                // Atomically save whole result AND settle any earlier `part:{step_id}` open point.
+                // Atomically save whole result, settle any earlier `part:{step_id}` open point,
+                // update step try progress + `awaiting_missing_document = false`, AND run the
+                // driver state hook in ONE immediate transaction.
                 let saved =
                     global_run_locks().with_lock(run_id, || -> Result<SavedTextVersion> {
                         let tx = self
@@ -458,33 +513,28 @@ impl<'a> BlockRunner<'a> {
                          WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
                             params![run_id, format!("part:{}", pre_start_input.step_id)],
                         )?;
+                        let _ = step_progress::record_step_try_in_tx(
+                            &tx,
+                            run_id,
+                            &pre_start_input.step_id,
+                            Some(&saved.sha256),
+                            Some(false),
+                            max_tries,
+                            now,
+                        )?;
+                        after_save_in_tx(&tx, "done")?;
                         tx.commit()?;
                         Ok(saved)
                     })?;
 
-                step_progress::set_awaiting_missing_document(
-                    self.conn,
-                    run_id,
-                    &pre_start_input.step_id,
-                    false,
-                    now,
-                )?;
-                let _ = step_progress::record_step_try(
-                    self.conn,
-                    run_id,
-                    &pre_start_input.step_id,
-                    Some(&saved.sha256),
-                    max_tries,
-                    now,
-                )?;
                 Ok(RunnerStepOutcome::StepSaved {
                     saved,
                     next_route_key: "done".to_owned(),
                 })
             }
             AiStepReply::OnlyAPart { text } => {
-                // Atomically save partial result (`is_only_a_part = true`) AND its blocking `Part`
-                // open point in ONE immediate transaction so a crash cannot leave them out of sync.
+                // Atomically save partial result (`is_only_a_part = true`), its blocking `Part`
+                // open point, AND driver state hook in ONE immediate transaction.
                 let saved =
                     global_run_locks().with_lock(run_id, || -> Result<SavedTextVersion> {
                         let tx = self
@@ -513,6 +563,7 @@ impl<'a> BlockRunner<'a> {
                                 now,
                             ],
                         )?;
+                        after_save_in_tx(&tx, "a_part")?;
                         tx.commit()?;
                         Ok(saved)
                     })?;
@@ -522,39 +573,61 @@ impl<'a> BlockRunner<'a> {
                 })
             }
             AiStepReply::Blocked { explanation } => {
-                let cleaned = step_progress::record_blocked_text(
-                    self.conn,
-                    run_id,
-                    &pre_start_input.step_id,
-                    &explanation,
-                    private_values,
-                    now,
-                )?;
+                let cleaned = global_run_locks().with_lock(run_id, || -> Result<String> {
+                    let tx = self
+                        .conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let cleaned = step_progress::record_blocked_text_in_tx(
+                        &tx,
+                        run_id,
+                        &pre_start_input.step_id,
+                        &explanation,
+                        private_values,
+                        now,
+                    )?;
+                    after_save_in_tx(&tx, "blocked")?;
+                    tx.commit()?;
+                    Ok(cleaned)
+                })?;
                 Ok(RunnerStepOutcome::StepBlocked {
                     cleaned_explanation: cleaned,
                 })
             }
             AiStepReply::Failed { maybe_text } => {
-                // `cases/077-failure-back`: read durable `awaiting_missing_document` per (run_id, step_id).
-                let awaiting_doc =
-                    step_progress::get_step_try_state(self.conn, run_id, &pre_start_input.step_id)?
+                // `cases/077-failure-back`: read durable `awaiting_missing_document`, record try,
+                // and run driver state hook in ONE immediate transaction.
+                let attempt =
+                    global_run_locks().with_lock(run_id, || -> Result<TryAttemptOutcome> {
+                        let tx = self
+                            .conn
+                            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        let awaiting_doc = step_progress::get_step_try_state(
+                            &tx,
+                            run_id,
+                            &pre_start_input.step_id,
+                        )?
                         .awaiting_missing_document;
-                let digest_for_try = if awaiting_doc {
-                    None
-                } else {
-                    maybe_text
-                        .as_deref()
-                        .filter(|t| !t.trim().is_empty())
-                        .map(|t| safety::sha256_hex(t.as_bytes()))
-                };
-                let attempt = step_progress::record_step_try(
-                    self.conn,
-                    run_id,
-                    &pre_start_input.step_id,
-                    digest_for_try.as_deref(),
-                    max_tries,
-                    now,
-                )?;
+                        let digest_for_try = if awaiting_doc {
+                            None
+                        } else {
+                            maybe_text
+                                .as_deref()
+                                .filter(|t| !t.trim().is_empty())
+                                .map(|t| safety::sha256_hex(t.as_bytes()))
+                        };
+                        let attempt = step_progress::record_step_try_in_tx(
+                            &tx,
+                            run_id,
+                            &pre_start_input.step_id,
+                            digest_for_try.as_deref(),
+                            None,
+                            max_tries,
+                            now,
+                        )?;
+                        after_save_in_tx(&tx, "failed")?;
+                        tx.commit()?;
+                        Ok(attempt)
+                    })?;
                 let (try_count, cap_reached) = match attempt {
                     TryAttemptOutcome::NoProgress {
                         try_count,
@@ -586,6 +659,41 @@ impl<'a> BlockRunner<'a> {
         old_ai_confirmed_gone: bool,
         now: &str,
     ) -> Result<RunnerStepOutcome> {
+        self.run_ask_step_with_tx_hook(
+            card,
+            no_button_ids,
+            answer,
+            live,
+            next_step,
+            question_was_locked,
+            server_caps,
+            where_checked_this_session,
+            old_ai_confirmed_gone,
+            now,
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Same as [`Self::run_ask_step`], but commits `approvals::validate_and_record_answer` and
+    /// `after_save_in_tx(&tx, &outcome)` inside ONE `IMMEDIATE` transaction under the per-run lock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_ask_step_with_tx_hook<H>(
+        &mut self,
+        card: &ShownCard,
+        no_button_ids: &[String],
+        answer: &CardAnswer,
+        live: &LiveWorkSnapshot,
+        next_step: &str,
+        question_was_locked: bool,
+        server_caps: ServerCapabilitiesState,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+        now: &str,
+        after_save_in_tx: H,
+    ) -> Result<RunnerStepOutcome>
+    where
+        H: FnOnce(&Connection, &AnswerOutcome) -> Result<()>,
+    {
         if let Some(blocked) = self.pre_step_gate(
             &card.run_id,
             &card.step_id,
@@ -622,8 +730,16 @@ impl<'a> BlockRunner<'a> {
             }
         }
 
-        let outcome =
-            approvals::validate_and_record_answer(self.conn, card, answer, live, next_step, now)?;
+        let outcome = global_run_locks().with_lock(&card.run_id, || -> Result<AnswerOutcome> {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let outcome =
+                approvals::validate_and_record_answer(&tx, card, answer, live, next_step, now)?;
+            after_save_in_tx(&tx, &outcome)?;
+            tx.commit()?;
+            Ok(outcome)
+        })?;
         self.observed.push(ObservedEvent::ButtonChosen {
             card_id,
             question_id: answer.question_id.clone(),

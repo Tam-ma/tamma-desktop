@@ -987,7 +987,10 @@ fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swal
     impl DriverPort for LeakCheckingPort {
         fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>) {
             for s in &self.secrets {
-                assert!(!brief.contains(s.as_str()), "AI brief leaked secret {s}");
+                assert!(
+                    !brief.contains(s.as_str()),
+                    "AI brief leaked a private value"
+                );
             }
             HappyMockPort.run_task(stage, brief)
         }
@@ -997,11 +1000,11 @@ fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swal
             for s in &self.secrets {
                 assert!(
                     !stage_str.contains(s.as_str()),
-                    "UI port received uncleaned stage with secret {s}"
+                    "UI port received uncleaned stage with a private value"
                 );
                 assert!(
                     !card.question_id.contains(s.as_str()),
-                    "UI port received uncleaned card.question_id with secret {s}"
+                    "UI port received uncleaned card.question_id with a private value"
                 );
             }
             HappyMockPort.answer_question(stage, card)
@@ -1086,4 +1089,404 @@ fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swal
             leaked_value: secret_b,
         }]
     );
+}
+
+#[test]
+fn atomic_step_writes_survive_crash_at_every_step_kind_and_planted_split_fault_is_caught() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("atomic_every_step.sqlite");
+
+    // Block with all 4 step kinds in order: look -> record -> ask -> task -> end.
+    let block = ServerBlock {
+        run_id: "run-atomic".into(),
+        computer: "comp-1".into(),
+        flow: "atomic-flow".into(),
+        version: "1.0.0".into(),
+        number: 1,
+        definition: json!({
+            "stage_id": "b1",
+            "options": ["done"],
+            "routes": { "done": { "end": "completed" } },
+            "state": {},
+            "inside": {
+                "stages": [
+                    {
+                        "stage_id": "s_look",
+                        "kind": "look",
+                        "options": ["ok"],
+                        "routes": { "ok": { "goto": "s_record" } }
+                    },
+                    {
+                        "stage_id": "s_record",
+                        "kind": "record",
+                        "brief": "Note it",
+                        "options": ["saved"],
+                        "routes": { "saved": { "goto": "s_ask" } }
+                    },
+                    {
+                        "stage_id": "s_ask",
+                        "kind": "ask",
+                        "question": "q_proceed",
+                        "options": ["yes"],
+                        "routes": { "yes": { "goto": "s_task" } }
+                    },
+                    {
+                        "stage_id": "s_task",
+                        "kind": "task",
+                        "brief": "Finish work",
+                        "allowed_tools": [],
+                        "options": ["done", "not_allowed"],
+                        "routes": { "done": { "end": "done" }, "not_allowed": { "end": "done" } }
+                    }
+                ]
+            }
+        }),
+        parts: Map::new(),
+        settings: Map::new(),
+        texts: Map::new(),
+        ends_as_done: vec!["done".into()],
+        inputs: Map::new(),
+        initial_state: Map::new(),
+    };
+
+    struct CountingPort {
+        look_calls: usize,
+        record_calls: usize,
+        ask_calls: usize,
+        task_calls: usize,
+    }
+    impl DriverPort for CountingPort {
+        fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>) {
+            self.task_calls += 1;
+            HappyMockPort.run_task(stage, brief)
+        }
+        fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer {
+            self.ask_calls += 1;
+            HappyMockPort.answer_question(stage, card)
+        }
+        fn run_look(&mut self, stage: &Value) -> String {
+            self.look_calls += 1;
+            HappyMockPort.run_look(stage)
+        }
+        fn run_record(&mut self, stage: &Value) -> (String, String) {
+            self.record_calls += 1;
+            HappyMockPort.run_record(stage)
+        }
+    }
+
+    let mut counts = CountingPort {
+        look_calls: 0,
+        record_calls: 0,
+        ask_calls: 0,
+        task_calls: 0,
+    };
+
+    // Init DB, then execute ONE step per fresh DB connection (closing and reopening after EVERY
+    // single write!) verifying each step runs ONCE, `next_step` is the real stage id, and
+    // `last_chosen_option` is persisted atomically.
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        init_tables(&conn);
+        restart_recovery::upsert_local_run(&mut conn, "run-atomic", LocalRunState::Open, "t0")
+            .unwrap();
+    }
+    for (step_idx, expected_next) in [
+        (0, Some("s_record")),
+        (1, Some("s_ask")),
+        (2, Some("s_task")),
+        (3, None),
+    ] {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let mut st = drv.init_or_resume_block(&block, "t1").unwrap().unwrap();
+        let out = drv
+            .step_once(
+                &block,
+                &mut st,
+                &mut counts,
+                &[],
+                ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+                &format!("t{}", step_idx + 1),
+            )
+            .unwrap();
+        match expected_next {
+            Some(next_id) => {
+                assert_eq!(
+                    out,
+                    DriverOutcome::Stepped {
+                        next_stage_id: next_id.to_owned()
+                    }
+                );
+            }
+            None => {
+                assert!(matches!(out, DriverOutcome::BlockReportReady { .. }));
+            }
+        }
+    }
+    assert_eq!(counts.look_calls, 1, "look must run once");
+    assert_eq!(counts.record_calls, 1, "record must run once");
+    assert_eq!(counts.ask_calls, 1, "ask must run once");
+    assert_eq!(counts.task_calls, 1, "task must run once");
+
+    // Verify durable DB state: 1 record note, answer recorded with REAL next_step (`s_task`), and
+    // `last_chosen_option` persisted as `done`.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        assert_eq!(
+            step_progress::list_record_notes_oldest_first(&conn, "run-atomic")
+                .unwrap()
+                .len(),
+            1
+        );
+        let saved_next: String = conn
+            .query_row(
+                "SELECT next_step FROM blocks_v1_answers WHERE run_id = 'run-atomic' AND question_id = 'q_proceed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            saved_next, "s_task",
+            "ask answer must persist real next_step"
+        );
+        let persisted = driver::load_driver_state(&conn, "run-atomic")
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.last_chosen_option.as_deref(), Some("done"));
+    }
+
+    // Planted fault: `split_driver_state_write: true` simulates crashing between step write and
+    // driver state write for `record`, `ask`, and `task` -> proves reopening sees BOTH the
+    // committed step side-effect AND the stale cursor on disk!
+    for (label, start_stage) in [("record", "s_record"), ("ask", "s_ask"), ("task", "s_task")] {
+        let fault_db = tmp.path().join(format!("split_fault_{label}.sqlite"));
+        {
+            let mut conn = Connection::open(&fault_db).unwrap();
+            init_tables(&conn);
+            restart_recovery::upsert_local_run(&mut conn, "run-atomic", LocalRunState::Open, "t0")
+                .unwrap();
+            let mut st = {
+                let mut drv =
+                    BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+                drv.init_or_resume_block(&block, "t1").unwrap().unwrap()
+            };
+            // Persist the starting cursor on disk BEFORE triggering the planted split fault.
+            st.frames[0].stage_id = start_stage.to_owned();
+            driver::save_driver_state_in_tx(&conn, &st, "t1b").unwrap();
+
+            let mut drv = BlockDriver::with_piece_and_faults(
+                &mut conn,
+                1,
+                RunnerFaults {
+                    split_driver_state_write: true,
+                    ..RunnerFaults::none()
+                },
+            );
+            let mut port = HappyMockPort;
+            let err = drv
+                .step_once(
+                    &block,
+                    &mut st,
+                    &mut port,
+                    &[],
+                    ServerCapabilitiesState::KnownWithBlocksV1,
+                    true,
+                    true,
+                    "t2",
+                )
+                .unwrap_err();
+            assert!(err.message.contains("simulated crash"));
+        }
+        // Reopen: verify BOTH that the step side-effect WAS committed on disk AND that the
+        // driver cursor stayed stuck at `start_stage` (proving the split write occurred)!
+        let conn = Connection::open(&fault_db).unwrap();
+        let persisted = driver::load_driver_state(&conn, "run-atomic")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.frames[0].stage_id, start_stage,
+            "planted split fault for {label} must leave stale cursor on disk"
+        );
+        match label {
+            "record" => assert_eq!(
+                step_progress::list_record_notes_oldest_first(&conn, "run-atomic")
+                    .unwrap()
+                    .len(),
+                1,
+                "record note must have committed before split crash"
+            ),
+            "ask" => {
+                let ans_count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM blocks_v1_answers WHERE run_id = 'run-atomic'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    ans_count, 1,
+                    "ask answer must have committed before split crash"
+                );
+            }
+            "task" => assert!(
+                safety::latest_version(&conn, "run-atomic", "s_task")
+                    .unwrap()
+                    .is_some(),
+                "task text must have committed before split crash"
+            ),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn points_card_persists_pending_end_result_and_resumes_directly_to_same_report_without_restarting()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("points_card_resume.sqlite");
+
+    let block = ServerBlock {
+        run_id: "run-pts".into(),
+        computer: "comp-1".into(),
+        flow: "part-flow".into(),
+        version: "1.0.0".into(),
+        number: 1,
+        definition: json!({
+            "stage_id": "b1",
+            "options": ["done"],
+            "routes": { "done": { "end": "completed" } },
+            "state": {},
+            "inside": {
+                "stages": [{
+                    "stage_id": "s_partial",
+                    "kind": "task",
+                    "brief": "Draft document",
+                    "allowed_tools": [],
+                    "options": ["done", "a_part", "not_allowed"],
+                    "routes": {
+                        "done": { "end": "done" },
+                        "a_part": { "end": "done" },
+                        "not_allowed": { "end": "done" }
+                    }
+                }]
+            }
+        }),
+        parts: Map::new(),
+        settings: Map::new(),
+        texts: Map::new(),
+        ends_as_done: vec!["done".into()],
+        inputs: Map::new(),
+        initial_state: Map::new(),
+    };
+
+    struct PartialOncePort {
+        task_calls: usize,
+    }
+    impl DriverPort for PartialOncePort {
+        fn run_task(&mut self, _stage: &Value, _brief: &str) -> (AiStepReply, Option<String>) {
+            self.task_calls += 1;
+            (
+                AiStepReply::OnlyAPart {
+                    text: "half the sections written".into(),
+                },
+                Some("a_part".into()),
+            )
+        }
+        fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer {
+            HappyMockPort.answer_question(stage, card)
+        }
+        fn run_look(&mut self, stage: &Value) -> String {
+            HappyMockPort.run_look(stage)
+        }
+        fn run_record(&mut self, stage: &Value) -> (String, String) {
+            HappyMockPort.run_record(stage)
+        }
+    }
+
+    let mut port = PartialOncePort { task_calls: 0 };
+    let open_point_ids: Vec<String>;
+
+    // Session 1: task produces `OnlyAPart` -> opens `part:s_partial` -> block reaches exit `done`
+    // -> returns `NeedsPointsCard` and persists `pending_end_result = Some("done")`.
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        init_tables(&conn);
+        restart_recovery::upsert_local_run(&mut conn, "run-pts", LocalRunState::Open, "t0")
+            .unwrap();
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let out = drv
+            .drive_block_to_report(
+                &block,
+                &mut port,
+                &[],
+                ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+                16,
+                "t1",
+            )
+            .unwrap();
+        match out {
+            DriverOutcome::NeedsPointsCard {
+                open_point_ids: ids,
+                partial_steps,
+            } => {
+                assert_eq!(ids, vec!["part:s_partial".to_owned()]);
+                assert_eq!(partial_steps, vec!["s_partial".to_owned()]);
+                open_point_ids = ids;
+            }
+            other => panic!("expected NeedsPointsCard, got {other:?}"),
+        }
+        assert_eq!(port.task_calls, 1);
+    }
+
+    // Session 2 (after restart): person settles the open point on the points card, then driver
+    // resumes -> goes STRAIGHT to `BlockReportReady` with `result == "done"` and `partial_steps`
+    // still naming `s_partial`, WITHOUT re-running `s_partial` (`task_calls` stays 1)!
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let persisted = driver::load_driver_state(&conn, "run-pts")
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.pending_end_result.as_deref(), Some("done"));
+
+        driver::settle_open_points_for_test(&mut conn, "run-pts", &open_point_ids).unwrap();
+
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let out = drv
+            .drive_block_to_report(
+                &block,
+                &mut port,
+                &[],
+                ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+                16,
+                "t2",
+            )
+            .unwrap();
+        match out {
+            DriverOutcome::BlockReportReady {
+                result,
+                partial_steps,
+                ..
+            } => {
+                assert_eq!(result, "done");
+                assert_eq!(partial_steps, vec!["s_partial".to_owned()]);
+            }
+            other => panic!("expected BlockReportReady after points card, got {other:?}"),
+        }
+        assert_eq!(
+            port.task_calls, 1,
+            "resuming after points card must NOT re-run any stage"
+        );
+        assert!(observer::audit_transcript(drv.observed_events(), &[]).is_empty());
+        drop(drv);
+        let cleared = driver::load_driver_state(&conn, "run-pts")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.pending_end_result, None);
+    }
 }
