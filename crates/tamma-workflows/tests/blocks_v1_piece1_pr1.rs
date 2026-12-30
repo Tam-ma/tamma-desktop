@@ -631,7 +631,7 @@ fn one_move_enforces_priority_stop_before_report_and_late_no_begun_border() {
             .unwrap();
         assert_eq!(saved_yes_count, 0);
 
-        // A non-yes answer stored under a question key is NOT erased by `apply_late_no`.
+        // Any onward answer stored under the question key (even non-yes) is cleared by `apply_late_no`.
         let non_yes_card = ShownCard {
             question_id: "q-non-yes".into(),
             ..card
@@ -658,7 +658,7 @@ fn one_move_enforces_priority_stop_before_report_and_late_no_begun_border() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(non_yes_count, 1);
+        assert_eq!(non_yes_count, 0);
     }
 
     // Concurrent stop and pending-report writes serialize via `global_run_locks` + immediate tx.

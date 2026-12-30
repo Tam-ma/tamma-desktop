@@ -445,7 +445,7 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
         assert_eq!(ans_count, 0, "non-yes onward answer must be deleted");
         let ref_count: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM blocks_v1_refusals WHERE run_id = 'run-9b'",
+                "SELECT COUNT(*) FROM blocks_v1_refusals WHERE scope = 'run' AND scope_id = 'run-9b'",
                 [],
                 |r| r.get(0),
             )
