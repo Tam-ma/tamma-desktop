@@ -94,8 +94,8 @@
       step_id?: string;
       work_showable?: boolean;
       offers_tick?: boolean;
-      buttons?: { id: string; is_yes: boolean; takes_words?: string }[];
-      shown_open_points?: { point_id: string; kind: string }[];
+      buttons?: { id: string; label?: string; app_word?: string; is_yes: boolean; takes_words?: string }[];
+      shown_open_points?: { point_id: string; kind: string; reason?: string; showable?: boolean }[];
       display?: {
         title?: string;
         question?: string;
@@ -103,7 +103,11 @@
         more?: string;
         report_may_be_out?: boolean;
         sections?: { heading: string; body: string }[];
-        buttons?: { id: string; label: string }[];
+        buttons?: { id: string; label: string; is_yes?: boolean; takes_words?: string }[];
+        work_items?: { step_id: string; title?: string; content: string; version: number; is_only_a_part?: boolean }[];
+        not_made_steps?: string[];
+        open_points?: { point_id: string; kind: string; reason?: string; showable?: boolean }[];
+        partial_steps?: string[];
       };
     };
     if (typeof c.card_id !== "string") return null;
@@ -120,7 +124,7 @@
           typeof display.status_line === "string"
             ? display.status_line
             : reportOut
-              ? "The report may already be with the server."
+              ? "The report may already be with the server. Stop it ends the run."
               : "Nothing new will start until you choose.",
         sections: [],
         openPointsUnreadable: false,
@@ -129,51 +133,98 @@
         partialSteps: [],
         offersTick: false,
         options: [
-          { id: "stop_it", label: "Stop it", isYes: false, takesWords: "none" },
+          {
+            id: "stop_it",
+            label: reportOut ? "Stop it — end the run" : "Stop it",
+            isYes: false,
+            takesWords: "none",
+          },
           { id: "let_it_finish", label: "Let it finish", isYes: false, takesWords: "none" },
         ],
       };
     }
-    const opts = Array.isArray(c.buttons)
-      ? c.buttons.map((b) => ({
-          id: b.id,
-          label: b.id,
-          isYes: Boolean(b.is_yes),
-          takesWords: (b.takes_words === "must_be_filled" || b.takes_words === "may_stay_empty"
-            ? b.takes_words
-            : "none") as "none" | "may_stay_empty" | "must_be_filled",
-        }))
+    const displayButtonsById = new Map(
+      (Array.isArray(display.buttons) ? display.buttons : []).map((b) => [b.id, b]),
+    );
+    const opts = Array.isArray(c.buttons) && c.buttons.length > 0
+      ? c.buttons.map((b) => {
+          const disp = displayButtonsById.get(b.id);
+          const label =
+            (typeof b.label === "string" && b.label.length > 0 && b.label) ||
+            (typeof disp?.label === "string" && disp.label.length > 0 && disp.label) ||
+            (typeof b.app_word === "string" && b.app_word.length > 0 && b.app_word) ||
+            b.id;
+          return {
+            id: b.id,
+            label,
+            isYes: Boolean(b.is_yes),
+            takesWords: (b.takes_words === "must_be_filled" || b.takes_words === "may_stay_empty"
+              ? b.takes_words
+              : "none") as "none" | "may_stay_empty" | "must_be_filled",
+          };
+        })
       : Array.isArray(display.buttons)
         ? display.buttons.map((b) => ({
             id: b.id,
             label: b.label,
-            isYes: false,
-            takesWords: "none" as const,
+            isYes: Boolean(b.is_yes),
+            takesWords: (b.takes_words === "must_be_filled" || b.takes_words === "may_stay_empty"
+              ? b.takes_words
+              : "none") as "none" | "may_stay_empty" | "must_be_filled",
           }))
         : [];
+    const displayPointsById = new Map(
+      (Array.isArray(display.open_points) ? display.open_points : []).map((p) => [p.point_id, p]),
+    );
+    const mappedWorkItems: import("../../workflows/blocks-v1").BlocksV1WorkItem[] = [
+      ...(Array.isArray(display.work_items)
+        ? display.work_items.map((w) => ({
+            stepId: w.step_id,
+            title: w.title || w.step_id,
+            content: w.content,
+            version: w.version,
+            ...(w.is_only_a_part ? { isOnlyAPart: true } : {}),
+          }))
+        : []),
+      ...(Array.isArray(display.not_made_steps)
+        ? display.not_made_steps.map((stepId) => ({
+            stepId,
+            title: `${stepId} (not made)`,
+            content: "Not made yet in this run.",
+            version: 0,
+          }))
+        : []),
+    ];
     return {
       cardId: c.card_id,
       kind: (c.card_kind as import("../../workflows/blocks-v1").BlocksV1CardKind) ?? "flow_question",
       question:
-        (typeof display.title === "string" && display.title) ||
         (typeof display.question === "string" && display.question) ||
+        (typeof display.title === "string" && display.title) ||
         c.question_id ||
         "",
       statusLine: typeof display.status_line === "string" ? display.status_line : "",
       ...(typeof display.more === "string" ? { more: display.more } : {}),
+      ...(mappedWorkItems.length > 0 ? { workItems: mappedWorkItems } : {}),
       sections: Array.isArray(display.sections)
         ? display.sections.map((s) => ({ heading: s.heading, body: s.body, sourceStep: c.step_id ?? "" }))
         : [],
       openPointsUnreadable: false,
       workShowable: c.work_showable !== false,
       openPoints: Array.isArray(c.shown_open_points)
-        ? c.shown_open_points.map((p) => ({
-            pointId: p.point_id,
-            reason: p.kind,
-            showable: true,
-          }))
+        ? c.shown_open_points.map((p) => {
+            const disp = displayPointsById.get(p.point_id);
+            return {
+              pointId: p.point_id,
+              reason:
+                (typeof p.reason === "string" && p.reason.length > 0 && p.reason) ||
+                (typeof disp?.reason === "string" && disp.reason.length > 0 && disp.reason) ||
+                p.kind,
+              showable: p.showable !== false && disp?.showable !== false,
+            };
+          })
         : [],
-      partialSteps: [],
+      partialSteps: Array.isArray(display.partial_steps) ? display.partial_steps : [],
       offersTick: Boolean(c.offers_tick),
       options: opts,
     };
@@ -216,9 +267,12 @@
         tick_checked: payload.tickChecked,
         ...(payload.words !== undefined ? { words: payload.words } : {}),
       })) as { status?: string; message?: string; new_card_id?: string };
-      if (card.kind === "late_no" && res?.status === "action_applied") {
-        blocksV1DaemonCard = null;
-      } else if (res?.status === "void_reask" && typeof res.new_card_id === "string") {
+      if (
+        res?.status === "accepted" ||
+        res?.status === "action_applied" ||
+        res?.status === "action_queued" ||
+        res?.status === "void_reask"
+      ) {
         await refreshBlocksV1OpenCard(runId);
       }
       if (typeof res?.message === "string" && res.message.length > 0) {
