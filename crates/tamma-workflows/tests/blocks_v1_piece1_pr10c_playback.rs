@@ -1039,29 +1039,55 @@ fn play_yes_to_what_was_shown_case(
         "the question names two steps in `reads`: one made its work, the other made nothing yet in this run" =>
         {
             safety::save_cleaned_version(&conn, run_id, "b1/write", "Draft v1", &[], "t0").unwrap();
-            let reads = vec!["b1/write".to_owned(), "b1/other_unmade".to_owned()];
-            let btns = BlockDriver::classify_ask_buttons(
-                &blk,
-                &st,
-                map,
-                "inside",
-                1,
-                stage,
-                blk.texts.get("q_review"),
-                true,
-                &reads,
-                &[],
-                &[],
-            )
-            .unwrap();
-            for rstep in &reads {
-                if safety::latest_version(&conn, run_id, rstep).unwrap().is_some() {
-                    obs.shown_work_step_ids.push(rstep.clone());
-                } else {
-                    obs.not_made_steps_shown.push(rstep.clone());
-                }
+            let mut blk2 = blk.clone();
+            blk2.definition["inside"]["stages"][1]["reads"] = json!(["write", "other_unmade"]);
+            let mut show_port = OrcChoicePort {
+                choice: "approve".into(),
+            };
+            {
+                let mut drv =
+                    BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+                let out = drv
+                    .step_once_interactive(
+                        &blk2,
+                        &mut st,
+                        &mut show_port,
+                        &[],
+                        &[],
+                        ServerCapabilitiesState::KnownWithBlocksV1,
+                        true,
+                        true,
+                        "t1",
+                    )
+                    .unwrap();
+                assert!(matches!(out, DriverOutcome::WaitingForCard { .. }));
             }
-            obs.accepting_offered = Some(btns.iter().any(|b| b.is_yes));
+            drop(conn);
+            let card_val = wf
+                .blocks_v1_get_open_card(json!({ "run_id": run_id }))
+                .unwrap();
+            let card = &card_val["card"];
+            obs.shown_work_step_ids = card["display"]["work_items"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|w| w["step_id"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            obs.not_made_steps_shown = card["display"]["not_made_steps"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            obs.accepting_offered = Some(
+                card["buttons"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|b| b["is_yes"].as_bool() == Some(true))),
+            );
         }
         _ => {
             return Ok(CaseDisposition::NotPlayed {
