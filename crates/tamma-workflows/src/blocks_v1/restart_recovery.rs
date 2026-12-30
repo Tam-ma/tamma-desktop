@@ -23,7 +23,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
-use crate::error::Result;
+use crate::error::{Result, WorkflowError};
 
 use super::one_move::{self, global_run_locks};
 use super::SUPPORTED_BLOCKS_V1_PIECE;
@@ -47,12 +47,40 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             PRIMARY KEY (work_key, flow)
         );",
     )?;
+    // Migrate earlier installations whose `blocks_v1_sent_starts` lacked `work_key` / `cleared`
+    // (safe while `SUPPORTED_BLOCKS_V1_PIECE == 0` with no production rows).
+    let mut has_work_key = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(blocks_v1_sent_starts)")?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in cols {
+            if col? == "work_key" {
+                has_work_key = true;
+                break;
+            }
+        }
+    }
+    if !has_work_key {
+        conn.execute_batch(
+            "DROP TABLE blocks_v1_sent_starts;
+            CREATE TABLE blocks_v1_sent_starts (
+                work_key TEXT NOT NULL,
+                flow TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                cleared INTEGER NOT NULL DEFAULT 0,
+                sent_at TEXT NOT NULL,
+                PRIMARY KEY (work_key, flow)
+            );",
+        )?;
+    }
     Ok(())
 }
 
 /// Durably records BEFORE `POST /v1/runs/start` goes out that a start for `(work_key, flow)` with
 /// `run_id` has been sent once. Survives restarts so an already-sent start never falls back to the
 /// old way — even under a new `run_id` — until the person ends it or the server clearly refuses it.
+///
+/// Refuses to overwrite a different unresolved (`cleared = 0`) `run_id` for the same `(work_key, flow)`.
 pub fn record_start_sent(
     conn: &mut Connection,
     work_key: &str,
@@ -60,15 +88,35 @@ pub fn record_start_sent(
     run_id: &str,
     now: &str,
 ) -> Result<()> {
-    global_run_locks().with_lock(run_id, || -> Result<()> {
+    let lock_key = format!("work:{work_key}:{flow}");
+    global_run_locks().with_lock(&lock_key, || -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT run_id, cleared FROM blocks_v1_sent_starts
+                 WHERE work_key = ?1 AND flow = ?2",
+                params![work_key, flow],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((prev_run_id, cleared)) = existing {
+            if cleared == 0 {
+                if prev_run_id == run_id {
+                    return Ok(());
+                }
+                return Err(WorkflowError::invalid(format!(
+                    "unresolved sent start `{prev_run_id}` already exists for ({work_key}, {flow})"
+                )));
+            }
+        }
         tx.execute(
             "INSERT INTO blocks_v1_sent_starts (work_key, flow, run_id, cleared, sent_at)
              VALUES (?1, ?2, ?3, 0, ?4)
              ON CONFLICT(work_key, flow) DO UPDATE SET
                  run_id = excluded.run_id,
                  cleared = 0,
-                 sent_at = excluded.sent_at",
+                 sent_at = excluded.sent_at
+             WHERE blocks_v1_sent_starts.cleared = 1",
             params![work_key, flow, run_id, now],
         )?;
         tx.commit()?;
@@ -76,12 +124,14 @@ pub fn record_start_sent(
     })
 }
 
-/// Marks an unresolved sent start for `(work_key, flow)` as cleared after the person explicitly
-/// ends it or the server gives a clear refusal.
+/// Marks an unresolved sent start for `(work_key, flow, run_id)` as cleared after the person
+/// explicitly ends it or the server gives a clear refusal. Scoped to `run_id` so a stale clearance
+/// can never clear a newer start.
 pub fn clear_sent_start(
     conn: &mut Connection,
     work_key: &str,
     flow: &str,
+    run_id: &str,
     now: &str,
 ) -> Result<()> {
     let lock_key = format!("work:{work_key}:{flow}");
@@ -89,9 +139,9 @@ pub fn clear_sent_start(
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE blocks_v1_sent_starts
-             SET cleared = 1, sent_at = ?3
-             WHERE work_key = ?1 AND flow = ?2",
-            params![work_key, flow, now],
+             SET cleared = 1, sent_at = ?4
+             WHERE work_key = ?1 AND flow = ?2 AND run_id = ?3",
+            params![work_key, flow, run_id, now],
         )?;
         tx.commit()?;
         Ok(())

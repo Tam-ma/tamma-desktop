@@ -344,10 +344,10 @@ pub fn apply_late_no(
 }
 
 /// Handles a clear server refusal of a block report (e.g. subscription ended while the block is
-/// still open): resets `report_in_flight` and, if `late_no_stop_pressed` was recorded, keeps the
-/// run ending as `stopped` rather than re-sending the refused report. If only `late_no_hold` was
-/// set (not "Stop it"), takes back the refused report and clears `late_no_hold` so the run returns
-/// cleanly to the question without remaining stuck.
+/// still open): resets `report_in_flight` and, if `late_no_stop_pressed` was recorded, preserves
+/// the serialized `stopped` report in `pending_report` rather than re-sending the refused report.
+/// If only `late_no_hold` was set (not "Stop it"), takes back the refused report and clears
+/// `late_no_hold` so the run returns cleanly to the question without remaining stuck.
 pub fn on_report_clearly_refused(
     conn: &mut Connection,
     run_id: &str,
@@ -357,7 +357,7 @@ pub fn on_report_clearly_refused(
         let mut st = load_state(tx, run_id)?;
         st.report_in_flight = false;
         if st.late_no_stop_pressed {
-            st.pending_report = Some("stopped".into());
+            // Preserve the serialized `stopped` report payload stored by `record_late_no_stop_it`.
         } else if st.late_no_hold {
             st.pending_report = None;
             st.begun = BegunState::NotBegun;
@@ -405,12 +405,13 @@ pub fn resolve_message_after_report(
     })
 }
 
-/// Records the person pressing "Stop it" on the late-no card (CONTRACT line 98): reports
-/// `stopped` for the open block rather than sending `end`, and keeps its meaning across restarts
-/// and clear refusals.
+/// Records the person pressing "Stop it" on the late-no card (CONTRACT line 98): persists the
+/// serialized `stopped` block report JSON rather than sending `end`, and keeps its meaning across
+/// restarts and clear refusals.
 pub fn record_late_no_stop_it(
     conn: &mut Connection,
     run_id: &str,
+    stopped_report_json: &str,
     now: &str,
 ) -> Result<RunMoveState> {
     with_immediate_tx(conn, run_id, |tx| {
@@ -418,7 +419,7 @@ pub fn record_late_no_stop_it(
         st.late_no_stop_pressed = true;
         st.late_no_hold = false;
         if !st.stopped_by_person {
-            st.pending_report = Some("stopped".into());
+            st.pending_report = Some(stopped_report_json.to_owned());
         }
         save_state(tx, &st, now)?;
         Ok(st)
@@ -446,10 +447,9 @@ pub fn mark_report_in_flight(
                 Ok(Some(report_json))
             }
             OutboundAction::SendStoppedReport => {
-                let payload = st
-                    .pending_report
-                    .clone()
-                    .unwrap_or_else(|| "stopped".into());
+                let Some(payload) = st.pending_report.clone() else {
+                    return Ok(None);
+                };
                 st.report_in_flight = true;
                 st.begun = BegunState::ReportMayHaveGoneOut {
                     block_id: block_id.to_owned(),
@@ -464,7 +464,8 @@ pub fn mark_report_in_flight(
     })
 }
 
-/// Clears `pending_report` and `report_in_flight` after the server accepts the report.
+/// Clears `pending_report`, `report_in_flight`, and `late_no_stop_pressed` after the server
+/// accepts the report so an accepted report is never resent.
 pub fn clear_accepted_report(
     conn: &mut Connection,
     run_id: &str,
@@ -474,6 +475,8 @@ pub fn clear_accepted_report(
         let mut st = load_state(tx, run_id)?;
         st.pending_report = None;
         st.report_in_flight = false;
+        st.late_no_stop_pressed = false;
+        st.late_no_hold = false;
         save_state(tx, &st, now)?;
         Ok(st)
     })

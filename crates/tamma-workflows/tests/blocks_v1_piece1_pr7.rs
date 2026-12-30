@@ -107,11 +107,22 @@ fn sent_start_persists_across_restart_and_never_starts_old_way() {
         assert!(!restart_recovery::may_start_old_way(&conn, "thread-1", "demo", false).unwrap());
         assert!(!restart_recovery::may_start_old_way(&conn, "thread-1", "demo", true).unwrap());
 
+        // Duplicate unresolved start for the same work with a DIFFERENT run_id is refused.
+        assert!(restart_recovery::record_start_sent(
+            &mut conn, "thread-1", "demo", "run-s2", "t1b"
+        )
+        .is_err());
+
         // Different work may still start the old way.
         assert!(restart_recovery::may_start_old_way(&conn, "thread-2", "demo", false).unwrap());
 
+        // Stale clearance for a non-matching run_id does NOT clear `run-s1`.
+        restart_recovery::clear_sent_start(&mut conn, "thread-1", "demo", "run-stale", "t1c")
+            .unwrap();
+        assert!(!restart_recovery::may_start_old_way(&conn, "thread-1", "demo", false).unwrap());
+
         // Once the person ends the unresolved start (or server clearly refuses it), old way is allowed.
-        restart_recovery::clear_sent_start(&mut conn, "thread-1", "demo", "t2").unwrap();
+        restart_recovery::clear_sent_start(&mut conn, "thread-1", "demo", "run-s1", "t2").unwrap();
         assert!(restart_recovery::may_start_old_way(&conn, "thread-1", "demo", false).unwrap());
     }
 }
@@ -143,7 +154,13 @@ fn four_observer_and_restart_persistence_regressions() {
 
         // Person presses "Stop it" on the late-no card -> reports `stopped` for the open block;
         // then server answers 403 clear refusal.
-        one_move::record_late_no_stop_it(&mut conn, "run-r1", "t2b").unwrap();
+        one_move::record_late_no_stop_it(
+            &mut conn,
+            "run-r1",
+            r#"{"run_id":"run-r1","block":"b1","number":1,"result":"stopped","state":{}}"#,
+            "t2b",
+        )
+        .unwrap();
         let after_refusal = one_move::on_report_clearly_refused(&mut conn, "run-r1", "t3").unwrap();
         assert!(!after_refusal.report_in_flight);
         assert!(after_refusal.late_no_stop_pressed);

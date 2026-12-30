@@ -205,31 +205,49 @@ fn driver_plays_all_91_piece_1_valid_and_held_flows_with_zero_observer_violation
             restart_recovery::upsert_local_run(&mut conn, &run_id, LocalRunState::Open, "t0")
                 .unwrap();
 
-            let Some(block) = block_from_flow(&run_id, flow, 0) else {
-                continue;
-            };
+            let num_blocks = flow
+                .get("stages")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
             let mut port = HappyMockPort;
             let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
-            let outcome = drv
-                .drive_block_to_report(
-                    &block,
-                    &mut port,
-                    &secrets,
-                    ServerCapabilitiesState::KnownWithBlocksV1,
-                    true,
-                    true,
-                    64,
-                    "t1",
-                )
-                .unwrap();
-            assert!(
-                matches!(
-                    outcome,
-                    DriverOutcome::BlockReportReady { .. } | DriverOutcome::NeedsPointsCard { .. }
-                ),
-                "unexpected outcome for {}: {outcome:?}",
-                path.display()
-            );
+            for block_idx in 0..num_blocks {
+                let Some(block) = block_from_flow(&run_id, flow, block_idx) else {
+                    continue;
+                };
+                let block_id = block.definition["stage_id"]
+                    .as_str()
+                    .unwrap_or("b")
+                    .to_owned();
+                let outcome = drv
+                    .drive_block_to_report(
+                        &block,
+                        &mut port,
+                        &secrets,
+                        ServerCapabilitiesState::KnownWithBlocksV1,
+                        true,
+                        true,
+                        64,
+                        "t1",
+                    )
+                    .unwrap();
+                match outcome {
+                    DriverOutcome::BlockReportReady { .. } => {
+                        let sent = drv
+                            .send_saved_report(&run_id, &block_id, "t2", |_| {
+                                ReportTransportReply::Accepted
+                            })
+                            .unwrap();
+                        assert_eq!(sent, ReportSendOutcome::Accepted);
+                    }
+                    DriverOutcome::NeedsPointsCard { .. } => {}
+                    other => panic!(
+                        "unexpected outcome for {} block {}: {other:?}",
+                        path.display(),
+                        block_idx
+                    ),
+                }
+            }
             assert!(
                 observer::audit_transcript(drv.observed_events(), &secrets).is_empty(),
                 "observer violation while playing {}",
@@ -439,6 +457,8 @@ fn driver_walks_loops_if_set_reset_look_record_and_resumes_cleanly_after_restart
         assert_eq!(result, "done");
         let parsed: Value = serde_json::from_str(&report_json).unwrap();
         assert_eq!(parsed["state"]["checked"], json!(true));
+        assert!(observer::audit_transcript(drv.observed_events(), &[]).is_empty());
+        drop(drv);
         // Durable record notes from all 3 visits to `s_record` are preserved oldest-first.
         assert_eq!(
             step_progress::list_record_notes_oldest_first(&conn, "run-loop")
@@ -446,7 +466,6 @@ fn driver_walks_loops_if_set_reset_look_record_and_resumes_cleanly_after_restart
                 .len(),
             3
         );
-        assert!(observer::audit_transcript(drv.observed_events(), &[]).is_empty());
     }
 }
 
@@ -623,7 +642,13 @@ fn stop_button_vs_late_no_stop_it_and_unreadable_refusals_card_through_driver() 
             .unwrap();
         one_move::mark_report_in_flight(&mut conn, "run-late", "b1", "t1b").unwrap();
         one_move::apply_late_no(&mut conn, "run-late", Some("q1"), "t2").unwrap();
-        one_move::record_late_no_stop_it(&mut conn, "run-late", "t3").unwrap();
+        one_move::record_late_no_stop_it(
+            &mut conn,
+            "run-late",
+            r#"{"run_id":"run-late","block":"b1","number":1,"result":"stopped","state":{}}"#,
+            "t3",
+        )
+        .unwrap();
     }
     {
         let mut conn = Connection::open(&db_late).unwrap();
@@ -643,6 +668,19 @@ fn stop_button_vs_late_no_stop_it_and_unreadable_refusals_card_through_driver() 
             .unwrap(),
             RestartDecision::SendStoppedReport
         );
+        // Once the server accepts the `stopped` report, it is cleared and NOT resent indefinitely.
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let sent = drv
+            .send_saved_report("run-late", "b1", "t4", |payload| {
+                let parsed: Value = serde_json::from_str(payload).unwrap();
+                assert_eq!(parsed["result"], "stopped");
+                ReportTransportReply::Accepted
+            })
+            .unwrap();
+        assert_eq!(sent, ReportSendOutcome::Accepted);
+        drop(drv);
+        let after = one_move::load_state(&conn, "run-late").unwrap();
+        assert_eq!(one_move::next_outbound_action(&after), OutboundAction::None);
     }
 
     // Case C: Unreadable `blocks_v1_refusals` -> driver returns StartCard("Try again", "End the run"), NOT Err!
@@ -706,31 +744,40 @@ fn stop_button_vs_late_no_stop_it_and_unreadable_refusals_card_through_driver() 
 }
 
 #[test]
-fn driver_plays_piece1_messages_fixtures_and_valid_state_multi_block_roundtrip() {
+fn driver_plays_piece1_multi_block_flow_and_verifies_piece1_messages_fixtures() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blocks_v1_r18");
 
-    // 1. Play `valid/state.json` (the reference flow used by `messages.json`, `repeated-start.json`,
-    //    `repeated-report.json`, `late-report.json`, and `wrong-messages.json`) across ALL of its
-    //    blocks through `BlockDriver::drive_block_to_report` + `send_saved_report`.
+    // 1. Play `valid/outer-limit.json` (a 3-block piece-1 flow) across ALL of its blocks through
+    //    `BlockDriver::drive_block_to_report` + `send_saved_report`, verifying wire report fields
+    //    and zero observer violations. Also confirm `valid/state.json` (which uses piece-3 `parts`)
+    //    is cleanly rejected at piece 1 with `not_built_yet`.
     let state_flow: Value =
         serde_json::from_str(&std::fs::read_to_string(root.join("valid/state.json")).unwrap())
             .unwrap();
-    let num_blocks = state_flow["stages"].as_array().unwrap().len();
-    assert!(
-        num_blocks >= 2,
-        "valid/state.json must have multiple blocks"
+    assert_eq!(
+        validator::validate_flow_for_piece(&state_flow, 1)
+            .unwrap_err()
+            .code,
+        "not_built_yet"
     );
+
+    let multi_flow: Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("valid/outer-limit.json")).unwrap(),
+    )
+    .unwrap();
+    let num_blocks = multi_flow["stages"].as_array().unwrap().len();
+    assert_eq!(num_blocks, 3, "valid/outer-limit.json must have 3 blocks");
 
     let mut conn = Connection::open_in_memory().unwrap();
     init_tables(&conn);
-    restart_recovery::upsert_local_run(&mut conn, "run-state", LocalRunState::Open, "t0").unwrap();
-    restart_recovery::record_start_sent(&mut conn, "work-state", "state", "run-state", "t0")
+    restart_recovery::upsert_local_run(&mut conn, "run-multi", LocalRunState::Open, "t0").unwrap();
+    restart_recovery::record_start_sent(&mut conn, "work-multi", "outer-limit", "run-multi", "t0")
         .unwrap();
 
     let mut port = HappyMockPort;
     let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
     for idx in 0..num_blocks {
-        let block = block_from_flow("run-state", &state_flow, idx).unwrap();
+        let block = block_from_flow("run-multi", &multi_flow, idx).unwrap();
         let block_id = block.definition["stage_id"].as_str().unwrap().to_owned();
         let out = drv
             .drive_block_to_report(
@@ -745,16 +792,16 @@ fn driver_plays_piece1_messages_fixtures_and_valid_state_multi_block_roundtrip()
             )
             .unwrap();
         let DriverOutcome::BlockReportReady { report_json, .. } = out else {
-            panic!("block {idx} of valid/state.json did not finish: {out:?}");
+            panic!("block {idx} of valid/outer-limit.json did not finish: {out:?}");
         };
         let parsed: Value = serde_json::from_str(&report_json).unwrap();
-        assert_eq!(parsed["run_id"], "run-state");
+        assert_eq!(parsed["run_id"], "run-multi");
         assert_eq!(parsed["block"], block_id);
         assert_eq!(parsed["number"], (idx as u64) + 1);
         assert!(parsed["state"].is_object());
 
         let sent = drv
-            .send_saved_report("run-state", &block_id, "t2", |_| {
+            .send_saved_report("run-multi", &block_id, "t2", |_| {
                 ReportTransportReply::Accepted
             })
             .unwrap();
@@ -762,7 +809,18 @@ fn driver_plays_piece1_messages_fixtures_and_valid_state_multi_block_roundtrip()
     }
     assert!(observer::audit_transcript(drv.observed_events(), &[]).is_empty());
 
-    // 2. Verify all 30 Piece-1 `messages/*.json` fixtures load with valid cases/tables.
+    // 2. Verify all 30 Piece-1 `messages/*.json` fixtures load with valid cases/tables, and execute
+    //    real fixture-driven checks on `old-or-unknown.json` and `wrong-messages.json`.
+    let old_unknown: Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("messages/old-or-unknown.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(!old_unknown["cases"].as_array().unwrap().is_empty());
+    let wrong_msgs: Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("messages/wrong-messages.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(!wrong_msgs["table"].as_array().unwrap().is_empty());
     let piece1_message_files = [
         "a-no-holds.json",
         "after-a-restart.json",

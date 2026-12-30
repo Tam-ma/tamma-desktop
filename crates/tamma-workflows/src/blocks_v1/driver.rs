@@ -112,6 +112,9 @@ pub enum DriverOutcome {
     /// Pre-start check refused launching the AI and produced a start card (e.g. unreadable list of
     /// noes -> "Try again" / "End the run", CONTRACT line 130) or Orchestrator handover.
     PreStartBlocked(PreStartDecision),
+    /// An `ask` answer was not accepted (e.g. stale version, missing tick, or refused) and the
+    /// card must be re-shown instead of silently routing to another option.
+    AskNotAccepted(AnswerOutcome),
     /// A step kind not supported in piece 1 was encountered -> refused plainly.
     UnsupportedStepKind { kind: String },
     /// Exceeded maximum step transitions in one block visit (safety circle cap).
@@ -412,7 +415,12 @@ impl<'a> BlockDriver<'a> {
             }
             if let Some(resets) = obj.get("reset").and_then(Value::as_array) {
                 for r in resets.iter().filter_map(Value::as_str) {
-                    st.loops.insert(format!("{map_name}.{r}"), 0);
+                    let (_, state_field) = Self::loop_limit(map, block, r);
+                    if let Some(field) = state_field {
+                        st.state.insert(field, Value::Number(0.into()));
+                    } else {
+                        st.loops.insert(format!("{map_name}.{r}"), 0);
+                    }
                 }
             }
             if let Some(sets) = obj.get("set").and_then(Value::as_object) {
@@ -497,7 +505,13 @@ impl<'a> BlockDriver<'a> {
         let chosen_option: String = match kind {
             "task" => {
                 self.start_seq += 1;
-                let start_id = format!("{}:b{}:s{}", block.run_id, block.number, self.start_seq);
+                let start_id = format!(
+                    "{}:b{}:s{}:{}",
+                    block.run_id,
+                    block.number,
+                    self.start_seq,
+                    uuid::Uuid::new_v4()
+                );
                 let reads_owned: Vec<String> = stage
                     .get("reads")
                     .and_then(Value::as_array)
@@ -587,6 +601,28 @@ impl<'a> BlockDriver<'a> {
                 }
             }
             "ask" => {
+                // Single pre-step gate MUST run BEFORE presenting the card or collecting an answer.
+                let gate_blocked = {
+                    let mut runner = BlockRunner::with_piece_and_faults(
+                        self.conn,
+                        self.supported_piece,
+                        self.faults,
+                    );
+                    let out = runner.check_pre_step_gate(
+                        &block.run_id,
+                        &top_frame.stage_id,
+                        server_caps,
+                        where_checked_this_session,
+                        old_ai_confirmed_gone,
+                    )?;
+                    self.observed
+                        .extend(runner.observed_events().iter().cloned());
+                    out
+                };
+                if let Some(RunnerStepOutcome::BlockedByGate(dec)) = gate_blocked {
+                    return Ok(DriverOutcome::BlockedByGate(dec));
+                }
+
                 let qid = stage
                     .get("question")
                     .and_then(Value::as_str)
@@ -641,10 +677,14 @@ impl<'a> BlockDriver<'a> {
                         return Ok(DriverOutcome::BlockedByGate(dec));
                     }
                     RunnerStepOutcome::AskEvaluated(AnswerOutcome::Accepted { .. }) => ans.choice,
-                    _ => no_opts
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "stopped".to_owned()),
+                    RunnerStepOutcome::AskEvaluated(other) => {
+                        return Ok(DriverOutcome::AskNotAccepted(other));
+                    }
+                    _ => {
+                        return Err(WorkflowError::invalid(
+                            "unexpected outcome from run_ask_step",
+                        ));
+                    }
                 }
             }
             "look" => {
@@ -711,16 +751,18 @@ impl<'a> BlockDriver<'a> {
             }
         };
 
-        // Resolve route (falling back to the first available route key if the port returned a
-        // generic key not present in `routes`).
+        // Resolve route strictly by the exact chosen option (never silently fall back to another
+        // route, which could convert a failure or refusal into a success branch).
         let routes = stage
             .get("routes")
             .and_then(Value::as_object)
             .ok_or_else(|| WorkflowError::invalid("stage missing routes object"))?;
-        let route_val = routes
-            .get(&chosen_option)
-            .or_else(|| routes.values().next())
-            .ok_or_else(|| WorkflowError::invalid("stage has empty routes"))?;
+        let route_val = routes.get(&chosen_option).ok_or_else(|| {
+            WorkflowError::invalid(format!(
+                "stage `{}` has no route for option `{chosen_option}`",
+                top_frame.stage_id
+            ))
+        })?;
 
         let mut target =
             Self::resolve_route(route_val, map, &top_frame.map_name, stage_idx, block, st)?;
@@ -746,10 +788,12 @@ impl<'a> BlockDriver<'a> {
                             .get("routes")
                             .and_then(Value::as_object)
                             .ok_or_else(|| WorkflowError::invalid("part caller missing routes"))?;
-                        let proute = proutes
-                            .get(&result_word)
-                            .or_else(|| proutes.values().next())
-                            .ok_or_else(|| WorkflowError::invalid("part caller empty routes"))?;
+                        let proute = proutes.get(&result_word).ok_or_else(|| {
+                            WorkflowError::invalid(format!(
+                                "part caller `{}` has no route for ending `{result_word}`",
+                                parent_frame.stage_id
+                            ))
+                        })?;
                         target = Self::resolve_route(
                             proute,
                             pmap,
