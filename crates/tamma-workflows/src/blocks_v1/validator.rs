@@ -943,6 +943,20 @@ fn validate_way_for_piece(
     if has_end && obj.contains_key("loop") {
         return Err(ValidationError::not_built_yet(at));
     }
+    if obj.contains_key("loop") && !obj.contains_key("else") {
+        return Err(ValidationError::new(
+            "loop_without_else",
+            at,
+            "loop route must include `else`",
+        ));
+    }
+    if obj.contains_key("else") && !obj.contains_key("loop") {
+        return Err(ValidationError::new(
+            "bad_way",
+            at,
+            "`else` requires a `loop` limit or an `if` test",
+        ));
+    }
 
     for str_key in ["goto", "end", "loop", "because"] {
         if let Some(val) = obj.get(str_key) {

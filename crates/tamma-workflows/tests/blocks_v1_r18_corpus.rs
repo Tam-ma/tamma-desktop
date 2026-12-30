@@ -103,6 +103,7 @@ fn r18_corpus_hash_and_piece1_validation() {
         "type_not_allowed",
         "name_twice",
     ];
+    let mut missed_invalid = Vec::new();
     for path in &invalid_files {
         let raw_text = std::fs::read_to_string(path).unwrap();
         // Deeply nested invalid fixtures (e.g. `bad_way` too deep) exceed serde_json's recursion
@@ -120,15 +121,21 @@ fn r18_corpus_hash_and_piece1_validation() {
         let flow = raw.get("flow").unwrap_or(&raw);
         let raw_odd = validator::check_raw_json_odd_values(&raw_text);
         let res = validator::validate_flow_for_piece(flow, 1);
-        if expect.iter().any(|c| runtime_shape_codes.contains(c)) {
-            assert!(
-                raw_odd.is_err() || res.is_err(),
-                "invalid/{} expected one of {:?} but runtime validator accepted it",
+        if expect.iter().any(|c| runtime_shape_codes.contains(c)) && raw_odd.is_ok() && res.is_ok()
+        {
+            missed_invalid.push(format!(
+                "invalid/{} expected {:?}",
                 path.file_name().unwrap().to_string_lossy(),
                 expect
-            );
+            ));
         }
     }
+    assert!(
+        missed_invalid.is_empty(),
+        "runtime validator accepted {} invalid fixture(s):\n{}",
+        missed_invalid.len(),
+        missed_invalid.join("\n")
+    );
 
     // 4. `cases/`: every `expect: []` case must either pass piece 1 (`Ok`) or be `not_built_yet`.
     let case_files = json_files(&root.join("cases"));
