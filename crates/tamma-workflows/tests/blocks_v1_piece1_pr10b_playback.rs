@@ -1555,6 +1555,96 @@ fn play_who_checks(name: &str, exp: &str) -> Result<CaseDisposition, String> {
         provider: "prov-a".into(),
     };
     who_checks::record_work_author(&mut conn, "r-wc", "b1/write", 1, &author, "t0").unwrap();
+
+    if name == "two authors, and the model of one of them would check in a fresh start" {
+        let author2 = AuthorRecord {
+            conversation_id: "conv-b".into(),
+            model: "model-b".into(),
+            provider: "prov-a".into(),
+        };
+        who_checks::record_work_author(&mut conn, "r-wc", "b1/write", 2, &author2, "t1").unwrap();
+        let cand = CheckerIdentity {
+            conversation_id: "conv-c".into(),
+            model: "model-a".into(),
+            provider: "prov-a".into(),
+            is_fresh_start: true,
+        };
+        let dec = who_checks::evaluate_checker(
+            &conn,
+            "r-wc",
+            "b1/write",
+            2,
+            WhoMayCheck::OtherModel,
+            &cand,
+        )
+        .unwrap();
+        if !matches!(dec, CheckerEligibility::Refused { .. }) {
+            return Err(format!(
+                "who-checks / `{name}`: author1 model must be refused, got {dec:?}"
+            ));
+        }
+        if exp != "{\"fits\":false}" {
+            return Err(format!(
+                "who-checks / `{name}`: expected fits:false, got `{exp}`"
+            ));
+        }
+        return Ok(CaseDisposition::Played);
+    }
+
+    if name == "two authors, and one of their conversations goes on" {
+        let cand = CheckerIdentity {
+            conversation_id: "conv-a".into(),
+            model: "model-a".into(),
+            provider: "prov-a".into(),
+            is_fresh_start: false,
+        };
+        let dec = who_checks::evaluate_checker(
+            &conn,
+            "r-wc",
+            "b1/write",
+            1,
+            WhoMayCheck::AnyFreshStart,
+            &cand,
+        )
+        .unwrap();
+        if !matches!(dec, CheckerEligibility::Refused { .. }) {
+            return Err(format!(
+                "who-checks / `{name}`: continuing author conversation must be refused, got {dec:?}"
+            ));
+        }
+        if exp != "{\"counts\":false}" {
+            return Err(format!(
+                "who-checks / `{name}`: expected counts:false, got `{exp}`"
+            ));
+        }
+        return Ok(CaseDisposition::Played);
+    }
+
+    if name == "a flow names a model for its check" {
+        let err = validator::validate_flow_for_piece(
+            &json!({
+                "form": "blocks.v1",
+                "form_version": "4.0",
+                "piece": 1,
+                "model": "gpt-forced"
+            }),
+            1,
+        )
+        .unwrap_err();
+        if err.code != "unknown_field" {
+            return Err(format!(
+                "who-checks / `{name}`: flow naming model must be refused, got {}",
+                err.code
+            ));
+        }
+        if exp != "{\"the_setting_changes\":false}" {
+            return Err(format!(
+                "who-checks / `{name}`: expected the_setting_changes:false, got `{exp}`"
+            ));
+        }
+        return Ok(CaseDisposition::Played);
+    }
+
     let cand = CheckerIdentity {
         conversation_id: "conv-b".into(),
         model: "model-b".into(),
