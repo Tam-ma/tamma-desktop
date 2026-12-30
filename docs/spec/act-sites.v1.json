@@ -411,6 +411,30 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-brain-client/src/blocks_v1.rs",
+      "function": "<module>",
+      "kind": "network",
+      "site": "http: reqwest::Client,"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/blocks_v1.rs",
+      "function": "apply_headers",
+      "kind": "network",
+      "site": "fn apply_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/blocks_v1.rs",
+      "function": "new",
+      "kind": "network",
+      "site": "http: reqwest::Client::new(),"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-brain-client/src/client.rs",
       "function": "<module>",
       "kind": "network",
@@ -7098,13 +7122,21 @@
       "file": "crates/tamma-workflows/src/blocks_v1/safety.rs",
       "function": "ensure_tables",
       "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/safety.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
       "site": "conn.execute_batch("
     },
     {
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/safety.rs",
-      "function": "save_cleaned_version",
+      "function": "save_cleaned_version_with_part_flag",
       "kind": "durable_state",
       "site": "conn.execute("
     },

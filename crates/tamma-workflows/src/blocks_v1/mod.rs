@@ -14,6 +14,7 @@ pub mod pre_start;
 pub mod project_areas;
 pub mod refusals;
 pub mod restart_recovery;
+pub mod runner;
 pub mod safety;
 pub mod step_progress;
 pub mod taken_back;

@@ -25,6 +25,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_types))]
 
 pub mod auth_flow;
+pub mod blocks_v1;
 pub mod client;
 pub mod device;
 pub mod devruns;

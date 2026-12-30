@@ -145,6 +145,44 @@ pub fn record_outside_change(
     })
 }
 
+/// Durably records an outside-changed file entry even when its content (or its filename itself)
+/// cannot be shown due to private values:
+/// - Never drops the outside-change attribution.
+/// - If `path_name` itself contains a private value or cannot be cleaned, records
+///   `"a file was changed from outside (name hidden)"` (plus `"; content hidden"` if applicable).
+/// - If `path_name` is clean and `content_hidden == true`, names the path and explicitly states
+///   `"changed from outside; content hidden"`.
+#[allow(clippy::too_many_arguments)]
+pub fn record_outside_change_entry(
+    conn: &mut Connection,
+    run_id: &str,
+    item_key: &str,
+    version: u32,
+    path_name: &str,
+    content_hidden: bool,
+    private_values: &[String],
+    now: &str,
+) -> Result<String> {
+    let summary = match safety::scan_and_clean(path_name, private_values) {
+        Ok(cleaned) if cleaned.redacted_count == 0 && !cleaned.text.trim().is_empty() => {
+            if content_hidden {
+                format!("{} (changed from outside; content hidden)", cleaned.text)
+            } else {
+                format!("{} (changed from outside)", cleaned.text)
+            }
+        }
+        _ => {
+            if content_hidden {
+                "a file was changed from outside (name hidden; content hidden)".to_owned()
+            } else {
+                "a file was changed from outside (name hidden)".to_owned()
+            }
+        }
+    };
+    record_outside_change(conn, run_id, item_key, version, &summary, &[], now)?;
+    Ok(summary)
+}
+
 /// Returns the durable outside-change summary for `(run_id, item_key, version)`, if any.
 pub fn outside_change_summary(
     conn: &Connection,
