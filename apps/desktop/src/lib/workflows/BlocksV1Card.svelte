@@ -12,11 +12,20 @@
   interface Props {
     card: BlocksV1CardModel;
     lastAnswerState?: LastAnswerButtonState;
+    submitting?: boolean;
+    feedbackMessage?: string | null;
     onChoose?: (optionId: string, payload: { tickChecked: boolean; words?: string }) => void;
     onLastAnswerAction?: (action: 'end_the_run' | 'no_not_this') => void;
   }
 
-  let { card, lastAnswerState, onChoose, onLastAnswerAction }: Props = $props();
+  let {
+    card,
+    lastAnswerState,
+    submitting = false,
+    feedbackMessage = null,
+    onChoose,
+    onLastAnswerAction,
+  }: Props = $props();
 
   let tickChecked = $state(false);
   let wordsByOption = $state<Record<string, string>>({});
@@ -36,6 +45,7 @@
   );
 
   function canSubmit(opt: BlocksV1CardOption): boolean {
+    if (submitting) return false;
     if (opt.takesWords === 'must_be_filled') {
       return (wordsByOption[opt.id] ?? '').trim().length > 0;
     }
@@ -168,6 +178,12 @@
     {/each}
   </div>
 
+  {#if feedbackMessage}
+    <p class="blocks-v1-action-feedback" role="status" data-testid="blocks-v1-action-feedback">
+      {feedbackMessage}
+    </p>
+  {/if}
+
   {#if lastAnswerBtn}
     <div class="blocks-v1-last-answer-bar" data-testid="blocks-v1-last-answer-bar">
       {#if lastAnswerBtn.summary || lastAnswerBtn.author}
@@ -177,6 +193,7 @@
       {/if}
       <button
         type="button"
+        disabled={submitting}
         onclick={() => onLastAnswerAction?.(lastAnswerBtn.action)}
         data-testid="blocks-v1-last-answer-button"
         data-ends-run={lastAnswerBtn.endsRun ? 'true' : 'false'}

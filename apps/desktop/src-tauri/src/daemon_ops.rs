@@ -304,40 +304,25 @@ pub enum DaemonOp {
     WorkflowCancel {
         workflow_id: String,
     },
-    /// Records a person's answer to a `blocks.v1` card (`blocks_v1.answer`).
+    /// Records a person's button click on a daemon-owned `blocks.v1` card (`blocks_v1.answer`).
+    /// The window sends ONLY `card_id`, `button_id`, `tick_checked`, and `words`; the daemon owns
+    /// every security-sensitive fact (open card, live work, button meaning, private values).
     BlocksV1Answer {
-        run_id: String,
-        question_id: String,
-        step_id: String,
-        choice: String,
-        #[serde(default)]
-        is_yes: bool,
+        card_id: String,
+        button_id: String,
         #[serde(default)]
         tick_checked: bool,
         #[serde(default)]
         words: Option<String>,
-        #[serde(default)]
-        work_showable: bool,
-        #[serde(default)]
-        shown_version: Option<u32>,
-        #[serde(default)]
-        shown_digest: Option<String>,
-        #[serde(default)]
-        shown_open_points: Option<Vec<Value>>,
-        #[serde(default)]
-        live_version: Option<u32>,
-        #[serde(default)]
-        live_digest: Option<String>,
     },
     /// Stops a `blocks.v1` run (`blocks_v1.stop`).
     BlocksV1Stop {
         run_id: String,
     },
-    /// Applies late-No semantics against the last onward answer (`blocks_v1.late_no`).
+    /// Applies late-No semantics against the daemon's record of the last answered question
+    /// (`blocks_v1.late_no`).
     BlocksV1LateNo {
         run_id: String,
-        #[serde(default)]
-        last_question_id: Option<String>,
     },
     /// Fetches exact cleaned check text for `(run_id, step_id, version)` (`blocks_v1.check_text`).
     BlocksV1CheckText {
@@ -2724,44 +2709,16 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "workflow.cancel"
         }
         DaemonOp::BlocksV1Answer {
-            run_id,
-            question_id,
-            step_id,
-            choice,
-            is_yes,
+            card_id,
+            button_id,
             tick_checked,
             words,
-            work_showable,
-            shown_version,
-            shown_digest,
-            shown_open_points,
-            live_version,
-            live_digest,
         } => {
-            m.insert("run_id".into(), json!(id("run_id", run_id)?));
-            m.insert("question_id".into(), json!(id("question_id", question_id)?));
-            m.insert("step_id".into(), json!(id("step_id", step_id)?));
-            m.insert("choice".into(), json!(id("choice", choice)?));
-            m.insert("is_yes".into(), json!(is_yes));
+            m.insert("card_id".into(), json!(id("card_id", card_id)?));
+            m.insert("button_id".into(), json!(id("button_id", button_id)?));
             m.insert("tick_checked".into(), json!(tick_checked));
             if let Some(w) = words {
                 m.insert("words".into(), json!(w));
-            }
-            m.insert("work_showable".into(), json!(work_showable));
-            if let Some(v) = shown_version {
-                m.insert("shown_version".into(), json!(v));
-            }
-            if let Some(d) = shown_digest {
-                m.insert("shown_digest".into(), json!(d));
-            }
-            if let Some(pts) = shown_open_points {
-                m.insert("shown_open_points".into(), json!(pts));
-            }
-            if let Some(v) = live_version {
-                m.insert("live_version".into(), json!(v));
-            }
-            if let Some(d) = live_digest {
-                m.insert("live_digest".into(), json!(d));
             }
             "blocks_v1.answer"
         }
@@ -2769,17 +2726,8 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             "blocks_v1.stop"
         }
-        DaemonOp::BlocksV1LateNo {
-            run_id,
-            last_question_id,
-        } => {
+        DaemonOp::BlocksV1LateNo { run_id } => {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
-            if let Some(qid) = last_question_id {
-                m.insert(
-                    "last_question_id".into(),
-                    json!(id("last_question_id", qid)?),
-                );
-            }
             "blocks_v1.late_no"
         }
         DaemonOp::BlocksV1CheckText {

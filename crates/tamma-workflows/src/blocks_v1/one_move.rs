@@ -325,7 +325,7 @@ pub fn apply_late_no(
                     )?;
                     if has_answers > 0 {
                         tx.execute(
-                            "DELETE FROM blocks_v1_answers WHERE run_id = ?1 AND question_id = ?2 AND is_yes = 1",
+                            "DELETE FROM blocks_v1_answers WHERE run_id = ?1 AND question_id = ?2",
                             params![run_id, qid],
                         )?;
                     }

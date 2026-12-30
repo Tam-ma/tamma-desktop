@@ -575,6 +575,13 @@ pub struct WorkflowState {
     /// runs the full `cancel_cleanup` (design snapshot, temp, and worktree removal) — or temp-only
     /// cleanup when `full_cancel == false` — immediately upon releasing its slot.
     pub(crate) deferred_cleanups: Mutex<HashMap<String, Vec<(String, bool)>>>,
+    /// Daemon-owned `blocks.v1` private values (never supplied by the window).
+    pub(crate) blocks_v1_private_values: Mutex<Vec<String>>,
+    /// Daemon-owned live work reader `(run_id, reads_steps) -> Option<(version, digest)>` used at
+    /// `blocks_v1.answer` time to detect outside file changes (never supplied by the window).
+    #[allow(clippy::type_complexity)]
+    pub(crate) blocks_v1_live_work:
+        Mutex<Option<Arc<dyn Fn(&str, &[String]) -> Option<(u32, String)> + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for WorkflowState {
@@ -693,6 +700,8 @@ impl Workflows {
             devrun_test_cancels: Mutex::new(HashMap::new()),
             workflow_cancels_in_flight: Mutex::new(std::collections::HashSet::new()),
             deferred_cleanups: Mutex::new(HashMap::new()),
+            blocks_v1_private_values: Mutex::new(Vec::new()),
+            blocks_v1_live_work: Mutex::new(None),
         }));
         svc.reconcile_terminal_temp_dirs();
         // Records of held calls the rules allowed that a stop cut off before the store held
@@ -706,6 +715,20 @@ impl Workflows {
     /// Installs how to read this computer's device id, recorded with answers given here.
     pub fn set_local_device(&self, local: tamma_core::origin::LocalDeviceId) {
         *lock(&self.local_device) = Some(local);
+    }
+
+    /// Installs the daemon-owned list of private values used by `blocks.v1` cleaning.
+    pub fn set_blocks_v1_private_values(&self, values: Vec<String>) {
+        *lock(&self.blocks_v1_private_values) = values;
+    }
+
+    /// Installs the daemon-owned live work snapshot reader for `blocks.v1` approval verification.
+    #[allow(clippy::type_complexity)]
+    pub fn set_blocks_v1_live_work_reader(
+        &self,
+        reader: Arc<dyn Fn(&str, &[String]) -> Option<(u32, String)> + Send + Sync>,
+    ) {
+        *lock(&self.blocks_v1_live_work) = Some(reader);
     }
 
     /// The device an action by `principal` came from (see [`tamma_core::origin::device_of`]).
