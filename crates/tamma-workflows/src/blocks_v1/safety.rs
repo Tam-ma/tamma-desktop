@@ -354,7 +354,9 @@ pub fn clean_json_value_everywhere(
                     let mut suffix = 2usize;
                     loop {
                         let candidate = format!("{clean_k} #{suffix}");
-                        if !out.contains_key(&candidate) {
+                        let safe = scan_and_clean(&candidate, private_values)
+                            .is_ok_and(|c| c.redacted_count == 0);
+                        if safe && !out.contains_key(&candidate) {
                             break candidate;
                         }
                         suffix += 1;

@@ -928,45 +928,119 @@ fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swal
         Some("Body B with [REDACTED]")
     );
 
-    // 2. Put private values in EVERY text a flow can carry (title, option label, heading, brief,
-    //    `more`, setting, and JSON object keys) and pass through the single outbound cleaner.
-    let flow_surface = json!({
-        "title": format!("Approve {secret_a}"),
-        "option_label": format!("Yes for {secret_b}"),
-        "heading": format!("Heading {secret_a}"),
-        "brief": format!("Write about {secret_a} and {secret_b}"),
-        "more": format!("Details for {secret_b}"),
-        "setting": format!("mode-{secret_a}"),
-        "sections_map": {
-            format!("Key {secret_a}"): "first",
-            format!("Key {secret_b}"): "second",
-        }
+    // 2. Drive a REAL `BlockDriver` flow whose every flow text (title, option label, heading in
+    //    `sections`, brief, `more`, and setting) contains private values, and verify the driver's
+    //    real outbound card surface and wire report have ZERO leaks in `observer::audit_transcript`.
+    let mut settings = Map::new();
+    settings.insert(
+        format!("cfg_{secret_a}"),
+        json!({ "default": format!("val_{secret_b}") }),
+    );
+    let secret_block = ServerBlock {
+        run_id: "run-clean-flow".into(),
+        computer: "comp-1".into(),
+        flow: "clean-flow".into(),
+        version: "1.0.0".into(),
+        number: 1,
+        definition: json!({
+            "stage_id": "b1",
+            "options": ["done"],
+            "routes": { "done": { "end": "completed" } },
+            "state": {},
+            "inside": {
+                "stages": [
+                    {
+                        "stage_id": "s_task",
+                        "kind": "task",
+                        "brief": format!("Write about {secret_a} and {secret_b}"),
+                        "allowed_tools": [],
+                        "options": ["done", "not_allowed"],
+                        "routes": {
+                            "done": { "goto": "s_ask" },
+                            "not_allowed": { "end": "done" }
+                        }
+                    },
+                    {
+                        "stage_id": "s_ask",
+                        "kind": "ask",
+                        "question": format!("Approve {secret_a}?"),
+                        "title": format!("Title {secret_a}"),
+                        "more": format!("Details for {secret_b}"),
+                        "sections": [format!("Section {secret_a}"), format!("Section {secret_b}")],
+                        "options": ["yes"],
+                        "routes": { "yes": { "end": "done" } }
+                    }
+                ]
+            }
+        }),
+        parts: Map::new(),
+        settings,
+        texts: Map::new(),
+        ends_as_done: vec!["done".into()],
+        inputs: Map::new(),
+        initial_state: Map::new(),
+    };
+    let mut conn = Connection::open_in_memory().unwrap();
+    init_tables(&conn);
+    restart_recovery::upsert_local_run(&mut conn, "run-clean-flow", LocalRunState::Open, "t0")
+        .unwrap();
+    let mut port = HappyMockPort;
+    let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+    let out = drv
+        .drive_block_to_report(
+            &secret_block,
+            &mut port,
+            &private_values,
+            ServerCapabilitiesState::KnownWithBlocksV1,
+            true,
+            true,
+            16,
+            "t1",
+        )
+        .unwrap();
+    assert!(matches!(out, DriverOutcome::BlockReportReady { .. }));
+    assert!(
+        drv.observed_events()
+            .iter()
+            .any(|e| matches!(e, ObservedEvent::OutboundSurfaceObserved { .. })),
+        "driver must emit OutboundSurfaceObserved on card rendering"
+    );
+    assert!(observer::audit_transcript(drv.observed_events(), &private_values).is_empty());
+
+    // 3. Collision disambiguation never reintroduces a private value like `#2`.
+    let secrets_with_suffix = vec![secret_a.clone(), secret_b.clone(), "#2".to_owned()];
+    let colliding = json!({
+        format!("Key {secret_a}"): "first",
+        format!("Key {secret_b}"): "second",
     });
-    let cleaned = safety::clean_json_value_everywhere(&flow_surface, &private_values).unwrap();
-    let serialized = serde_json::to_string(&cleaned).unwrap();
-    assert!(!serialized.contains(&secret_a));
-    assert!(!serialized.contains(&secret_b));
-    // Both distinct keys survived cleaning via disambiguation instead of swallowing one another.
-    assert_eq!(cleaned["sections_map"].as_object().unwrap().len(), 2);
+    let cleaned_colliding =
+        safety::clean_json_value_everywhere(&colliding, &secrets_with_suffix).unwrap();
+    let colliding_str = serde_json::to_string(&cleaned_colliding).unwrap();
+    assert!(!colliding_str.contains("#2"));
+    assert_eq!(cleaned_colliding.as_object().unwrap().len(), 2);
 
-    // Clean surface passes observer audit with zero violations.
-    let clean_events = vec![ObservedEvent::OutboundSurfaceObserved {
-        surface: "card".into(),
-        raw_record: serialized,
-    }];
-    assert!(observer::audit_transcript(&clean_events, &private_values).is_empty());
-
-    // 3. Observer decodes JSON even with a leading space and catches JSON-escaped secrets in keys
-    //    and values.
-    let leaked_with_leading_space = vec![ObservedEvent::OutboundSurfaceObserved {
+    // 4. Observer decodes JSON even with a leading space and catches JSON-escaped secrets in BOTH
+    //    keys AND string values.
+    let leaked_key = vec![ObservedEvent::OutboundSurfaceObserved {
         surface: "card".into(),
         raw_record: r#"  {"\u0070riv-alpha-991":"ok"}"#.into(),
     }];
     assert_eq!(
-        observer::audit_transcript(&leaked_with_leading_space, &private_values),
+        observer::audit_transcript(&leaked_key, &private_values),
         vec![ObserverViolation::PrivateTextSentToServer {
             endpoint: "card".into(),
             leaked_value: secret_a,
+        }]
+    );
+    let leaked_value = vec![ObservedEvent::OutboundSurfaceObserved {
+        surface: "card".into(),
+        raw_record: r#"  {"body":"\u0070riv-beta-992"}"#.into(),
+    }];
+    assert_eq!(
+        observer::audit_transcript(&leaked_value, &private_values),
+        vec![ObserverViolation::PrivateTextSentToServer {
+            endpoint: "card".into(),
+            leaked_value: secret_b,
         }]
     );
 }

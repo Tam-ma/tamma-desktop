@@ -649,6 +649,35 @@ impl<'a> BlockDriver<'a> {
                     digest: "d1".into(),
                     open_points: vec![],
                 };
+                // Clean every flow-supplied card surface field (question/title, more, options,
+                // settings, and sections looked up by original heading) through the single
+                // outbound cleaner BEFORE showing the card, and emit `OutboundSurfaceObserved`.
+                let requested_sections: Vec<&str> = stage
+                    .get("sections")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let cleaned_sections = super::safety::lookup_and_clean_sections(
+                    &requested_sections,
+                    &[],
+                    private_values,
+                )?;
+                let raw_card_surface = serde_json::json!({
+                    "stage_id": top_frame.stage_id,
+                    "question": qid,
+                    "title": stage.get("title").cloned().unwrap_or(Value::Null),
+                    "more": stage.get("more").cloned().unwrap_or(Value::Null),
+                    "options": stage.get("options").cloned().unwrap_or(Value::Null),
+                    "settings": block.settings,
+                    "sections": cleaned_sections,
+                });
+                let cleaned_card_surface =
+                    super::safety::clean_json_value_everywhere(&raw_card_surface, private_values)?;
+                self.observed.push(ObservedEvent::OutboundSurfaceObserved {
+                    surface: format!("card:{}", top_frame.stage_id),
+                    raw_record: cleaned_card_surface.to_string(),
+                });
+
                 let ans = port.answer_question(stage, &card);
                 let ask_out = {
                     let mut runner = BlockRunner::with_piece_and_faults(
