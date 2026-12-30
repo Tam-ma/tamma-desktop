@@ -1050,7 +1050,7 @@ async fn checked_send_loop_wires_semantic_200_ask_where_counter_reset_and_exact_
                         json!({
                             "form_version": "4.0",
                             "piece": 1,
-                            "app_parts": [],
+                            "app_parts": {},
                             "run_id": "r-loop",
                             "flow": "demo",
                             "version": "1.0.0",
@@ -1080,7 +1080,7 @@ async fn checked_send_loop_wires_semantic_200_ask_where_counter_reset_and_exact_
                             json!({
                                 "form_version": "4.0",
                                 "piece": 1,
-                                "app_parts": [],
+                                "app_parts": {},
                                 "run_id": "r-loop",
                                 "flow": "demo",
                                 "version": "1.0.0",

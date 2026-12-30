@@ -1583,6 +1583,7 @@ impl<'a> BlockDriver<'a> {
     ) -> Result<(PersistedDriverState, String, TransitionTarget)> {
         let mut next_st = st.clone();
         next_st.last_chosen_option = Some(chosen_option.to_owned());
+        next_st.last_partial_option = None;
         let mut target =
             Self::resolve_route(route_val, map, map_name, stage_idx, block, &mut next_st)?;
 

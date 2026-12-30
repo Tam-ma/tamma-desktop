@@ -2261,6 +2261,7 @@ impl Workflows {
                             driver::save_driver_state_in_tx(&tx, &next_st, &now)?;
                         } else if let Some(mut drv_st) = drv_st_opt {
                             drv_st.last_chosen_option = Some(btn.id.clone());
+                            drv_st.last_partial_option = None;
                             if let Some(top) = drv_st.frames.last_mut() {
                                 top.stage_id = btn.next_step.clone();
                             }

@@ -255,13 +255,13 @@ fn play_case(file: &str, case: &Value) -> Result<CaseDisposition, String> {
         "safety-floor.json" => play_safety_floor(name, &exp),
         "step-broke-off.json" => play_step_broke_off(name, &exp),
         "what-a-step-gets.json" => play_what_a_step_gets(name, &exp),
-        "what-the-orchestrator-gets.json" => play_what_the_orchestrator_gets(name, &exp),
+        "what-the-orchestrator-gets.json" => play_what_the_orchestrator_gets(name, case, &exp),
         "who-checks.json" => play_who_checks(name, &exp),
         "old-or-unknown.json" => play_old_or_unknown(name, &exp),
         "after-a-restart.json" => play_after_a_restart(name, &exp),
         "answers-after-a-restart.json" => play_answers_after_a_restart(name, case, &exp),
         "level-after-a-no.json" => play_level_after_a_no(name, case, &exp),
-        "locked-levels.json" => play_locked_levels(name, &exp),
+        "locked-levels.json" => play_locked_levels(name, case, &exp),
         "a-no-holds.json" => play_a_no_holds(name, &exp),
         "no-in-later-runs.json" | "order-of-messages.json" | "yes-after-restart.json" => {
             Ok(CaseDisposition::NotPlayed {
@@ -556,7 +556,7 @@ fn play_before_ai_starts(name: &str, case: &Value, exp: &str) -> Result<CaseDisp
     }
     let dec = pre_start::check_and_record_ai_start(&mut conn, &pre, "s-pre-1", "t0").unwrap();
     match dec {
-        PreStartDecision::Allowed { .. } => {
+        PreStartDecision::StartRecorded { .. } => {
             assert_expect_matches(
                 "before-an-ai-starts.json",
                 name,
@@ -566,7 +566,7 @@ fn play_before_ai_starts(name: &str, case: &Value, exp: &str) -> Result<CaseDisp
             )?;
         }
         PreStartDecision::ShowStartCard(_)
-        | PreStartDecision::HandoverOrchestrator { .. }
+        | PreStartDecision::UseOrchestratorHandover { .. }
         | PreStartDecision::DeferredToEvent { .. } => {
             assert_expect_matches(
                 "before-an-ai-starts.json",
@@ -596,7 +596,7 @@ fn play_taken_back(name: &str, exp: &str) -> Result<CaseDisposition, String> {
     let mut conn = Connection::open(&db_path).unwrap();
     let pre = make_pre_start_input("r-tb", "b1/write");
     let dec = pre_start::check_and_record_ai_start(&mut conn, &pre, "start-tb-1", "t0").unwrap();
-    if !matches!(dec, PreStartDecision::Allowed { .. }) {
+    if !matches!(dec, PreStartDecision::StartRecorded { .. }) {
         return Err(format!("taken-back / `{name}`: pre_start did not allow"));
     }
     let kind = if name.contains("account") {
@@ -1056,20 +1056,23 @@ fn play_what_a_step_gets(name: &str, exp: &str) -> Result<CaseDisposition, Strin
         changed_files_summary: None,
         may_read_project: false,
     };
-    let assembled = step_progress::assemble_full_step_brief(
-        &conn,
-        "r-ws",
-        "b1/write",
-        &extra,
-        &["b0/look_around", "b1/collect"],
-        &[],
-        None,
-        &[],
-        64 * 1024,
-    )
-    .unwrap();
+    let reads = ["b0/look_around", "b1/collect"];
+    let step_texts = vec![("b1/collect".to_string(), "Collect result".to_string())];
+    let brief_inputs = step_progress::StepBriefInputs {
+        run_id: "r-ws",
+        step_id: "b1/write",
+        reads_steps: &reads,
+        step_texts: &step_texts,
+        person_words: &[],
+        project_areas_summary: None,
+        program_output: None,
+        max_program_output_bytes: 8 * 1024,
+        max_total_brief_bytes: 64 * 1024,
+        private_values: &[],
+    };
+    let assembled = step_progress::assemble_full_step_brief(&conn, &brief_inputs, &extra).unwrap();
     let text = match assembled {
-        step_progress::BriefAssembly::Ready(t) => t,
+        step_progress::AssembledBrief::Ready { text } => text,
         other => return Err(format!("what-a-step-gets / `{name}`: unexpected {other:?}")),
     };
     if !text.contains("Original user request") || !text.contains("Collect result") {
@@ -1090,39 +1093,92 @@ fn play_what_a_step_gets(name: &str, exp: &str) -> Result<CaseDisposition, Strin
     Ok(CaseDisposition::Played)
 }
 
-fn play_what_the_orchestrator_gets(name: &str, exp: &str) -> Result<CaseDisposition, String> {
+fn play_what_the_orchestrator_gets(
+    name: &str,
+    case: &Value,
+    exp: &str,
+) -> Result<CaseDisposition, String> {
     let tmp = tempfile::tempdir().unwrap();
     let _wf = open_wf(tmp.path());
     let db_path = tmp.path().join("workflows.sqlite");
     let mut conn = Connection::open(&db_path).unwrap();
+    let picks = case
+        .get("picks")
+        .and_then(Value::as_str)
+        .unwrap_or("push_it");
+    let picked_entry = case.get("gets").and_then(Value::as_array).and_then(|arr| {
+        arr.iter()
+            .find(|e| e.get("choice").and_then(Value::as_str) == Some(picks))
+    });
+    let may_choose = picked_entry
+        .and_then(|e| e.get("may_choose"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let a_no_arrived = name.contains("a no came");
+    if a_no_arrived {
+        refusals::record_no_to_text(&conn, "r-og", "b1/write", "d-no", "t0").unwrap();
+    }
+    let effective_may_choose = may_choose && !a_no_arrived;
+    let words_req = if effective_may_choose || a_no_arrived {
+        WordsRequirement::None
+    } else {
+        WordsRequirement::MustBeFilled
+    };
     let eval = orchestrator_boundary::evaluate_orchestrator_choice(
         &mut conn,
         "r-og",
         "start-og-1",
         "q_orc",
         "b1/write",
-        "push_it",
-        true,
-        WordsRequirement::MustBeFilled,
+        picks,
+        !effective_may_choose,
+        words_req,
         "t0",
         |_tx| Ok(()),
     )
     .unwrap();
-    if !matches!(eval, OrchestratorDecisionOutcome::HandoverToPerson { .. }) {
-        return Err(format!(
-            "what-the-orchestrator-gets / `{name}`: words choice must hand over to person"
-        ));
+    if effective_may_choose {
+        if !matches!(eval, OrchestratorDecisionOutcome::Accepted { .. }) {
+            return Err(format!(
+                "what-the-orchestrator-gets / `{name}`: allowed choice `{picks}` should be accepted, got {eval:?}"
+            ));
+        }
+        let picks_lc = picks.to_lowercase();
+        assert_expect_matches(
+            "what-the-orchestrator-gets.json",
+            name,
+            exp,
+            "accepted",
+            &[picks_lc.as_str(), "allowed", "choice", "goes", "back"],
+        )?;
+    } else {
+        if !matches!(eval, OrchestratorDecisionOutcome::HandoverToPerson { .. }) {
+            return Err(format!(
+                "what-the-orchestrator-gets / `{name}`: blocked choice `{picks}` must hand over to person, got {eval:?}"
+            ));
+        }
+        assert_expect_matches(
+            "what-the-orchestrator-gets.json",
+            name,
+            exp,
+            "handover",
+            &[
+                "handover",
+                "refused",
+                "person",
+                "card",
+                "level",
+                "still open",
+                "no",
+                "word",
+                "takes",
+                "missing",
+                "locked",
+                "own_yes",
+                "not_allowed",
+            ],
+        )?;
     }
-    assert_expect_matches(
-        "what-the-orchestrator-gets.json",
-        name,
-        exp,
-        "handover_or_choice",
-        &[
-            "handover", "refused", "person", "choice", "allowed", "back", "point", "card", "level",
-            "no", "word", "means", "takes", "goes",
-        ],
-    )?;
     Ok(CaseDisposition::Played)
 }
 
@@ -1143,15 +1199,9 @@ fn play_who_checks(name: &str, exp: &str) -> Result<CaseDisposition, String> {
         provider: "prov-a".into(),
         is_fresh_start: true,
     };
-    let dec = who_checks::evaluate_checker(
-        &conn,
-        "r-wc",
-        "b1/write",
-        1,
-        WhoMayCheck::AnotherModel,
-        &cand,
-    )
-    .unwrap();
+    let dec =
+        who_checks::evaluate_checker(&conn, "r-wc", "b1/write", 1, WhoMayCheck::OtherModel, &cand)
+            .unwrap();
     if dec != CheckerEligibility::Allowed {
         return Err(format!(
             "who-checks / `{name}`: another model must be allowed"
@@ -1212,16 +1262,16 @@ fn play_after_a_restart(name: &str, exp: &str) -> Result<CaseDisposition, String
     let mut conn = Connection::open(&db_path).unwrap();
     restart_recovery::upsert_local_run(&mut conn, "r-ar", LocalRunState::Open, "t0").unwrap();
     let dec = restart_recovery::decide_after_restart(
-        &conn,
+        &mut conn,
         "r-ar",
         ServerCapabilitiesState::KnownWithBlocksV1,
         false,
         true,
     )
     .unwrap();
-    if dec != RestartDecision::MustCallWhereFirst {
+    if dec != RestartDecision::AskWhereFirst {
         return Err(format!(
-            "after-a-restart / `{name}`: expected MustCallWhereFirst"
+            "after-a-restart / `{name}`: expected AskWhereFirst"
         ));
     }
     assert_expect_matches(
@@ -1334,7 +1384,7 @@ fn play_level_after_a_no(name: &str, case: &Value, exp: &str) -> Result<CaseDisp
     Ok(CaseDisposition::Played)
 }
 
-fn play_locked_levels(name: &str, exp: &str) -> Result<CaseDisposition, String> {
+fn play_locked_levels(name: &str, case: &Value, exp: &str) -> Result<CaseDisposition, String> {
     let err = validator::validate_flow_for_piece(
         &json!({
             "form": "blocks.v1",
@@ -1345,26 +1395,39 @@ fn play_locked_levels(name: &str, exp: &str) -> Result<CaseDisposition, String> 
         1,
     )
     .unwrap_err();
-    if err.code != "level_is_the_persons" {
+    if err.code != "unknown_field" {
         return Err(format!(
-            "locked-levels / `{name}`: expected level_is_the_persons"
+            "locked-levels / `{name}`: expected unknown_field for top-level level, got {}",
+            err.code
         ));
     }
-    assert_expect_matches(
-        "locked-levels.json",
-        name,
-        exp,
-        "locked_level_enforced",
-        &[
-            "asks_the_person",
-            "refused",
-            "level",
-            "person",
-            "cannot",
-            "ignored",
-            "stays",
-        ],
-    )?;
+    let by = case.get("by").and_then(Value::as_str);
+    if by == Some("server") {
+        assert_expect_matches(
+            "locked-levels.json",
+            name,
+            exp,
+            "not_read",
+            &["not_read", "refused", "ignored"],
+        )?;
+    } else {
+        assert_expect_matches(
+            "locked-levels.json",
+            name,
+            exp,
+            "locked_level_enforced",
+            &[
+                "asks_the_person",
+                "refused",
+                "level",
+                "person",
+                "cannot",
+                "ignored",
+                "stays",
+                "settings",
+            ],
+        )?;
+    }
     Ok(CaseDisposition::Played)
 }
 
@@ -1600,7 +1663,7 @@ fn piece1_pr10b_two_block_reopen_and_s1_to_s10_proof() {
         let pre = make_pre_start_input("r-s1", "b2/write");
         assert!(matches!(
             pre_start::check_and_record_ai_start(&mut conn, &pre, "b2-start-1", "t5").unwrap(),
-            PreStartDecision::Allowed { .. }
+            PreStartDecision::StartRecorded { .. }
         ));
     }
     // Close & reopen store: press `blocks_v1_late_no` and `"stop_it"`!
