@@ -894,7 +894,10 @@ fn validate_step_for_piece(step: &Value, at: &str) -> Result<(), ValidationError
     }
 
     if let Some(ak) = obj.get("action_key") {
-        if !ak.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64) {
+        if !ak
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.chars().count() <= 64)
+        {
             return Err(ValidationError::new(
                 "wrong_type",
                 format!("{at}.action_key"),
