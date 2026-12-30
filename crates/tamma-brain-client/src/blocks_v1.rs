@@ -125,8 +125,15 @@ pub struct ActiveRunsListed {
 /// Outcome of `POST /v1/runs/start`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunsStartOutcome {
-    /// Server handed out the first block (or returned the existing run on repeated start).
+    /// Server handed out the first block (or returned the existing open block on repeated start).
     Block(Value),
+    /// Repeated start found that this run has already ended (e.g. `ended: "cancelled"` per
+    /// `repeated-start.json`).
+    Ended(Value),
+    /// Server answered HTTP 200 with a JSON body that does not match the exact contract field set
+    /// (missing field, `null`, wrong type, extra field, or mixed kinds) -> "something the app
+    /// doesn't know".
+    UnknownAnswerShape,
     /// Server answered `no_block_version` (or HTTP 404 without a code on first send): caller may
     /// start the old way ONLY if [`can_fall_back_to_old_way`] returns `true` (flow's catalog
     /// entry has no `form_version`).
@@ -149,12 +156,181 @@ pub enum RunsStartOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunsCallOutcome {
     Ok(Value),
+    /// Server answered HTTP 200 with a JSON body that does not match the exact contract field set
+    /// -> "something the app doesn't know".
+    UnknownAnswerShape,
     UpgradeRequired426,
     ReauthRequired,
     SubscriptionRequired,
     UnknownRun,
-    RetryAskAgain { retry_after_ms: Option<u64> },
-    Refused { status: u16, code: String },
+    RetryAskAgain {
+        retry_after_ms: Option<u64>,
+    },
+    Refused {
+        status: u16,
+        code: String,
+    },
+}
+
+/// Which `blocks.v1` endpoint produced an HTTP 200 answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runs200Endpoint {
+    Start,
+    Report,
+    Where,
+    End,
+    OpenRunsList,
+}
+
+/// Strictly validated HTTP 200 answer parsed in one place by exact field set.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Runs200Answer {
+    Block(Value),
+    Ended(Value),
+    EndAck { run_id: String, ended: String },
+    OpenRunsList { runs: Vec<Value>, more: bool },
+}
+
+const BLOCK_200_KEYS: &[&str] = &[
+    "run_id",
+    "flow",
+    "version",
+    "number",
+    "block",
+    "form_version",
+    "piece",
+    "definition",
+    "app_parts",
+    "ends_as_done",
+    "parts",
+    "settings",
+    "texts",
+    "state",
+    "at_limit",
+];
+
+const ENDED_200_KEYS: &[&str] = &["run_id", "flow", "version", "number", "ended", "state"];
+const END_ACK_200_KEYS: &[&str] = &["run_id", "ended"];
+const OPEN_RUNS_200_KEYS: &[&str] = &["blocks_v1_runs", "more"];
+const OPEN_RUN_ITEM_KEYS: &[&str] = &["run_id", "flow", "version", "block", "on_this_computer"];
+
+fn exact_keys(obj: &serde_json::Map<String, Value>, expected: &[&str]) -> bool {
+    obj.len() == expected.len() && expected.iter().all(|k| obj.contains_key(*k))
+}
+
+fn is_non_empty_str(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| !s.is_empty())
+}
+
+fn is_string_array(v: &Value) -> bool {
+    v.as_array().is_some_and(|a| a.iter().all(Value::is_string))
+}
+
+fn is_valid_block_200(obj: &serde_json::Map<String, Value>) -> bool {
+    if !exact_keys(obj, BLOCK_200_KEYS) {
+        return false;
+    }
+    is_non_empty_str(&obj["run_id"])
+        && is_non_empty_str(&obj["flow"])
+        && is_non_empty_str(&obj["version"])
+        && obj["number"].as_u64().is_some_and(|n| n >= 1)
+        && is_non_empty_str(&obj["block"])
+        && is_non_empty_str(&obj["form_version"])
+        && obj["piece"].as_u64().is_some_and(|p| p >= 1)
+        && obj["definition"].is_object()
+        && obj["app_parts"].is_object()
+        && is_string_array(&obj["ends_as_done"])
+        && obj["parts"].is_object()
+        && obj["settings"].is_object()
+        && obj["texts"].is_object()
+        && obj["state"].is_object()
+        && is_string_array(&obj["at_limit"])
+}
+
+fn is_valid_ended_200(obj: &serde_json::Map<String, Value>) -> bool {
+    if !exact_keys(obj, ENDED_200_KEYS) {
+        return false;
+    }
+    is_non_empty_str(&obj["run_id"])
+        && is_non_empty_str(&obj["flow"])
+        && is_non_empty_str(&obj["version"])
+        && obj["number"].as_u64().is_some()
+        && is_non_empty_str(&obj["ended"])
+        && obj["state"].is_object()
+}
+
+fn is_valid_end_ack_200(obj: &serde_json::Map<String, Value>) -> bool {
+    exact_keys(obj, END_ACK_200_KEYS)
+        && is_non_empty_str(&obj["run_id"])
+        && is_non_empty_str(&obj["ended"])
+}
+
+fn is_valid_open_run_item(item: &Value) -> bool {
+    let Some(obj) = item.as_object() else {
+        return false;
+    };
+    if exact_keys(obj, &["run_id"]) {
+        // Damaged run entry per `open-runs.json` ("In the list with run_id only").
+        return is_non_empty_str(&obj["run_id"]);
+    }
+    exact_keys(obj, OPEN_RUN_ITEM_KEYS)
+        && is_non_empty_str(&obj["run_id"])
+        && is_non_empty_str(&obj["flow"])
+        && is_non_empty_str(&obj["version"])
+        && is_non_empty_str(&obj["block"])
+        && obj["on_this_computer"].is_boolean()
+}
+
+/// Parses every `blocks.v1` HTTP 200 answer in ONE place by its exact set of field names.
+///
+/// `null` is never treated as missing, any extra field (such as `ended: null` on a block) is
+/// rejected, and mixed shapes are rejected. Any failure returns `Err("unknown_answer_shape")`.
+pub fn parse_blocks_v1_200_answer(
+    endpoint: Runs200Endpoint,
+    raw: &Value,
+) -> std::result::Result<Runs200Answer, &'static str> {
+    let Some(obj) = raw.as_object() else {
+        return Err("unknown_answer_shape");
+    };
+    match endpoint {
+        Runs200Endpoint::Start | Runs200Endpoint::Report | Runs200Endpoint::Where => {
+            if is_valid_block_200(obj) {
+                Ok(Runs200Answer::Block(raw.clone()))
+            } else if is_valid_ended_200(obj) {
+                Ok(Runs200Answer::Ended(raw.clone()))
+            } else {
+                Err("unknown_answer_shape")
+            }
+        }
+        Runs200Endpoint::End => {
+            if is_valid_end_ack_200(obj) {
+                Ok(Runs200Answer::EndAck {
+                    run_id: obj["run_id"].as_str().unwrap_or_default().to_owned(),
+                    ended: obj["ended"].as_str().unwrap_or_default().to_owned(),
+                })
+            } else {
+                Err("unknown_answer_shape")
+            }
+        }
+        Runs200Endpoint::OpenRunsList => {
+            if !exact_keys(obj, OPEN_RUNS_200_KEYS) {
+                return Err("unknown_answer_shape");
+            }
+            let Some(runs) = obj["blocks_v1_runs"].as_array() else {
+                return Err("unknown_answer_shape");
+            };
+            let Some(more) = obj["more"].as_bool() else {
+                return Err("unknown_answer_shape");
+            };
+            if !runs.iter().all(is_valid_open_run_item) {
+                return Err("unknown_answer_shape");
+            }
+            Ok(Runs200Answer::OpenRunsList {
+                runs: runs.clone(),
+                more,
+            })
+        }
+    }
 }
 
 /// Caller-side guard required by CONTRACT §10 before acting on [`RunsStartOutcome::FallBackToOldWay`]:
@@ -397,8 +573,62 @@ impl BlocksV1Client {
             .json()
             .await
             .map_err(|e| BrainClientError::Protocol(e.to_string()))?;
-        let runs = raw.get("runs").and_then(Value::as_array).cloned();
-        let blocks_v1_runs = raw.get("blocks_v1_runs").and_then(Value::as_array).cloned();
+        let Some(raw_obj) = raw.as_object() else {
+            return Err(BrainClientError::Protocol(
+                "unknown_answer_shape in active runs response".to_owned(),
+            ));
+        };
+        let has_blocks_fields =
+            raw_obj.contains_key("blocks_v1_runs") || raw_obj.contains_key("more");
+        let runs = match raw_obj.get("runs") {
+            Some(v) => match v.as_array() {
+                Some(arr) => Some(arr.clone()),
+                None => {
+                    return Err(BrainClientError::Protocol(
+                        "unknown_answer_shape: `runs` must be an array".to_owned(),
+                    ));
+                }
+            },
+            None => None,
+        };
+        let blocks_v1_runs = if has_blocks_fields {
+            // Reject any unknown top-level key (e.g. `ended: null`) while preserving recognized
+            // legacy `ActiveRunsResponse` fields (`protocol_version`, `runs`).
+            let has_unknown_key = raw_obj.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "protocol_version" | "runs" | "blocks_v1_runs" | "more"
+                )
+            });
+            let bad_proto_ver = raw_obj
+                .get("protocol_version")
+                .is_some_and(|v| !is_non_empty_str(v));
+            if has_unknown_key || bad_proto_ver {
+                return Err(BrainClientError::Protocol(
+                    "unknown_answer_shape in blocks_v1 open runs list".to_owned(),
+                ));
+            }
+            let mut list_only = serde_json::Map::new();
+            if let Some(v) = raw_obj.get("blocks_v1_runs") {
+                list_only.insert("blocks_v1_runs".into(), v.clone());
+            }
+            if let Some(v) = raw_obj.get("more") {
+                list_only.insert("more".into(), v.clone());
+            }
+            match parse_blocks_v1_200_answer(
+                Runs200Endpoint::OpenRunsList,
+                &Value::Object(list_only),
+            ) {
+                Ok(Runs200Answer::OpenRunsList { runs, .. }) => Some(runs),
+                _ => {
+                    return Err(BrainClientError::Protocol(
+                        "unknown_answer_shape in blocks_v1 open runs list".to_owned(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         Ok(ActiveRunsListed {
             runs,
             blocks_v1_runs,
@@ -430,7 +660,11 @@ impl BlocksV1Client {
         let retry_after_ms = parse_retry_after_ms(resp.headers());
         if (200..300).contains(&status) {
             return match resp.json::<Value>().await {
-                Ok(v) => RunsStartOutcome::Block(v),
+                Ok(v) => match parse_blocks_v1_200_answer(Runs200Endpoint::Start, &v) {
+                    Ok(Runs200Answer::Block(b)) => RunsStartOutcome::Block(b),
+                    Ok(Runs200Answer::Ended(e)) => RunsStartOutcome::Ended(e),
+                    _ => RunsStartOutcome::UnknownAnswerShape,
+                },
                 Err(_) => RunsStartOutcome::RetryAskAgain {
                     retry_after_ms: None,
                 },
@@ -469,7 +703,12 @@ impl BlocksV1Client {
         }
     }
 
-    async fn post_run_endpoint<T: Serialize>(&self, path: &str, body: &T) -> RunsCallOutcome {
+    async fn post_run_endpoint<T: Serialize>(
+        &self,
+        path: &str,
+        endpoint: Runs200Endpoint,
+        body: &T,
+    ) -> RunsCallOutcome {
         let url = format!("{}{}", self.base_url, path);
         let resp = match self
             .apply_headers(
@@ -492,7 +731,10 @@ impl BlocksV1Client {
         let retry_after_ms = parse_retry_after_ms(resp.headers());
         if (200..300).contains(&status) {
             return match resp.json::<Value>().await {
-                Ok(v) => RunsCallOutcome::Ok(v),
+                Ok(v) => match parse_blocks_v1_200_answer(endpoint, &v) {
+                    Ok(_) => RunsCallOutcome::Ok(v),
+                    Err(_) => RunsCallOutcome::UnknownAnswerShape,
+                },
                 Err(_) => RunsCallOutcome::RetryAskAgain {
                     retry_after_ms: None,
                 },
@@ -527,16 +769,19 @@ impl BlocksV1Client {
 
     /// Calls `POST /v1/runs/report`.
     pub async fn report_block(&self, req: &RunsReportRequest) -> RunsCallOutcome {
-        self.post_run_endpoint(runs_paths::REPORT, req).await
+        self.post_run_endpoint(runs_paths::REPORT, Runs200Endpoint::Report, req)
+            .await
     }
 
     /// Calls `POST /v1/runs/where`.
     pub async fn where_is_run(&self, req: &RunsWhereRequest) -> RunsCallOutcome {
-        self.post_run_endpoint(runs_paths::WHERE, req).await
+        self.post_run_endpoint(runs_paths::WHERE, Runs200Endpoint::Where, req)
+            .await
     }
 
     /// Calls `POST /v1/runs/end`.
     pub async fn end_run(&self, req: &RunsEndRequest) -> RunsCallOutcome {
-        self.post_run_endpoint(runs_paths::END, req).await
+        self.post_run_endpoint(runs_paths::END, Runs200Endpoint::End, req)
+            .await
     }
 }

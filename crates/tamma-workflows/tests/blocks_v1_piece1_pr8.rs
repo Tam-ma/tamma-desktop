@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 
-use tamma_workflows::blocks_v1::approvals::{self, CardAnswer, ShownCard};
+use tamma_workflows::blocks_v1::approvals::{self, CardAnswer, LiveWorkSnapshot, ShownCard};
 use tamma_workflows::blocks_v1::choice_with_words::{self, WordsRequirement};
 use tamma_workflows::blocks_v1::driver::{
     self, BlockDriver, DriverOutcome, DriverPort, ReportSendOutcome, ReportTransportReply,
@@ -58,7 +58,10 @@ fn init_tables(conn: &Connection) {
 
 /// Deterministic mock port that picks the first non-failure/non-stop option declared on each stage
 /// so every piece-1 flow walks its real stages, routes, loops, and sub-parts to a block report.
-struct HappyMockPort;
+#[derive(Default)]
+struct HappyMockPort {
+    last_shown: Option<LiveWorkSnapshot>,
+}
 
 impl HappyMockPort {
     fn pick_option(stage: &Value) -> String {
@@ -120,6 +123,14 @@ impl DriverPort for HappyMockPort {
         Some(test_pre_start(run_id, stage))
     }
 
+    fn work_is_showable(&mut self, _run_id: &str, _stage: &Value) -> bool {
+        true
+    }
+
+    fn live_work_snapshot(&mut self, _run_id: &str, _stage: &Value) -> Option<LiveWorkSnapshot> {
+        self.last_shown.clone()
+    }
+
     fn run_task(&mut self, stage: &Value, _brief: &str) -> (AiStepReply, Option<String>) {
         let opt = Self::pick_option(stage);
         (
@@ -132,6 +143,11 @@ impl DriverPort for HappyMockPort {
     }
 
     fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer {
+        self.last_shown = Some(LiveWorkSnapshot {
+            version: card.shown_version,
+            digest: card.shown_digest.clone(),
+            open_points: card.open_points.clone(),
+        });
         let opt = Self::pick_option(stage);
         let no_opt = stage.get("no").and_then(Value::as_str);
         driver::person_choice_answer(&card.question_id, &opt, Some(opt.as_str()) != no_opt)
@@ -255,7 +271,7 @@ fn driver_plays_all_91_piece_1_valid_and_held_flows_with_zero_observer_violation
                 path.display()
             );
             let mut blocks_reported = 0usize;
-            let mut port = HappyMockPort;
+            let mut port = HappyMockPort::default();
             let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
             for block_idx in 0..num_blocks {
                 let block = block_from_flow(&run_id, flow, block_idx).unwrap_or_else(|| {
@@ -424,7 +440,7 @@ fn driver_walks_loops_if_set_reset_look_record_and_resumes_cleanly_after_restart
 
         let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
         let mut st = drv.init_or_resume_block(&block, "t1").unwrap().unwrap();
-        let mut port = HappyMockPort;
+        let mut port = HappyMockPort::default();
 
         let s1 = drv
             .step_once(
@@ -477,7 +493,7 @@ fn driver_walks_loops_if_set_reset_look_record_and_resumes_cleanly_after_restart
     // resets counter, runs `s_task`, and produces `BlockReportReady`.
     {
         let mut conn = Connection::open(&db_path).unwrap();
-        let mut port = HappyMockPort;
+        let mut port = HappyMockPort::default();
         let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
 
         let blocked = drv
@@ -571,7 +587,7 @@ fn driver_persists_report_in_flight_before_sending_and_planted_fault_is_caught_b
         init_tables(&conn);
         restart_recovery::upsert_local_run(&mut conn, "run-inf", LocalRunState::Open, "t0")
             .unwrap();
-        let mut port = HappyMockPort;
+        let mut port = HappyMockPort::default();
         let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
         let out = drv
             .drive_block_to_report(
@@ -783,7 +799,7 @@ fn stop_button_vs_late_no_stop_it_and_unreadable_refusals_card_through_driver() 
         inputs: Map::new(),
         initial_state: Map::new(),
     };
-    let mut port = HappyMockPort;
+    let mut port = HappyMockPort::default();
     let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
     let out = drv
         .drive_block_to_report(
@@ -839,7 +855,7 @@ fn driver_plays_piece1_multi_block_flow_and_verifies_piece1_messages_fixtures() 
     restart_recovery::record_start_sent(&mut conn, "work-multi", "outer-limit", "run-multi", "t0")
         .unwrap();
 
-    let mut port = HappyMockPort;
+    let mut port = HappyMockPort::default();
     let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
     for idx in 0..num_blocks {
         let block = block_from_flow("run-multi", &multi_flow, idx).unwrap();
@@ -1037,10 +1053,17 @@ fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swal
     struct LeakCheckingPort {
         secrets: Vec<String>,
         saw_ask: bool,
+        inner: HappyMockPort,
     }
     impl DriverPort for LeakCheckingPort {
         fn pre_start_input(&mut self, run_id: &str, stage: &Value) -> Option<PreStartInput> {
             Some(test_pre_start(run_id, stage))
+        }
+        fn work_is_showable(&mut self, run_id: &str, stage: &Value) -> bool {
+            self.inner.work_is_showable(run_id, stage)
+        }
+        fn live_work_snapshot(&mut self, run_id: &str, stage: &Value) -> Option<LiveWorkSnapshot> {
+            self.inner.live_work_snapshot(run_id, stage)
         }
         fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>) {
             for s in &self.secrets {
@@ -1049,7 +1072,7 @@ fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swal
                     "AI brief leaked a private value"
                 );
             }
-            HappyMockPort.run_task(stage, brief)
+            self.inner.run_task(stage, brief)
         }
         fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer {
             self.saw_ask = true;
@@ -1064,13 +1087,13 @@ fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swal
                     "UI port received uncleaned card.question_id with a private value"
                 );
             }
-            HappyMockPort.answer_question(stage, card)
+            self.inner.answer_question(stage, card)
         }
         fn run_look(&mut self, stage: &Value) -> String {
-            HappyMockPort.run_look(stage)
+            self.inner.run_look(stage)
         }
         fn run_record(&mut self, stage: &Value) -> (String, String) {
-            HappyMockPort.run_record(stage)
+            self.inner.run_record(stage)
         }
     }
 
@@ -1081,6 +1104,7 @@ fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swal
     let mut port = LeakCheckingPort {
         secrets: private_values.clone(),
         saw_ask: false,
+        inner: HappyMockPort::default(),
     };
     let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
     let out = drv
@@ -1215,26 +1239,33 @@ fn atomic_step_writes_survive_crash_at_every_step_kind_and_planted_split_fault_i
         record_calls: usize,
         ask_calls: usize,
         task_calls: usize,
+        inner: HappyMockPort,
     }
     impl DriverPort for CountingPort {
         fn pre_start_input(&mut self, run_id: &str, stage: &Value) -> Option<PreStartInput> {
             Some(test_pre_start(run_id, stage))
         }
+        fn work_is_showable(&mut self, run_id: &str, stage: &Value) -> bool {
+            self.inner.work_is_showable(run_id, stage)
+        }
+        fn live_work_snapshot(&mut self, run_id: &str, stage: &Value) -> Option<LiveWorkSnapshot> {
+            self.inner.live_work_snapshot(run_id, stage)
+        }
         fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>) {
             self.task_calls += 1;
-            HappyMockPort.run_task(stage, brief)
+            self.inner.run_task(stage, brief)
         }
         fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer {
             self.ask_calls += 1;
-            HappyMockPort.answer_question(stage, card)
+            self.inner.answer_question(stage, card)
         }
         fn run_look(&mut self, stage: &Value) -> String {
             self.look_calls += 1;
-            HappyMockPort.run_look(stage)
+            self.inner.run_look(stage)
         }
         fn run_record(&mut self, stage: &Value) -> (String, String) {
             self.record_calls += 1;
-            HappyMockPort.run_record(stage)
+            self.inner.run_record(stage)
         }
     }
 
@@ -1243,6 +1274,7 @@ fn atomic_step_writes_survive_crash_at_every_step_kind_and_planted_split_fault_i
         record_calls: 0,
         ask_calls: 0,
         task_calls: 0,
+        inner: HappyMockPort::default(),
     };
 
     // Init DB, then execute ONE step per fresh DB connection (closing and reopening after EVERY
@@ -1348,7 +1380,7 @@ fn atomic_step_writes_survive_crash_at_every_step_kind_and_planted_split_fault_i
                     ..RunnerFaults::none()
                 },
             );
-            let mut port = HappyMockPort;
+            let mut port = HappyMockPort::default();
             let err = drv
                 .step_once(
                     &block,
@@ -1395,7 +1427,7 @@ fn atomic_step_writes_survive_crash_at_every_step_kind_and_planted_split_fault_i
                 );
             }
             "task" => assert!(
-                safety::latest_version(&conn, "run-atomic", "s_task")
+                safety::latest_version(&conn, "run-atomic", "b1/s_task")
                     .unwrap()
                     .is_some(),
                 "task text must have committed before split crash"
@@ -1464,20 +1496,20 @@ fn points_card_persists_pending_end_result_and_resumes_directly_to_same_report_w
             )
         }
         fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer {
-            HappyMockPort.answer_question(stage, card)
+            HappyMockPort::default().answer_question(stage, card)
         }
         fn run_look(&mut self, stage: &Value) -> String {
-            HappyMockPort.run_look(stage)
+            HappyMockPort::default().run_look(stage)
         }
         fn run_record(&mut self, stage: &Value) -> (String, String) {
-            HappyMockPort.run_record(stage)
+            HappyMockPort::default().run_record(stage)
         }
     }
 
     let mut port = PartialOncePort { task_calls: 0 };
     let open_point_ids: Vec<String>;
 
-    // Session 1: task produces `OnlyAPart` -> opens `part:s_partial` -> block reaches exit `done`
+    // Session 1: task produces `OnlyAPart` -> opens `part:b1/s_partial` -> block reaches exit `done`
     // -> returns `NeedsPointsCard` and persists `pending_end_result = Some("done")`.
     {
         let mut conn = Connection::open(&db_path).unwrap();
@@ -1502,8 +1534,8 @@ fn points_card_persists_pending_end_result_and_resumes_directly_to_same_report_w
                 open_point_ids: ids,
                 partial_steps,
             } => {
-                assert_eq!(ids, vec!["part:s_partial".to_owned()]);
-                assert_eq!(partial_steps, vec!["s_partial".to_owned()]);
+                assert_eq!(ids, vec!["part:b1/s_partial".to_owned()]);
+                assert_eq!(partial_steps, vec!["b1/s_partial".to_owned()]);
                 open_point_ids = ids;
             }
             other => panic!("expected NeedsPointsCard, got {other:?}"),
@@ -1513,7 +1545,7 @@ fn points_card_persists_pending_end_result_and_resumes_directly_to_same_report_w
 
     // Session 2 (after restart): person settles the open point on the points card, then driver
     // resumes -> goes STRAIGHT to `BlockReportReady` with `result == "done"` and `partial_steps`
-    // still naming `s_partial`, WITHOUT re-running `s_partial` (`task_calls` stays 1)!
+    // still naming `b1/s_partial`, WITHOUT re-running `s_partial` (`task_calls` stays 1)!
     {
         let mut conn = Connection::open(&db_path).unwrap();
         let persisted = driver::load_driver_state(&conn, "run-pts")
@@ -1543,7 +1575,7 @@ fn points_card_persists_pending_end_result_and_resumes_directly_to_same_report_w
                 ..
             } => {
                 assert_eq!(result, "done");
-                assert_eq!(partial_steps, vec!["s_partial".to_owned()]);
+                assert_eq!(partial_steps, vec!["b1/s_partial".to_owned()]);
             }
             other => panic!("expected BlockReportReady after points card, got {other:?}"),
         }

@@ -7,7 +7,9 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::error::{Result, WorkflowError};
 
+use super::approvals::OpenPointKind;
 use super::one_move::global_run_locks;
+use super::open_points;
 use super::open_wish::{self, Wish};
 use super::safety;
 
@@ -23,6 +25,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             last_orc_help_digest TEXT,
             last_blocked_text TEXT,
             awaiting_missing_document INTEGER NOT NULL DEFAULT 0,
+            last_failed_reason TEXT,
             updated_at TEXT NOT NULL,
             PRIMARY KEY (run_id, step_id)
         );
@@ -47,6 +50,17 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    let has_reason: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('blocks_v1_step_tries') WHERE name = 'last_failed_reason'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_reason == 0 {
+        conn.execute(
+            "ALTER TABLE blocks_v1_step_tries ADD COLUMN last_failed_reason TEXT",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -59,6 +73,7 @@ pub struct StepTryState {
     pub last_orc_help_digest: Option<String>,
     pub last_blocked_text: Option<String>,
     pub awaiting_missing_document: bool,
+    pub last_failed_reason: Option<String>,
 }
 
 /// Reads the durable try state for `(run_id, step_id)`.
@@ -66,7 +81,7 @@ pub fn get_step_try_state(conn: &Connection, run_id: &str, step_id: &str) -> Res
     let row: Option<StepTryState> = conn
         .query_row(
             "SELECT try_count, last_content_digest, orc_help_count, last_orc_help_digest,
-                    last_blocked_text, awaiting_missing_document
+                    last_blocked_text, awaiting_missing_document, last_failed_reason
              FROM blocks_v1_step_tries
              WHERE run_id = ?1 AND step_id = ?2",
             params![run_id, step_id],
@@ -80,6 +95,7 @@ pub fn get_step_try_state(conn: &Connection, run_id: &str, step_id: &str) -> Res
                     last_orc_help_digest: r.get(3)?,
                     last_blocked_text: r.get(4)?,
                     awaiting_missing_document: r.get::<_, i64>(5)? != 0,
+                    last_failed_reason: r.get(6)?,
                 })
             },
         )
@@ -91,6 +107,7 @@ pub fn get_step_try_state(conn: &Connection, run_id: &str, step_id: &str) -> Res
         last_orc_help_digest: None,
         last_blocked_text: None,
         awaiting_missing_document: false,
+        last_failed_reason: None,
     }))
 }
 
@@ -141,14 +158,16 @@ pub enum TryAttemptOutcome {
     NoProgress { try_count: u32, cap_reached: bool },
 }
 
-/// Records a step try inside an existing transaction (optionally updating
-/// `awaiting_missing_document` in the same SQL statement).
-pub fn record_step_try_in_tx(
+/// Records a step try inside an existing transaction, optionally updating
+/// `awaiting_missing_document` and `last_failed_reason` in the same SQL statement.
+#[allow(clippy::too_many_arguments)]
+pub fn record_step_try_with_reason_in_tx(
     tx: &Connection,
     run_id: &str,
     step_id: &str,
     new_digest: Option<&str>,
     awaiting_missing_doc: Option<bool>,
+    failed_reason: Option<&str>,
     max_tries: u32,
     now: &str,
 ) -> Result<TryAttemptOutcome> {
@@ -178,16 +197,23 @@ pub fn record_step_try_in_tx(
         )
     };
     let next_awaiting = awaiting_missing_doc.unwrap_or(prev.awaiting_missing_document);
+    let next_reason = match failed_reason {
+        Some(r) => Some(r.to_owned()),
+        None if is_progress => None,
+        None => prev.last_failed_reason,
+    };
 
     tx.execute(
         "INSERT INTO blocks_v1_step_tries (
             run_id, step_id, try_count, last_content_digest, orc_help_count,
-            last_orc_help_digest, last_blocked_text, awaiting_missing_document, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            last_orc_help_digest, last_blocked_text, awaiting_missing_document,
+            last_failed_reason, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
         ON CONFLICT(run_id, step_id) DO UPDATE SET
             try_count = excluded.try_count,
             last_content_digest = excluded.last_content_digest,
             awaiting_missing_document = excluded.awaiting_missing_document,
+            last_failed_reason = excluded.last_failed_reason,
             updated_at = excluded.updated_at",
         params![
             run_id,
@@ -198,10 +224,34 @@ pub fn record_step_try_in_tx(
             prev.last_orc_help_digest,
             prev.last_blocked_text,
             i64::from(next_awaiting),
+            next_reason,
             now,
         ],
     )?;
     Ok(outcome)
+}
+
+/// Records a step try inside an existing transaction (optionally updating
+/// `awaiting_missing_document` in the same SQL statement).
+pub fn record_step_try_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    step_id: &str,
+    new_digest: Option<&str>,
+    awaiting_missing_doc: Option<bool>,
+    max_tries: u32,
+    now: &str,
+) -> Result<TryAttemptOutcome> {
+    record_step_try_with_reason_in_tx(
+        tx,
+        run_id,
+        step_id,
+        new_digest,
+        awaiting_missing_doc,
+        None,
+        max_tries,
+        now,
+    )
 }
 
 /// Records a step try under the per-run lock (tests 10 & 11):
@@ -464,6 +514,187 @@ pub enum AssembledBrief {
     },
 }
 
+/// Additional CONTRACT "What a step gets" context supplied by `BlockDriver`.
+#[derive(Debug, Clone, Default)]
+pub struct ExtraBriefInputs<'a> {
+    pub stage_brief: Option<&'a str>,
+    pub role: Option<&'a str>,
+    pub uses_skills: &'a [String],
+    pub done_when: Option<&'a str>,
+    pub acceptance_checks: &'a [String],
+    pub request_text: Option<&'a str>,
+    pub own_last_result: Option<&'a str>,
+    pub is_check: bool,
+    pub changed_files_summary: Option<&'a str>,
+    pub may_read_project: bool,
+}
+
+/// Assembles a step's full context (`what-a-step-gets`, CONTRACT lines 294–310) including stage
+/// metadata (`brief`, `role`, `uses`, `done_when`, `acceptance_checks`), the run's request, work
+/// before it (`reads` or all prior task/look results + `record` notes), its own last result,
+/// every open point with its reason, failed/blocked try reasons, person's words newest-first,
+/// changed files (for checks), and project areas.
+pub fn assemble_full_step_brief(
+    conn: &Connection,
+    inputs: &StepBriefInputs<'_>,
+    extra: &ExtraBriefInputs<'_>,
+) -> Result<AssembledBrief> {
+    let mut parts: Vec<String> = Vec::new();
+    let clean = |raw: &str| -> Result<String> {
+        Ok(safety::scan_and_clean(raw, inputs.private_values)
+            .map_err(|e| WorkflowError::invalid(e.reason))?
+            .text)
+    };
+
+    if let Some(role) = extra.role.filter(|s| !s.trim().is_empty()) {
+        parts.push(format!("[role] {}", clean(role)?));
+    }
+    if !extra.uses_skills.is_empty() {
+        let cleaned_skills: Vec<String> = extra
+            .uses_skills
+            .iter()
+            .map(|s| clean(s))
+            .collect::<Result<_>>()?;
+        parts.push(format!("[skills] {}", cleaned_skills.join(", ")));
+    }
+    if let Some(dw) = extra.done_when.filter(|s| !s.trim().is_empty()) {
+        parts.push(format!("[done_when] {}", clean(dw)?));
+    }
+    if !extra.acceptance_checks.is_empty() {
+        let cleaned_checks: Vec<String> = extra
+            .acceptance_checks
+            .iter()
+            .map(|s| clean(s))
+            .collect::<Result<_>>()?;
+        parts.push(format!(
+            "[acceptance_checks]\n- {}",
+            cleaned_checks.join("\n- ")
+        ));
+    }
+    if let Some(sb) = extra.stage_brief.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("[brief]\n{}", clean(sb)?));
+    }
+
+    // 1. The request the run began with.
+    if let Some(req) = extra.request_text.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("[request]\n{}", clean(req)?));
+    }
+
+    // 2. Every `record` note of this run, oldest first.
+    let notes = list_record_notes_oldest_first(conn, inputs.run_id)?;
+    for (_seq, step_id, note, withdrawn) in notes {
+        let cleaned_note = clean(&note)?;
+        if withdrawn {
+            parts.push(format!(
+                "[record {step_id} — withdrawn by late no] {cleaned_note}"
+            ));
+        } else {
+            parts.push(format!("[record {step_id}] {cleaned_note}"));
+        }
+    }
+
+    // 2b. Requested `reads` steps (or all prior task/look results when `reads` was omitted).
+    for req_step in inputs.reads_steps {
+        match inputs.step_texts.iter().find(|(id, _)| id == req_step) {
+            Some((_, raw)) => {
+                parts.push(format!("[read {req_step}]\n{}", clean(raw)?));
+            }
+            None => {
+                parts.push(format!("[read {req_step}] {req_step} has no result yet"));
+            }
+        }
+    }
+
+    // 3. Its own last result in this run (unless this is a check, which judges anew).
+    if !extra.is_check {
+        if let Some(own) = extra.own_last_result.filter(|s| !s.trim().is_empty()) {
+            parts.push(format!("[own last result]\n{}", clean(own)?));
+        }
+    }
+
+    // 4. Every open point of the run with its reason (excluding unread open messages).
+    let open_pts = open_points::list_points(conn, inputs.run_id)?;
+    for pt in open_pts.into_iter().filter(|p| p.is_open()) {
+        if pt.kind == OpenPointKind::UnreadableMessage {
+            continue;
+        }
+        parts.push(format!(
+            "[open point {}] {}",
+            clean(&pt.point_id)?,
+            clean(&pt.reason)?
+        ));
+    }
+
+    // 4b. Previous `blocked` text and previous failed try reason (if any).
+    let try_state = get_step_try_state(conn, inputs.run_id, inputs.step_id)?;
+    if let Some(blocked) = try_state.last_blocked_text {
+        parts.push(format!("[previous blocked reply] {}", clean(&blocked)?));
+    }
+    if let Some(failed_reason) = try_state.last_failed_reason {
+        parts.push(format!(
+            "[previous failed try reason] {}",
+            clean(&failed_reason)?
+        ));
+    }
+
+    // 5. Person's words (newest first from caller/store) and active wishes/prohibitions.
+    for raw_w in inputs.person_words {
+        parts.push(format!("[person words] {}", clean(raw_w)?));
+    }
+    let wishes: Vec<Wish> = open_wish::list_wishes(conn, inputs.run_id)?;
+    for line in open_wish::format_wishes_for_step(&wishes) {
+        parts.push(clean(&line)?);
+    }
+
+    // 6. Changed files for a check step.
+    if extra.is_check {
+        if let Some(changed) = extra
+            .changed_files_summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("[changed files]\n{}", clean(changed)?));
+        }
+    }
+
+    // 7. Project areas (for any task/check that may read the project).
+    if let Some(areas) = inputs.project_areas_summary {
+        parts.push(format!("[project areas]\n{}", clean(areas)?));
+    } else if extra.may_read_project {
+        parts.push("[project areas]\nThe areas can't be listed".to_owned());
+    }
+
+    // 8. Program output: the ONLY part allowed to be capped, retaining the TAIL (CONTRACT line
+    //    308) with an explicit omission notice.
+    if let Some(raw_out) = inputs.program_output {
+        let cleaned = clean(raw_out)?;
+        if cleaned.len() > inputs.max_program_output_bytes {
+            let mut start = cleaned
+                .len()
+                .saturating_sub(inputs.max_program_output_bytes);
+            while start < cleaned.len() && !cleaned.is_char_boundary(start) {
+                start += 1;
+            }
+            let omitted = start;
+            parts.push(format!(
+                "[program output]\n[... {omitted} bytes omitted ...]\n{}",
+                &cleaned[start..]
+            ));
+        } else {
+            parts.push(format!("[program output]\n{cleaned}"));
+        }
+    }
+
+    let joined = parts.join("\n\n");
+    if joined.len() > inputs.max_total_brief_bytes {
+        return Ok(AssembledBrief::TooLongForAi {
+            total_bytes: joined.len(),
+            max_bytes: inputs.max_total_brief_bytes,
+        });
+    }
+    Ok(AssembledBrief::Ready { text: joined })
+}
+
 /// Assembles a step's full context (`what-a-step-gets`, tests 15, 19, 21, 24, 33):
 /// - Every `record` note of this run oldest-first (marking late-no withdrawals).
 /// - Every step named in `reads_steps` (rendering `"not made"` when it has produced nothing yet,
@@ -530,20 +761,23 @@ pub fn assemble_step_brief(
         parts.push(format!("[project areas]\n{cleaned}"));
     }
 
-    // 6. Program output: the ONLY part allowed to be capped, with an explicit notice.
+    // 6. Program output: the ONLY part allowed to be capped, retaining the TAIL (CONTRACT line
+    //    308) with an explicit omission notice.
     if let Some(raw_out) = inputs.program_output {
         let cleaned = safety::scan_and_clean(raw_out, inputs.private_values)
             .map_err(|e| WorkflowError::invalid(e.reason))?
             .text;
         if cleaned.len() > inputs.max_program_output_bytes {
-            let mut cut = inputs.max_program_output_bytes;
-            while cut > 0 && !cleaned.is_char_boundary(cut) {
-                cut -= 1;
+            let mut start = cleaned
+                .len()
+                .saturating_sub(inputs.max_program_output_bytes);
+            while start < cleaned.len() && !cleaned.is_char_boundary(start) {
+                start += 1;
             }
-            let omitted = cleaned.len().saturating_sub(cut);
+            let omitted = start;
             parts.push(format!(
-                "[program output]\n{}\n[... {omitted} bytes omitted ...]",
-                &cleaned[..cut]
+                "[program output]\n[... {omitted} bytes omitted ...]\n{}",
+                &cleaned[start..]
             ));
         } else {
             parts.push(format!("[program output]\n{cleaned}"));

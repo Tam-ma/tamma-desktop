@@ -22,7 +22,9 @@ use super::open_points;
 use super::pre_start::{self, PreStartDecision, PreStartInput};
 use super::restart_recovery::{self, RestartDecision, ServerCapabilitiesState};
 use super::safety::{self, SavedTextVersion};
-use super::step_progress::{self, AssembledBrief, StepBriefInputs, TryAttemptOutcome};
+use super::step_progress::{
+    self, AssembledBrief, ExtraBriefInputs, StepBriefInputs, TryAttemptOutcome,
+};
 use super::taken_back::{self, TakenBackOutcome};
 use super::validator;
 use super::SUPPORTED_BLOCKS_V1_PIECE;
@@ -88,6 +90,12 @@ pub enum AiStepReply {
     /// Step failed (optionally attaching a partial/failed document that does NOT satisfy a
     /// missing `done_when: document`).
     Failed { maybe_text: Option<String> },
+    /// AI returned an unusable answer (e.g. missing or unknown option word): keeps any produced
+    /// text, records the cleaned failure reason, and counts as a try that gave nothing usable.
+    Unusable {
+        maybe_text: Option<String>,
+        reason: String,
+    },
 }
 
 /// Outcome of a single runner tick through the unified pre-step gate.
@@ -317,7 +325,7 @@ impl<'a> BlockRunner<'a> {
             run_id,
             start_id,
             pre_start_input,
-            None,
+            &ExtraBriefInputs::default(),
             reads_steps,
             done_when_document,
             max_tries,
@@ -333,8 +341,8 @@ impl<'a> BlockRunner<'a> {
         )
     }
 
-    /// Same as [`Self::run_ai_task_step`], but includes the flow stage's own `stage_brief` in the
-    /// assembled brief (cleaned through the single outbound cleaner) and runs
+    /// Same as [`Self::run_ai_task_step`], but includes full CONTRACT "What a step gets" metadata
+    /// (`extra_brief`) in ONE assembled+cleaned brief and runs
     /// `after_save_in_tx(&tx, next_route_key)` inside the SAME `IMMEDIATE` transaction as saving
     /// the cleaned result/progress/open point.
     #[allow(clippy::too_many_arguments)]
@@ -343,7 +351,7 @@ impl<'a> BlockRunner<'a> {
         run_id: &str,
         start_id: &str,
         pre_start_input: &PreStartInput,
-        stage_brief: Option<&str>,
+        extra_brief: &ExtraBriefInputs<'_>,
         reads_steps: &[&str],
         done_when_document: bool,
         max_tries: u32,
@@ -386,7 +394,7 @@ impl<'a> BlockRunner<'a> {
             }
         }
 
-        let brief = step_progress::assemble_step_brief(
+        let brief = step_progress::assemble_full_step_brief(
             self.conn,
             &StepBriefInputs {
                 run_id,
@@ -400,22 +408,10 @@ impl<'a> BlockRunner<'a> {
                 max_total_brief_bytes: 128_000,
                 private_values,
             },
+            extra_brief,
         )?;
         let brief_text = match brief {
-            AssembledBrief::Ready { text } => {
-                let full = if let Some(sb) = stage_brief.map(str::trim).filter(|s| !s.is_empty()) {
-                    format!("## Step Brief\n{sb}\n\n{text}")
-                } else {
-                    text
-                };
-                if full.len() > 128_000 {
-                    return Ok(RunnerStepOutcome::BriefTooLong {
-                        total_bytes: full.len(),
-                        max_bytes: 128_000,
-                    });
-                }
-                full
-            }
+            AssembledBrief::Ready { text } => text,
             AssembledBrief::TooLongForAi {
                 total_bytes,
                 max_bytes,
@@ -609,33 +605,78 @@ impl<'a> BlockRunner<'a> {
                 })
             }
             AiStepReply::Failed { maybe_text } => {
-                // `cases/077-failure-back`: read durable `awaiting_missing_document`, record try,
-                // and run driver state hook in ONE immediate transaction.
+                // `cases/077-failure-back`: a failed try's error message is NOT saved work
+                // progress — pass `None` as `new_digest` so changing error messages never reset
+                // `try_count` indefinitely, while keeping the cleaned failure reason for the next
+                // try's brief and the failed-step card.
                 let attempt =
                     global_run_locks().with_lock(run_id, || -> Result<TryAttemptOutcome> {
                         let tx = self
                             .conn
                             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-                        let awaiting_doc = step_progress::get_step_try_state(
+                        let cleaned_reason = maybe_text
+                            .as_deref()
+                            .filter(|t| !t.trim().is_empty())
+                            .map(|t| {
+                                safety::scan_and_clean(t, private_values)
+                                    .map(|c| c.text)
+                                    .unwrap_or_else(|_| "step failed".to_owned())
+                            })
+                            .unwrap_or_else(|| "step failed".to_owned());
+                        let attempt = step_progress::record_step_try_with_reason_in_tx(
                             &tx,
                             run_id,
                             &pre_start_input.step_id,
-                        )?
-                        .awaiting_missing_document;
-                        let digest_for_try = if awaiting_doc {
-                            None
-                        } else {
-                            maybe_text
-                                .as_deref()
-                                .filter(|t| !t.trim().is_empty())
-                                .map(|t| safety::sha256_hex(t.as_bytes()))
-                        };
-                        let attempt = step_progress::record_step_try_in_tx(
-                            &tx,
-                            run_id,
-                            &pre_start_input.step_id,
-                            digest_for_try.as_deref(),
                             None,
+                            None,
+                            Some(&cleaned_reason),
+                            max_tries,
+                            now,
+                        )?;
+                        tx.commit()?;
+                        Ok(attempt)
+                    })?;
+                let (try_count, cap_reached) = match attempt {
+                    TryAttemptOutcome::NoProgress {
+                        try_count,
+                        cap_reached,
+                    } => (try_count, cap_reached),
+                    TryAttemptOutcome::ProgressRecorded { try_count } => (try_count, false),
+                };
+                Ok(RunnerStepOutcome::StepRetryOrFailedCard {
+                    try_count,
+                    cap_reached,
+                })
+            }
+            AiStepReply::Unusable { maybe_text, reason } => {
+                let cleaned_reason = safety::scan_and_clean(&reason, private_values)
+                    .map(|c| c.text)
+                    .unwrap_or_else(|_| "unusable AI reply".to_owned());
+                let attempt =
+                    global_run_locks().with_lock(run_id, || -> Result<TryAttemptOutcome> {
+                        let tx = self
+                            .conn
+                            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        if let Some(raw_text) =
+                            maybe_text.as_deref().filter(|t| !t.trim().is_empty())
+                        {
+                            let _ = safety::save_cleaned_version_with_part_flag(
+                                &tx,
+                                run_id,
+                                &pre_start_input.step_id,
+                                raw_text,
+                                true,
+                                private_values,
+                                now,
+                            )?;
+                        }
+                        let attempt = step_progress::record_step_try_with_reason_in_tx(
+                            &tx,
+                            run_id,
+                            &pre_start_input.step_id,
+                            None,
+                            None,
+                            Some(&cleaned_reason),
                             max_tries,
                             now,
                         )?;
