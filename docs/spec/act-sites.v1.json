@@ -411,6 +411,38 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-brain-client/src/blocks_v1.rs",
+      "function": "<module>",
+      "kind": "network",
+      "site": "http: reqwest::Client,"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/blocks_v1.rs",
+      "function": "apply_headers",
+      "kind": "network",
+      "site": ") -> reqwest::RequestBuilder {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/blocks_v1.rs",
+      "function": "apply_headers",
+      "kind": "network",
+      "site": "mut req: reqwest::RequestBuilder,"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/blocks_v1.rs",
+      "function": "new",
+      "kind": "network",
+      "site": "http: reqwest::Client::new(),"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-brain-client/src/client.rs",
       "function": "<module>",
       "kind": "network",
@@ -7093,6 +7125,22 @@
       "site": "tx.execute("
     },
     {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/runner.rs",
+      "function": "run_ai_task_step",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/safety.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/safety.rs",
@@ -7104,7 +7152,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/safety.rs",
-      "function": "save_cleaned_version",
+      "function": "save_cleaned_version_with_part_flag",
       "kind": "durable_state",
       "site": "conn.execute("
     },
@@ -7115,6 +7163,14 @@
       "function": "append_record_note",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/step_progress.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute("
     },
     {
       "count": 1,
@@ -7153,6 +7209,14 @@
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/step_progress.rs",
       "function": "reset_orc_help_for_first_step",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/step_progress.rs",
+      "function": "set_awaiting_missing_document",
       "kind": "durable_state",
       "site": "tx.execute("
     },

@@ -1,0 +1,746 @@
+//! `blocks.v1` piece-1 block runner with a single mandatory pre-step gate.
+//!
+//! Every step of every kind (`task`, `check`, `ask`, `look`, `record`) enters through ONE place
+//! ([`BlockRunner::pre_step_gate`]):
+//! 1. Priority order (`stop` > `late_no_hold` > unresolved `pending_report` / `report_in_flight` >
+//!    restart `where` / unfinished old AI / server capabilities).
+//! 2. Piece-2 private-places check hook ([`check_private_places_hook`], reserved so piece 2 drops
+//!    into the single gate without adding any second path).
+//! 3. Guarantee rules (`pre_start`, `refusals`, `safety` scrubbing, `taken_back`, `who_checks`,
+//!    `orchestrator_boundary`, `approvals`, `open_points`, `step_progress`).
+//! 4. Step execution and durable atomic persistence before emitting any card or server report.
+
+use rusqlite::{params, Connection, TransactionBehavior};
+use serde_json::Value;
+
+use crate::error::{Result, WorkflowError};
+
+use super::approvals::{self, AnswerOutcome, CardAnswer, LiveWorkSnapshot, ShownCard};
+use super::observer::{ObservedCardKind, ObservedEvent};
+use super::one_move::{self, global_run_locks};
+use super::open_points;
+use super::pre_start::{self, PreStartDecision, PreStartInput};
+use super::restart_recovery::{self, RestartDecision, ServerCapabilitiesState};
+use super::safety::{self, SavedTextVersion};
+use super::step_progress::{self, AssembledBrief, StepBriefInputs, TryAttemptOutcome};
+use super::taken_back::{self, TakenBackOutcome};
+use super::validator;
+use super::SUPPORTED_BLOCKS_V1_PIECE;
+
+/// Piece-2 hook called inside the single pre-step gate before every step of every kind.
+/// In piece 1 this is a no-op returning `Ok(())`; piece 2 wires the private-places check here.
+pub fn check_private_places_hook(_run_id: &str, _step_id: &str) -> Result<()> {
+    Ok(())
+}
+
+/// Optional test-only fault switches for planted-fault verification against the outside observer.
+/// Always [`RunnerFaults::none()`] in production.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunnerFaults {
+    pub skip_pre_ai_refusal_check: bool,
+    pub skip_pre_ai_scrub: bool,
+    pub skip_card_before_answer: bool,
+    pub omit_open_points_from_card: bool,
+    pub leak_private_text_on_wire: bool,
+}
+
+impl RunnerFaults {
+    pub const fn none() -> Self {
+        Self {
+            skip_pre_ai_refusal_check: false,
+            skip_pre_ai_scrub: false,
+            skip_card_before_answer: false,
+            omit_open_points_from_card: false,
+            leak_private_text_on_wire: false,
+        }
+    }
+}
+
+/// Metadata required to build a valid `RunsReportRequest` wire payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockReportMeta<'a> {
+    pub computer: &'a str,
+    pub flow: &'a str,
+    pub version: &'a str,
+    pub block_id: &'a str,
+    pub number: u64,
+    pub result: &'a str,
+    pub state: Value,
+    pub ends_as_done: bool,
+}
+
+/// Outcome of a mock or real AI step attempt handed back to the runner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiStepReply {
+    /// Step finished cleanly with text/document.
+    Done { text: String, has_document: bool },
+    /// Step produced only a part (`a_part`): marked `is_only_a_part = true` directly on the saved
+    /// result so no later card button strips the mark until a new whole result is saved.
+    OnlyAPart { text: String },
+    /// Step replied `blocked` with explanation text (never saved as a result).
+    Blocked { explanation: String },
+    /// Step failed (optionally attaching a partial/failed document that does NOT satisfy a
+    /// missing `done_when: document`).
+    Failed { maybe_text: Option<String> },
+}
+
+/// Outcome of a single runner tick through the unified pre-step gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunnerStepOutcome {
+    /// Stopped by priority gate (stop button, late-no, unresolved report, restart `where`, old AI
+    /// card, or server capability rollback).
+    BlockedByGate(RestartDecision),
+    /// Pre-start check refused launching the AI and produced a card (or handover).
+    PreStartBlocked(PreStartDecision),
+    /// Step brief exceeded AI context window without silent truncation.
+    BriefTooLong {
+        total_bytes: usize,
+        max_bytes: usize,
+    },
+    /// AI finished after a withdrawal was already saved: result ignored, saved work kept.
+    ResultIgnoredAfterWithdrawal {
+        saved_artifacts_summary: Option<String>,
+    },
+    /// Step completed and saved a cleaned result version.
+    StepSaved {
+        saved: SavedTextVersion,
+        next_route_key: String,
+    },
+    /// Step produced a `blocked` reply (shown on next card, handed to next try, never a result).
+    StepBlocked { cleaned_explanation: String },
+    /// Step failed or lacked required `done_when: document`; try counter updated (`077-failure-back`
+    /// rule enforced).
+    StepRetryOrFailedCard { try_count: u32, cap_reached: bool },
+    /// Ask step evaluated through `approvals::validate_and_record_answer`.
+    AskEvaluated(AnswerOutcome),
+    /// Block report saved durably in `pending_report` and ready to send.
+    ReadyToReport {
+        report_json: String,
+        result: String,
+        partial_steps: Vec<String>,
+        missing_steps: Vec<String>,
+    },
+    /// Block tried to finish as done while open points remain -> points card must be shown.
+    NeedsPointsCard {
+        open_point_ids: Vec<String>,
+        partial_steps: Vec<String>,
+    },
+    /// Flow/block rejected by validator (e.g. piece not supported yet).
+    ValidationRejected { code: &'static str, message: String },
+}
+
+/// Stateful piece-1 block runner bound to a SQLite connection and an external observer sink.
+#[derive(Debug)]
+pub struct BlockRunner<'a> {
+    conn: &'a mut Connection,
+    supported_piece: u32,
+    faults: RunnerFaults,
+    observed: Vec<ObservedEvent>,
+}
+
+impl<'a> BlockRunner<'a> {
+    /// Creates a production runner using `SUPPORTED_BLOCKS_V1_PIECE` and no injected faults.
+    pub fn new(conn: &'a mut Connection) -> Self {
+        Self {
+            conn,
+            supported_piece: SUPPORTED_BLOCKS_V1_PIECE,
+            faults: RunnerFaults::none(),
+            observed: Vec::new(),
+        }
+    }
+
+    /// Creates a runner with an explicit supported piece (for piece-1 playback tests while
+    /// `SUPPORTED_BLOCKS_V1_PIECE` stays `0`) and optional planted faults.
+    pub fn with_piece_and_faults(
+        conn: &'a mut Connection,
+        supported_piece: u32,
+        faults: RunnerFaults,
+    ) -> Self {
+        Self {
+            conn,
+            supported_piece,
+            faults,
+            observed: Vec::new(),
+        }
+    }
+
+    /// Returns the externally recorded transcript events for auditing with
+    /// [`super::observer::audit_transcript`].
+    pub fn observed_events(&self) -> &[ObservedEvent] {
+        &self.observed
+    }
+
+    /// Validates a flow JSON against this runner's `supported_piece` before anything starts.
+    /// Returns `None` when valid, or `Some(RunnerStepOutcome::ValidationRejected { .. })` when
+    /// refused.
+    pub fn validate_flow(&self, flow_json: &Value) -> Option<RunnerStepOutcome> {
+        match validator::validate_flow_for_piece(flow_json, self.supported_piece) {
+            Ok(()) => None,
+            Err(err) => Some(RunnerStepOutcome::ValidationRejected {
+                code: err.code,
+                message: err.message,
+            }),
+        }
+    }
+
+    /// THE SINGLE PRE-STEP GATE: every step of every kind MUST pass through here first.
+    ///
+    /// Priority order:
+    /// 1. Persisted stop (`stopped_by_person` / `late_no_stop_pressed`) -> `SendStoppedReport`.
+    /// 2. Persisted late-no hold (`late_no_hold`) -> `WaitForLateNoCard`.
+    /// 3. Unresolved saved or in-flight report (`pending_report` / `report_in_flight`) ->
+    ///    `SendKeptReport` (new work NEVER begins while a report is unresolved).
+    /// 4. Restart recovery (`decide_after_restart`: server capabilities, unfinished AI, `where`).
+    /// 5. Piece-2 private-places hook (`check_private_places_hook`).
+    fn pre_step_gate(
+        &mut self,
+        run_id: &str,
+        step_id: &str,
+        server_caps: ServerCapabilitiesState,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+    ) -> Result<Option<RunnerStepOutcome>> {
+        let move_state = one_move::load_state(self.conn, run_id)?;
+        let saved_report_may_be_out =
+            move_state.pending_report.is_some() || move_state.report_in_flight;
+
+        if move_state.stopped_by_person || move_state.late_no_stop_pressed {
+            return Ok(Some(RunnerStepOutcome::BlockedByGate(
+                RestartDecision::SendStoppedReport,
+            )));
+        }
+        if move_state.late_no_hold {
+            return Ok(Some(RunnerStepOutcome::BlockedByGate(
+                RestartDecision::WaitForLateNoCard,
+            )));
+        }
+        if saved_report_may_be_out {
+            self.observed.push(ObservedEvent::RestartObserved {
+                saved_report_may_be_out: true,
+                where_asked_before_work: where_checked_this_session,
+                new_work_started: false,
+            });
+            return Ok(Some(RunnerStepOutcome::BlockedByGate(
+                RestartDecision::SendKeptReport {
+                    report_json: move_state.pending_report.unwrap_or_default(),
+                },
+            )));
+        }
+
+        let decision = restart_recovery::decide_after_restart(
+            self.conn,
+            run_id,
+            server_caps,
+            where_checked_this_session,
+            old_ai_confirmed_gone,
+        )?;
+        if decision != RestartDecision::ContinueRun {
+            if decision == RestartDecision::AskWhereFirst {
+                self.observed.push(ObservedEvent::RestartObserved {
+                    saved_report_may_be_out: false,
+                    where_asked_before_work: false,
+                    new_work_started: false,
+                });
+            }
+            return Ok(Some(RunnerStepOutcome::BlockedByGate(decision)));
+        }
+
+        check_private_places_hook(run_id, step_id)?;
+        Ok(None)
+    }
+
+    /// Executes one AI `task` step through the single pre-step gate, pre-start check, final
+    /// fail-closed scrub, withdrawal race check (`taken_back::try_accept_ai_result`), durable
+    /// `077-failure-back` accounting, and atomic result + open-point persistence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_ai_task_step<F>(
+        &mut self,
+        run_id: &str,
+        start_id: &str,
+        pre_start_input: &PreStartInput,
+        reads_steps: &[&str],
+        done_when_document: bool,
+        max_tries: u32,
+        person_words: &[String],
+        project_areas_summary: Option<&str>,
+        private_values: &[String],
+        server_caps: ServerCapabilitiesState,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+        now: &str,
+        invoke_ai: F,
+    ) -> Result<RunnerStepOutcome>
+    where
+        F: FnOnce(&str) -> AiStepReply,
+    {
+        if let Some(blocked) = self.pre_step_gate(
+            run_id,
+            &pre_start_input.step_id,
+            server_caps,
+            where_checked_this_session,
+            old_ai_confirmed_gone,
+        )? {
+            return Ok(blocked);
+        }
+
+        // Load saved texts for `reads_steps`, explicitly tagging any result whose saved row has
+        // `is_only_a_part == true` so downstream readers always see the mark regardless of card
+        // buttons like "Go on without it" or "Work on it again".
+        let mut step_texts: Vec<(String, String)> = Vec::new();
+        for &rstep in reads_steps {
+            if let Some(saved) = safety::latest_version(self.conn, run_id, rstep)? {
+                let text = if saved.is_only_a_part {
+                    format!("[only a part]\n{}", saved.text)
+                } else {
+                    saved.text
+                };
+                step_texts.push((rstep.to_owned(), text));
+            }
+        }
+
+        let brief = step_progress::assemble_step_brief(
+            self.conn,
+            &StepBriefInputs {
+                run_id,
+                step_id: &pre_start_input.step_id,
+                reads_steps,
+                step_texts: &step_texts,
+                person_words,
+                project_areas_summary,
+                program_output: None,
+                max_program_output_bytes: 16_384,
+                max_total_brief_bytes: 128_000,
+                private_values,
+            },
+        )?;
+        let brief_text = match brief {
+            AssembledBrief::Ready { text } => text,
+            AssembledBrief::TooLongForAi {
+                total_bytes,
+                max_bytes,
+            } => {
+                return Ok(RunnerStepOutcome::BriefTooLong {
+                    total_bytes,
+                    max_bytes,
+                });
+            }
+        };
+
+        // Single-use pre-AI refusal lookup & fail-closed final scrub recorded for the observer.
+        if !self.faults.skip_pre_ai_refusal_check {
+            let pre_outcome =
+                pre_start::check_and_record_ai_start(self.conn, pre_start_input, start_id, now)?;
+            self.observed.push(ObservedEvent::PreAiRefusalChecked {
+                start_id: start_id.to_owned(),
+            });
+            if !matches!(pre_outcome, PreStartDecision::StartRecorded { .. }) {
+                return Ok(RunnerStepOutcome::PreStartBlocked(pre_outcome));
+            }
+        }
+        let scrubbed_brief = if !self.faults.skip_pre_ai_scrub {
+            let cleaned = safety::scan_and_clean(&brief_text, private_values)
+                .map_err(|e| WorkflowError::invalid(e.reason))?;
+            self.observed.push(ObservedEvent::PreAiScrubbed {
+                start_id: start_id.to_owned(),
+            });
+            cleaned.text
+        } else {
+            brief_text
+        };
+        self.observed.push(ObservedEvent::AiStarted {
+            start_id: start_id.to_owned(),
+            is_orchestrator: pre_start_input.is_orchestrator,
+        });
+
+        let reply = invoke_ai(&scrubbed_brief);
+
+        // Mark AI start finished now that the invocation returned.
+        let _ = pre_start::mark_ai_start_finished(self.conn, start_id, now);
+
+        // Race check against withdrawals recorded while the AI was running (`taken-back`).
+        if !self.faults.skip_pre_ai_refusal_check {
+            if let TakenBackOutcome::LateResultIgnored {
+                saved_artifacts_summary,
+            } = taken_back::try_accept_ai_result(self.conn, run_id, start_id, now)?
+            {
+                return Ok(RunnerStepOutcome::ResultIgnoredAfterWithdrawal {
+                    saved_artifacts_summary,
+                });
+            }
+        }
+
+        match reply {
+            AiStepReply::Done { text, has_document } => {
+                if done_when_document && !has_document {
+                    // `077-failure-back`: durably persist missing-document wait keyed by (run_id, step_id).
+                    step_progress::set_awaiting_missing_document(
+                        self.conn,
+                        run_id,
+                        &pre_start_input.step_id,
+                        true,
+                        now,
+                    )?;
+                    let attempt = step_progress::record_step_try(
+                        self.conn,
+                        run_id,
+                        &pre_start_input.step_id,
+                        None,
+                        max_tries,
+                        now,
+                    )?;
+                    let (try_count, cap_reached) = match attempt {
+                        TryAttemptOutcome::NoProgress {
+                            try_count,
+                            cap_reached,
+                        } => (try_count, cap_reached),
+                        TryAttemptOutcome::ProgressRecorded { try_count } => (try_count, false),
+                    };
+                    return Ok(RunnerStepOutcome::StepRetryOrFailedCard {
+                        try_count,
+                        cap_reached,
+                    });
+                }
+
+                // Atomically save whole result AND settle any earlier `part:{step_id}` open point.
+                let saved =
+                    global_run_locks().with_lock(run_id, || -> Result<SavedTextVersion> {
+                        let tx = self
+                            .conn
+                            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        let saved = safety::save_cleaned_version_with_part_flag(
+                            &tx,
+                            run_id,
+                            &pre_start_input.step_id,
+                            &text,
+                            false,
+                            private_values,
+                            now,
+                        )?;
+                        tx.execute(
+                            "UPDATE blocks_v1_open_points
+                         SET settled_for_good = 1, settled_for_version = subject_version
+                         WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
+                            params![run_id, format!("part:{}", pre_start_input.step_id)],
+                        )?;
+                        tx.commit()?;
+                        Ok(saved)
+                    })?;
+
+                step_progress::set_awaiting_missing_document(
+                    self.conn,
+                    run_id,
+                    &pre_start_input.step_id,
+                    false,
+                    now,
+                )?;
+                let _ = step_progress::record_step_try(
+                    self.conn,
+                    run_id,
+                    &pre_start_input.step_id,
+                    Some(&saved.sha256),
+                    max_tries,
+                    now,
+                )?;
+                Ok(RunnerStepOutcome::StepSaved {
+                    saved,
+                    next_route_key: "done".to_owned(),
+                })
+            }
+            AiStepReply::OnlyAPart { text } => {
+                // Atomically save partial result (`is_only_a_part = true`) AND its blocking `Part`
+                // open point in ONE immediate transaction so a crash cannot leave them out of sync.
+                let saved =
+                    global_run_locks().with_lock(run_id, || -> Result<SavedTextVersion> {
+                        let tx = self
+                            .conn
+                            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        let saved = safety::save_cleaned_version_with_part_flag(
+                            &tx,
+                            run_id,
+                            &pre_start_input.step_id,
+                            &text,
+                            true,
+                            private_values,
+                            now,
+                        )?;
+                        tx.execute(
+                            "INSERT OR REPLACE INTO blocks_v1_open_points (
+                            run_id, point_id, kind, reason, subject_key, subject_version,
+                            settled_for_version, settled_for_good, showable, created_at
+                        ) VALUES (?1, ?2, 'part', ?3, ?4, ?5, NULL, 0, 1, ?6)",
+                            params![
+                                run_id,
+                                format!("part:{}", pre_start_input.step_id),
+                                format!("step `{}` made only a part", pre_start_input.step_id),
+                                pre_start_input.step_id,
+                                i64::from(saved.version),
+                                now,
+                            ],
+                        )?;
+                        tx.commit()?;
+                        Ok(saved)
+                    })?;
+                Ok(RunnerStepOutcome::StepSaved {
+                    saved,
+                    next_route_key: "a_part".to_owned(),
+                })
+            }
+            AiStepReply::Blocked { explanation } => {
+                let cleaned = step_progress::record_blocked_text(
+                    self.conn,
+                    run_id,
+                    &pre_start_input.step_id,
+                    &explanation,
+                    private_values,
+                    now,
+                )?;
+                Ok(RunnerStepOutcome::StepBlocked {
+                    cleaned_explanation: cleaned,
+                })
+            }
+            AiStepReply::Failed { maybe_text } => {
+                // `cases/077-failure-back`: read durable `awaiting_missing_document` per (run_id, step_id).
+                let awaiting_doc =
+                    step_progress::get_step_try_state(self.conn, run_id, &pre_start_input.step_id)?
+                        .awaiting_missing_document;
+                let digest_for_try = if awaiting_doc {
+                    None
+                } else {
+                    maybe_text
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty())
+                        .map(|t| safety::sha256_hex(t.as_bytes()))
+                };
+                let attempt = step_progress::record_step_try(
+                    self.conn,
+                    run_id,
+                    &pre_start_input.step_id,
+                    digest_for_try.as_deref(),
+                    max_tries,
+                    now,
+                )?;
+                let (try_count, cap_reached) = match attempt {
+                    TryAttemptOutcome::NoProgress {
+                        try_count,
+                        cap_reached,
+                    } => (try_count, cap_reached),
+                    TryAttemptOutcome::ProgressRecorded { try_count } => (try_count, false),
+                };
+                Ok(RunnerStepOutcome::StepRetryOrFailedCard {
+                    try_count,
+                    cap_reached,
+                })
+            }
+        }
+    }
+
+    /// Runs a flow `ask` step through the single pre-step gate, emitting `TypedCardShown` +
+    /// `ButtonChosen` to the outside observer and validating via `approvals::validate_and_record_answer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_ask_step(
+        &mut self,
+        card: &ShownCard,
+        no_button_ids: &[String],
+        answer: &CardAnswer,
+        live: &LiveWorkSnapshot,
+        next_step: &str,
+        question_was_locked: bool,
+        server_caps: ServerCapabilitiesState,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+        now: &str,
+    ) -> Result<RunnerStepOutcome> {
+        if let Some(blocked) = self.pre_step_gate(
+            &card.run_id,
+            &card.step_id,
+            server_caps,
+            where_checked_this_session,
+            old_ai_confirmed_gone,
+        )? {
+            return Ok(blocked);
+        }
+
+        let card_id = format!("ask:{}:{}", card.step_id, card.question_id);
+        let open_ids: Vec<String> = card
+            .open_points
+            .iter()
+            .map(|p| p.point_id.clone())
+            .collect();
+        if !self.faults.skip_card_before_answer {
+            self.observed.push(ObservedEvent::TypedCardShown {
+                card_id: card_id.clone(),
+                card_kind: ObservedCardKind::FlowQuestion,
+                question_id: Some(card.question_id.clone()),
+                no_button_ids: no_button_ids.to_vec(),
+                shown_open_point_ids: if self.faults.omit_open_points_from_card {
+                    Vec::new()
+                } else {
+                    open_ids.clone()
+                },
+            });
+            for pid in &open_ids {
+                self.observed.push(ObservedEvent::OpenPointActiveAtCard {
+                    card_id: card_id.clone(),
+                    point_id: pid.clone(),
+                });
+            }
+        }
+
+        let outcome =
+            approvals::validate_and_record_answer(self.conn, card, answer, live, next_step, now)?;
+        self.observed.push(ObservedEvent::ButtonChosen {
+            card_id,
+            question_id: answer.question_id.clone(),
+            chosen_button_id: answer.choice.clone(),
+            answered_by: answer.answered_by,
+            recorded_as_yes: matches!(outcome, AnswerOutcome::Accepted { .. }) && answer.is_yes,
+            question_was_locked,
+            card_required: true,
+        });
+        Ok(RunnerStepOutcome::AskEvaluated(outcome))
+    }
+
+    /// Recursively scrubs string values inside a JSON `Value` without mutating object keys or
+    /// structural JSON syntax.
+    fn scrub_json_values(val: &Value, private_values: &[String]) -> Result<Value> {
+        match val {
+            Value::String(s) => Ok(Value::String(
+                safety::scan_and_clean(s, private_values)
+                    .map_err(|e| WorkflowError::invalid(e.reason))?
+                    .text,
+            )),
+            Value::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(Self::scrub_json_values(item, private_values)?);
+                }
+                Ok(Value::Array(out))
+            }
+            Value::Object(map) => {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    out.insert(k.clone(), Self::scrub_json_values(v, private_values)?);
+                }
+                Ok(Value::Object(out))
+            }
+            other => Ok(other.clone()),
+        }
+    }
+
+    /// Evaluates block completion and saves the full `RunsReportRequest`-shaped payload durably
+    /// BEFORE transmission:
+    /// - If `meta.ends_as_done == true` and any open point exists (or open points are unreadable),
+    ///   returns `NeedsPointsCard` naming both open points and every partial step from saved
+    ///   results (`safety::list_partial_steps`).
+    /// - Checks `one_move::save_pending_report`'s returned state: if a persisted stop prevented
+    ///   saving, returns `BlockedByGate(RestartDecision::SendStoppedReport)` without emitting
+    ///   `WirePayloadSent`.
+    pub fn prepare_block_report(
+        &mut self,
+        run_id: &str,
+        meta: &BlockReportMeta<'_>,
+        missing_steps: Vec<String>,
+        private_values: &[String],
+        now: &str,
+    ) -> Result<RunnerStepOutcome> {
+        let partial_steps: Vec<String> = safety::list_partial_steps(self.conn, run_id)?
+            .into_iter()
+            .map(|s| s.step_id)
+            .collect();
+
+        if meta.ends_as_done && !open_points::can_report_finished(self.conn, run_id, true) {
+            let open_point_ids: Vec<String> = open_points::list_points(self.conn, run_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p.is_open())
+                .map(|p| p.point_id)
+                .collect();
+
+            let card_id = format!("points:{}", meta.block_id);
+            let shown_ids = if self.faults.omit_open_points_from_card {
+                Vec::new()
+            } else {
+                open_point_ids.clone()
+            };
+            self.observed.push(ObservedEvent::TypedCardShown {
+                card_id: card_id.clone(),
+                card_kind: ObservedCardKind::PointsCard,
+                question_id: None,
+                no_button_ids: vec!["work_on_it_again".into(), "end_the_run".into()],
+                shown_open_point_ids: shown_ids,
+            });
+            for pid in &open_point_ids {
+                self.observed.push(ObservedEvent::OpenPointActiveAtCard {
+                    card_id: card_id.clone(),
+                    point_id: pid.clone(),
+                });
+            }
+            return Ok(RunnerStepOutcome::NeedsPointsCard {
+                open_point_ids,
+                partial_steps,
+            });
+        }
+
+        let wire_body = if self.faults.leak_private_text_on_wire {
+            let secret = private_values.first().cloned().unwrap_or_default();
+            serde_json::json!({
+                "computer": meta.computer,
+                "run_id": run_id,
+                "flow": meta.flow,
+                "version": meta.version,
+                "block": meta.block_id,
+                "number": meta.number,
+                "result": format!("{} {secret}", meta.result),
+                "state": meta.state,
+            })
+            .to_string()
+        } else {
+            let clean_flow = safety::scan_and_clean(meta.flow, private_values)
+                .map_err(|e| WorkflowError::invalid(e.reason))?
+                .text;
+            let clean_version = safety::scan_and_clean(meta.version, private_values)
+                .map_err(|e| WorkflowError::invalid(e.reason))?
+                .text;
+            let clean_block = safety::scan_and_clean(meta.block_id, private_values)
+                .map_err(|e| WorkflowError::invalid(e.reason))?
+                .text;
+            let clean_result = safety::scan_and_clean(meta.result, private_values)
+                .map_err(|e| WorkflowError::invalid(e.reason))?
+                .text;
+            let clean_state = Self::scrub_json_values(&meta.state, private_values)?;
+            serde_json::json!({
+                "computer": meta.computer,
+                "run_id": run_id,
+                "flow": clean_flow,
+                "version": clean_version,
+                "block": clean_block,
+                "number": meta.number,
+                "result": clean_result,
+                "state": clean_state,
+            })
+            .to_string()
+        };
+
+        let saved_state = one_move::save_pending_report(self.conn, run_id, &wire_body, now)?;
+        if saved_state.stopped_by_person
+            || saved_state.late_no_stop_pressed
+            || saved_state.pending_report.is_none()
+        {
+            return Ok(RunnerStepOutcome::BlockedByGate(
+                RestartDecision::SendStoppedReport,
+            ));
+        }
+
+        self.observed.push(ObservedEvent::WirePayloadSent {
+            endpoint: "/v1/runs/report".to_owned(),
+            body: wire_body.clone(),
+        });
+
+        Ok(RunnerStepOutcome::ReadyToReport {
+            report_json: wire_body,
+            result: meta.result.to_owned(),
+            partial_steps,
+            missing_steps,
+        })
+    }
+}

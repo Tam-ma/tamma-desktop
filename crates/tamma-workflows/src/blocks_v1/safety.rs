@@ -29,10 +29,11 @@ pub struct SavedTextVersion {
     pub version: u32,
     pub text: String,
     pub sha256: String,
+    pub is_only_a_part: bool,
     pub created_at: String,
 }
 
-/// Ensures the `blocks_v1_texts` table exists.
+/// Ensures the `blocks_v1_texts` table exists (including `is_only_a_part` on the saved result).
 pub fn ensure_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS blocks_v1_texts (
@@ -41,10 +42,23 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             version INTEGER NOT NULL,
             text TEXT NOT NULL,
             sha256 TEXT NOT NULL,
+            is_only_a_part INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             PRIMARY KEY (run_id, step_id, version)
         );",
     )?;
+    // Upgrade existing DBs created before `is_only_a_part` was added.
+    let has_col: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('blocks_v1_texts') WHERE name = 'is_only_a_part'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_col == 0 {
+        conn.execute(
+            "ALTER TABLE blocks_v1_texts ADD COLUMN is_only_a_part INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -168,12 +182,28 @@ pub fn build_safe_brief(
     })
 }
 
-/// Cleans and persists the next version of `(run_id, step_id)` into `blocks_v1_texts`.
+/// Cleans and persists the next version of `(run_id, step_id)` into `blocks_v1_texts` as a whole
+/// result (`is_only_a_part = false`).
 pub fn save_cleaned_version(
     conn: &Connection,
     run_id: &str,
     step_id: &str,
     raw_text: &str,
+    private_values: &[String],
+    now: &str,
+) -> Result<SavedTextVersion> {
+    save_cleaned_version_with_part_flag(conn, run_id, step_id, raw_text, false, private_values, now)
+}
+
+/// Cleans and persists the next version of `(run_id, step_id)` into `blocks_v1_texts`, keeping the
+/// `is_only_a_part` mark directly on the saved result itself so no card button (such as "Go on
+/// without it" or "Work on it again") can strip it until that step produces a new whole result.
+pub fn save_cleaned_version_with_part_flag(
+    conn: &Connection,
+    run_id: &str,
+    step_id: &str,
+    raw_text: &str,
+    is_only_a_part: bool,
     private_values: &[String],
     now: &str,
 ) -> Result<SavedTextVersion> {
@@ -188,14 +218,16 @@ pub fn save_cleaned_version(
         .try_into()
         .unwrap_or(1);
     conn.execute(
-        "INSERT INTO blocks_v1_texts (run_id, step_id, version, text, sha256, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO blocks_v1_texts (
+            run_id, step_id, version, text, sha256, is_only_a_part, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             run_id,
             step_id,
             i64::from(next_version),
             cleaned.text,
             cleaned.sha256,
+            i64::from(is_only_a_part),
             now
         ],
     )?;
@@ -205,6 +237,7 @@ pub fn save_cleaned_version(
         version: next_version,
         text: cleaned.text,
         sha256: cleaned.sha256,
+        is_only_a_part,
         created_at: now.to_owned(),
     })
 }
@@ -216,7 +249,7 @@ pub fn latest_version(
     step_id: &str,
 ) -> Result<Option<SavedTextVersion>> {
     conn.query_row(
-        "SELECT version, text, sha256, created_at
+        "SELECT version, text, sha256, is_only_a_part, created_at
          FROM blocks_v1_texts
          WHERE run_id = ?1 AND step_id = ?2
          ORDER BY version DESC
@@ -230,12 +263,47 @@ pub fn latest_version(
                 version: u32::try_from(v).unwrap_or(0),
                 text: r.get(1)?,
                 sha256: r.get(2)?,
-                created_at: r.get(3)?,
+                is_only_a_part: r.get::<_, i64>(3)? != 0,
+                created_at: r.get(4)?,
             })
         },
     )
     .optional()
     .map_err(Into::into)
+}
+
+/// Lists every step of `run_id` whose newest saved result is marked `is_only_a_part == true`,
+/// derived directly from saved results (never from open points) so cards and end reports always
+/// name every partial result even after "Go on without it" or "Work on it again".
+pub fn list_partial_steps(conn: &Connection, run_id: &str) -> Result<Vec<SavedTextVersion>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.step_id, t.version, t.text, t.sha256, t.is_only_a_part, t.created_at
+         FROM blocks_v1_texts t
+         INNER JOIN (
+             SELECT step_id, MAX(version) AS max_ver
+             FROM blocks_v1_texts
+             WHERE run_id = ?1
+             GROUP BY step_id
+         ) latest
+         ON t.step_id = latest.step_id AND t.version = latest.max_ver
+         WHERE t.run_id = ?1 AND t.is_only_a_part = 1
+         ORDER BY t.step_id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![run_id], |r| {
+            let v: i64 = r.get(1)?;
+            Ok(SavedTextVersion {
+                run_id: run_id.to_owned(),
+                step_id: r.get(0)?,
+                version: u32::try_from(v).unwrap_or(0),
+                text: r.get(2)?,
+                sha256: r.get(3)?,
+                is_only_a_part: r.get::<_, i64>(4)? != 0,
+                created_at: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
