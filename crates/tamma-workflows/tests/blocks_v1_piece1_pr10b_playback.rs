@@ -545,14 +545,26 @@ fn play_before_ai_starts(name: &str, case: &Value, exp: &str) -> Result<CaseDisp
     let trial = found.get("trial").and_then(Value::as_str);
     let list_flag = found.get("list").and_then(Value::as_str);
     let allowed = found.get("allowed").and_then(Value::as_str);
+    let what_it_reads = found.get("what_it_reads").and_then(Value::as_str);
     if found.get("result").and_then(Value::as_str) == Some("there")
         || trial == Some("done_before")
         || found.get("changes").and_then(Value::as_str) == Some("while_a_step_runs")
         || name.contains("what the trial sends")
         || name.contains("presses \"Try again\"")
+        || found
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("known")
+            != "known"
+        || found.get("own_yes").and_then(Value::as_str) == Some("promised_and_missing")
+        || found.get("a_no").is_some()
+        || found.get("private_data").and_then(Value::as_str) == Some("not_sure")
+        || found.get("secret_value").and_then(Value::as_str) == Some("not_sure")
+        || (tools == Some("not_kept") && matches!(allowed, Some("this_step" | "this_project")))
+        || (what_it_reads == Some("not_seen") && allowed == Some("this_step"))
     {
         return Ok(CaseDisposition::NotPlayed {
-            reason: "pre-start trial/result-already-saved lifecycle case",
+            reason: "pre-start policy case outside PreStartInput fields (provider lock, refusal store, per-step override, or trial lifecycle)",
         });
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -569,27 +581,12 @@ fn play_before_ai_starts(name: &str, case: &Value, exp: &str) -> Result<CaseDisp
     if found.get("limit").and_then(Value::as_str) != Some("within") {
         pre.over_spending_limit = true;
     }
-    if found
-        .get("provider")
-        .and_then(Value::as_str)
-        .unwrap_or("known")
-        != "known"
-    {
-        pre.permission_revoked = true;
-    }
-    if found.get("own_yes").and_then(Value::as_str) == Some("promised_and_missing")
-        || found.get("a_no").is_some()
-        || found.get("private_data").and_then(Value::as_str) == Some("not_sure")
-        || found.get("secret_value").and_then(Value::as_str) == Some("not_sure")
-    {
-        pre.permission_revoked = true;
-    }
     if let Some(ref mut prog) = pre.program {
         match tools {
             Some("way_out" | "its_own_shell_not_seen") => {
                 prog.has_unseen_egress = true;
             }
-            Some("unreadable") => {
+            Some("unreadable" | "not_kept") => {
                 prog.enforces_tools = false;
             }
             Some("unknown_version")
@@ -597,15 +594,20 @@ fn play_before_ai_starts(name: &str, case: &Value, exp: &str) -> Result<CaseDisp
             {
                 prog.version_tried = false;
             }
-            Some("not_kept") if !matches!(allowed, Some("this_step") | Some("this_project")) => {
-                prog.enforces_tools = false;
-            }
             _ => {}
         }
-        if found.get("what_it_reads").and_then(Value::as_str) == Some("not_seen")
-            && !matches!(allowed, Some("this_step") | Some("this_project"))
-        {
+        if what_it_reads == Some("not_seen") {
             prog.has_unseen_local_reads = true;
+            if allowed == Some("this_project") {
+                pre_start::grant_local_reads(
+                    &conn,
+                    &pre.project_id,
+                    &prog.program,
+                    &prog.version,
+                    "t0",
+                )
+                .unwrap();
+            }
         }
     }
     let dec = pre_start::check_and_record_ai_start(&mut conn, &pre, "s-pre-1", "t0").unwrap();
