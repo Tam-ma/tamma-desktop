@@ -445,9 +445,12 @@ impl BlocksV1Client {
         if matches!(status, 300..=399 | 408 | 429 | 500..=599) {
             return RunsStartOutcome::RetryAskAgain { retry_after_ms };
         }
-        let code = resp
-            .json::<RunsErrorBody>()
-            .await
+        // Read the full response body first so a transport/timeout failure during body read
+        // NEVER gets mistaken for a missing error code (and never triggers legacy fallback).
+        let Ok(bytes) = resp.bytes().await else {
+            return RunsStartOutcome::RetryAskAgain { retry_after_ms };
+        };
+        let code = serde_json::from_slice::<RunsErrorBody>(&bytes)
             .ok()
             .map(|e| e.code)
             .filter(|c| !c.is_empty());
@@ -504,9 +507,10 @@ impl BlocksV1Client {
         if matches!(status, 300..=399 | 408 | 429 | 500..=599) {
             return RunsCallOutcome::RetryAskAgain { retry_after_ms };
         }
-        let code = resp
-            .json::<RunsErrorBody>()
-            .await
+        let Ok(bytes) = resp.bytes().await else {
+            return RunsCallOutcome::RetryAskAgain { retry_after_ms };
+        };
+        let code = serde_json::from_slice::<RunsErrorBody>(&bytes)
             .ok()
             .map(|e| e.code)
             .filter(|c| !c.is_empty());

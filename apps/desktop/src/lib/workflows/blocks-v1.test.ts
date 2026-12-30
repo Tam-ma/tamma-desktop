@@ -53,7 +53,7 @@ describe('blocks.v1 screens (PR 6)', () => {
     expect(screen.getByTestId('blocks-v1-missing-section').textContent).toContain('Risks');
   });
 
-  it('hides tick and offers only Try again + End the run when open points are unreadable', () => {
+  it('hides tick and last-answer button and offers only Try again + End the run when open points are unreadable', () => {
     render(BlocksV1Card, {
       props: {
         card: sampleQuestionCard({
@@ -61,13 +61,44 @@ describe('blocks.v1 screens (PR 6)', () => {
           openPointsUnreadable: true,
           offersTick: true,
         }),
+        lastAnswerState: {
+          hasLastAnswer: true,
+          runEnded: false,
+          endedFromAnotherComputer: false,
+          stopPressedWhileReportMayBeOut: false,
+          serverAnsweredEnd: false,
+        },
       },
     });
 
     expect(screen.queryByTestId('blocks-v1-tick')).toBeNull();
+    expect(screen.queryByTestId('blocks-v1-last-answer-button')).toBeNull();
     expect(screen.getByTestId('blocks-v1-option-try_again')).toBeTruthy();
     expect(screen.getByTestId('blocks-v1-option-end_the_run')).toBeTruthy();
     expect(screen.queryByTestId('blocks-v1-option-yes')).toBeNull();
+  });
+
+  it('resets tick and typed words when cardId changes without remounting', async () => {
+    const { rerender } = render(BlocksV1Card, {
+      props: {
+        card: sampleQuestionCard({ cardId: 'card-a', offersTick: true }),
+      },
+    });
+
+    const tick = screen.getByTestId('blocks-v1-tick') as HTMLInputElement;
+    await fireEvent.click(tick);
+    expect(tick.checked).toBe(true);
+
+    const input = screen.getByTestId('blocks-v1-words-revise') as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: 'Old card direction' } });
+    expect(input.value).toBe('Old card direction');
+
+    await rerender({
+      card: sampleQuestionCard({ cardId: 'card-b', offersTick: true }),
+    });
+
+    expect((screen.getByTestId('blocks-v1-tick') as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByTestId('blocks-v1-words-revise') as HTMLInputElement).value).toBe('');
   });
 
   it('removes yes options and hides tick when work cannot be shown', () => {

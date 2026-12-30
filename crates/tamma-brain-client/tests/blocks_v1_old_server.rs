@@ -29,6 +29,7 @@ struct MockState {
     report_count: AtomicUsize,
     request_count: AtomicUsize,
     auth_failures: AtomicUsize,
+    cap_header_failures: AtomicUsize,
     redirect_target: String,
     redirect_target_hit: AtomicBool,
 }
@@ -82,9 +83,9 @@ async fn spawn_mock_gateway(state: Arc<MockState>) -> String {
                 let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
                 let mode = st.mode.load(Ordering::SeqCst);
 
-                // Mode 4: accept connection and never answer (tests request timeout).
+                // Mode 4: accept connection and hold open for 10s (tests 350ms request timeout).
                 if mode == 4 {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
                     return;
                 }
                 // Mode 5: redirect to another address (tests Policy::none(), token must not go there).
@@ -117,6 +118,23 @@ async fn spawn_mock_gateway(state: Arc<MockState>) -> String {
                         ),
                     },
                     "/v1/workflows/active" => {
+                        let cap_line = raw
+                            .lines()
+                            .find(|l| {
+                                l.to_ascii_lowercase()
+                                    .starts_with("x-tamma-client-capabilities:")
+                            })
+                            .unwrap_or("");
+                        let has_blocks_cap = cap_line
+                            .split(':')
+                            .nth(1)
+                            .unwrap_or("")
+                            .split(',')
+                            .any(|t| t.trim() == "blocks_v1");
+                        let expect_blocks_cap = mode == 1 || mode == 8;
+                        if has_blocks_cap != expect_blocks_cap {
+                            st.cap_header_failures.fetch_add(1, Ordering::SeqCst);
+                        }
                         if mode == 8 {
                             // Subscription ended: response has `blocks_v1_runs` and NO `runs` field!
                             (
@@ -229,6 +247,7 @@ async fn old_server_compatibility_timeout_redirect_429_403_and_missing_runs() {
         report_count: AtomicUsize::new(0),
         request_count: AtomicUsize::new(0),
         auth_failures: AtomicUsize::new(0),
+        cap_header_failures: AtomicUsize::new(0),
         redirect_target,
         redirect_target_hit: AtomicBool::new(false),
     });
@@ -294,13 +313,19 @@ async fn old_server_compatibility_timeout_redirect_429_403_and_missing_runs() {
         }
     );
 
-    // Hanging server (accepts connection, never answers) -> times out cleanly into RetryAskAgain.
+    // Hanging server (accepts connection, holds 10s) -> must time out via 350ms request_timeout
+    // well under 2s and return RetryAskAgain.
     state.mode.store(4, Ordering::SeqCst);
+    let t0 = std::time::Instant::now();
     assert_eq!(
         client.start_run(&start_req, false).await,
         RunsStartOutcome::RetryAskAgain {
             retry_after_ms: None
         }
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "request_timeout must fire before the server closes the hanging socket"
     );
 
     // Redirect to another address -> NOT followed; bearer token never reaches sink server.
@@ -387,7 +412,9 @@ async fn old_server_compatibility_timeout_redirect_429_403_and_missing_runs() {
         json!("legacy-run-1")
     );
 
-    // Every request carried valid Bearer + method/path-bound DPoP headers.
+    // Every request carried valid Bearer + method/path-bound DPoP headers, and every
+    // `/v1/workflows/active` call matched the expected `blocks_v1` capability header gating.
     assert!(state.request_count.load(Ordering::SeqCst) >= 12);
     assert_eq!(state.auth_failures.load(Ordering::SeqCst), 0);
+    assert_eq!(state.cap_header_failures.load(Ordering::SeqCst), 0);
 }

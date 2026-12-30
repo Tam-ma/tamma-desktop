@@ -20,10 +20,18 @@
   let tickChecked = $state(false);
   let wordsByOption = $state<Record<string, string>>({});
 
+  $effect(() => {
+    void card.cardId;
+    tickChecked = false;
+    wordsByOption = {};
+  });
+
   let options = $derived(effectiveCardOptions(card));
   let showTick = $derived(cardShowsTick(card));
   let lastAnswerBtn = $derived(
-    lastAnswerState ? deriveLastAnswerButton(lastAnswerState) : null,
+    !card.openPointsUnreadable && lastAnswerState
+      ? deriveLastAnswerButton(lastAnswerState)
+      : null,
   );
 
   function canSubmit(opt: BlocksV1CardOption): boolean {
