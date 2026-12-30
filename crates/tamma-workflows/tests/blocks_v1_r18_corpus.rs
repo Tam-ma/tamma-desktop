@@ -98,6 +98,7 @@ fn r18_corpus_hash_and_piece1_validation() {
         "nothing_inside",
         "state_missing",
         "bad_way",
+        "loop_without_else",
         "bad_test",
         "bad_setting",
         "type_not_allowed",
