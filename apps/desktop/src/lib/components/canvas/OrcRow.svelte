@@ -102,23 +102,42 @@
       tick_checked: payload.tickChecked,
       ...(payload.words !== undefined ? { words: payload.words } : {}),
       work_showable: card.workShowable,
+      ...(card.shownVersion !== undefined ? { shown_version: card.shownVersion } : {}),
+      ...(card.shownDigest !== undefined ? { shown_digest: card.shownDigest } : {}),
+      ...(card.shownOpenPoints !== undefined ? { shown_open_points: card.shownOpenPoints } : {}),
+      ...(card.liveVersion !== undefined ? { live_version: card.liveVersion } : {}),
+      ...(card.liveDigest !== undefined ? { live_digest: card.liveDigest } : {}),
     });
   }
-  async function handleBlocksV1LastAnswer(runId: string, action: "end_the_run" | "no_not_this") {
+  async function handleBlocksV1LastAnswer(
+    runId: string,
+    cardId: string,
+    action: "end_the_run" | "no_not_this",
+  ) {
     if (action === "end_the_run") {
       await daemon.call({ op: "blocks_v1_stop", run_id: runId });
       return;
     }
     await daemon.call({
-      op: "blocks_v1_answer",
+      op: "blocks_v1_late_no",
       run_id: runId,
-      question_id: "late_no",
-      step_id: "late_no",
-      choice: "no_not_this",
-      is_yes: false,
-      tick_checked: false,
-      work_showable: false,
+      last_question_id: cardId,
     });
+  }
+  async function handleBlocksV1OpenCheckText(
+    runId: string,
+    entry: import("../../workflows/blocks-v1").WhoCheckedLink,
+  ) {
+    const res = (await daemon.call({
+      op: "blocks_v1_check_text",
+      run_id: runId,
+      step_id: entry.checkStepId,
+      version: entry.versionShown,
+    })) as { found?: boolean; text?: string | null };
+    openedCheckText =
+      res?.found && typeof res.text === "string"
+        ? res.text
+        : `${entry.checkStepId} (v${entry.versionShown}) — check text unavailable`;
   }
   let busy = $state(false);
   let openAttachmentId = $state<string | null>(null);
@@ -303,7 +322,7 @@
       }}
       onLastAnswerAction={(action) => {
         if (item.kind === "blocks_v1_card") {
-          void handleBlocksV1LastAnswer(item.runId, action);
+          void handleBlocksV1LastAnswer(item.runId, item.card.cardId, action);
         }
       }}
     />
@@ -313,7 +332,9 @@
     <BlocksV1EndReport
       report={item.report}
       onOpenCheckText={(entry) => {
-        openedCheckText = `${entry.checkStepId} (v${entry.versionShown}) · ${entry.checkerLabel} · ${entry.checkTextId}`;
+        if (item.kind === "blocks_v1_end_report") {
+          void handleBlocksV1OpenCheckText(item.runId, entry);
+        }
       }}
     />
     {#if openedCheckText}

@@ -53,6 +53,20 @@ struct ReportParams {
 }
 
 #[derive(Debug, Deserialize)]
+struct LateNoParams {
+    run_id: String,
+    #[serde(default)]
+    last_question_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckTextParams {
+    run_id: String,
+    step_id: String,
+    version: u32,
+}
+
+#[derive(Debug, Deserialize)]
 struct ShownOpenPointParam {
     point_id: String,
     kind: String,
@@ -214,7 +228,7 @@ impl Workflows {
             .unwrap_or_default()
             .into_iter()
             .map(|pt| {
-                let kind = open_points::parse_kind(&pt.kind).ok_or_else(|| {
+                let kind = open_points::kind_from_str(&pt.kind).ok_or_else(|| {
                     WorkflowError::invalid(format!("unknown open point kind `{}`", pt.kind))
                 })?;
                 Ok(approvals::OpenPointSnapshot {
@@ -372,6 +386,63 @@ impl Workflows {
                 "open_points": open_pts,
                 "outside_changes": outside_changes,
             }))
+        })
+    }
+
+    /// `blocks_v1.late_no`: applies late-No semantics via [`one_move::apply_late_no`] (either
+    /// reverting an unbegun yes or holding for "Stop it" / "Let it finish").
+    pub fn blocks_v1_late_no(&self, raw: Value) -> Result<Value> {
+        let p: LateNoParams = serde_json::from_value(raw).map_err(|e| {
+            WorkflowError::invalid(format!("invalid blocks_v1.late_no params: {e}"))
+        })?;
+        let now = now_iso();
+        let outcome = self.with_conn_mut(|conn| {
+            one_move::apply_late_no(conn, &p.run_id, p.last_question_id.as_deref(), &now)
+        })?;
+        match outcome {
+            one_move::LateNoOutcome::RevertedToQuestionWithNo => Ok(json!({
+                "run_id": p.run_id,
+                "outcome": "reverted_to_question_with_no",
+            })),
+            one_move::LateNoOutcome::HeldForPersonDecision { .. } => Ok(json!({
+                "run_id": p.run_id,
+                "outcome": "held_for_person_decision",
+            })),
+        }
+    }
+
+    /// `blocks_v1.check_text`: fetches the exact cleaned check text saved for `(run_id, step_id,
+    /// version)` so end-report "who checked" links display the real check text for that version.
+    pub fn blocks_v1_check_text(&self, raw: Value) -> Result<Value> {
+        let p: CheckTextParams = serde_json::from_value(raw).map_err(|e| {
+            WorkflowError::invalid(format!("invalid blocks_v1.check_text params: {e}"))
+        })?;
+        self.read(|conn| {
+            let row: Option<(String, bool)> =
+                rusqlite::OptionalExtension::optional(conn.query_row(
+                    "SELECT text, is_only_a_part
+                 FROM blocks_v1_texts
+                 WHERE run_id = ?1 AND step_id = ?2 AND version = ?3",
+                    params![p.run_id, p.step_id, i64::from(p.version)],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+                ))?;
+            match row {
+                Some((text, is_only_a_part)) => Ok(json!({
+                    "run_id": p.run_id,
+                    "step_id": p.step_id,
+                    "version": p.version,
+                    "found": true,
+                    "text": text,
+                    "is_only_a_part": is_only_a_part,
+                })),
+                None => Ok(json!({
+                    "run_id": p.run_id,
+                    "step_id": p.step_id,
+                    "version": p.version,
+                    "found": false,
+                    "text": Value::Null,
+                })),
+            }
         })
     }
 }

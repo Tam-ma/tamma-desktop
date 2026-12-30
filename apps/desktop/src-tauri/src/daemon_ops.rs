@@ -318,10 +318,32 @@ pub enum DaemonOp {
         words: Option<String>,
         #[serde(default)]
         work_showable: bool,
+        #[serde(default)]
+        shown_version: Option<u32>,
+        #[serde(default)]
+        shown_digest: Option<String>,
+        #[serde(default)]
+        shown_open_points: Option<Vec<Value>>,
+        #[serde(default)]
+        live_version: Option<u32>,
+        #[serde(default)]
+        live_digest: Option<String>,
     },
     /// Stops a `blocks.v1` run (`blocks_v1.stop`).
     BlocksV1Stop {
         run_id: String,
+    },
+    /// Applies late-No semantics against the last onward answer (`blocks_v1.late_no`).
+    BlocksV1LateNo {
+        run_id: String,
+        #[serde(default)]
+        last_question_id: Option<String>,
+    },
+    /// Fetches exact cleaned check text for `(run_id, step_id, version)` (`blocks_v1.check_text`).
+    BlocksV1CheckText {
+        run_id: String,
+        step_id: String,
+        version: u32,
     },
     WorkflowResume {
         workflow_id: String,
@@ -2710,6 +2732,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             tick_checked,
             words,
             work_showable,
+            shown_version,
+            shown_digest,
+            shown_open_points,
+            live_version,
+            live_digest,
         } => {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             m.insert("question_id".into(), json!(id("question_id", question_id)?));
@@ -2721,11 +2748,49 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 m.insert("words".into(), json!(w));
             }
             m.insert("work_showable".into(), json!(work_showable));
+            if let Some(v) = shown_version {
+                m.insert("shown_version".into(), json!(v));
+            }
+            if let Some(d) = shown_digest {
+                m.insert("shown_digest".into(), json!(d));
+            }
+            if let Some(pts) = shown_open_points {
+                m.insert("shown_open_points".into(), json!(pts));
+            }
+            if let Some(v) = live_version {
+                m.insert("live_version".into(), json!(v));
+            }
+            if let Some(d) = live_digest {
+                m.insert("live_digest".into(), json!(d));
+            }
             "blocks_v1.answer"
         }
         DaemonOp::BlocksV1Stop { run_id } => {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             "blocks_v1.stop"
+        }
+        DaemonOp::BlocksV1LateNo {
+            run_id,
+            last_question_id,
+        } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            if let Some(qid) = last_question_id {
+                m.insert(
+                    "last_question_id".into(),
+                    json!(id("last_question_id", qid)?),
+                );
+            }
+            "blocks_v1.late_no"
+        }
+        DaemonOp::BlocksV1CheckText {
+            run_id,
+            step_id,
+            version,
+        } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            m.insert("step_id".into(), json!(id("step_id", step_id)?));
+            m.insert("version".into(), json!(version));
+            "blocks_v1.check_text"
         }
         DaemonOp::WorkflowResume {
             workflow_id,

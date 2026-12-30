@@ -244,6 +244,16 @@ fn workflows_blocks_v1_ipc_methods_gate_start_and_enforce_fail_closed_answer_and
         .blocks_v1_report(json!({ "run_id": "ipc-run-1" }))
         .unwrap();
     assert_eq!(report["run_id"], "ipc-run-1");
+
+    let late_no = wf
+        .blocks_v1_late_no(json!({ "run_id": "ipc-run-1", "last_question_id": "q1" }))
+        .unwrap();
+    assert_eq!(late_no["outcome"], "reverted_to_question_with_no");
+
+    let check_txt = wf
+        .blocks_v1_check_text(json!({ "run_id": "ipc-run-1", "step_id": "b1/check", "version": 1 }))
+        .unwrap();
+    assert_eq!(check_txt["found"], false);
 }
 
 #[test]

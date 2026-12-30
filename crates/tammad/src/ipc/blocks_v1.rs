@@ -31,6 +31,8 @@ pub fn handles(method: &str) -> bool {
             | "blocks_v1.stop"
             | "blocks_v1.list"
             | "blocks_v1.report"
+            | "blocks_v1.late_no"
+            | "blocks_v1.check_text"
     )
 }
 
@@ -69,6 +71,8 @@ pub async fn dispatch(
         "blocks_v1.stop" => wf.blocks_v1_stop(params),
         "blocks_v1.list" => wf.blocks_v1_list(),
         "blocks_v1.report" => wf.blocks_v1_report(params),
+        "blocks_v1.late_no" => wf.blocks_v1_late_no(params),
+        "blocks_v1.check_text" => wf.blocks_v1_check_text(params),
         _ => Err(tamma_workflows::WorkflowError::invalid(
             "unknown blocks_v1 method",
         )),

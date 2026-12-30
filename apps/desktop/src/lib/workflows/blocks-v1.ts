@@ -59,10 +59,22 @@ export interface BlocksV1OpenPointItem {
   takenAsIs?: boolean;
 }
 
+export interface BlocksV1ShownOpenPointWire {
+  point_id: string;
+  kind: string;
+  version: number;
+}
+
 export interface BlocksV1CardModel {
   cardId: string;
   kind: BlocksV1CardKind;
   question: string;
+  /** Snapshot metadata captured when this card was shown, forwarded on approval submission. */
+  shownVersion?: number;
+  shownDigest?: string;
+  shownOpenPoints?: BlocksV1ShownOpenPointWire[];
+  liveVersion?: number;
+  liveDigest?: string;
   /** App-generated unfolded status line ("Still open: …", "Nothing is open", or "It can't be read what is open"). */
   statusLine: string;
   /** Optional explanation shown folded inside `<details>` — never hides chapter-1 items. */
