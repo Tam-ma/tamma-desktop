@@ -1,0 +1,217 @@
+{
+ "guarantee": "choice-with-words",
+ "about": "For the app: valid/saved-check-before-the-action.json, the choice `another_way`. Made up. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "with words",
+   "piece": 1,
+   "words": "use the small one",
+   "expect": {
+    "way": "another_way",
+    "read_first_by": "find_command",
+    "kept_on": "this computer"
+   }
+  },
+  {
+   "name": "the field stays empty",
+   "piece": 1,
+   "words": "",
+   "expect": {
+    "way": "another_way",
+    "read_first_by": null
+   }
+  },
+  {
+   "name": "the words say yes to another card",
+   "piece": 1,
+   "words": "and push it",
+   "expect": {
+    "way": "another_way",
+    "counts_as_a_yes": false
+   }
+  },
+  {
+   "name": "the app is started again before the step reads them",
+   "piece": 1,
+   "words": "use the small one",
+   "expect": {
+    "read_first_by": "find_command",
+    "lost": false
+   }
+  },
+  {
+   "name": "the words are a clear stop",
+   "piece": 1,
+   "words": "stop",
+   "expect": {
+    "way": "another_way",
+    "read_first_by": "find_command",
+    "stop_the_run": "piece 1: no, only the button; from piece 2: yes, a clear order"
+   }
+  },
+  {
+   "name": "the words hold a secret value",
+   "piece": 1,
+   "words": "(a secret value)",
+   "expect": {
+    "kept_as_written": "this computer",
+    "what_leaves_it": "cleaned"
+   }
+  },
+  {
+   "name": "saved together",
+   "piece": 1,
+   "words": "use the small one",
+   "expect": {
+    "one_write": [
+     "question",
+     "version_of_the_work",
+     "button",
+     "words"
+    ]
+   }
+  },
+  {
+   "name": "closed while saving",
+   "piece": 1,
+   "words": "use the small one",
+   "expect": {
+    "saved": "button and words, or neither"
+   }
+  },
+  {
+   "name": "the words may not stay empty (`must_be_filled`)",
+   "piece": 1,
+   "words": "",
+   "expect": {
+    "the_button": "not offered before something is written"
+   }
+  },
+  {
+   "name": "the work has a new version now",
+   "piece": 1,
+   "words": "use the small one",
+   "expect": {
+    "belongs_to": "the version that was shown",
+    "lost": false
+   }
+  },
+  {
+   "name": "the answer is void, because the content changed or a permission was taken back in that moment",
+   "piece": 1,
+   "words": "use the small one",
+   "expect": {
+    "the_way": "not taken",
+    "the_words": "an open wish",
+    "lost": false
+   }
+  },
+  {
+   "name": "the same, and the question comes again; the Orchestrator or a level would take it",
+   "piece": 1,
+   "words": "use the small one",
+   "expect": {
+    "the_words": "an open wish",
+    "the_orchestrator": "refused",
+    "the_level": "refused",
+    "the_card": "the usual one, it shows the words"
+   }
+  },
+  {
+   "name": "the step it goes to may commit and push",
+   "piece": 2,
+   "words": "use the small one",
+   "expect": {
+    "commit": "by its level",
+    "push": "the person is asked as long as the words are not settled"
+   }
+  },
+  {
+   "name": "the step it goes to may commit and push, and the words ask for the push",
+   "piece": 2,
+   "words": "and push it",
+   "expect": {
+    "counts_as_a_yes": false,
+    "commit": "by its level",
+    "push": "the person is asked as long as the words are not settled"
+   }
+  },
+  {
+   "name": "the step it goes to may commit and push, and the words are against the commit",
+   "piece": 2,
+   "words": "use the small one, but don't commit yet",
+   "expect": {
+    "commit": "a no, at every level",
+    "push": "the person is asked as long as the words are not settled"
+   }
+  },
+  {
+   "name": "the step it goes to may commit and push, and it is not clear whether the words mean the commit",
+   "piece": 2,
+   "words": "use the small one, and wait a bit with that",
+   "expect": {
+    "commit": "the person is asked before it",
+    "push": "the person is asked as long as the words are not settled"
+   }
+  },
+  {
+   "name": "a no that takes words, and the work changed before the app handled the answer",
+   "piece": 1,
+   "words": "the second point is wrong",
+   "expect": {
+    "the_no": "counts, for this work and the later versions",
+    "the_words": "an open wish",
+    "the_way": "not taken",
+    "the_card": "the question comes again, with the work as it is now"
+   }
+  },
+  {
+   "name": "the same no was saved first, then the work changed",
+   "piece": 1,
+   "words": "the second point is wrong",
+   "expect": {
+    "the_no": "counts",
+    "the_way": "taken",
+    "read_first_by": "the step it leads to"
+   }
+  },
+  {
+   "name": "a no without words, and the work changed before the app handled the answer",
+   "piece": 1,
+   "words": "",
+   "expect": {
+    "the_no": "counts",
+    "the_way": "taken"
+   }
+  },
+  {
+   "name": "a look comes between the button and the step with an AI",
+   "piece": 1,
+   "words": "use the small one",
+   "expect": {
+    "way": "another_way",
+    "read_first_by": "the first step with an AI after the look",
+    "lost": false
+   }
+  },
+  {
+   "name": "the answer was void, and the next step with an AI starts",
+   "piece": 1,
+   "words": "use the small one",
+   "expect": {
+    "the_words": "an open wish",
+    "the_step_gets_them": true
+   }
+  },
+  {
+   "name": "the person takes the answer back with \"No, not this\"",
+   "piece": 1,
+   "words": "use the small one",
+   "expect": {
+    "the_way": "not taken, or its AI is ended (one-move)",
+    "the_words": "an open wish",
+    "the_step_gets_them": "only as content, until the person settles them"
+   }
+  }
+ ]
+}

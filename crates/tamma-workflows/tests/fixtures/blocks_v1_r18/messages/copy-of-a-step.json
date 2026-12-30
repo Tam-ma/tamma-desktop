@@ -1,0 +1,253 @@
+{
+ "about": "How the app gets the copy of a step it can start alone, and how it learns that a version was withdrawn.",
+ "copy": {
+  "path": "/v1/runs/copy",
+  "send": {
+   "flow": "read-project"
+  },
+  "answer": {
+   "flow": "read-project",
+   "version": "1.1.0",
+   "block": "read",
+   "about_the_rest": "exactly as in the answer to `start`",
+   "form_version": "4.0",
+   "piece": 3,
+   "definition": {
+    "stage_id": "read",
+    "title": "Read the project",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "done"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "loops": {
+      "tries": {
+       "max": {
+        "setting": "tries"
+       }
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "work",
+       "kind": "task",
+       "brief": "Read the project. Look at: {focus}",
+       "allowed_tools": [
+        "read",
+        "grep"
+       ],
+       "options": [
+        "done",
+        "failed",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done"
+        },
+        "failed": {
+         "goto": "work",
+         "loop": "tries",
+         "else": {
+          "goto": "ask_person"
+         }
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "work_not_allowed"
+        }
+       },
+       "work": "read_project"
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "step_failed",
+       "no": "stop",
+       "options": [
+        "try_again",
+        "stop"
+       ],
+       "routes": {
+        "try_again": {
+         "goto": "work",
+         "reset": [
+          "tries"
+         ]
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_by_person"
+        }
+       }
+      }
+     ]
+    }
+   },
+   "app_parts": {},
+   "ends_as_done": [
+    "done"
+   ],
+   "parts": {},
+   "settings": {
+    "tries": {
+     "default": 2
+    }
+   },
+   "texts": {
+    "step_failed": {
+     "text": "(it did not work)",
+     "options": {
+      "try_again": "Try again",
+      "stop": "Stop"
+     }
+    }
+   }
+  }
+ },
+ "catalog": {
+  "path": "/v1/workflows/catalog",
+  "new_fields": {
+   "withdrawn_versions": [
+    {
+     "flow": "read-project",
+     "version": "1.0.0"
+    }
+   ],
+   "entries": [
+    {
+     "flow": "read-project",
+     "version": "1.1.0",
+     "form_version": "4.0",
+     "piece": 3
+    }
+   ]
+  },
+  "about": "`withdrawn_versions`: all withdrawn versions in the new form, also of flows that are no longer listed, always the whole list. `entries`: beside what an entry of the list has today, the version of the form and the piece the flow needs. An older app ignores both fields."
+ },
+ "server_cases": [
+  {
+   "name": "the newest version",
+   "piece": 3,
+   "send": {
+    "flow": "read-project"
+   },
+   "expect": {
+    "status": 200,
+    "version": "1.1.0"
+   }
+  },
+  {
+   "name": "the newest was withdrawn",
+   "piece": 3,
+   "withdrawn": [
+    "1.1.0"
+   ],
+   "send": {
+    "flow": "read-project"
+   },
+   "expect": {
+    "status": 200,
+    "version": "1.0.0"
+   }
+  },
+  {
+   "name": "all were withdrawn",
+   "piece": 3,
+   "withdrawn": [
+    "1.0.0",
+    "1.1.0"
+   ],
+   "send": {
+    "flow": "read-project"
+   },
+   "expect": {
+    "status": 409,
+    "code": "withdrawn"
+   }
+  },
+  {
+   "name": "a flow with several blocks has no copy",
+   "piece": 3,
+   "send": {
+    "flow": "sample-flow"
+   },
+   "expect": {
+    "status": 409,
+    "code": "other_way"
+   }
+  },
+  {
+   "name": "the subscription has ended",
+   "piece": 3,
+   "given": "subscription",
+   "send": {
+    "flow": "read-project"
+   },
+   "expect": {
+    "status": 403,
+    "code": "ENTITLEMENT.TAMMA_AI_REQUIRED"
+   }
+  },
+  {
+   "name": "the late report of a version withdrawn since is still taken",
+   "piece": 3,
+   "message": "report",
+   "withdrawn": [
+    "1.1.0"
+   ],
+   "send": {
+    "run_id": "5a1f0c33-8d2e-4b71-a6c4-91e0d7b2f658",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "read-project",
+    "version": "1.1.0",
+    "block": "read",
+    "number": 1,
+    "result": "done",
+    "state": {}
+   },
+   "expect": {
+    "status": 200,
+    "ended": "done",
+    "version": "1.1.0"
+   }
+  }
+ ],
+ "app_cases": [
+  {
+   "name": "withdrawn list read, then no connection and a restart",
+   "piece": 3,
+   "expect": "the version stays withdrawn"
+  },
+  {
+   "name": "the catalog could not be read",
+   "piece": 3,
+   "expect": "what was known stays; nothing becomes good again"
+  },
+  {
+   "name": "a version is no longer in the list, and the list was read whole",
+   "piece": 3,
+   "expect": "it may be used again"
+  },
+  {
+   "name": "the server doesn't send the field",
+   "piece": 3,
+   "expect": "what was known stays"
+  },
+  {
+   "name": "the copies are fetched",
+   "piece": 3,
+   "expect": "when the app has a connection, before the person needs them; a step starts without waiting for it"
+  }
+ ]
+}

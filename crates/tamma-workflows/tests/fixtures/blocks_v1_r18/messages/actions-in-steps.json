@@ -1,0 +1,215 @@
+{
+  "about": "For the app: valid/actions-in-steps.json, block hand_over, step send. `state` is what the one report of the block carries. No message is sent for an action. `stopped` carries no state.",
+  "cases": [
+    {
+      "name": "done",
+      "piece": 2,
+      "happened": "the level allows the push, it arrived",
+      "state": {
+        "pushed": "done"
+      },
+      "pushes": 1
+    },
+    {
+      "name": "the person says no",
+      "piece": 2,
+      "happened": "the card for the push is answered with no",
+      "state": {
+        "pushed": "not_done"
+      },
+      "pushes": 0,
+      "said_to_the_server": "nothing about a question"
+    },
+    {
+      "name": "switched off",
+      "piece": 2,
+      "happened": "the push is switched off in the settings",
+      "state": {
+        "pushed": "not_done"
+      },
+      "pushes": 0
+    },
+    {
+      "name": "another action is refused",
+      "piece": 2,
+      "happened": "the push arrived, the comment was answered with no",
+      "state": {
+        "pushed": "done"
+      },
+      "pushes": 1
+    },
+    {
+      "name": "not in the list",
+      "piece": 2,
+      "happened": "the AI asks for a merge",
+      "state": {
+        "pushed": "not_done"
+      },
+      "pushes": 0,
+      "merges": 0,
+      "shown_to_the_person": "Tamma wanted to do this, and this step does not include it; a button starts it",
+      "at_level_100": "the same"
+    },
+    {
+      "name": "done by another way",
+      "piece": 2,
+      "happened": "the AI runs the push in a shell",
+      "state": {
+        "pushed": "not_done"
+      },
+      "pushes": 0,
+      "shown_to_the_person": "Tamma wanted to do this, and this step does not include it; a button starts it"
+    },
+    {
+      "name": "closed after the push began",
+      "piece": 2,
+      "happened": "the app is started again and sees that it arrived",
+      "state": {
+        "pushed": "done"
+      },
+      "pushes": 1
+    },
+    {
+      "name": "still not clear",
+      "piece": 2,
+      "happened": "the app is started again and cannot see it; the person stops",
+      "pushes": 1,
+      "result": "stopped",
+      "kept_on_this_computer": {
+        "pushed": "unknown"
+      },
+      "state": {}
+    },
+    {
+      "name": "started again after two actions",
+      "piece": 2,
+      "happened": "the push arrived and was saved, then the app is closed; the step begins again",
+      "state": {
+        "pushed": "done"
+      },
+      "pushes": 1
+    },
+    {
+      "name": "two tries",
+      "piece": 2,
+      "happened": "the first push was refused by the other side, the second arrived",
+      "state": {
+        "pushed": "done"
+      },
+      "pushes": 1
+    },
+    {
+      "name": "a new push after one that arrived is not allowed",
+      "piece": 2,
+      "happened": "the first arrived, new work came, the second is answered with no",
+      "state": {
+        "pushed": "not_done"
+      },
+      "pushes": 1
+    },
+    {
+      "name": "no connection to the server",
+      "piece": 2,
+      "happened": "it is lost before the step and comes back after it",
+      "state": {
+        "pushed": "done"
+      },
+      "pushes": 1,
+      "waited_for_the_server": false
+    },
+    {
+      "name": "a no, then the same step again",
+      "piece": 2,
+      "happened": "the push was answered with no; the flow comes back to the step at level 100",
+      "state": {
+        "pushed": "not_done"
+      },
+      "pushes": 0,
+      "asked": "the person, not the level"
+    }
+  ],
+  "without_ai": {
+    "about": "For the app: valid/actions-without-ai.json, step send. `option` is the way the step takes on this computer; the server only gets the result of the block.",
+    "cases": [
+      {
+        "name": "both done",
+        "happened": "push and comment arrived",
+        "option": "done",
+        "pushes": 1,
+        "comments": 1
+      },
+      {
+        "name": "the first one is refused",
+        "happened": "the person says no to the push",
+        "option": "refused",
+        "pushes": 0,
+        "comments": 0,
+        "block_reports": "stopped"
+      },
+      {
+        "name": "the second one is refused",
+        "happened": "the push arrived, the person says no to the comment",
+        "option": "refused",
+        "pushes": 1,
+        "comments": 0
+      },
+      {
+        "name": "somebody pushed first",
+        "happened": "the other side has newer work",
+        "option": "others_pushed_first",
+        "pushes": 0,
+        "comments": 0
+      },
+      {
+        "name": "a reason the step does not name",
+        "happened": "there is nothing to push, and the step has no way of that name",
+        "option": "check_failed",
+        "pushes": 0,
+        "comments": 0
+      },
+      {
+        "name": "opened again after the first was done",
+        "happened": "the push arrived, the comment was stopped by a check; the person says try again",
+        "option": "done",
+        "pushes": 1,
+        "comments": 1
+      },
+      {
+        "name": "closed between the two",
+        "happened": "the push arrived and was saved, then the app is started again",
+        "option": "done",
+        "pushes": 1,
+        "comments": 1
+      },
+      {
+        "name": "nobody can tell",
+        "happened": "the push began and cannot be confirmed",
+        "option": "unknown",
+        "comments": 0
+      },
+      {
+        "name": "the first is there already",
+        "happened": "the push of exactly this commit arrived earlier; the comment is still missing",
+        "option": "done",
+        "pushes": 0,
+        "comments": 1
+      },
+      {
+        "name": "opened again with other content",
+        "happened": "the push arrived, then the work was repaired; the step is opened again",
+        "option": "done",
+        "pushes": 2,
+        "comments": 1,
+        "asked": "as the level says; the earlier yes does not count"
+      },
+      {
+        "name": "the same content after a restart",
+        "happened": "the push arrived, then the app is closed before that was saved",
+        "option": "done",
+        "looks_first": true,
+        "pushes": 1,
+        "comments": 1
+      }
+    ]
+  }
+}

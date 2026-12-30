@@ -1,0 +1,1501 @@
+{
+ "guarantee": "open-points",
+ "about": "For the app: the one list of open points of a run. Made up. `checked by the app`: the app gets a missing check done itself before it goes on. `the_points_card` is the one card with all points: take it as it is, work on it again, end the run. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "a task failed for good, the flow leads to a finished result",
+   "piece": 1,
+   "given": "no later work of this step succeeded",
+   "expect": [
+    "nothing_is_reported",
+    "the_points_card"
+   ]
+  },
+  {
+   "name": "the same, and the step succeeded later",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_point_is_gone",
+    "reported_without_a_card"
+   ]
+  },
+  {
+   "name": "another step succeeded later",
+   "piece": 1,
+   "given": "the failed one never did",
+   "expect": [
+    "nothing_is_reported",
+    "the_points_card"
+   ]
+  },
+  {
+   "name": "a step was left out with \"Go on without it\"",
+   "piece": 1,
+   "given": "also after later work",
+   "expect": [
+    "the_failure_is_settled",
+    "later_cards_say_what_is_missing",
+    "no_second_question_about_it"
+   ]
+  },
+  {
+   "name": "the AI of a step may not start, and the flow goes on",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "not_done_is_open",
+    "the_points_card before a finished result"
+   ]
+  },
+  {
+   "name": "a check found mistakes, then the work was changed",
+   "piece": 1,
+   "given": "the check did not run again",
+   "expect": [
+    "the_check_is_open",
+    "the_points_card"
+   ]
+  },
+  {
+   "name": "a check passed, then the text was changed",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_check_is_missing_for_the_new_version",
+    "checked by the app"
+   ]
+  },
+  {
+   "name": "a check passed on the newest version",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "no_card"
+   ]
+  },
+  {
+   "name": "two checks, one passed",
+   "piece": 1,
+   "given": "the other said not good",
+   "expect": [
+    "the_other_is_open",
+    "the_points_card"
+   ]
+  },
+  {
+   "name": "a second check failed, the first never ran",
+   "piece": 1,
+   "given": "failed means: it said not good",
+   "expect": [
+    "both_are_open",
+    "\"all agreed\" is never said"
+   ]
+  },
+  {
+   "name": "the limit of a block is used up",
+   "piece": 1,
+   "given": "`else` leads to a finished result",
+   "expect": [
+    "nothing_is_reported",
+    "the_points_card"
+   ]
+  },
+  {
+   "name": "an outer limit is used up",
+   "piece": 1,
+   "given": "`at_limit` names it, and the result would take its way",
+   "expect": [
+    "asked_before_the_report",
+    "one button: \"Go on: the flow now does something else\", if the result only goes on",
+    "the_report_is_the_same_as_ever"
+   ]
+  },
+  {
+   "name": "the person wrote something beside the run",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_wish_is_open",
+    "the_work_goes_on",
+    "the_points_card before a finished result"
+   ]
+  },
+  {
+   "name": "the Orchestrator gave a question to the person, the flow leads elsewhere",
+   "piece": 1,
+   "given": "no card was answered yet",
+   "expect": [
+    "no_level_decides",
+    "no_orchestrator_decides",
+    "the_points_card before a finished result"
+   ]
+  },
+  {
+   "name": "the same, and the person ticks \"take these as they are\" on the card before an AI starts",
+   "piece": 1,
+   "given": "no question was answered",
+   "expect": [
+    "the_question_is_still_open",
+    "no_level_decides"
+   ]
+  },
+  {
+   "name": "five points at once",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "one_card_with_all_five"
+   ]
+  },
+  {
+   "name": "a result that only goes on to the next block",
+   "piece": 1,
+   "given": "a check is open",
+   "expect": [
+    "reported",
+    "the_point_stays_open_in_the_next_block"
+   ]
+  },
+  {
+   "name": "a result that ends the run or goes on, as a test decides",
+   "piece": 1,
+   "given": "a check is open",
+   "expect": [
+    "the_points_card"
+   ]
+  },
+  {
+   "name": "take it as it is",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "reported",
+    "the_report_at_the_end_names_the_points",
+    "never_called_checked"
+   ]
+  },
+  {
+   "name": "a new point came after the card was shown",
+   "piece": 1,
+   "given": "the person takes it as it is",
+   "expect": [
+    "only_what_stood_on_the_card_is_settled",
+    "the_points_card with the new one"
+   ]
+  },
+  {
+   "name": "the tick \"take these as they are\"",
+   "piece": 1,
+   "given": "a question of the flow with two open points",
+   "expect": [
+    "not_set_beforehand",
+    "without_the_tick_both_stay_open"
+   ]
+  },
+  {
+   "name": "work on it again",
+   "piece": 1,
+   "given": "a block with one result and no field",
+   "expect": [
+    "begins_at_its_first_step",
+    "fresh_counters",
+    "the_server_sees_nothing"
+   ]
+  },
+  {
+   "name": "the same card in a block with two results or a field",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "\"work on it again\" is not offered"
+   ]
+  },
+  {
+   "name": "the run would end as `stopped`, a failure was never shown",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_points_card without \"take it as it is\""
+   ]
+  },
+  {
+   "name": "the person pressed stop",
+   "piece": 1,
+   "given": "three points are open",
+   "expect": [
+    "the_run_ends",
+    "nothing_more_is_asked",
+    "the_report_at_the_end_names_them"
+   ]
+  },
+  {
+   "name": "a start for a repair",
+   "piece": 1,
+   "given": "five points are open",
+   "expect": [
+    "not_blocked"
+   ]
+  },
+  {
+   "name": "closed and opened again",
+   "piece": 1,
+   "given": "two points were open",
+   "expect": [
+    "both_are_open"
+   ]
+  },
+  {
+   "name": "the list can not be read after a restart",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "nothing_is_reported",
+    "the_person_is_asked"
+   ]
+  },
+  {
+   "name": "a commit on this computer",
+   "piece": 2,
+   "given": "a check is open",
+   "expect": [
+    "not_blocked",
+    "its_own_yes_as_usual"
+   ]
+  },
+  {
+   "name": "a push to the own branch of the run",
+   "piece": 2,
+   "given": "a check is open there",
+   "expect": [
+    "not_blocked",
+    "its_own_yes_as_usual"
+   ]
+  },
+  {
+   "name": "the same push",
+   "piece": 2,
+   "given": "a wish is open",
+   "expect": [
+    "blocked",
+    "the_person_is_asked, the card shows the words"
+   ]
+  },
+  {
+   "name": "an action the table says nothing about",
+   "piece": 2,
+   "given": "a check is open",
+   "expect": [
+    "blocked",
+    "the_person_is_asked, the card shows the points"
+   ]
+  },
+  {
+   "name": "the same action again after it surely did not work",
+   "piece": 2,
+   "given": "its own failure is the only point",
+   "expect": [
+    "not_blocked",
+    "needs_a_new_yes"
+   ]
+  },
+  {
+   "name": "nobody knows whether an action happened",
+   "piece": 2,
+   "given": "the person wants to finish",
+   "expect": [
+    "not_offered: take it as it is",
+    "look_again or end the run"
+   ]
+  },
+  {
+   "name": "one of three reviews in a list failed",
+   "piece": 3,
+   "given": "`join` gives the good word",
+   "expect": [
+    "the_failed_one_is_open",
+    "the_points_card"
+   ]
+  },
+  {
+   "name": "the person says no to a text, the flow leads to a finished result",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "refused_is_open",
+    "nothing_is_reported",
+    "the_points_card says \"you said no to this\""
+   ]
+  },
+  {
+   "name": "the person says no to a text, then a level would take it",
+   "piece": 1,
+   "given": "level 100, the text is the same",
+   "expect": [
+    "the_person_is_asked"
+   ]
+  },
+  {
+   "name": "the person says no to a text, then the Orchestrator would take it",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "may_choose: false, missing: a_no_to_this_work",
+    "the_handover_is_taken"
+   ]
+  },
+  {
+   "name": "the person says no, the text is written again, a level would take the new one",
+   "piece": 1,
+   "given": "it answers the no",
+   "expect": [
+    "the_person_is_asked"
+   ]
+  },
+  {
+   "name": "the same, and the person says yes to the new one",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "refused_is_gone",
+    "a_level_and_the_orchestrator_count_as_usual_from_then_on"
+   ]
+  },
+  {
+   "name": "the person says no to one of two texts",
+   "piece": 1,
+   "given": "the question names it in `reads`",
+   "expect": [
+    "only_this_one_is_refused"
+   ]
+  },
+  {
+   "name": "a refused text, \"take it as it is\" on the card of the points",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "refused_is_settled_for_this_version",
+    "reported",
+    "the_report_names_it"
+   ]
+  },
+  {
+   "name": "the person says no, and the way of the no ends the run",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "ends_as_stopped",
+    "no_second_card_about_it"
+   ]
+  },
+  {
+   "name": "a check read only one of two texts and passed",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_other_is_not_checked",
+    "checked by the app",
+    "\"all agreed\" is never said before that"
+   ]
+  },
+  {
+   "name": "no check is in the flow",
+   "piece": 1,
+   "given": "the result would end the run",
+   "expect": [
+    "checked by the app",
+    "then_reported_without_a_card if it is good"
+   ]
+  },
+  {
+   "name": "the way passes the check by",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "checked by the app"
+   ]
+  },
+  {
+   "name": "the check broke off, ended with `failed`, was not allowed or was left out",
+   "piece": 1,
+   "given": "also by \"Go on without it\"",
+   "expect": [
+    "it_is_missing",
+    "checked by the app"
+   ]
+  },
+  {
+   "name": "the app's own check says not good",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_points_card with its reasons",
+    "not_checked_again_in_this_version"
+   ]
+  },
+  {
+   "name": "the app's own check can not be made",
+   "piece": 1,
+   "given": "nobody may check, or the person said no to it",
+   "expect": [
+    "the_points_card"
+   ]
+  },
+  {
+   "name": "the app's own check was made, then the text changed",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "a_new_version",
+    "checked by the app once more"
+   ]
+  },
+  {
+   "name": "a check of the flow said not good, nothing was changed",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "no_check_by_the_app",
+    "the_points_card"
+   ]
+  },
+  {
+   "name": "a check has a third answer",
+   "piece": 1,
+   "given": "`done_but_open`: nothing to change, something is open for the person",
+   "expect": [
+    "the_check_was_done_and_did_not_pass",
+    "no_check_by_the_app",
+    "open_until_the_person_decides"
+   ]
+  },
+  {
+   "name": "\"I check it myself\", and it is not good; the way of `not_good` leads straight to a finished result",
+   "piece": 1,
+   "given": "the person says what is wrong",
+   "expect": [
+    "the_check_was_done_and_did_not_pass",
+    "no_check_by_the_app",
+    "nothing_is_reported",
+    "the_points_card with their words"
+   ]
+  },
+  {
+   "name": "the same, and the work was repaired and the same check passed",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_point_is_gone"
+   ]
+  },
+  {
+   "name": "\"I check it myself\", and it is good",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_missing_check_is_settled for this version",
+    "not checked by a second AI"
+   ]
+  },
+  {
+   "name": "the same check passes later on the newest version",
+   "piece": 1,
+   "given": "it had the third answer before",
+   "expect": [
+    "the_point_is_gone"
+   ]
+  },
+  {
+   "name": "the work changed while the check ran",
+   "piece": 1,
+   "given": "the check says good",
+   "expect": [
+    "its_result_does_not_count",
+    "no_way_of_it_is_taken",
+    "a_try_is_used",
+    "the_check_starts_again"
+   ]
+  },
+  {
+   "name": "the check itself changed a file",
+   "piece": 1,
+   "given": "it says good",
+   "expect": [
+    "its_result_does_not_count",
+    "no_way_of_it_is_taken",
+    "a_try_is_used",
+    "the_check_starts_again"
+   ]
+  },
+  {
+   "name": "\"go on without it\" at a check that failed",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_button_says that the app still tries a check of its own before the end",
+    "the_failure_is_settled",
+    "the_check_is_still_missing",
+    "checked by the app"
+   ]
+  },
+  {
+   "name": "the same, and the app's own check can not be made either",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_points_card says \"not checked\""
+   ]
+  },
+  {
+   "name": "the app's own check breaks off",
+   "piece": 1,
+   "given": "the setting says 2 tries",
+   "expect": [
+    "tried_again_like_every_step",
+    "the_orchestrator_may_help",
+    "at_the_end: the_points_card, not the card of a failed step"
+   ]
+  },
+  {
+   "name": "a task says that it is done and left neither a text nor a changed file",
+   "piece": 1,
+   "given": "it has no `done_when`",
+   "expect": [
+    "not_done_is_open",
+    "the_points_card before a finished result"
+   ]
+  },
+  {
+   "name": "the same with a word of its own, such as `empty`",
+   "piece": 1,
+   "given": "no `done_when` either",
+   "expect": [
+    "not_done_is_open"
+   ]
+  },
+  {
+   "name": "a task that is a check leaves only its answer",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "nothing_is_not_done"
+   ]
+  },
+  {
+   "name": "the AI's answer can not be used",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "kept_apart",
+    "it_is_no_work_of_the_run",
+    "not_handed_on"
+   ]
+  },
+  {
+   "name": "a level would say yes, and no point is open",
+   "piece": 1,
+   "given": "level 100, another AI checked the work",
+   "expect": [
+    "level_decides"
+   ]
+  },
+  {
+   "name": "a level would say yes, and one point is open: failed",
+   "piece": 1,
+   "given": "level 100",
+   "expect": [
+    "the_person_is_asked",
+    "the_card_shows_the_point"
+   ]
+  },
+  {
+   "name": "a level would say yes, and one point is open: not done",
+   "piece": 1,
+   "given": "level 100",
+   "expect": [
+    "the_person_is_asked",
+    "the_card_shows_the_point"
+   ]
+  },
+  {
+   "name": "a level would say yes, and one point is open: a check that said not good",
+   "piece": 1,
+   "given": "level 100",
+   "expect": [
+    "the_person_is_asked",
+    "the_card_shows_the_point"
+   ]
+  },
+  {
+   "name": "a level would say yes, and one point is open: refused",
+   "piece": 1,
+   "given": "level 100",
+   "expect": [
+    "the_person_is_asked",
+    "the_card_shows_the_point"
+   ]
+  },
+  {
+   "name": "a level would say yes, and one point is open: limit",
+   "piece": 1,
+   "given": "level 100",
+   "expect": [
+    "the_person_is_asked",
+    "the_card_shows_the_point"
+   ]
+  },
+  {
+   "name": "a level would say yes, and one point is open: wish",
+   "piece": 1,
+   "given": "level 100",
+   "expect": [
+    "the_person_is_asked",
+    "the_card_shows_the_point"
+   ]
+  },
+  {
+   "name": "a level would say yes, and one point is open: handed over",
+   "piece": 1,
+   "given": "level 100",
+   "expect": [
+    "the_person_is_asked",
+    "the_card_shows_the_point"
+   ]
+  },
+  {
+   "name": "a level would say yes, and one point is open: a check is missing",
+   "piece": 1,
+   "given": "level 100",
+   "expect": [
+    "checked by the app",
+    "level_decides if it is good",
+    "the_person_is_asked if a point is still open"
+   ]
+  },
+  {
+   "name": "a level would say yes, and one point is open: unknown",
+   "piece": 2,
+   "given": "level 100",
+   "expect": [
+    "the_person_is_asked",
+    "the_card_shows_the_point"
+   ]
+  },
+  {
+   "name": "the Orchestrator would accept work, and a check is missing",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "checked by the app",
+    "may_choose if it is good"
+   ]
+  },
+  {
+   "name": "`at_limit` names an outer limit, and the app can not tell whether the result takes its way",
+   "piece": 1,
+   "given": "the result only goes on",
+   "expect": [
+    "asked_before_the_report"
+   ]
+  },
+  {
+   "name": "a check that said not good was taken as it is, then a later step wrote again",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_check_is_open_again",
+    "nothing_is_reported as finished before it is settled"
+   ]
+  },
+  {
+   "name": "a task with `work: review` and no `check`",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "it_covers_no_work",
+    "the_version_does_not_rise"
+   ]
+  },
+  {
+   "name": "a point was taken as it is, then really repaired or checked",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_report_does_not_name_it_any_more"
+   ]
+  },
+  {
+   "name": "\"work on it again\" on the card of the points",
+   "piece": 1,
+   "given": "a check said not good, and the person had said no with a reason",
+   "expect": [
+    "both_reasons_are_in_the_next_brief",
+    "cleaned"
+   ]
+  },
+  {
+   "name": "a file that git tracks changed outside",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "a_new_version"
+   ]
+  },
+  {
+   "name": "a new file that git would offer to add",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "a_new_version"
+   ]
+  },
+  {
+   "name": "build output changed that git ignores",
+   "piece": 1,
+   "given": "a test run after a passed check",
+   "expect": [
+    "no_new_version",
+    "the_check_still_counts"
+   ]
+  },
+  {
+   "name": "it can not be told whether git ignores a file",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "a_new_version"
+   ]
+  },
+  {
+   "name": "the run ends as `stopped`, and nobody checked some work",
+   "piece": 1,
+   "given": "every other point was shown",
+   "expect": [
+    "no_card_about_it"
+   ]
+  },
+  {
+   "name": "an action that only a missing check would block",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "checked by the app",
+    "begins_with_its_own_yes if it is good"
+   ]
+  },
+  {
+   "name": "a check without `reads` in a later block",
+   "piece": 1,
+   "given": "a text was written in the block before",
+   "expect": [
+    "it_covers_that_text_too"
+   ]
+  },
+  {
+   "name": "the question names one of two texts, and the person says yes",
+   "piece": 1,
+   "given": "both were checked, nobody accepted the other",
+   "expect": [
+    "only_this_one_is_accepted",
+    "no_card_about_the_other",
+    "reported"
+   ]
+  },
+  {
+   "name": "a choice leads to a finished result while two points are open",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_card_says_next_to_its_button that they still stand in the way",
+    "the_card_says that the tick takes them as they are",
+    "the_tick_is_not_set"
+   ]
+  },
+  {
+   "name": "the same, and the person presses it without the tick",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "both_stay_open",
+    "the_points_card before the finished result"
+   ]
+  },
+  {
+   "name": "a no to text A, then a question about text B with the tick",
+   "piece": 1,
+   "given": "A is as it was",
+   "expect": [
+    "the_card_says \"You said no to A\"",
+    "the_card_says that the tick turns this no round",
+    "A is shown or linked to",
+    "with_the_tick: the no to A is settled"
+   ]
+  },
+  {
+   "name": "the same, and A changed after the card was shown",
+   "piece": 1,
+   "given": "the tick is set",
+   "expect": [
+    "the_no_to_A_stays",
+    "the_answer_about_B_counts"
+   ]
+  },
+  {
+   "name": "the same, and A can not be shown",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_tick_does_not_name_A",
+    "the_no_to_A_stays",
+    "the_card_says_why"
+   ]
+  },
+  {
+   "name": "a no to A was turned round by the tick, then A is written again",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_person_is_asked about the new version",
+    "no_level_and_no_orchestrator_takes_it"
+   ]
+  },
+  {
+   "name": "\"take it as it is\" on the card of the points, and A changed after it was shown",
+   "piece": 1,
+   "given": "A had been refused",
+   "expect": [
+    "the_no_to_A_stays",
+    "the_points_card with A as it is now"
+   ]
+  },
+  {
+   "name": "the person said yes to a text, then the text is written again",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_new_version_is_not_accepted",
+    "the_next_question_covers_it"
+   ]
+  },
+  {
+   "name": "a step gives a result that is only a part",
+   "piece": 1,
+   "given": "`partly` names it",
+   "expect": [
+    "a_part_is_open",
+    "the_step_starts_again once, by itself, with what is missing",
+    "the_way_of_the_part_is_not_taken_yet"
+   ]
+  },
+  {
+   "name": "the same, and the next try gives the whole",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_point_is_gone",
+    "the_way_of_the_whole"
+   ]
+  },
+  {
+   "name": "the same, a part twice",
+   "piece": 1,
+   "given": "the setting says 2 tries, and the second part has something new in it; the Orchestrator may take a part at this level",
+   "expect": [
+    "no_third_start by itself",
+    "the_orchestrator_takes_it or helps or asks the person",
+    "the_report_names_the_part in the flow's words"
+   ]
+  },
+  {
+   "name": "the same, and its level is too low",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_persons_card: take the part, try again, give a direction, end the run",
+    "the_report_names_the_part in the flow's words"
+   ]
+  },
+  {
+   "name": "a part, and what is there of it can not be shown",
+   "piece": 1,
+   "given": "it can not be read any more, or a value in it can not be taken out",
+   "expect": [
+    "the_persons_card: try again, give a direction, end the run, and go on without it if the step names a way",
+    "no \"Take the part\"",
+    "the_card_says_why"
+   ]
+  },
+  {
+   "name": "the same, and the Orchestrator could take a part",
+   "piece": 1,
+   "given": "its level is high enough",
+   "expect": [
+    "taking_the_part is refused",
+    "it can try again, give a direction or ask the person"
+   ]
+  },
+  {
+   "name": "a part twice, and the person presses \"Try again\"",
+   "piece": 1,
+   "given": "the third result is a part too",
+   "expect": [
+    "one_start",
+    "then the_persons_card again, no_start by itself"
+   ]
+  },
+  {
+   "name": "a part twice, then a file changes from outside and the step runs again by the person's choice",
+   "piece": 1,
+   "given": "it gives a part",
+   "expect": [
+    "the_step_starts_again once, by itself: it is another version"
+   ]
+  },
+  {
+   "name": "everything asked for is written, and what nobody can know is named under \"Still open\"",
+   "piece": 1,
+   "given": "the flow has a result for it that `partly` doesn't name",
+   "expect": [
+    "whole",
+    "the_way_of_the_result_is_taken"
+   ]
+  },
+  {
+   "name": "a wish is open, and the Orchestrator would take a part",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "refused",
+    "the_persons_card"
+   ]
+  },
+  {
+   "name": "a part was taken, and a later step ends the run as done",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "no_second_question_about_it",
+    "the_part_is_checked_like_all_work",
+    "the_report_names_the_part"
+   ]
+  },
+  {
+   "name": "a part was taken, then the step writes again and gives a part once more",
+   "piece": 1,
+   "given": "more is missing, or something else, or the app can not tell",
+   "expect": [
+    "a_part_is_open"
+   ]
+  },
+  {
+   "name": "a check writes something new into the files each time it runs",
+   "piece": 1,
+   "given": "the setting says 2 tries, and each time it says good",
+   "expect": [
+    "no_result_counts",
+    "3 starts, then the help of every step",
+    "never a 4th start by itself, however often the files change",
+    "the_persons_card names the files that changed meanwhile"
+   ]
+  },
+  {
+   "name": "a file of the project changes from outside during every check",
+   "piece": 1,
+   "given": "the setting says 2 tries",
+   "expect": [
+    "the same: a change from outside starts no count again"
+   ]
+  },
+  {
+   "name": "the same, and the third result counts, because nothing changed meanwhile",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_result_counts",
+    "the_count_is_over"
+   ]
+  },
+  {
+   "name": "the same with the app's own check, and no result ever counts",
+   "piece": 1,
+   "given": "the setting says 2 tries, and the files change once more after the last one",
+   "expect": [
+    "the_points_card, with the files that changed meanwhile",
+    "no_further_check by itself, also not for the newer version, until the person answers"
+   ]
+  },
+  {
+   "name": "two results of a check don't count, the work is written again, and the next result doesn't count either",
+   "piece": 1,
+   "given": "the setting says 2 tries",
+   "expect": [
+    "the three count together"
+   ]
+  },
+  {
+   "name": "a message is open, and the person presses \"Work on it again\"",
+   "piece": 1,
+   "given": "it was received beside the run",
+   "expect": [
+    "the button says \"with your message\"",
+    "the_message goes into the brief of the next round, cleaned",
+    "it_stays_open until the person settles it"
+   ]
+  },
+  {
+   "name": "a point is about work that can't be shown on this computer",
+   "piece": 1,
+   "given": "the block has one result",
+   "expect": [
+    "not_offered: \"Take it as it is\"",
+    "offered: \"Work on it again\", \"End the run\"",
+    "the_card_says_why"
+   ]
+  },
+  {
+   "name": "the tick on another card, and one of its points is about work that can't be shown",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "that_point_stays_open",
+    "the others are settled"
+   ]
+  },
+  {
+   "name": "the person settled a wish with the tick, and later the work gets a new version",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_wish_stays_settled",
+    "a missing check of the new version is open"
+   ]
+  },
+  {
+   "name": "a part was taken, and a check of it begins",
+   "piece": 1,
+   "given": "six of ten lines are written, four are named as missing",
+   "expect": [
+    "the_check_is_told, from the app's record: taken as a part, and which four are missing",
+    "it_doesnt_say not good only because of the four"
+   ]
+  },
+  {
+   "name": "the same, and a fifth line is missing that nobody named",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_check_may_say not good because of the fifth",
+    "the_points_card before a finished result"
+   ]
+  },
+  {
+   "name": "the same, and the first check of the work comes from the app itself",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "it_is_told_the_same",
+    "the_report_names_the_part"
+   ]
+  },
+  {
+   "name": "the first try gives a part, the second breaks off",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_part_stays",
+    "the Orchestrator at its level or the person can still take it"
+   ]
+  },
+  {
+   "name": "an outer limit is used up, the result only goes on, and a check is open too",
+   "piece": 1,
+   "given": "the person presses \"Go on: the flow now does something else\"",
+   "expect": [
+    "the_limit_is_settled",
+    "the_check_stays_open",
+    "reported"
+   ]
+  },
+  {
+   "name": "the app counts the words of a text, and there are 1,000",
+   "piece": 1,
+   "given": "the flow asks for 900 to 1,100",
+   "expect": [
+    "the_result_good",
+    "checked by the app before the end: a look isn't the check by a second AI"
+   ]
+  },
+  {
+   "name": "the same, and there are 1,300",
+   "piece": 1,
+   "given": "the counter has tries left",
+   "expect": [
+    "the_result_not_good",
+    "the_next_round_gets the number"
+   ]
+  },
+  {
+   "name": "five points taken with the tick, then another step writes something",
+   "piece": 1,
+   "given": "a failed step, one that was not done, a part, a used-up limit and a refused text were on the card; a wish too",
+   "expect": [
+    "all_five_are_open_again",
+    "the_wish_stays_settled"
+   ]
+  },
+  {
+   "name": "an outer limit is used up, a check is open too, and the person sets the tick",
+   "piece": 1,
+   "given": "the person presses \"Go on: the flow now does something else\"",
+   "expect": [
+    "only_the_limit_is_settled, also with the tick",
+    "the_check_stays_open",
+    "reported"
+   ]
+  },
+  {
+   "name": "an outer limit is used up, the result only goes on, and some work can not be shown",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "offered: \"Go on: the flow now does something else\"",
+    "the_work_stays_open"
+   ]
+  },
+  {
+   "name": "an outer limit is used up, and the result ends the run as done",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the button reads \"Take it as it is\""
+   ]
+  },
+  {
+   "name": "a file changes from outside while the second try of a part runs",
+   "piece": 1,
+   "given": "it gives a part again",
+   "expect": [
+    "no_third_start by itself",
+    "the_help_of_every_step"
+   ]
+  },
+  {
+   "name": "no result of a check ever counts, and the level of `ai.work` allows the Orchestrator",
+   "piece": 1,
+   "given": "the setting says 2 tries, and the files changed each time",
+   "expect": [
+    "the_orchestrator_may_choose: \"Check again\", or ask the person",
+    "never: take the unchecked work"
+   ]
+  },
+  {
+   "name": "no result of a check ever counts, and that level is too low",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_persons_card",
+    "it_says \"The files changed each time while it was read\"",
+    "it_names_the_files"
+   ]
+  },
+  {
+   "name": "a tick on a refused text, then a file changes from outside",
+   "piece": 1,
+   "given": "nobody wrote the text again",
+   "expect": [
+    "refused_is_open again"
+   ]
+  },
+  {
+   "name": "two checks of the same work: the first passes, the second breaks off, and the person presses \"Go on without it\"",
+   "piece": 1,
+   "given": "level 100",
+   "expect": [
+    "a_point_of_its_own is open: the second check was left out",
+    "checked by the app, with the brief and the `acceptance_checks` of the second check",
+    "no_level_decides before that passes"
+   ]
+  },
+  {
+   "name": "the same, and the app's own check in its place passes",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_point_is_gone",
+    "level_decides"
+   ]
+  },
+  {
+   "name": "the same, and it says not good or can not be made",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_person_is_asked",
+    "the_card_shows_the_point"
+   ]
+  },
+  {
+   "name": "two checks of the same work: the first is left out, the second passes",
+   "piece": 1,
+   "given": "level 100",
+   "expect": [
+    "the_point_of_the_first stays open",
+    "checked by the app, with the brief of the first"
+   ]
+  },
+  {
+   "name": "two checks of the same work: one is not allowed, the other passes",
+   "piece": 1,
+   "given": "the way of `not_allowed` goes on",
+   "expect": [
+    "the_point_of_the_one that was not allowed stays open",
+    "no_orchestrator_says_yes"
+   ]
+  },
+  {
+   "name": "a check was left out, and later the same check passes on the newest version",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_point_is_gone"
+   ]
+  },
+  {
+   "name": "the person pressed \"Go on: the flow now does something else\", then other work was written",
+   "piece": 1,
+   "given": "the same use of the limit, nothing else is open",
+   "expect": [
+    "the_limit_stays_settled",
+    "no_second_question_about_it",
+    "the_report_names_it"
+   ]
+  },
+  {
+   "name": "the limit was settled with that button, then its counter was started again and used up again",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "a_new_point",
+    "the_person_is_asked"
+   ]
+  },
+  {
+   "name": "the limit was settled with that button, and a check in the same place failed or is missing",
+   "piece": 1,
+   "given": "later work was written, too",
+   "expect": [
+    "the_check_stays_open",
+    "no_level_says_yes"
+   ]
+  },
+  {
+   "name": "a task with `done_when: document` says that it is done and saved no document",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "a_try_that_gave_nothing_usable",
+    "no_way_of_it_is_taken",
+    "own tries, then the Orchestrator, then the person",
+    "no_second_point \"not done\""
+   ]
+  },
+  {
+   "name": "the same, and the document is empty",
+   "piece": 1,
+   "given": "only spaces and empty lines count as empty",
+   "expect": [
+    "a_try_that_gave_nothing_usable",
+    "no_way_of_it_is_taken",
+    "own tries, then the Orchestrator, then the person",
+    "no_second_point \"not done\""
+   ]
+  },
+  {
+   "name": "the same, and it changed a file but saved no document",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "a_try_that_gave_nothing_usable",
+    "no_way_of_it_is_taken",
+    "own tries, then the Orchestrator, then the person",
+    "no_second_point \"not done\"",
+    "the_changed_file_stays: a new version"
+   ]
+  },
+  {
+   "name": "the same, and every try changes the file in another way",
+   "piece": 1,
+   "given": "the setting says 2 tries",
+   "expect": [
+    "3 starts, then the Orchestrator, then the person",
+    "a changed file starts no count again: only the document does"
+   ]
+  },
+  {
+   "name": "the same with a word of its own, such as `empty`, or the word for a part",
+   "piece": 1,
+   "given": "`done_when` is there",
+   "expect": [
+    "a_try_that_gave_nothing_usable",
+    "no_way_of_it_is_taken",
+    "own tries, then the Orchestrator, then the person",
+    "no_second_point \"not done\""
+   ]
+  },
+  {
+   "name": "the same, and it says `failed` or `cannot`",
+   "piece": 1,
+   "given": "the flow has a way for this word",
+   "expect": [
+    "the_way_of_the_flow"
+   ]
+  },
+  {
+   "name": "a check with `done_when: document` leaves only its answer",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_answer_counts",
+    "nothing_is_not_done"
+   ]
+  },
+  {
+   "name": "control: a task with `done_when: document` saved one",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_way_of_its_word",
+    "no_point"
+   ]
+  },
+  {
+   "name": "two checks were left out on one version, and the app does one check for both",
+   "piece": 1,
+   "given": "each has a brief of its own",
+   "expect": [
+    "it gets the brief and the `acceptance_checks` of each",
+    "it answers for each",
+    "it says the first is good and the second is not: only the_point_of_the_first is gone"
+   ]
+  },
+  {
+   "name": "a step was left out with \"Go on without it\", and other work is written later",
+   "piece": 1,
+   "given": "the same thing is missing",
+   "expect": [
+    "no_second_question_about_it",
+    "every_later_card_and_the_report_name_it"
+   ]
+  },
+  {
+   "name": "a part was taken with \"Take the part\", and later the step gives a part with exactly the same missing",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "no_second_question_about_it",
+    "every_later_card_and_the_report_name_it"
+   ]
+  },
+  {
+   "name": "a step was left out with \"Go on without it\", comes again later and fails anew",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "a_new_point",
+    "the_help_of_every_step"
+   ]
+  },
+  {
+   "name": "the Orchestrator took a part, and other work is written later",
+   "piece": 1,
+   "given": "the same is missing as before",
+   "expect": [
+    "no_second_question about it",
+    "every later card and the report name it"
+   ]
+  },
+  {
+   "name": "control: the same missing part was settled with the tick, and other work is written later",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "a_part_is_open again"
+   ]
+  },
+  {
+   "name": "a check finds a mistake, and a part of the work is missing too",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the `not_good` word",
+    "the_work_is_corrected first",
+    "then_the_step_starts_again once, by itself, with what is missing",
+    "one_card with all that is left, only if something is left"
+   ]
+  },
+  {
+   "name": "a source can not be opened, and the main result does not rest on it",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the statement stands under \"Still open\", with the reason",
+    "nothing_presents_it_as_checked"
+   ]
+  },
+  {
+   "name": "the same, and the main result rests on it",
+   "piece": 1,
+   "given": "something can be corrected, or another source can be looked for",
+   "expect": [
+    "the check gives its `not_good` word",
+    "never its `good` word"
+   ]
+  },
+  {
+   "name": "the same, and nothing can be corrected and no other source is left",
+   "piece": 1,
+   "given": "the check has a third answer",
+   "expect": [
+    "the check gives its third answer",
+    "the_point_stays",
+    "never its `good` word"
+   ]
+  },
+  {
+   "name": "the same, and the check has no third answer",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the check gives its `not_good` word",
+    "never its `good` word"
+   ]
+  },
+  {
+   "name": "the Orchestrator gave a direction to a step, and a question comes about work made after it",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_card_names_the_direction as the Orchestrator's",
+    "the_report_names_it too"
+   ]
+  },
+  {
+   "name": "a `record` wrote down what Tamma chose by itself",
+   "piece": 1,
+   "given": "the run ends as finished",
+   "expect": [
+    "the_report_names what each `record` of the run wrote down"
+   ]
+  },
+  {
+   "name": "a task without `done_when` gives the word for a part and left neither a saved text nor a changed file",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "a_try_that_gave_nothing_usable",
+    "the_flow_takes_no_way",
+    "standard_help"
+   ]
+  }
+ ]
+}

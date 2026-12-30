@@ -1,0 +1,67 @@
+{
+ "about": "For the app: a look with `\"waits_for\": \"checks_of_a_commit\"`. Made up.",
+ "cases": [
+  {
+   "name": "the checks take a day",
+   "piece": 2,
+   "given": "nobody does anything",
+   "expect": {
+    "still_waits": true,
+    "ai_turns": 0,
+    "asked": 0
+   }
+  },
+  {
+   "name": "the app is started again",
+   "piece": 2,
+   "given": "the checks still run",
+   "expect": {
+    "still_waits": true,
+    "pushes": 0
+   }
+  },
+  {
+   "name": "the checks ended while the app was closed",
+   "piece": 2,
+   "given": "they are good",
+   "expect": {
+    "option": "green"
+   }
+  },
+  {
+   "name": "checks of an older commit are good",
+   "piece": 2,
+   "given": "those of this commit still run",
+   "expect": {
+    "still_waits": true
+   }
+  },
+  {
+   "name": "the person goes on without them",
+   "piece": 2,
+   "given": "the button on the run",
+   "expect": {
+    "option": "person_goes_on",
+    "says_checks_are_good": false,
+    "merge_card_says": "the checks were not awaited"
+   }
+  },
+  {
+   "name": "level 100",
+   "piece": 2,
+   "given": "the checks still run",
+   "expect": {
+    "still_waits": true
+   }
+  },
+  {
+   "name": "a message of the person",
+   "piece": 2,
+   "given": "it changes nothing",
+   "expect": {
+    "read": 1,
+    "still_waits": true
+   }
+  }
+ ]
+}

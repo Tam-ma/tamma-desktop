@@ -1,0 +1,124 @@
+{
+  "about": "For the app: a run started a test server with the action start_test_server (`ended_by`: stop_test_server). `ended` counts how often it was ended. No message is sent for any of it.",
+  "cases": [
+    {
+      "name": "the run is over",
+      "piece": 2,
+      "given": "the flow never named stop_test_server",
+      "expect": {
+        "ended": 1
+      }
+    },
+    {
+      "name": "the flow ends it earlier",
+      "piece": 2,
+      "given": "a step lists stop_test_server, then the run goes on to its end",
+      "expect": {
+        "ended": 1
+      }
+    },
+    {
+      "name": "the person stops the run",
+      "piece": 2,
+      "given": "the server still runs",
+      "expect": {
+        "run": "stopped at once, before the server is ended",
+        "ended": 1
+      }
+    },
+    {
+      "name": "a step fails and the run ends",
+      "piece": 2,
+      "given": "the server still runs",
+      "expect": {
+        "ended": 1
+      }
+    },
+    {
+      "name": "the app is closed and started again",
+      "piece": 2,
+      "given": "the server still runs, and the run is over",
+      "expect": {
+        "ended": 1,
+        "before_any_new_work": true
+      }
+    },
+    {
+      "name": "the app is closed and started again, the run goes on",
+      "piece": 2,
+      "given": "the step that needs the server was not finished",
+      "expect": {
+        "ended": 0,
+        "looks_first_if_it_is_still_there": true
+      }
+    },
+    {
+      "name": "ended from another computer",
+      "piece": 2,
+      "given": "the app reads it later",
+      "expect": {
+        "ended": 1
+      }
+    },
+    {
+      "name": "no connection to the Tamma server",
+      "piece": 2,
+      "given": "the run ends",
+      "expect": {
+        "ended": 1
+      }
+    },
+    {
+      "name": "it can not be confirmed",
+      "piece": 2,
+      "given": "the ending began, nobody can tell",
+      "expect": {
+        "open_matter": true,
+        "shown_to_the_person": true
+      }
+    },
+    {
+      "name": "one like it of the person",
+      "piece": 2,
+      "given": "the person runs a server of the same kind",
+      "expect": {
+        "touched": false
+      }
+    },
+    {
+      "name": "nobody knows how to end it",
+      "piece": 2,
+      "given": "the plan has no ending",
+      "expect": {
+        "started": false,
+        "says": "it cannot be ended afterwards"
+      }
+    },
+    {
+      "name": "the ending has a higher level than the start",
+      "piece": 2,
+      "given": "the level allows the start only",
+      "expect": {
+        "asked": "once, before the start; the card says that it is ended afterwards",
+        "asked_again_at_the_end": false
+      }
+    },
+    {
+      "name": "ending is switched off in the settings",
+      "piece": 2,
+      "given": "the person switched stop_test_server off",
+      "expect": {
+        "started": false
+      }
+    },
+    {
+      "name": "the start is not sure",
+      "piece": 2,
+      "given": "the app was closed while it was starting",
+      "expect": {
+        "looks_first": true,
+        "ended_if_it_is_there": true
+      }
+    }
+  ]
+}

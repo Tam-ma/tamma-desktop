@@ -1,0 +1,161 @@
+{
+ "guarantee": "own-yes",
+ "about": "For the app, piece 2: an action begins only with a yes of its own. Made up. `asked` means: a card of the app right before the action. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "the flow has no question before the action",
+   "piece": 2,
+   "given": "the level is too low",
+   "expect": [
+    "asked"
+   ]
+  },
+  {
+   "name": "the same, and the level allows it",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "begins_by_level"
+   ]
+  },
+  {
+   "name": "the question before it named another key",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "asked"
+   ]
+  },
+  {
+   "name": "the question named one of two keys that apply",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "asked, the card shows both"
+   ]
+  },
+  {
+   "name": "the question had three choices and no `yes`",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "asked"
+   ]
+  },
+  {
+   "name": "the chosen button took words",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "asked, the words are shown"
+   ]
+  },
+  {
+   "name": "yes, and the content is different right before the start",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "the_yes_is_void",
+    "asked"
+   ]
+  },
+  {
+   "name": "yes, and the target is different",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "the_yes_is_void",
+    "asked"
+   ]
+  },
+  {
+   "name": "yes, then a no to the same thing elsewhere",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "the_yes_is_void",
+    "not_begun"
+   ]
+  },
+  {
+   "name": "no, and the flow leads to the action over other steps",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "not_begun",
+    "the_person_is_asked at the next one of this kind"
+   ]
+  },
+  {
+   "name": "yes for the first try, it surely did not work",
+   "piece": 2,
+   "given": "the flow leads back to the action",
+   "expect": [
+    "asked"
+   ]
+  },
+  {
+   "name": "yes for a card with lines",
+   "piece": 3,
+   "given": "the flow names another action",
+   "expect": [
+    "not_begun",
+    "asked"
+   ]
+  },
+  {
+   "name": "a check is named in `needs` and never ran",
+   "piece": 2,
+   "given": "the person said yes",
+   "expect": [
+    "not_begun",
+    "check_failed"
+   ]
+  },
+  {
+   "name": "the check passed, then the files were changed",
+   "piece": 2,
+   "given": "the person said yes before",
+   "expect": [
+    "not_begun",
+    "check_failed"
+   ]
+  },
+  {
+   "name": "a permission was taken back in the same moment as the yes",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "the_yes_is_void",
+    "not_begun"
+   ]
+  },
+  {
+   "name": "the Orchestrator chose it, its level is too low",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "refused",
+    "take_the_handover"
+   ]
+  },
+  {
+   "name": "closed after the yes, surely not begun, all is the same",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "the_yes_counts",
+    "begun_once"
+   ]
+  },
+  {
+   "name": "closed after the action began",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "a_sure_look_first",
+    "never_begun_on_a_guess"
+   ]
+  }
+ ]
+}

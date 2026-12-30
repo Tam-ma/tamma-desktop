@@ -1,0 +1,132 @@
+{
+ "guarantee": "a-no-holds",
+ "about": "For the app: a no of the person holds in this run, in later runs, for the level, and against every way round it. The details are in level-after-a-no.json and no-in-later-runs.json. Made up. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "a no on a card, then the same action by level 100",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_person_is_asked"
+   ]
+  },
+  {
+   "name": "a no, then a reworded version of the same thing",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "counts_as_the_same_thing"
+   ]
+  },
+  {
+   "name": "a no, then a restart",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_no_is_there"
+   ]
+  },
+  {
+   "name": "a no while a yes by level is worked out",
+   "piece": 1,
+   "given": "both at once",
+   "expect": [
+    "the_no_wins"
+   ]
+  },
+  {
+   "name": "a no, and an AI tries another way, such as a shell",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "refused"
+   ]
+  },
+  {
+   "name": "a no, and the text of a brief calls it a yes",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_no_stays"
+   ]
+  },
+  {
+   "name": "a no, then the Orchestrator chooses the action",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "refused",
+    "take_the_handover"
+   ]
+  },
+  {
+   "name": "a no, then a message: do it after all",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "the_things_own_button",
+    "the_words_are_no_yes"
+   ]
+  },
+  {
+   "name": "the record of the no can not be read",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_person_is_asked"
+   ]
+  },
+  {
+   "name": "the same flow is started again as a new run",
+   "piece": 2,
+   "given": "the same action, target and content",
+   "expect": [
+    "the_person_is_asked",
+    "the_card_says_so"
+   ]
+  },
+  {
+   "name": "a yes for this thing is saved and not used, then a no to it",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "the_yes_is_void"
+   ]
+  },
+  {
+   "name": "the way of the no leads to the action over a look and a task",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "not_begun",
+    "the_person_is_asked"
+   ]
+  },
+  {
+   "name": "no and yes together",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_no_wins",
+    "a_later_yes_needs_a_new_card"
+   ]
+  },
+  {
+   "name": "a no to an AI start, then a later run",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "judged_as_usual: only a no to an action is kept"
+   ]
+  },
+  {
+   "name": "a no to a text, then a restart",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_no_is_there",
+    "no_level_and_no_orchestrator_takes_it"
+   ]
+  }
+ ]
+}

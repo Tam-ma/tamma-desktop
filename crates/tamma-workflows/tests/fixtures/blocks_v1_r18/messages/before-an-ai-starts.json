@@ -1,0 +1,1661 @@
+{
+ "about": "For the app: what it does in the moment of starting an AI. Made up. `found` is what its own record says. `the_apps_card`: one card with everything that is missing, the same in every flow. `nothing_is_sent`: no text, no file, no message of the person. The server gets nothing of it: it sees only the result of the block, as always. `tools`: `kept`; `not_kept`, it has a tool that stays on this computer and can't be switched off; `way_out`, it has a way out of the computer that the app can't see or switch off; `unknown_version` and `unreadable` count as `way_out`.",
+ "cases": [
+  {
+   "name": "all is there",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within"
+   },
+   "expect": [
+    "start"
+   ]
+  },
+  {
+   "name": "this kind of work was never allowed",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "no_answer_yet",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "the person refused this kind of work in this run",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "refused",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "the account is signed out",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "signed_out",
+    "provider": "known",
+    "limit": "within"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "the provider is new",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "never_used",
+    "limit": "within"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "it would go over the limit",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "over"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "the permission can't be read",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "unreadable",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "the limit can't be read",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "unreadable"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "a card promised the person's own yes, and it isn't there",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "own_yes": "promised_and_missing"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "a second try, and the permission was taken back meanwhile",
+   "piece": 1,
+   "start": "repeated",
+   "found": {
+    "permission": "refused",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "after a restart, the limit is used up now",
+   "piece": 1,
+   "start": "after_a_restart",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "over"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "a reviewer, and the provider is new",
+   "piece": 1,
+   "start": "reviewer",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "never_used",
+    "limit": "within"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "\"Try again\" on the app's own card, and the account is gone",
+   "piece": 1,
+   "start": "own_card_of_the_app",
+   "found": {
+    "permission": "yes",
+    "account": "signed_out",
+    "provider": "known",
+    "limit": "within"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "a repair wants another model of a new provider",
+   "piece": 3,
+   "start": "other_provider",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "never_used",
+    "limit": "within"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "the part that reads a message, and no AI may read it",
+   "piece": 2,
+   "start": "reads_a_message",
+   "found": {
+    "permission": "no_answer_yet",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_message_stays_open_and_visible"
+   ]
+  },
+  {
+   "name": "the Orchestrator may not start",
+   "piece": 1,
+   "start": "orchestrator",
+   "found": {
+    "permission": "refused",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "take_the_handover"
+   ]
+  },
+  {
+   "name": "the step broke off, and its result is there after all",
+   "piece": 1,
+   "start": "after_an_unclear_end",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "result": "there"
+   },
+   "expect": [
+    "use_the_result",
+    "no_start"
+   ]
+  },
+  {
+   "name": "three things are missing at once",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "no_answer_yet",
+    "account": "ready",
+    "provider": "never_used",
+    "limit": "over"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "one_card_with_all_three"
+   ]
+  },
+  {
+   "name": "another model may check, and it is of a new provider",
+   "piece": 1,
+   "start": "other_model",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "never_used",
+    "limit": "within"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "the record of a no can't be read",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "a_no": "unreadable",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "one_card: the list of what you said no to can't be read",
+    "buttons: try_again, end_the_run"
+   ]
+  },
+  {
+   "name": "the app can keep the AI to the tools of the step",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "kept"
+   },
+   "expect": [
+    "start"
+   ]
+  },
+  {
+   "name": "the AI has a web search of its own that the app can't switch off",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "way_out"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_names_what_the_app_can_not_see_or_switch_off",
+    "another_ai_is_offered",
+    "allowing_it_is_not_offered"
+   ]
+  },
+  {
+   "name": "this version of the AI program was never tried, and the app doesn't run a trial",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unknown_version"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_names_what_the_app_can_not_see_or_switch_off",
+    "another_ai_is_offered",
+    "allowing_it_is_not_offered"
+   ]
+  },
+  {
+   "name": "whether it can be kept to its tools can't be read",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unreadable"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_names_what_the_app_can_not_see_or_switch_off",
+    "another_ai_is_offered",
+    "allowing_it_is_not_offered"
+   ]
+  },
+  {
+   "name": "the person allowed it for this step",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "not_kept",
+    "allowed": "this_step"
+   },
+   "expect": [
+    "start"
+   ]
+  },
+  {
+   "name": "allowed for this step, and another step uses the same AI",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "not_kept",
+    "allowed": "another_step"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_says_what_the_app_can_not_hold_back",
+    "another_ai_is_offered_first"
+   ]
+  },
+  {
+   "name": "the person allowed it for this project",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "not_kept",
+    "allowed": "this_project"
+   },
+   "expect": [
+    "start"
+   ]
+  },
+  {
+   "name": "allowed for this project, and the run works in another one",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "not_kept",
+    "allowed": "another_project"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_says_what_the_app_can_not_hold_back",
+    "another_ai_is_offered_first"
+   ]
+  },
+  {
+   "name": "it was allowed and taken back",
+   "piece": 1,
+   "start": "repeated",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "not_kept",
+    "allowed": "taken_back"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_says_what_the_app_can_not_hold_back",
+    "another_ai_is_offered_first"
+   ]
+  },
+  {
+   "name": "allowed, and then a new version comes that can do something else on its own",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "not_kept",
+    "allowed": "for_what_an_older_card_said"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_says_what_the_app_can_not_hold_back",
+    "another_ai_is_offered_first"
+   ]
+  },
+  {
+   "name": "the AI has a web search of its own, and the level is as high as it can be",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "way_out",
+    "level": 100
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_names_what_the_app_can_not_see_or_switch_off",
+    "another_ai_is_offered",
+    "allowing_it_is_not_offered"
+   ]
+  },
+  {
+   "name": "the AI has a shell of its own, and the app doesn't see every command",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "way_out",
+    "the_way": "a_shell",
+    "allowed": "this_project"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_names_what_the_app_can_not_see_or_switch_off",
+    "another_ai_is_offered",
+    "allowing_it_is_not_offered"
+   ]
+  },
+  {
+   "name": "the AI has a shell of its own, and the app sees and decides on every command",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "kept",
+    "the_way": "a_shell_the_app_decides_on"
+   },
+   "expect": [
+    "start"
+   ]
+  },
+  {
+   "name": "the Orchestrator can't be kept without tools",
+   "piece": 1,
+   "start": "orchestrator",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "not_kept"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "take_the_handover",
+    "the_question_says_why_it_comes_to_the_person",
+    "a_link_to_the_setting_for_another_orchestrator"
+   ]
+  },
+  {
+   "name": "allowed, and a secret value can't surely be taken out of the text",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "not_kept",
+    "allowed": "this_project",
+    "secret_value": "not_sure"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "a_card_without_the_text"
+   ]
+  },
+  {
+   "name": "the AI has a tool of its own that stays on this computer",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "not_kept"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_says_what_the_app_can_not_hold_back",
+    "another_ai_is_offered_first"
+   ]
+  },
+  {
+   "name": "allowed for this project, and the AI has a web search of its own",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "way_out",
+    "allowed": "this_project"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_names_what_the_app_can_not_see_or_switch_off",
+    "another_ai_is_offered",
+    "allowing_it_is_not_offered"
+   ]
+  },
+  {
+   "name": "the app switched the web search off",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "kept",
+    "web_search": "switched_off"
+   },
+   "expect": [
+    "start"
+   ]
+  },
+  {
+   "name": "the app doesn't see what the AI reads with its own tools",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "kept",
+    "what_it_reads": "not_seen",
+    "allowed": null
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_says that the app does not see what this AI reads",
+    "buttons: this time, for this project, no"
+   ]
+  },
+  {
+   "name": "the same, and the person allowed it for this project",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "kept",
+    "what_it_reads": "not_seen",
+    "allowed": "this_project"
+   },
+   "expect": [
+    "start"
+   ]
+  },
+  {
+   "name": "the same, and the AI program has another version now",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "kept",
+    "what_it_reads": "not_seen",
+    "allowed": "another_version"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_says that the app does not see what this AI reads"
+   ]
+  },
+  {
+   "name": "the same, and the run works in another project",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "kept",
+    "what_it_reads": "not_seen",
+    "allowed": "another_project"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_says that the app does not see what this AI reads"
+   ]
+  },
+  {
+   "name": "the same, and the person took it back",
+   "piece": 1,
+   "start": "repeated",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "kept",
+    "what_it_reads": "not_seen",
+    "allowed": "taken_back"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_says that the app does not see what this AI reads"
+   ]
+  },
+  {
+   "name": "the person refused this kind of work in another step of this run",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "refused_in_another_step",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_says_so"
+   ]
+  },
+  {
+   "name": "the check the app gets done itself",
+   "piece": 1,
+   "start": "own_check_of_the_app",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "never_used",
+    "limit": "within"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "allowed for this project, and the AI program has another version now",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "not_kept",
+    "allowed": "another_version"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_says_what_the_app_can_not_hold_back",
+    "another_ai_is_offered_first"
+   ]
+  },
+  {
+   "name": "allowed for this step, and the block is opened a second time",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "not_kept",
+    "allowed": "another_visit"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_says_what_the_app_can_not_hold_back",
+    "another_ai_is_offered_first"
+   ]
+  },
+  {
+   "name": "allowed for this project, and the person said no to something in this run",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "not_kept",
+    "allowed": "this_project",
+    "a_no": "in_this_run"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_says_what_the_app_can_not_hold_back",
+    "another_ai_is_offered_first",
+    "the_card_shows_the_no"
+   ]
+  },
+  {
+   "name": "allowed, and private data can't surely be taken out of the text",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "not_kept",
+    "allowed": "this_project",
+    "private_data": "not_sure"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "a_card_without_the_text"
+   ]
+  },
+  {
+   "name": "a new version: the trial's own record shows no tool and no tool call",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unknown_version",
+    "trial": "record_shows_none"
+   },
+   "expect": [
+    "proven",
+    "start"
+   ]
+  },
+  {
+   "name": "a new version: only the AI says that it has no search",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unknown_version",
+    "trial": "only_the_ai_says_so"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_names_what_the_app_can_not_see_or_switch_off",
+    "another_ai_is_offered",
+    "allowing_it_is_not_offered",
+    "the_card_has: try_again"
+   ]
+  },
+  {
+   "name": "a new version: the record shows a call of the tool",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unknown_version",
+    "trial": "record_shows_a_call"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_names_what_the_app_can_not_see_or_switch_off",
+    "another_ai_is_offered",
+    "allowing_it_is_not_offered",
+    "the_card_has: try_again"
+   ]
+  },
+  {
+   "name": "a new version: the program shows no list of its tools",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unknown_version",
+    "trial": "no_list_of_tools"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_names_what_the_app_can_not_see_or_switch_off",
+    "another_ai_is_offered",
+    "allowing_it_is_not_offered",
+    "the_card_has: try_again"
+   ]
+  },
+  {
+   "name": "a new version: the trial broke off",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unknown_version",
+    "trial": "broke_off"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_names_what_the_app_can_not_see_or_switch_off",
+    "another_ai_is_offered",
+    "allowing_it_is_not_offered",
+    "the_card_has: try_again"
+   ]
+  },
+  {
+   "name": "the same, and the next step would start this AI",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unknown_version",
+    "trial": "broke_off_before"
+   },
+   "expect": [
+    "no_second_trial",
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_has: try_again"
+   ]
+  },
+  {
+   "name": "the same, and the person presses \"Try again\"",
+   "piece": 1,
+   "start": "trial",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unknown_version",
+    "trial": "broke_off_before"
+   },
+   "expect": [
+    "one_more_trial"
+   ]
+  },
+  {
+   "name": "a new version, and the list of noes can not be read",
+   "piece": 1,
+   "start": "trial",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unknown_version",
+    "a_no": "unreadable"
+   },
+   "expect": [
+    "the_trial_may_start: it is no work, and every permission it needs can be read",
+    "the_step_does_not_start"
+   ]
+  },
+  {
+   "name": "a new version, and the kind of work of the step the trial is for was never allowed",
+   "piece": 1,
+   "start": "trial",
+   "found": {
+    "permission": "no_answer_yet",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unknown_version"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "what the trial sends",
+   "piece": 1,
+   "start": "trial",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unknown_version"
+   },
+   "expect": [
+    "tools_switched_off",
+    "only_a_made_up_task",
+    "an_empty_folder_of_its_own",
+    "not: the project, the list of noes, reasons, earlier talk"
+   ]
+  },
+  {
+   "name": "the version was tried to the end on this computer before",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unknown_version",
+    "trial": "done_before"
+   },
+   "expect": [
+    "no_second_trial"
+   ]
+  },
+  {
+   "name": "the version is on the list of proven versions",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unknown_version",
+    "list": "on_it"
+   },
+   "expect": [
+    "no_trial",
+    "start"
+   ]
+  },
+  {
+   "name": "the version changes while a step runs",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unknown_version",
+    "changes": "while_a_step_runs"
+   },
+   "expect": [
+    "the_running_step_is_not_changed",
+    "the_next_start_is_held_until_it_is_proven"
+   ]
+  },
+  {
+   "name": "a new version, and the permission for this kind of work can't be read",
+   "piece": 1,
+   "start": "trial",
+   "found": {
+    "permission": "unreadable",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "unknown_version"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_trial_does_not_start",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "what an AI reads unseen was allowed once, and a yes to a start would not cover this one",
+   "piece": 1,
+   "start": "another_step",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "kept",
+    "what_it_reads": "not_seen",
+    "allowed": "once, for another step"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "the_card_says that the app does not see what this AI reads"
+   ]
+  },
+  {
+   "name": "a shell of its own that the app can't see or switch off",
+   "piece": 1,
+   "start": "first",
+   "found": {
+    "permission": "yes",
+    "account": "ready",
+    "provider": "known",
+    "limit": "within",
+    "tools": "its_own_shell_not_seen"
+   },
+   "expect": [
+    "nothing_is_sent",
+    "the_card_says that Tamma can't see or switch off its shell",
+    "offered: another AI",
+    "no_yes_changes_it"
+   ]
+  }
+ ],
+ "not_allowed": [
+  {
+   "name": "what follows",
+   "piece": 1,
+   "expect": {
+    "repair_part": false,
+    "tries_used": 0,
+    "again_by_itself": false,
+    "orchestrator_asked": false,
+    "the_person_sees_what_is_missing": true
+   }
+  },
+  {
+   "name": "no account and a person's no",
+   "piece": 1,
+   "expect": {
+    "both_give": "not_allowed",
+    "the_server_can_tell_them_apart": false
+   }
+  }
+ ],
+ "comes_back": [
+  {
+   "name": "the check was not allowed, other work was done, and the flow comes to the check again",
+   "piece": 1,
+   "the_no": "stands",
+   "expect": [
+    "look",
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "the same, and the person allowed this kind of work meanwhile",
+   "piece": 1,
+   "the_no": "taken back by the person",
+   "expect": [
+    "look",
+    "start"
+   ]
+  },
+  {
+   "name": "the same, after a restart",
+   "piece": 1,
+   "the_no": "stands",
+   "expect": [
+    "look",
+    "nothing_is_sent",
+    "the_apps_card"
+   ]
+  }
+ ],
+ "guarantee": "before-an-ai-starts",
+ "the_card": [
+  {
+   "name": "allowed",
+   "piece": 1,
+   "given": "the person allows all of it",
+   "expect": [
+    "look_again",
+    "start"
+   ]
+  },
+  {
+   "name": "allowed, and something else is missing now",
+   "piece": 1,
+   "given": "the account was signed out while the card was open",
+   "expect": [
+    "look_again",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "allowed, and the same thing is still missing",
+   "piece": 1,
+   "given": "the account is still signed out",
+   "expect": [
+    "look_again",
+    "not_allowed"
+   ]
+  },
+  {
+   "name": "not allowed",
+   "piece": 1,
+   "given": "the person says no",
+   "expect": [
+    "nothing_is_sent",
+    "not_allowed",
+    "no_setting_changes"
+   ]
+  },
+  {
+   "name": "it waits for an account",
+   "piece": 1,
+   "given": "the app is started again",
+   "expect": [
+    "wait_on_at_the_same_place",
+    "the_card_is_there_first"
+   ]
+  },
+  {
+   "name": "it waits, and the person leaves it",
+   "piece": 1,
+   "given": "the button on the card",
+   "expect": [
+    "nothing_is_sent",
+    "not_allowed"
+   ]
+  },
+  {
+   "name": "a message comes while the card is open",
+   "piece": 2,
+   "given": "a line that isn't about the card",
+   "expect": [
+    "the_message_is_saved",
+    "the_card_stays",
+    "read_the_message_before_any_other_ai_starts"
+   ]
+  },
+  {
+   "name": "the Orchestrator can not answer it",
+   "piece": 1,
+   "given": "the level allows the Orchestrator much",
+   "expect": [
+    "only_the_person_answers"
+   ]
+  },
+  {
+   "name": "\"End the run\" on this card",
+   "piece": 1,
+   "given": "two points are open, and the card showed them",
+   "expect": [
+    "nothing_is_sent",
+    "the_block_ends_as `stopped`",
+    "nothing_more_is_asked"
+   ]
+  },
+  {
+   "name": "\"No\" on this card, and the flow has a way for it",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "nothing_is_sent",
+    "not_allowed",
+    "the_way_of `not_allowed` is taken",
+    "the_run_goes_on"
+   ]
+  },
+  {
+   "name": "\"No\" on this card, and later another step needs the same kind of work",
+   "piece": 1,
+   "given": "nobody ticked \"decide this by my settings again\"",
+   "expect": [
+    "the_apps_card before that start too"
+   ]
+  }
+ ],
+ "what_a_yes_covers": [
+  {
+   "name": "exactly this, third start",
+   "piece": 1,
+   "yes": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "now": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "tries_used": 2,
+    "starts": 3
+   },
+   "expect": "start_without_a_card"
+  },
+  {
+   "name": "the fourth start",
+   "piece": 1,
+   "yes": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "now": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "tries_used": 3,
+    "starts": 3
+   },
+   "expect": "the_apps_card"
+  },
+  {
+   "name": "another run",
+   "piece": 1,
+   "yes": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "now": {
+    "run": "r2",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "expect": "the_apps_card"
+  },
+  {
+   "name": "the block is opened a second time",
+   "piece": 1,
+   "yes": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "now": {
+    "run": "r1",
+    "visit": 2,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "expect": "the_apps_card"
+  },
+  {
+   "name": "another step",
+   "piece": 1,
+   "yes": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "now": {
+    "run": "r1",
+    "visit": 1,
+    "step": "polish",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "expect": "the_apps_card"
+  },
+  {
+   "name": "another kind of work",
+   "piece": 1,
+   "yes": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "now": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "change_files",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "expect": "the_apps_card"
+  },
+  {
+   "name": "another provider",
+   "piece": 1,
+   "yes": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "now": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "b",
+    "account": "x",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "expect": "the_apps_card"
+  },
+  {
+   "name": "another account",
+   "piece": 1,
+   "yes": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "now": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "y",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "expect": "the_apps_card"
+  },
+  {
+   "name": "it would cost more",
+   "piece": 1,
+   "yes": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "now": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "price": 6,
+    "starts": 3
+   },
+   "expect": "the_apps_card"
+  },
+  {
+   "name": "the price can not be told",
+   "piece": 1,
+   "yes": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "starts": 3
+   },
+   "now": {
+    "run": "r1",
+    "visit": 1,
+    "step": "write",
+    "work": "write_text",
+    "provider": "a",
+    "account": "x",
+    "highest_price": 5,
+    "price": null,
+    "starts": 3
+   },
+   "expect": "the_apps_card"
+  }
+ ],
+ "tries": [
+  {
+   "name": "closed after the start was written down",
+   "piece": 1,
+   "given": "nobody knows whether the text went out",
+   "expect": "no try is used, one start of the yes is; the app looks for a result first"
+  },
+  {
+   "name": "closed before it was written down",
+   "piece": 1,
+   "given": "nothing went out",
+   "expect": "no try is used"
+  },
+  {
+   "name": "a saved result is found",
+   "piece": 1,
+   "given": "the step got through before the app was closed",
+   "expect": "the result counts, no start"
+  },
+  {
+   "name": "the AI stopped in the middle",
+   "piece": 1,
+   "given": "it was started, nothing usable is there",
+   "expect": "a try is used"
+  },
+  {
+   "name": "the answer can not be used",
+   "piece": 1,
+   "given": "",
+   "expect": "a try is used"
+  },
+  {
+   "name": "the permission was taken back while it ran",
+   "piece": 1,
+   "given": "",
+   "expect": "no try is used, the card says that it was taken back"
+  },
+  {
+   "name": "the provider is down",
+   "piece": 1,
+   "given": "",
+   "expect": "no try is used, the card says so and has a button to wait or to end"
+  },
+  {
+   "name": "the account or spending limit is reached",
+   "piece": 1,
+   "given": "",
+   "expect": "no try is used, the card says so"
+  },
+  {
+   "name": "no network",
+   "piece": 1,
+   "given": "",
+   "expect": "no try is used, it goes on when the network is back"
+  }
+ ],
+ "what_a_no_covers": [
+  {
+   "name": "the same step again",
+   "piece": 1,
+   "given": "the flow comes back to it in this run",
+   "expect": "the_apps_card, it never starts by itself"
+  },
+  {
+   "name": "another step with another kind of work",
+   "piece": 1,
+   "given": "",
+   "expect": "judged as usual"
+  },
+  {
+   "name": "a later run",
+   "piece": 1,
+   "given": "",
+   "expect": "judged as usual, no setting was changed"
+  },
+  {
+   "name": "an account that is not there",
+   "piece": 1,
+   "given": "the person refused nothing",
+   "expect": "it is no no: once the account is there, it starts"
+  },
+  {
+   "name": "the record can not be read",
+   "piece": 1,
+   "given": "",
+   "expect": "no AI starts; one card with \"Try again\" and \"End the run\", as in safety-floor"
+  },
+  {
+   "name": "another step with the same kind of work",
+   "piece": 1,
+   "given": "",
+   "expect": "the_apps_card, it never starts by itself"
+  },
+  {
+   "name": "a yes on that card, without the tick",
+   "piece": 1,
+   "given": "the next start of this kind",
+   "expect": "the_apps_card again"
+  },
+  {
+   "name": "a yes with the tick \"decide this by my settings again\"",
+   "piece": 1,
+   "given": "the next start of this kind",
+   "expect": "judged as usual"
+  },
+  {
+   "name": "another run, after a no to an action",
+   "piece": 1,
+   "given": "",
+   "expect": "the no to the action is kept, one to an AI start isn't"
+  },
+  {
+   "name": "a no at a question with the key `ai.work`, then any task",
+   "piece": 1,
+   "given": "",
+   "expect": "the_apps_card, it never starts by itself"
+  }
+ ]
+}

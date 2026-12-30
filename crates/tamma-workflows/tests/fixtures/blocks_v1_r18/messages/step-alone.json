@@ -1,0 +1,346 @@
+{
+ "about": "steps/read-project.json, started alone by the person. `server_cases` follow each other. `app_cases` are for the app, each on its own.",
+ "server_cases": [
+  {
+   "name": "the one report comes late, of a run the server never heard of; a newer version is out",
+   "piece": 3,
+   "send": {
+    "run_id": "5a1f0c33-8d2e-4b71-a6c4-91e0d7b2f658",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "read-project",
+    "version": "1.0.0",
+    "block": "read",
+    "number": 1,
+    "result": "done",
+    "state": {}
+   },
+   "expect": {
+    "status": 200,
+    "new_run": true,
+    "ended": "done",
+    "version": "1.0.0"
+   }
+  },
+  {
+   "name": "the same again",
+   "piece": 3,
+   "send": {
+    "run_id": "5a1f0c33-8d2e-4b71-a6c4-91e0d7b2f658",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "read-project",
+    "version": "1.0.0",
+    "block": "read",
+    "number": 1,
+    "result": "done",
+    "state": {}
+   },
+   "expect": {
+    "status": 200,
+    "new_run": false,
+    "moved": false,
+    "ended": "done"
+   }
+  },
+  {
+   "name": "the same run with another result",
+   "piece": 3,
+   "send": {
+    "run_id": "5a1f0c33-8d2e-4b71-a6c4-91e0d7b2f658",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "read-project",
+    "version": "1.0.0",
+    "block": "read",
+    "number": 1,
+    "result": "stopped",
+    "state": {}
+   },
+   "expect": {
+    "status": 409,
+    "code": "already_answered",
+    "new_run": false,
+    "moved": false
+   }
+  },
+  {
+   "name": "the same run from another computer",
+   "piece": 3,
+   "send": {
+    "run_id": "5a1f0c33-8d2e-4b71-a6c4-91e0d7b2f658",
+    "computer": "00000000-0000-4000-8000-0000000000aa",
+    "flow": "read-project",
+    "version": "1.0.0",
+    "block": "read",
+    "number": 1,
+    "result": "done",
+    "state": {}
+   },
+   "expect": {
+    "status": 409,
+    "code": "other_computer",
+    "new_run": false
+   }
+  },
+  {
+   "name": "the run id of somebody else",
+   "piece": 3,
+   "given": "another person",
+   "send": {
+    "run_id": "5a1f0c33-8d2e-4b71-a6c4-91e0d7b2f658",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "read-project",
+    "version": "1.0.0",
+    "block": "read",
+    "number": 1,
+    "result": "done",
+    "state": {}
+   },
+   "expect": {
+    "status": 404,
+    "code": "unknown_run",
+    "new_run": false
+   }
+  },
+  {
+   "name": "a version the server does not have",
+   "piece": 3,
+   "send": {
+    "run_id": "5a1f0c33-8d2e-4b71-a6c4-91e0d7b2f659",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "read-project",
+    "version": "9.0.0",
+    "block": "read",
+    "number": 1,
+    "result": "done",
+    "state": {}
+   },
+   "expect": {
+    "status": 404,
+    "code": "no_block_version",
+    "new_run": false
+   }
+  },
+  {
+   "name": "a second block",
+   "piece": 3,
+   "send": {
+    "run_id": "5a1f0c33-8d2e-4b71-a6c4-91e0d7b2f659",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "read-project",
+    "version": "1.0.0",
+    "block": "read",
+    "number": 2,
+    "result": "done",
+    "state": {}
+   },
+   "expect": {
+    "status": 409,
+    "code": "not_this_step",
+    "new_run": false
+   }
+  },
+  {
+   "name": "a result that does not exist",
+   "piece": 3,
+   "send": {
+    "run_id": "5a1f0c33-8d2e-4b71-a6c4-91e0d7b2f659",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "read-project",
+    "version": "1.0.0",
+    "block": "read",
+    "number": 1,
+    "result": "fine",
+    "state": {}
+   },
+   "expect": {
+    "status": 400,
+    "code": "invalid_result",
+    "new_run": false
+   }
+  },
+  {
+   "name": "a field that is not declared",
+   "piece": 3,
+   "send": {
+    "run_id": "5a1f0c33-8d2e-4b71-a6c4-91e0d7b2f659",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "read-project",
+    "version": "1.0.0",
+    "block": "read",
+    "number": 1,
+    "result": "done",
+    "state": {
+     "title": "x"
+    }
+   },
+   "expect": {
+    "status": 400,
+    "code": "unknown_field",
+    "new_run": false
+   }
+  },
+  {
+   "name": "the subscription has ended",
+   "piece": 3,
+   "given": "the subscription has ended",
+   "send": {
+    "run_id": "5a1f0c33-8d2e-4b71-a6c4-91e0d7b2f659",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "read-project",
+    "version": "1.0.0",
+    "block": "read",
+    "number": 1,
+    "result": "done",
+    "state": {}
+   },
+   "expect": {
+    "status": 403,
+    "new_run": false
+   }
+  },
+  {
+   "name": "a step is not started with a message",
+   "piece": 3,
+   "message": "start",
+   "send": {
+    "run_id": "5a1f0c33-8d2e-4b71-a6c4-91e0d7b2f659",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "read-project",
+    "inputs": {}
+   },
+   "expect": {
+    "status": 409,
+    "code": "other_way",
+    "new_run": false
+   }
+  },
+  {
+   "name": "a report for a flow with several blocks, of a run nobody started",
+   "piece": 3,
+   "send": {
+    "run_id": "5a1f0c33-8d2e-4b71-a6c4-91e0d7b2f659",
+    "computer": "7d1e4c90-52ab-4f6e-8a37-0c9b1f2d3e44",
+    "flow": "sample-flow",
+    "version": "2.0.0",
+    "block": "look",
+    "number": 1,
+    "result": "ready",
+    "state": {
+     "tracker": "there"
+    }
+   },
+   "expect": {
+    "status": 404,
+    "code": "unknown_run",
+    "new_run": false
+   }
+  }
+ ],
+ "app_cases": [
+  {
+   "name": "no connection from the button to the end",
+   "piece": 3,
+   "given": "the server is never reached",
+   "expect": {
+    "work_done": 1,
+    "waited_for_the_server": false,
+    "result_shown": true
+   }
+  },
+  {
+   "name": "the report is refused",
+   "piece": 3,
+   "given": "any refusal",
+   "expect": {
+    "work_done": 1,
+    "undone": false,
+    "done_again": false
+   }
+  },
+  {
+   "name": "the report arrives, its answer is lost",
+   "piece": 3,
+   "given": "the app sends it again",
+   "expect": {
+    "work_done": 1,
+    "server_runs": 1
+   }
+  },
+  {
+   "name": "the app is closed in the middle",
+   "piece": 3,
+   "given": "started again without a connection",
+   "expect": {
+    "goes_on_from": "its own record",
+    "done_twice": false
+   }
+  },
+  {
+   "name": "no copy",
+   "piece": 3,
+   "given": "a new installation that has never reached the server, and the step does not come with the app",
+   "expect": {
+    "work_done": 0,
+    "says": "there is no copy of this step on this computer yet"
+   }
+  },
+  {
+   "name": "a withdrawn copy",
+   "piece": 3,
+   "given": "the app has read that this version was withdrawn, and has no other",
+   "expect": {
+    "work_done": 0,
+    "says": "this version was withdrawn"
+   }
+  },
+  {
+   "name": "a withdrawn copy and an older good one",
+   "piece": 3,
+   "given": "the app has read that the newest was withdrawn",
+   "expect": {
+    "uses": "the newest one that was not withdrawn"
+   }
+  },
+  {
+   "name": "withdrawn while it runs",
+   "piece": 3,
+   "given": "the app reads it in the middle of the work",
+   "expect": {
+    "starts_no_further_action": true,
+    "says": "this version was withdrawn"
+   }
+  },
+  {
+   "name": "the level asks",
+   "piece": 3,
+   "given": "no connection",
+   "expect": {
+    "asked": "the person",
+    "an_answer_is_assumed": false
+   }
+  },
+  {
+   "name": "the AI has no connection",
+   "piece": 3,
+   "given": "the step needs an AI",
+   "expect": {
+    "asked": "as when any step fails"
+   }
+  },
+  {
+   "name": "no AI in the step",
+   "piece": 3,
+   "given": "nothing but this computer is there",
+   "expect": {
+    "work_done": 1
+   }
+  },
+  {
+   "name": "a flow with several steps",
+   "piece": 3,
+   "given": "no connection",
+   "expect": {
+    "started": false
+   }
+  }
+ ]
+}

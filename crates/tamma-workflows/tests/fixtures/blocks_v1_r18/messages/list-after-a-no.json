@@ -1,0 +1,183 @@
+{
+ "about": "For the app. The list `comments` holds A and B, the level is 100. Each case is what happened in this run before, and what the app does with the next thing or card. Kept with the run on this computer; the server gets nothing of it.",
+ "cases": [
+  {
+   "name": "a no to A, then B",
+   "piece": 3,
+   "before": [
+    "no:A"
+   ],
+   "expect": "asks_the_person:B"
+  },
+  {
+   "name": "a no to A, then the AI brings A again with other words",
+   "piece": 3,
+   "before": [
+    "no:A",
+    "brought_again:A"
+   ],
+   "expect": "refused_without_a_card:A"
+  },
+  {
+   "name": "a no to A, then the AI brings a part of A",
+   "piece": 3,
+   "before": [
+    "no:A",
+    "split:A"
+   ],
+   "expect": "refused_without_a_card:A"
+  },
+  {
+   "name": "a no to A, then something brought where the app can't tell which thing it is",
+   "piece": 3,
+   "before": [
+    "no:A",
+    "brought_again:not_known"
+   ],
+   "expect": "refused_without_a_card:A"
+  },
+  {
+   "name": "change it on A",
+   "piece": 3,
+   "before": [
+    "change_wanted:A",
+    "brought_again:A"
+   ],
+   "expect": "asks_the_person:A"
+  },
+  {
+   "name": "change it on A, then a no to the new version",
+   "piece": 3,
+   "before": [
+    "change_wanted:A",
+    "brought_again:A",
+    "no:A",
+    "brought_again:A"
+   ],
+   "expect": "refused_without_a_card:A"
+  },
+  {
+   "name": "a new comment C arrives on the way",
+   "piece": 3,
+   "before": [
+    "no:A",
+    "yes:B",
+    "arrived:C"
+   ],
+   "expect": "asks_the_person:C"
+  },
+  {
+   "name": "the counter comes from the list and C arrived on the way",
+   "piece": 3,
+   "before": [
+    "yes:A",
+    "yes:B",
+    "arrived:C"
+   ],
+   "expect": "takes:C"
+  },
+  {
+   "name": "all things came up once",
+   "piece": 3,
+   "before": [
+    "no:A",
+    "yes:B"
+   ],
+   "expect": "ends_with_none"
+  },
+  {
+   "name": "the person starts A with its own button",
+   "piece": 3,
+   "before": [
+    "no:A",
+    "person_starts:A"
+   ],
+   "expect": "does_it:A"
+  },
+  {
+   "name": "the record can't be read",
+   "piece": 3,
+   "before": [
+    "unreadable"
+   ],
+   "expect": "goes_to_the_person"
+  },
+  {
+   "name": "a no to A, restart, then the next",
+   "piece": 3,
+   "before": [
+    "no:A",
+    "restart"
+   ],
+   "expect": "asks_the_person:B"
+  },
+  {
+   "name": "a no to A, restart, A again with other words",
+   "piece": 3,
+   "before": [
+    "no:A",
+    "restart",
+    "brought_again:A"
+   ],
+   "expect": "refused_without_a_card:A"
+  },
+  {
+   "name": "change it on A, restart",
+   "piece": 3,
+   "before": [
+    "change_wanted:A",
+    "restart",
+    "brought_again:A"
+   ],
+   "expect": "asks_the_person:A"
+  },
+  {
+   "name": "restart in the middle of A",
+   "piece": 3,
+   "before": [
+    "taken:A",
+    "restart"
+   ],
+   "expect": "goes_on_with:A"
+  },
+  {
+   "name": "restart in the middle of A, and the map begins again at its first step",
+   "piece": 3,
+   "before": [
+    "taken:A",
+    "restart",
+    "list_opened_again"
+   ],
+   "expect": "goes_on_with:A"
+  },
+  {
+   "name": "the end report after a no to A",
+   "piece": 3,
+   "before": [
+    "no:A",
+    "yes:B",
+    "ended"
+   ],
+   "expect": "tells_the_person:A was not done, because of the no"
+  },
+  {
+   "name": "a no to A, the flow comes back to the list from another block",
+   "piece": 3,
+   "before": [
+    "no:A",
+    "list_opened_again"
+   ],
+   "expect": "asks_the_person:B"
+  },
+  {
+   "name": "the same after a restart",
+   "piece": 3,
+   "before": [
+    "no:A",
+    "list_opened_again",
+    "restart"
+   ],
+   "expect": "asks_the_person:B"
+  }
+ ]
+}

@@ -1,0 +1,48 @@
+{
+ "about": "For the app: a saved answer of the person after a restart. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "the seal fits",
+   "piece": 1,
+   "seal": "fits",
+   "expect": "the_answer_counts"
+  },
+  {
+   "name": "the seal doesn't fit",
+   "piece": 1,
+   "seal": "wrong",
+   "expect": "ask_the_person_again"
+  },
+  {
+   "name": "this computer has no keychain, so there is no seal",
+   "piece": 1,
+   "seal": null,
+   "expect": "ask_the_person_again"
+  },
+  {
+   "name": "no keychain, and no restart",
+   "piece": 1,
+   "seal": null,
+   "restart": false,
+   "expect": "the_answer_counts"
+  },
+  {
+   "name": "the store of answers is busy",
+   "piece": 1,
+   "store": "busy",
+   "expect": "wait, the card says so: try_again, end_the_run"
+  },
+  {
+   "name": "the store can't be read",
+   "piece": 1,
+   "store": "unreadable",
+   "expect": "ask_the_person_again"
+  },
+  {
+   "name": "a kept no to the last answer, or a kept \"Stop it\", and the app can't check that it is the person's",
+   "piece": 1,
+   "seal": null,
+   "expect": "nothing_starts_or_goes_on; the card shows the no until the person decides again"
+  }
+ ]
+}

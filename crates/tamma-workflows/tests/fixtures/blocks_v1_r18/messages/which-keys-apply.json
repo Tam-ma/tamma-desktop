@@ -1,0 +1,136 @@
+{
+ "about": "For the app: one step merges and names git.merge.main, git.merge.other and deploy.production. `judged` are the keys that count. git.merge.other is left out in every case where the target is surely main.",
+ "cases": [
+  {
+   "name": "nothing starts by this merge, surely",
+   "piece": 2,
+   "facts": {
+    "target": "main",
+    "starts_a_deployment": "surely_not"
+   },
+   "judged": [
+    "git.merge.main"
+   ]
+  },
+  {
+   "name": "another branch, surely nothing starts",
+   "piece": 2,
+   "facts": {
+    "target": "other",
+    "starts_a_deployment": "surely_not"
+   },
+   "judged": [
+    "git.merge.other"
+   ]
+  },
+  {
+   "name": "the change itself brings a workflow file that deploys",
+   "piece": 2,
+   "facts": {
+    "target": "main",
+    "starts_a_deployment": "by_a_file_in_this_change"
+   },
+   "judged": [
+    "git.merge.main",
+    "deploy.production"
+   ]
+  },
+  {
+   "name": "the workflow files can't be read",
+   "piece": 2,
+   "facts": {
+    "target": "main",
+    "starts_a_deployment": "unreadable"
+   },
+   "judged": [
+    "git.merge.main",
+    "deploy.production"
+   ]
+  },
+  {
+   "name": "the fact is old",
+   "piece": 2,
+   "facts": {
+    "target": "main",
+    "starts_a_deployment": "surely_not_but_old"
+   },
+   "judged": [
+    "git.merge.main",
+    "deploy.production"
+   ]
+  },
+  {
+   "name": "nothing can be read",
+   "piece": 2,
+   "facts": {
+    "target": "unreadable",
+    "starts_a_deployment": "unreadable"
+   },
+   "judged": [
+    "git.merge.main",
+    "git.merge.other",
+    "deploy.production"
+   ]
+  },
+  {
+   "name": "only the AI says that nothing starts",
+   "piece": 2,
+   "facts": {
+    "target": "main",
+    "starts_a_deployment": "an_ai_says_not"
+   },
+   "judged": [
+    "git.merge.main",
+    "deploy.production"
+   ]
+  },
+  {
+   "name": "the deployment is locked or switched off, and the fact is missing",
+   "piece": 2,
+   "facts": {
+    "target": "main",
+    "starts_a_deployment": "missing"
+   },
+   "judged": [
+    "git.merge.main",
+    "deploy.production"
+   ]
+  }
+ ],
+ "right_before_the_action": [
+  {
+   "name": "the same keys apply",
+   "piece": 2,
+   "judged_at_the_yes": [
+    "git.merge.other"
+   ],
+   "judged_now": [
+    "git.merge.other"
+   ],
+   "expect": "goes_on"
+  },
+  {
+   "name": "the target changed after the yes",
+   "piece": 2,
+   "judged_at_the_yes": [
+    "git.merge.other"
+   ],
+   "judged_now": [
+    "git.merge.main"
+   ],
+   "expect": "asks_again"
+  },
+  {
+   "name": "a deployment applies now",
+   "piece": 2,
+   "judged_at_the_yes": [
+    "git.merge.main"
+   ],
+   "judged_now": [
+    "git.merge.main",
+    "deploy.production"
+   ],
+   "expect": "asks_again"
+  }
+ ]
+}

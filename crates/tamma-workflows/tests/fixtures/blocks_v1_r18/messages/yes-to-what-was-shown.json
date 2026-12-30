@@ -1,0 +1,583 @@
+{
+ "guarantee": "yes-to-what-was-shown",
+ "about": "For the app: can the card show everything a yes would cover? `accepting` are the choices that would accept it. If not all of it can be shown, only the `no`, \"Work on it again\" and \"End the run\" stay. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "all of it can be shown",
+   "piece": 1,
+   "covers": "readable",
+   "expect": {
+    "accepting": "offered"
+   }
+  },
+  {
+   "name": "it could not be looked through for private things",
+   "piece": 1,
+   "covers": "not_looked_through",
+   "expect": {
+    "accepting": "not_offered",
+    "card_says_why": true,
+    "a_choice_that_goes_on": "not_offered"
+   }
+  },
+  {
+   "name": "it can not be read",
+   "piece": 1,
+   "covers": "unreadable",
+   "expect": {
+    "accepting": "not_offered",
+    "card_says_why": true,
+    "a_choice_that_goes_on": "not_offered"
+   }
+  },
+  {
+   "name": "a file the yes would cover is missing",
+   "piece": 1,
+   "covers": "missing",
+   "expect": {
+    "accepting": "not_offered",
+    "card_says_why": true,
+    "a_choice_that_goes_on": "not_offered"
+   }
+  },
+  {
+   "name": "one of five files can not be shown",
+   "piece": 1,
+   "covers": "partly",
+   "expect": {
+    "accepting": "not_offered",
+    "card_says_why": true,
+    "a_choice_that_goes_on": "not_offered"
+   }
+  },
+  {
+   "name": "a value was taken out, and the card says kind and place",
+   "piece": 1,
+   "covers": "readable, one value taken out",
+   "expect": {
+    "accepting": "offered",
+    "an_open_point": false
+   }
+  },
+  {
+   "name": "the level would allow it",
+   "piece": 1,
+   "covers": "unreadable",
+   "who": "by_level",
+   "expect": {
+    "accepted": false,
+    "asks": "person",
+    "card_says_why": true
+   }
+  },
+  {
+   "name": "the level or the Orchestrator would take a choice that only goes on",
+   "piece": 1,
+   "covers": "unreadable",
+   "who": "by_level or orchestrator",
+   "expect": {
+    "taken": false,
+    "asks": "person",
+    "card_says_why": true
+   }
+  },
+  {
+   "name": "the Orchestrator would accept it",
+   "piece": 1,
+   "covers": "missing",
+   "who": "orchestrator",
+   "expect": {
+    "may_choose": false,
+    "missing": "not_shown"
+   }
+  },
+  {
+   "name": "it was shown, and it can not be read any more when the yes comes",
+   "piece": 1,
+   "covers": "unreadable_now",
+   "expect": {
+    "the_yes_is_void": true,
+    "asks": "person"
+   }
+  },
+  {
+   "name": "the choices that stay",
+   "piece": 1,
+   "covers": "unreadable",
+   "expect": {
+    "offered": [
+     "the `no`",
+     "Work on it again",
+     "End the run"
+    ]
+   }
+  },
+  {
+   "name": "the question names two steps in `reads`: one made its work, the other made nothing yet in this run",
+   "piece": 1,
+   "covers": "readable, and one not made",
+   "expect": {
+    "the_card_shows": "the work that is there, and \"not made\" for the other step",
+    "accepting": "offered",
+    "a_yes_accepts": "only the work that is there",
+    "never": "\"it can't be shown\" for the step that made nothing"
+   }
+  },
+  {
+   "name": "the app can't tell whether a step in `reads` made nothing or its work can't be read",
+   "piece": 1,
+   "covers": "unreadable",
+   "expect": {
+    "it_counts_as": "work that can't be shown",
+    "never": "\"not made\"",
+    "accepting": "not_offered",
+    "card_says_why": true
+   }
+  },
+  {
+   "name": "one line of a card with several lines",
+   "piece": 3,
+   "covers": "unreadable_for_one_line",
+   "expect": {
+    "the_yes_word_of_this_line": "not_offered",
+    "other_lines": "offered"
+   }
+  },
+  {
+   "name": "it can still be read, and it is other content now",
+   "piece": 1,
+   "covers": "changed",
+   "expect": {
+    "the_yes_is_void": true,
+    "asks": "person"
+   }
+  },
+  {
+   "name": "the same after a restart",
+   "piece": 1,
+   "covers": "changed_after_a_restart",
+   "expect": {
+    "the_yes_is_void": true,
+    "asks": "person"
+   }
+  },
+  {
+   "name": "the same content after a restart, and the seal fits",
+   "piece": 1,
+   "covers": "the_same_after_a_restart",
+   "expect": {
+    "the_yes_counts": true
+   }
+  },
+  {
+   "name": "a message was read in between and changed the work",
+   "piece": 2,
+   "covers": "changed_by_a_message",
+   "expect": {
+    "the_yes_is_void": true,
+    "asks": "person"
+   }
+  },
+  {
+   "name": "the yes ends the block",
+   "piece": 1,
+   "covers": "changed",
+   "expect": {
+    "nothing_is_reported": true,
+    "the_yes_is_void": true,
+    "asks": "person"
+   }
+  },
+  {
+   "name": "the yes ends the flow",
+   "piece": 1,
+   "covers": "changed",
+   "expect": {
+    "nothing_is_reported": true,
+    "the_yes_is_void": true,
+    "asks": "person"
+   }
+  },
+  {
+   "name": "a place on the card is not filled",
+   "piece": 1,
+   "covers": "unfilled_place",
+   "expect": {
+    "the_sentence_is_left_out": true,
+    "accepting": "not_offered if the yes covers it"
+   }
+  },
+  {
+   "name": "the question names its work in `reads`",
+   "piece": 1,
+   "covers": "one_of_two_texts",
+   "expect": {
+    "the_card_shows": "this one",
+    "a_yes_accepts": "this one"
+   }
+  },
+  {
+   "name": "the work is only files, and the app can't tell which belong to the step in `reads`",
+   "piece": 1,
+   "covers": "files of two steps",
+   "expect": {
+    "the_card_shows": "all changed files",
+    "a_yes_accepts": "all of them"
+   }
+  },
+  {
+   "name": "a name in `reads` fits several steps, and the checker did not see it",
+   "piece": 1,
+   "covers": "two_texts",
+   "expect": {
+    "the_card_shows": "both",
+    "a_yes_accepts": "both"
+   }
+  },
+  {
+   "name": "the question names no work",
+   "piece": 1,
+   "covers": "two_texts, one accepted before",
+   "expect": {
+    "the_card_shows": "the one not accepted yet",
+    "a_yes_accepts": "this one"
+   }
+  },
+  {
+   "name": "three choices, one leads back to the step that wrote the text",
+   "piece": 1,
+   "covers": "a_text",
+   "expect": {
+    "this_choice_accepts": false,
+    "the_apps_word": "Work on it again"
+   }
+  },
+  {
+   "name": "a choice leads over a note to the end of the block",
+   "piece": 1,
+   "covers": "a_text",
+   "expect": {
+    "this_choice_accepts": true,
+    "the_apps_word": "Yes"
+   }
+  },
+  {
+   "name": "on the way to the end another step may change files, and the work includes files",
+   "piece": 1,
+   "covers": "files",
+   "expect": {
+    "this_choice_accepts": false,
+    "the_apps_word": "Work on it again"
+   }
+  },
+  {
+   "name": "on the way to the end another step writes another text",
+   "piece": 1,
+   "covers": "a_text",
+   "expect": {
+    "this_choice_accepts": true,
+    "the_apps_word": "Yes"
+   }
+  },
+  {
+   "name": "a choice leads to the end of the run as `stopped`",
+   "piece": 1,
+   "covers": "a_text",
+   "expect": {
+    "this_choice_accepts": false,
+    "the_apps_word": "End the run"
+   }
+  },
+  {
+   "name": "the flow writes \"Yes, take it\" on its `no`",
+   "piece": 1,
+   "covers": "a_text",
+   "expect": {
+    "the_apps_word": "No",
+    "before_the_words_of_the_flow": true,
+    "this_choice_accepts": false
+   }
+  },
+  {
+   "name": "the app can't tell where a choice leads",
+   "piece": 1,
+   "covers": "a_text",
+   "expect": {
+    "the_apps_word": "Goes on",
+    "this_choice_accepts": false
+   }
+  },
+  {
+   "name": "a counter on the way is used up, so the choice leads to the end now",
+   "piece": 1,
+   "covers": "a_text",
+   "expect": {
+    "the_apps_word": "Yes",
+    "looked_at": "in this moment"
+   }
+  },
+  {
+   "name": "the `no` of a question leads to a task",
+   "piece": 1,
+   "covers": "a_text",
+   "expect": {
+    "the_apps_word": "No, work on it again",
+    "this_choice_accepts": false
+   }
+  },
+  {
+   "name": "the `no` of a question leads over a look to a task",
+   "piece": 1,
+   "covers": "a_text",
+   "expect": {
+    "the_apps_word": "No, work on it again",
+    "this_choice_accepts": false
+   }
+  },
+  {
+   "name": "the `no` of a question ends the run",
+   "piece": 1,
+   "covers": "a_text",
+   "expect": {
+    "the_apps_word": "No, end the run",
+    "this_choice_accepts": false
+   }
+  },
+  {
+   "name": "\"Show me what is there\" leads to another question about the same work",
+   "piece": 1,
+   "covers": "a_text",
+   "expect": {
+    "this_choice_accepts": false,
+    "the_apps_word": "Goes on",
+    "the_yes_belongs_to": "the question that follows"
+   }
+  },
+  {
+   "name": "only one of the ways of a choice comes to the second question",
+   "piece": 1,
+   "covers": "a_text",
+   "expect": {
+    "looked_at": "in this moment",
+    "the_apps_word": "Yes if this way surely passes it by, otherwise Goes on"
+   }
+  },
+  {
+   "name": "a choice leads over a look back to this question",
+   "piece": 1,
+   "covers": "a_text",
+   "expect": {
+    "this_choice_accepts": false,
+    "the_apps_word": "Goes on"
+   }
+  },
+  {
+   "name": "a yes to a plan leads to other work, and a later question is only about that",
+   "piece": 1,
+   "covers": "a_plan",
+   "expect": {
+    "this_choice_accepts": true,
+    "the_apps_word": "Yes"
+   }
+  },
+  {
+   "name": "the same, and the later question names no work",
+   "piece": 1,
+   "covers": "a_plan",
+   "expect": {
+    "this_choice_accepts": false,
+    "the_apps_word": "Goes on",
+    "the_yes_belongs_to": "the later question, about both"
+   }
+  },
+  {
+   "name": "a choice takes words and leads over a note to the end",
+   "piece": 1,
+   "covers": "a_text",
+   "expect": {
+    "this_choice_accepts": false,
+    "the_apps_word": "Goes on"
+   }
+  },
+  {
+   "name": "the app does not know a step on the way",
+   "piece": 1,
+   "covers": "a_text",
+   "expect": {
+    "this_choice_accepts": false,
+    "the_apps_word": "Goes on"
+   }
+  },
+  {
+   "name": "a question without `reads` in a later block",
+   "piece": 1,
+   "covers": "a_text of the block before, not accepted",
+   "expect": {
+    "the_card_shows": "it too",
+    "a_yes_accepts": "it too"
+   }
+  },
+  {
+   "name": "`reads` names a step of an earlier block",
+   "piece": 1,
+   "covers": "a_text of that block",
+   "expect": {
+    "the_card_shows": "this one",
+    "a_yes_accepts": "this one"
+   }
+  },
+  {
+   "name": "`reads` names a step that the same map has too",
+   "piece": 1,
+   "covers": "two_texts",
+   "expect": {
+    "the_card_shows": "the one of the same map",
+    "a_yes_accepts": "this one"
+   }
+  },
+  {
+   "name": "the choice leads to an action, and after it comes another question about the same work",
+   "piece": 2,
+   "covers": "a_text",
+   "expect": {
+    "this_choice_accepts": true,
+    "the_apps_word": "Yes"
+   }
+  },
+  {
+   "name": "the question has `more`",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "the_card_shows": "it folded, behind \"What does this mean?\"",
+    "never_folded": "the question, the open points, who checked, the permissions, the tick with its line"
+   }
+  },
+  {
+   "name": "the question has `sections`, and the text has them",
+   "piece": 1,
+   "given": "\"Chosen by Tamma\", \"Still for you to decide\"",
+   "expect": {
+    "the_card_shows": "each of these sections, whole",
+    "a_yes_covers": "the same as without `sections`"
+   }
+  },
+  {
+   "name": "the same, and two texts have one of the headings",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "the_card_shows": "the section from both texts, each with the name of its text",
+    "the_rest_of_the_work": "shown or linked as without `sections`"
+   }
+  },
+  {
+   "name": "the same, and nothing stands under one of the headings",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "the_card_says": "in one line that nothing stands there"
+   }
+  },
+  {
+   "name": "the same, and no text has one of the headings",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "the_card_says": "in one line that this section is missing",
+    "never": "silence about it",
+    "accepting": "offered"
+   }
+  },
+  {
+   "name": "the same, and the text can't be read",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "the_card_says": "that this work can't be read, not that a section is missing",
+    "accepting": "not_offered"
+   }
+  },
+  {
+   "name": "the step ended with `blocked`, and the next question names it in `reads`, with `sections`",
+   "piece": 1,
+   "given": "the text of the answer has the section",
+   "expect": {
+    "the_card_shows": "the section of this text, looked through like every text",
+    "a_yes_covers": "nothing of it, because it is no result"
+   }
+  },
+  {
+   "name": "a level accepted the work at a question with `sections`",
+   "piece": 1,
+   "given": "\"Tamma's usual values\", \"Chosen by Tamma\", \"Still for you to decide\", \"Still open\"",
+   "expect": {
+    "the_report_shows": "these sections, as they stood in the accepted version"
+   }
+  },
+  {
+   "name": "the Orchestrator accepted it, and a later version came after it",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "the_report_shows": "these sections, as they stood in the version it accepted"
+   }
+  },
+  {
+   "name": "a level accepted it, and a section is missing, or the accepted version can't be read any more",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "the_report_says": "in one line which section is missing, or that this version can't be read any more",
+    "never": [
+     "silence about it",
+     "one of the two as if it were the other"
+    ]
+   }
+  },
+  {
+   "name": "the person accepted it",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "the_report": "needn't show the sections"
+   }
+  },
+  {
+   "name": "points are open when a question is shown",
+   "piece": 1,
+   "given": "the text of the flow says that all is done",
+   "expect": {
+    "right_under_the_question": "\"Still open: ...\" from the app's own record"
+   }
+  },
+  {
+   "name": "control: no point is open",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "right_under_the_question": "\"Nothing is open\""
+   }
+  },
+  {
+   "name": "the list of open points can't be read",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "right_under_the_question": "\"It can't be read what is open\"",
+    "never": "\"Nothing is open\"",
+    "offered": "\"Try again\" and \"End the run\"",
+    "not_offered": "the tick, and anything that leads to a finished report"
+   }
+  },
+  {
+   "name": "every open point was taken as it is",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "right_under_the_question": "\"Nothing is open\"",
+    "and_next_to_it": "the line that names the points taken as they are"
+   }
+  }
+ ]
+}

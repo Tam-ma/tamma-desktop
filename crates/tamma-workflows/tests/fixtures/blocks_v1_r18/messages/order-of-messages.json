@@ -1,0 +1,164 @@
+{
+ "about": "For the app: what it does with a message before any AI reads it, and how the parts of a message are settled. Made up. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "a line that says only \"stop\"",
+   "piece": 2,
+   "line": "stop",
+   "expect": [
+    "stop_the_run"
+   ]
+  },
+  {
+   "name": "the same in another language of the app",
+   "piece": 2,
+   "line": "stop, in Arabic",
+   "expect": [
+    "stop_the_run"
+   ]
+  },
+  {
+   "name": "a clear stop while an older message is open",
+   "piece": 2,
+   "open": "older message",
+   "expect": [
+    "stop_the_run"
+   ]
+  },
+  {
+   "name": "a clear stop while the app waits for an account",
+   "piece": 2,
+   "open": "wait",
+   "expect": [
+    "stop_the_run"
+   ]
+  },
+  {
+   "name": "a clear \"no AI of this provider any more\"",
+   "piece": 2,
+   "line": "this provider may not read my files any more",
+   "expect": [
+    "take_the_permission_back",
+    "stop_its_ai_at_once"
+   ]
+  },
+  {
+   "name": "the permission taken back is the one for reading messages",
+   "piece": 2,
+   "expect": [
+    "take_the_permission_back",
+    "no_ai_gets_the_message",
+    "the_message_stays_open_and_visible"
+   ]
+  },
+  {
+   "name": "it could mean stop",
+   "piece": 2,
+   "line": "don't stop using tabs",
+   "expect": [
+    "show_the_line_first",
+    "no_ai_starts",
+    "no_action_begins",
+    "what_runs_finishes_its_turn"
+   ]
+  },
+  {
+   "name": "it could mean a permission, but doesn't say which",
+   "piece": 2,
+   "line": "not with that one",
+   "expect": [
+    "show_the_line_first",
+    "no_ai_starts",
+    "no_action_begins"
+   ]
+  },
+  {
+   "name": "a stop in quotation marks",
+   "piece": 2,
+   "line": "the page says: \"stop\"",
+   "expect": [
+    "no_order"
+   ]
+  },
+  {
+   "name": "a stop in a file the person sends along",
+   "piece": 2,
+   "where": "file",
+   "expect": [
+    "no_order"
+   ]
+  },
+  {
+   "name": "the app missed a clear stop, and the AI that reads finds it",
+   "piece": 2,
+   "expect": [
+    "stop_the_run",
+    "before_the_other_parts"
+   ]
+  },
+  {
+   "name": "a wish, then a permission taken back",
+   "piece": 2,
+   "parts": [
+    "wish",
+    "permission_taken_back"
+   ],
+   "expect": [
+    "take_the_permission_back",
+    "save_the_wish",
+    "then_it_changes_the_work"
+   ]
+  },
+  {
+   "name": "a wish is saved",
+   "piece": 2,
+   "expect": [
+    "the_part_is_settled",
+    "the_wish_stays_open",
+    "next_part"
+   ]
+  },
+  {
+   "name": "two parts about the same thing",
+   "piece": 2,
+   "parts": [
+    "use tabs",
+    "use spaces"
+   ],
+   "expect": [
+    "the_later_one_counts"
+   ]
+  },
+  {
+   "name": "a no, and later a wish for the same thing",
+   "piece": 2,
+   "expect": [
+    "the_no_stays",
+    "show_the_button_of_that_thing"
+   ]
+  },
+  {
+   "name": "the list is empty, one wish changes the work",
+   "piece": 2,
+   "expect": [
+    "it_changes_the_work"
+   ]
+  },
+  {
+   "name": "the list is empty, nothing for the work",
+   "piece": 2,
+   "expect": [
+    "go_on"
+   ]
+  },
+  {
+   "name": "a question of the first message waits, a second message comes",
+   "piece": 2,
+   "expect": [
+    "carry_out_what_is_clear",
+    "the_rest_joins_the_list",
+    "the_question_can_be_left_with_a_button"
+   ]
+  }
+ ]
+}
