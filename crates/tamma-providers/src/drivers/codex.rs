@@ -2364,8 +2364,19 @@ impl CodexDriver {
         ctx: &DriverContext,
         conn: &mut RpcConn,
     ) -> Result<(), ProviderError> {
+        self.refuse_own_settings_with_web_gate(ctx, conn, false)
+    }
+
+    fn refuse_own_settings_with_web_gate(
+        &self,
+        ctx: &DriverContext,
+        conn: &mut RpcConn,
+        strict_no_web: bool,
+    ) -> Result<(), ProviderError> {
         codex_refuse::check_version(str_at(&conn.agent, "userAgent").unwrap_or_default())
-            .and_then(|()| codex_refuse::check(ctx, &self.machine, false))
+            .and_then(|()| {
+                codex_refuse::check_with_web_gate(ctx, &self.machine, false, strict_no_web)
+            })
             .inspect_err(|_| conn.kill())
     }
 
@@ -2433,8 +2444,13 @@ impl CodexDriver {
                     return (Err(e), reusable);
                 }
             };
+        let strict_no_web = req.require_builtin_web_disabled
+            && req
+                .allowed_tools
+                .as_deref()
+                .is_some_and(|t| !crate::tool_allowlist::allows_web_tools(t));
         // Codex has read its files now: look again. A refusal ends the process.
-        if let Err(e) = self.refuse_own_settings(ctx, conn) {
+        if let Err(e) = self.refuse_own_settings_with_web_gate(ctx, conn, strict_no_web) {
             return (Err(e), false);
         }
         exec.sink.on_event(TurnEvent::SessionStarted {
@@ -2715,10 +2731,15 @@ impl CodexDriver {
             }
         }
         validate_servers(&merge_servers(&ctx.mcp_servers, &req.mcp_servers))?;
+        let strict_no_web = req.require_builtin_web_disabled
+            && req
+                .allowed_tools
+                .as_deref()
+                .is_some_and(|t| !crate::tool_allowlist::allows_web_tools(t));
         let mut fresh = false;
         for attempt in 0..2 {
             // Before any process, also a pooled one; again once the thread is loaded.
-            codex_refuse::check(ctx, &self.machine, false)?;
+            codex_refuse::check_with_web_gate(ctx, &self.machine, false, strict_no_web)?;
             let mut conn = match self.acquire(ctx, false, fresh, &exec.cancel)? {
                 Acquire::Ready(c) => c,
                 Acquire::NoAppServer(_)
@@ -2735,7 +2756,7 @@ impl CodexDriver {
             if let Some(pid) = conn.pid() {
                 exec.record_agent_pid(pid);
             }
-            self.refuse_own_settings(ctx, &mut conn)?;
+            self.refuse_own_settings_with_web_gate(ctx, &mut conn, strict_no_web)?;
             let (result, reusable) = self.app_server_turn(&mut conn, ctx, req, exec);
             if reusable {
                 self.release(ctx, false, conn);
@@ -3931,5 +3952,51 @@ mod question_tests {
             let got = asked.join().unwrap();
             assert_eq!(got.to_string().contains("sqlite"), attends, "{got}");
         }
+    }
+
+    #[test]
+    fn restricted_thread_params_sets_web_search_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::profiles::ProfileLayout::new(tmp.path().join("providers")).unwrap();
+        let mut reg = crate::registry::Registry::default();
+        let inst = reg
+            .create(
+                crate::registry::InstanceSpec {
+                    account_home: crate::registry::AccountHome::Isolated,
+                    instance_id: "codex-param-test".into(),
+                    driver: "codex".into(),
+                    ..crate::registry::InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let env = crate::launch_env::LaunchEnv::build(&inst, &profile, &[], None);
+        let ctx = DriverContext {
+            instance: inst,
+            env,
+            profile_root: profile.root,
+            cwd: Some(tmp.path().to_path_buf()),
+            mcp_servers: Vec::new(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
+            read_roots: Vec::new(),
+            dial: None,
+        };
+        let tools = vec!["read".to_owned(), "grep".to_owned(), "glob".to_owned()];
+        let params = CodexDriver::thread_params_with_disabled_mcp(
+            &ctx,
+            "gpt-5.3-codex",
+            &[],
+            None,
+            false,
+            Some(&tools),
+            true,
+            &[],
+            &Guard::Ask,
+            "0000000000000000",
+        );
+        assert_eq!(params["config"]["web_search"], json!("disabled"));
     }
 }
