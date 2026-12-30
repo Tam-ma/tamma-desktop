@@ -30,9 +30,10 @@ pub(super) fn refuse(message: String) -> ProviderError {
 /// The oldest and the newest Codex (major, minor) Tamma starts. Before one of them moves, read in
 /// that Codex, and in each release up to it, where it takes rules, hooks and settings from and
 /// which settings it has: `core/config.schema.json`, `config/src/loader`, `config/src/hook_config.rs`,
-/// `core/src/exec_policy.rs`, `execpolicy/src/parser.rs`, `hooks/src/engine/discovery.rs` and
-/// `agent-roles/src`. What is new there belongs in [`check`] first. The install commands in
-/// `cli_install.rs` name the newest one too.
+/// `core/src/exec_policy.rs`, `execpolicy/src/parser.rs`, `hooks/src/engine/discovery.rs`,
+/// `agent-roles/src`, and how `web_search` is resolved and which layers outrank session settings.
+/// What is new there belongs in [`check`] first. The install commands in `cli_install.rs` name
+/// the newest one too.
 ///
 /// Before 0.161 Codex ran an approved command with the same rights as any other once a path is
 /// closed ([`super::codex_reads`]).
@@ -438,11 +439,26 @@ fn check_folder(dir: &Path, whose: &str, hooks: &mut Hooks) -> Result<toml::Tabl
 }
 
 /// The machine's folder, with the two files only an administrator's settings use.
-fn check_machine(dir: &Path, hooks: &mut Hooks) -> Result<Vec<toml::Table>, ProviderError> {
+fn check_machine(
+    dir: &Path,
+    hooks: &mut Hooks,
+    strict_no_web: bool,
+) -> Result<Vec<toml::Table>, ProviderError> {
     let mut configs = vec![check_folder(dir, MACHINE, hooks)?];
     for file in ["managed_config.toml", "requirements.toml"] {
         let table = read_toml(dir, MACHINE, file)?;
         check_settings(&table, dir, MACHINE, file, hooks)?;
+        if file == "managed_config.toml" {
+            let web = |k: &str, v: &toml::Value| {
+                (k == "web_search" && v.as_str() != Some("disabled")).then_some("web_search")
+            };
+            if let Some(key) = setting(&table, &web) {
+                if strict_no_web {
+                    return Err(found(MACHINE, file, &key));
+                }
+                tracing::warn!(file, "managed_config.toml sets web_search outside disabled");
+            }
+        }
         let rules = |k: &str, v: &toml::Value| {
             (k == "prefix_rules"
                 && !v.as_array().is_some_and(|rules| {
@@ -459,6 +475,27 @@ fn check_machine(dir: &Path, hooks: &mut Hooks) -> Result<Vec<toml::Table>, Prov
             return Err(found(MACHINE, file, "a saved rule"));
         }
         configs.push(table);
+    }
+    #[cfg(target_os = "macos")]
+    if strict_no_web {
+        let mut plist_paths = vec![PathBuf::from(
+            "/Library/Managed Preferences/com.openai.codex.plist",
+        )];
+        if let Ok(user) = std::env::var("USER") {
+            if !user.is_empty() && !user.contains('/') {
+                plist_paths.push(
+                    PathBuf::from("/Library/Managed Preferences")
+                        .join(user)
+                        .join("com.openai.codex.plist"),
+                );
+            }
+        }
+        if plist_paths
+            .iter()
+            .any(|p| std::fs::symlink_metadata(p).is_ok())
+        {
+            return Err(unreadable(MACHINE, "managed preferences"));
+        }
     }
     Ok(configs)
 }
@@ -482,10 +519,21 @@ pub(super) fn check(
     machine: &Path,
     unasked: bool,
 ) -> Result<(), ProviderError> {
+    check_with_web_gate(ctx, machine, unasked, false)
+}
+
+/// Same as [`check`], additionally refusing when `strict_no_web` is set and machine-managed
+/// settings can override session-level `web_search = "disabled"`.
+pub(super) fn check_with_web_gate(
+    ctx: &DriverContext,
+    machine: &Path,
+    unasked: bool,
+    strict_no_web: bool,
+) -> Result<(), ProviderError> {
     let home = codex_home(ctx).ok_or_else(|| unreadable(PERSON, "folder"))?;
     let cwd = ctx.cwd.as_deref().unwrap_or(&ctx.profile_root);
     let mut hooks = Hooks::default();
-    let mut configs = check_machine(machine, &mut hooks)?;
+    let mut configs = check_machine(machine, &mut hooks, strict_no_web)?;
     configs.push(check_folder(&home, PERSON, &mut hooks)?);
     let mut folders = vec![(machine.to_owned(), MACHINE), (home.clone(), PERSON)];
     let own_markers = configs
@@ -991,5 +1039,66 @@ mod tests {
             in_main_checkout(&linked.join("a"), &linked),
             Some(main.join("a"))
         );
+    }
+
+    #[test]
+    fn managed_config_web_search_is_refused_only_when_strict_no_web() {
+        let tmp = tempfile::tempdir().unwrap();
+        let machine = tmp.path().join("machine");
+        let home = tmp.path().join("home");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // managed_config.toml with web_search = "live": refused when strict_no_web = true,
+        // allowed (with log) when strict_no_web = false.
+        std::fs::write(
+            machine.join("managed_config.toml"),
+            "web_search = \"live\"\n",
+        )
+        .unwrap();
+        assert!(check_machine(&machine, &mut Hooks::default(), false).is_ok());
+        assert!(check_machine(&machine, &mut Hooks::default(), true).is_err());
+
+        // managed_config.toml with web_search = "disabled": allowed even when strict_no_web = true.
+        std::fs::write(
+            machine.join("managed_config.toml"),
+            "web_search = \"disabled\"\n",
+        )
+        .unwrap();
+        assert!(check_machine(&machine, &mut Hooks::default(), true).is_ok());
+
+        // Person's config.toml with web_search = "live" passes (session config outranks user config).
+        std::fs::write(home.join("config.toml"), "web_search = \"live\"\n").unwrap();
+        let layout = crate::profiles::ProfileLayout::new(tmp.path().join("providers")).unwrap();
+        let mut reg = crate::registry::Registry::default();
+        let inst = reg
+            .create(
+                crate::registry::InstanceSpec {
+                    account_home: crate::registry::AccountHome::Isolated,
+                    instance_id: "codex-web-test".into(),
+                    driver: "codex".into(),
+                    ..crate::registry::InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let ambient = vec![("CODEX_HOME".to_owned(), home.to_string_lossy().into_owned())];
+        let env = crate::launch_env::LaunchEnv::build(&inst, &profile, &ambient, None);
+        let ctx = DriverContext {
+            instance: inst,
+            env,
+            profile_root: profile.root,
+            cwd: Some(cwd),
+            mcp_servers: Vec::new(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+            sandbox_write_roots: Vec::new(),
+            read_roots: Vec::new(),
+            dial: None,
+        };
+        assert!(check_with_web_gate(&ctx, &machine, false, true).is_ok());
     }
 }
