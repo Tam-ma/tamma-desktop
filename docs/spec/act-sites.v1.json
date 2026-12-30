@@ -6853,6 +6853,14 @@
       "site": "tx.execute("
     },
     {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/choice_with_words.rs",
+      "function": "save_pending_words_in_tx",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
       "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
       "function": "ensure_tables",
       "kind": "durable_state",
@@ -7205,7 +7213,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 1,
+      "count": 2,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/step_progress.rs",
       "function": "ensure_tables",
@@ -7240,7 +7248,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/step_progress.rs",
-      "function": "record_step_try_in_tx",
+      "function": "record_step_try_with_reason_in_tx",
       "kind": "durable_state",
       "site": "tx.execute("
     },

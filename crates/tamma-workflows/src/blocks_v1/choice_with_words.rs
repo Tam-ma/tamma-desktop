@@ -178,6 +178,55 @@ pub fn handle_choice_with_words(
     })
 }
 
+/// Cleans and persists pending person words inside an existing `IMMEDIATE` transaction so
+/// `ask` answers, driver state, and pending words commit atomically in ONE write.
+#[allow(clippy::too_many_arguments)]
+pub fn save_pending_words_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    word_id: &str,
+    question_id: &str,
+    choice: &str,
+    raw_words: &str,
+    private_values: &[String],
+    now: &str,
+) -> Result<Option<String>> {
+    let trimmed = raw_words.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let cleaned = safety::scan_and_clean(trimmed, private_values)
+        .map_err(|e| WorkflowError::invalid(e.reason))?
+        .text;
+    tx.execute(
+        "INSERT OR REPLACE INTO blocks_v1_pending_words (
+            run_id, word_id, question_id, choice, words, delivered_to_ai, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+        params![run_id, word_id, question_id, choice, cleaned, now],
+    )?;
+    Ok(Some(word_id.to_owned()))
+}
+
+/// Lists ALL recorded person words for `run_id` newest-first (`ORDER BY created_at DESC, rowid
+/// DESC`) with their `(question_id, choice, words)` context, regardless of whether an earlier AI
+/// step already saw them (CONTRACT: every step gets the person's earlier words newest-first with
+/// which question each came from).
+pub fn list_all_person_words_newest_first(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Vec<(String, String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT question_id, choice, words
+         FROM blocks_v1_pending_words
+         WHERE run_id = ?1
+         ORDER BY created_at DESC, rowid DESC",
+    )?;
+    let rows = stmt
+        .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// Returns all pending words that have not yet been delivered to an AI step.
 /// Intermediate `look` and `record` steps MUST NOT mark these delivered.
 pub fn undelivered_words(conn: &Connection, run_id: &str) -> Result<Vec<(String, String)>> {
