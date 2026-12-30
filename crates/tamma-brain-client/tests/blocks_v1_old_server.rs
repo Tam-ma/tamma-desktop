@@ -829,31 +829,61 @@ fn semantic_200_checks_return_contradiction_card_and_raw_fingerprint_is_canonica
         AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
     ));
 
-    // Missing `reported_block_routes` or unknown reported result fails closed except for
-    // `ended: "cancelled"`.
-    let exp_missing_routes = LocalRunExpectation {
-        reported_result: Some("unknown_res".into()),
-        reported_block_routes: None,
-        ..Default::default()
-    };
-    assert!(matches!(
-        check_server_answer_against_local_record(
-            &Runs200Answer::Ended(json!({
-                "run_id": "r1", "flow": "demo", "version": "1.0.0",
-                "number": 1, "ended": "completed", "state": {}
-            })),
-            &exp_missing_routes
-        ),
-        AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
-    ));
-    assert_eq!(
-        check_server_answer_against_local_record(
-            &Runs200Answer::Ended(json!({
-                "run_id": "r1", "flow": "demo", "version": "1.0.0",
-                "number": 1, "ended": "cancelled", "state": {}
-            })),
-            &exp_missing_routes
-        ),
-        AnswerConsistencyOutcome::Consistent
-    );
+    // Missing `reported_block_routes` or existing route map lacking the reported result fails
+    // closed for both `Ended` (other than `cancelled`) and `Block`, while `ended: "cancelled"`
+    // still enforces Check 2 (`state` vs `run_input_names`).
+    let mut partial_routes = serde_json::Map::new();
+    partial_routes.insert("other_result".into(), json!({ "goto": "review" }));
+    for exp_missing in [
+        LocalRunExpectation {
+            reported_result: Some("unknown_res".into()),
+            reported_block_routes: None,
+            run_input_names: BTreeSet::from(["topic".to_owned()]),
+            ..Default::default()
+        },
+        LocalRunExpectation {
+            reported_result: Some("unknown_res".into()),
+            reported_block_routes: Some(partial_routes),
+            run_input_names: BTreeSet::from(["topic".to_owned()]),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            check_server_answer_against_local_record(
+                &Runs200Answer::Ended(json!({
+                    "run_id": "r1", "flow": "demo", "version": "1.0.0",
+                    "number": 1, "ended": "completed", "state": {}
+                })),
+                &exp_missing
+            ),
+            AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+        ));
+        assert!(matches!(
+            check_server_answer_against_local_record(
+                &base_block("review", json!({}), json!([]), true),
+                &exp_missing
+            ),
+            AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+        ));
+        assert_eq!(
+            check_server_answer_against_local_record(
+                &Runs200Answer::Ended(json!({
+                    "run_id": "r1", "flow": "demo", "version": "1.0.0",
+                    "number": 1, "ended": "cancelled", "state": {}
+                })),
+                &exp_missing
+            ),
+            AnswerConsistencyOutcome::Consistent
+        );
+        assert!(matches!(
+            check_server_answer_against_local_record(
+                &Runs200Answer::Ended(json!({
+                    "run_id": "r1", "flow": "demo", "version": "1.0.0",
+                    "number": 1, "ended": "cancelled", "state": { "topic": "hijacked" }
+                })),
+                &exp_missing
+            ),
+            AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+        ));
+    }
 }
