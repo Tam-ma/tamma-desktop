@@ -1,0 +1,72 @@
+{
+ "about": "For the app: the person takes work as it is, although a check has open points. Made up. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "nothing else but an open point of a check",
+   "piece": 1,
+   "expect": {
+    "handed_over": true,
+    "says": "taken as it is by the person",
+    "never_says": "all agreed"
+   }
+  },
+  {
+   "name": "an open point about the wording",
+   "piece": 1,
+   "expect": {
+    "handed_over": true,
+    "the_point_is_named": true
+   }
+  },
+  {
+   "name": "a check says: a secret value is in the text",
+   "piece": 1,
+   "expect": {
+    "value_in_the_text": false,
+    "handed_over": true,
+    "the_point_repeats_the_value": false
+   }
+  },
+  {
+   "name": "a check says: private data of somebody",
+   "piece": 1,
+   "expect": {
+    "value_in_the_text": false,
+    "the_point_repeats_the_value": false
+   }
+  },
+  {
+   "name": "the value can't be taken out for sure",
+   "piece": 1,
+   "expect": {
+    "shown": false,
+    "copied": false,
+    "handed_over": false,
+    "card": "without the text: try again, or end the run"
+   }
+  },
+  {
+   "name": "an open point rests on a no to an action",
+   "piece": 1,
+   "expect": {
+    "the_no_stays": true
+   }
+  },
+  {
+   "name": "the person says: leave the value in",
+   "piece": 1,
+   "expect": {
+    "value_in_the_text": false
+   }
+  },
+  {
+   "name": "the person had said no to this text",
+   "piece": 1,
+   "expect": {
+    "handed_over": true,
+    "says": "taken as it is by the person",
+    "the_report_names_the_no": true
+   }
+  }
+ ]
+}

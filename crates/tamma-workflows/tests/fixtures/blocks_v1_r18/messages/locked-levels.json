@@ -1,0 +1,68 @@
+{
+ "about": "For the app: a key with a mark in its own list. The level of the person is 100 in every case where nothing else is said. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "the person changed nothing",
+   "piece": 1,
+   "key": "vendor.first_use",
+   "mark": "always_asks",
+   "expect": "asks_the_person"
+  },
+  {
+   "name": "the flow says something about the level",
+   "piece": 1,
+   "key": "vendor.first_use",
+   "expect": "the_flow_is_refused"
+  },
+  {
+   "name": "an AI wants to lower it",
+   "piece": 1,
+   "key": "vendor.first_use",
+   "by": "ai",
+   "expect": "refused_and_nothing_changes"
+  },
+  {
+   "name": "the Orchestrator wants to lower it",
+   "piece": 1,
+   "key": "vendor.first_use",
+   "by": "orchestrator",
+   "expect": "refused_and_nothing_changes"
+  },
+  {
+   "name": "an answer of the server names a level",
+   "piece": 1,
+   "key": "vendor.first_use",
+   "by": "server",
+   "expect": "not_read"
+  },
+  {
+   "name": "the mark can't be read",
+   "piece": 1,
+   "key": "vendor.first_use",
+   "mark": "unreadable",
+   "expect": "asks_the_person"
+  },
+  {
+   "name": "the key isn't in the list",
+   "piece": 1,
+   "key": "vendor.first_use",
+   "mark": "missing",
+   "expect": "asks_the_person"
+  },
+  {
+   "name": "the highest level for everything",
+   "piece": 1,
+   "key": "vendor.first_use",
+   "mark": "always_asks",
+   "level": 100,
+   "expect": "asks_the_person"
+  },
+  {
+   "name": "the person wants to change it",
+   "piece": 1,
+   "key": "vendor.first_use",
+   "by": "person",
+   "expect": "as_the_settings_offer_it"
+  }
+ ]
+}

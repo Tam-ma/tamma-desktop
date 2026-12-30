@@ -1,0 +1,36 @@
+{
+ "about": "For the app: valid/saved-check-before-the-action.json, the setting `where`. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "the person chose nothing, the project says nothing",
+   "piece": 2,
+   "project": null,
+   "expect": "not_known"
+  },
+  {
+   "name": "the project says it",
+   "piece": 2,
+   "project": "at_the_server",
+   "expect": "at_the_server"
+  },
+  {
+   "name": "the person chose another word",
+   "piece": 2,
+   "project": "at_the_server",
+   "person": "on_this_computer",
+   "expect": "on_this_computer"
+  },
+  {
+   "name": "the project says a word that isn't in the list",
+   "piece": 2,
+   "project": "elsewhere",
+   "expect": "not_known"
+  },
+  {
+   "name": "the word of the project can't be read",
+   "piece": 2,
+   "project": "unreadable",
+   "expect": "not_known"
+  }
+ ]
+}

@@ -1,0 +1,446 @@
+{
+ "about": "For the app: how it decides `progress` at a look. Made up. `before` and `now` are the open points of two rounds, by id. No message is sent for any of it.",
+ "cases": [
+  {
+   "name": "one settled",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "now": [
+    "b"
+   ],
+   "progress": true,
+   "why": "a is settled"
+  },
+  {
+   "name": "one settled, one new",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "now": [
+    "b",
+    "c"
+   ],
+   "progress": true,
+   "why": "a is settled; c stays on the list"
+  },
+  {
+   "name": "one settled, one came back",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "now": [
+    "b",
+    "z"
+   ],
+   "settled_earlier": [
+    "z"
+   ],
+   "progress": false,
+   "why": "z was settled in an earlier round"
+  },
+  {
+   "name": "nothing settled",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "now": [
+    "a",
+    "b"
+   ],
+   "progress": false,
+   "why": "the same points"
+  },
+  {
+   "name": "only new ones",
+   "piece": 3,
+   "before": [
+    "a"
+   ],
+   "now": [
+    "a",
+    "c"
+   ],
+   "progress": false,
+   "why": "nothing settled"
+  },
+  {
+   "name": "a test was removed",
+   "piece": 3,
+   "before": [
+    "a"
+   ],
+   "now": [],
+   "tests_removed": 1,
+   "progress": false,
+   "why": "a check got weaker"
+  },
+  {
+   "name": "a test is skipped now",
+   "piece": 3,
+   "before": [
+    "a"
+   ],
+   "now": [],
+   "tests_skipped": 1,
+   "progress": false,
+   "why": "a check got weaker"
+  },
+  {
+   "name": "a point has another name now",
+   "piece": 3,
+   "before": [
+    "a"
+   ],
+   "now": [
+    "a2"
+   ],
+   "renamed": {
+    "a": "a2"
+   },
+   "progress": false,
+   "why": "a check got weaker"
+  },
+  {
+   "name": "withdrawn without a reason",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "now": [
+    "b"
+   ],
+   "withdrawn": [
+    "a"
+   ],
+   "progress": false,
+   "why": "a check got weaker"
+  },
+  {
+   "name": "the AI that did the work says it is settled",
+   "piece": 3,
+   "before": [
+    "a"
+   ],
+   "now": [],
+   "said_by": "the one that did the work",
+   "progress": false,
+   "why": "only a check settles a point"
+  },
+  {
+   "name": "the person took it off the list",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "now": [
+    "b"
+   ],
+   "taken_off_by_the_person": [
+    "a"
+   ],
+   "progress": false,
+   "why": "taken off is not settled"
+  },
+  {
+   "name": "the first round",
+   "piece": 3,
+   "before": null,
+   "now": [
+    "a",
+    "b"
+   ],
+   "progress": false,
+   "why": "nothing to compare with"
+  },
+  {
+   "name": "no new check",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "now": null,
+   "progress": false,
+   "why": "can not tell"
+  },
+  {
+   "name": "the record can not be read",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "now": [
+    "b"
+   ],
+   "record": "unreadable",
+   "progress": false,
+   "why": "can not tell"
+  },
+  {
+   "name": "an unknown test program, no test file changed",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "now": [
+    "b"
+   ],
+   "test_program": "unknown",
+   "changed": [
+    "source"
+   ],
+   "progress": true,
+   "why": "the tests surely did not get weaker"
+  },
+  {
+   "name": "an unknown test program, a test file changed",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "now": [
+    "b"
+   ],
+   "test_program": "unknown",
+   "changed": [
+    "source",
+    "test"
+   ],
+   "card_says": "could not tell whether a check got weaker",
+   "progress": false,
+   "why": "can not tell"
+  },
+  {
+   "name": "a known test program, a test file changed",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "now": [
+    "b"
+   ],
+   "test_program": "known",
+   "changed": [
+    "test"
+   ],
+   "tests_removed": 0,
+   "tests_skipped": 0,
+   "progress": true,
+   "why": "the counts say it did not get weaker"
+  },
+  {
+   "name": "the file that decides which tests run changed",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "now": [
+    "b"
+   ],
+   "test_program": "unknown",
+   "changed": [
+    "ci"
+   ],
+   "card_says": "could not tell whether a check got weaker",
+   "progress": false,
+   "why": "can not tell"
+  },
+  {
+   "name": "nobody knows whether the file is a test",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "now": [
+    "b"
+   ],
+   "test_program": "unknown",
+   "changed": [
+    "unclear"
+   ],
+   "card_says": "could not tell whether a check got weaker",
+   "progress": false,
+   "why": "can not tell"
+  }
+ ],
+ "counter": [
+  {
+   "name": "25 rounds, each settles one",
+   "piece": 3,
+   "setting": 3,
+   "counted": 0,
+   "asked": 0,
+   "notices_after": [
+    10,
+    20
+   ]
+  },
+  {
+   "name": "got further, then 3 rounds that did not",
+   "piece": 3,
+   "setting": 3,
+   "counted": 3,
+   "then": "the way of the used-up counter"
+  },
+  {
+   "name": "2 that did not, one that did, 2 that did not",
+   "piece": 3,
+   "setting": 3,
+   "counted": 2,
+   "then": "goes on"
+  },
+  {
+   "name": "the app is started again in between",
+   "piece": 3,
+   "setting": 3,
+   "counted": "as before",
+   "rounds_for_the_notice": "as before"
+  },
+  {
+   "name": "each round settles one and finds a new one",
+   "piece": 3,
+   "setting": 3,
+   "counted": 0,
+   "notice_shows": "open at the beginning and now: the same number",
+   "stopped_by": [
+    "the person",
+    "the spending limit"
+   ]
+  },
+  {
+   "name": "a no to the push, then a round that got further",
+   "piece": 3,
+   "setting": 3,
+   "pushed": 0,
+   "why": "progress is no yes"
+  }
+ ],
+ "main_moved": [
+  {
+   "name": "the newest main came in and the tests passed",
+   "piece": 3,
+   "expect": {
+    "counted": 0,
+    "set_back": false,
+    "checked_again": true
+   }
+  },
+  {
+   "name": "the same, and one point is settled too",
+   "piece": 3,
+   "expect": {
+    "way": "progress"
+   }
+  },
+  {
+   "name": "it came in, and the tests failed",
+   "piece": 3,
+   "expect": {
+    "counted": 1
+   }
+  },
+  {
+   "name": "it couldn't be brought in",
+   "piece": 3,
+   "expect": {
+    "counted": 1
+   }
+  },
+  {
+   "name": "the AI says so, the app's record doesn't",
+   "piece": 3,
+   "expect": {
+    "counted": 1
+   }
+  },
+  {
+   "name": "main came in, and the round also changed something else",
+   "piece": 3,
+   "expect": {
+    "counted": 1
+   }
+  },
+  {
+   "name": "12 rounds that only followed main",
+   "piece": 3,
+   "expect": {
+    "counted": 0,
+    "notices_after": [
+     10
+    ]
+   }
+  },
+  {
+   "name": "the counter stood at 2 before",
+   "piece": 3,
+   "expect": {
+    "counted": 2,
+    "set_back": false
+   }
+  }
+ ],
+ "round_of_answers": [
+  {
+   "name": "one of three needed answers came",
+   "piece": 3,
+   "had": 1,
+   "has": 2,
+   "expect": {
+    "progress": true
+   }
+  },
+  {
+   "name": "nobody new answered",
+   "piece": 3,
+   "had": 1,
+   "has": 1,
+   "expect": {
+    "progress": false
+   }
+  },
+  {
+   "name": "an answer came that isn't needed",
+   "piece": 3,
+   "had": 1,
+   "has": 1,
+   "expect": {
+    "progress": false
+   }
+  },
+  {
+   "name": "the same reviewer answered twice",
+   "piece": 3,
+   "had": 1,
+   "has": 1,
+   "expect": {
+    "progress": false
+   }
+  },
+  {
+   "name": "an answer that can't be used",
+   "piece": 3,
+   "had": 1,
+   "has": 1,
+   "expect": {
+    "progress": false
+   }
+  }
+ ]
+}

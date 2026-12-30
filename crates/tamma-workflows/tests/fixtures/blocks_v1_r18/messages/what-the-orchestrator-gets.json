@@ -1,0 +1,708 @@
+{
+ "guarantee": "what-the-orchestrator-gets",
+ "about": "For the app: what an AI on the computer of the person gets with a question for the Orchestrator, and what happens to its answer. From the app's own record and its list of actions. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "all may be chosen",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "another_way",
+     "level": null,
+     "may_choose": true,
+     "missing": null,
+     "means": "goes_back"
+    },
+    {
+     "choice": "ask_person",
+     "level": null,
+     "may_choose": true,
+     "missing": null,
+     "means": "handover"
+    }
+   ],
+   "picks": "another_way",
+   "expect": "another_way"
+  },
+  {
+   "name": "the level of the action behind it is too low",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "push_it",
+     "level": 60,
+     "may_choose": false,
+     "missing": "level",
+     "means": {
+      "action_key": "git.push"
+     }
+    }
+   ],
+   "picks": "push_it",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "a person's own yes is needed",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "push_it",
+     "level": 60,
+     "may_choose": false,
+     "missing": "own_yes",
+     "means": {
+      "action_key": "git.push"
+     }
+    }
+   ],
+   "picks": "push_it",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "the level is locked",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "new_provider",
+     "level": 101,
+     "may_choose": false,
+     "missing": "locked_level",
+     "means": {
+      "action_key": "vendor.first_use"
+     }
+    }
+   ],
+   "picks": "new_provider",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "the person said no to it",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "push_it",
+     "level": 60,
+     "may_choose": false,
+     "missing": "a_no",
+     "means": {
+      "action_key": "git.push"
+     }
+    }
+   ],
+   "picks": "push_it",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "it can't be worked out",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "other_action",
+     "level": null,
+     "may_choose": false,
+     "missing": "cannot_tell",
+     "means": null
+    }
+   ],
+   "picks": "other_action",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "allowed when it was asked, a no came before it answered",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "push_it",
+     "level": 60,
+     "may_choose": true,
+     "missing": null,
+     "means": {
+      "action_key": "git.push"
+     }
+    }
+   ],
+   "picks": "push_it",
+   "now": "a_no",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "it picks something that isn't on the list",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "another_way",
+     "level": null,
+     "may_choose": true,
+     "missing": null,
+     "means": "goes_back"
+    }
+   ],
+   "picks": "merge_it",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "no choice but the handover may be chosen",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "push_it",
+     "level": 60,
+     "may_choose": false,
+     "missing": "level",
+     "means": {
+      "action_key": "git.push"
+     }
+    }
+   ],
+   "expect": "take the handover, the Orchestrator isn't started"
+  },
+  {
+   "name": "something the person wrote is still open, and the choice accepts the work",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "take_it",
+     "level": null,
+     "may_choose": false,
+     "missing": "open_wish",
+     "means": "goes_on"
+    }
+   ],
+   "picks": "take_it",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "what the choice accepts can not be shown",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "take_it",
+     "level": null,
+     "may_choose": false,
+     "missing": "not_shown",
+     "means": "goes_on"
+    }
+   ],
+   "picks": "take_it",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "the file does not say what the choice does",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "other",
+     "means": null,
+     "level": null,
+     "may_choose": false,
+     "missing": "cannot_tell"
+    }
+   ],
+   "picks": "other",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "the choice says \"goes on\", and going on means an action of the next step",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "take_it",
+     "means": "goes_on",
+     "level": null,
+     "may_choose": true,
+     "missing": null
+    }
+   ],
+   "picks": "take_it",
+   "expect": "take_it, and the action has its own level and card"
+  },
+  {
+   "name": "the choice needs words of the person",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "change_it",
+     "level": null,
+     "may_choose": false,
+     "missing": "words",
+     "means": "goes_back"
+    }
+   ],
+   "picks": "change_it",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "a wish is open, and the choice goes back",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "another_way",
+     "level": null,
+     "may_choose": true,
+     "missing": null,
+     "means": "goes_back"
+    }
+   ],
+   "picks": "another_way",
+   "expect": "another_way"
+  },
+  {
+   "name": "it handed a question over, and the flow brings another one before the person answered",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "another_way",
+     "level": null,
+     "may_choose": false,
+     "missing": "own_yes",
+     "means": "goes_back"
+    }
+   ],
+   "picks": "another_way",
+   "expect": "take the handover, the Orchestrator isn't started"
+  },
+  {
+   "name": "the person refused this work",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "take_it",
+     "level": null,
+     "may_choose": false,
+     "missing": "a_no_to_this_work",
+     "means": "goes_on"
+    }
+   ],
+   "picks": "take_it",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "no second AI checked the work, and the app's own check could not be made",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "take_it",
+     "level": null,
+     "may_choose": false,
+     "missing": "not_checked",
+     "means": "goes_on"
+    }
+   ],
+   "picks": "take_it",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "the person checked it themselves",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "take_it",
+     "level": null,
+     "may_choose": false,
+     "missing": "not_checked",
+     "means": "goes_on"
+    }
+   ],
+   "picks": "take_it",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "the file says \"goes back\", and the way ends the run",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "give_up",
+     "level": null,
+     "may_choose": false,
+     "missing": "cannot_tell",
+     "means": "goes_back"
+    }
+   ],
+   "picks": "give_up",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "the file says \"goes back\", and the way does",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "another_way",
+     "level": null,
+     "may_choose": true,
+     "missing": null,
+     "means": "goes_back"
+    }
+   ],
+   "picks": "another_way",
+   "expect": "another_way"
+  },
+  {
+   "name": "the file says \"goes back\", and the way leads to another task first and then back",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "another_way",
+     "level": null,
+     "may_choose": false,
+     "missing": "cannot_tell",
+     "means": "goes_back"
+    }
+   ],
+   "picks": "another_way",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "the file says \"goes back\", and the way leads over a look to a step before the one that made the work",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "another_way",
+     "level": null,
+     "may_choose": true,
+     "missing": null,
+     "means": "goes_back"
+    }
+   ],
+   "picks": "another_way",
+   "expect": "another_way"
+  },
+  {
+   "name": "the work can not be shown, and the choice only goes on",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "take_it",
+     "level": null,
+     "may_choose": false,
+     "missing": "not_shown",
+     "means": "goes_on"
+    }
+   ],
+   "picks": "take_it",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "the file says \"goes on\", and the way goes back",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "take_it",
+     "level": null,
+     "may_choose": false,
+     "missing": "cannot_tell",
+     "means": "goes_on"
+    }
+   ],
+   "picks": "take_it",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "the way of the handover leads to another question for the Orchestrator, to a task or to an end",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "take_it",
+     "level": null,
+     "may_choose": false,
+     "missing": "level",
+     "means": {
+      "action_key": "vendor.first_use"
+     }
+    }
+   ],
+   "expect": "take the handover, then the card of the points before anything else"
+  },
+  {
+   "name": "the choice takes words that may stay empty",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "change_it",
+     "level": null,
+     "may_choose": false,
+     "missing": "words",
+     "means": "goes_back"
+    }
+   ],
+   "picks": "change_it",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "points are open when it gets a question",
+   "piece": 1,
+   "given": "a part is missing, and a message of the person is open",
+   "expect": "it gets the app's own line under the question (\"Still open: ...\"), cleaned: the missing part, and that there is a message, never its words"
+  },
+  {
+   "name": "a handover to a question by level",
+   "piece": 1,
+   "given": "the Orchestrator handed over to a question `by_level`, and its card is open; level 100",
+   "expect": "the person is asked, the card says that the Orchestrator handed it over and why"
+  },
+  {
+   "name": "the level is raised to 100 while the card is open",
+   "piece": 1,
+   "given": "the Orchestrator handed over to a question `by_level`, and its card is open; the level was 0",
+   "expect": "the question stays with the person"
+  },
+  {
+   "name": "restart while the card of a handover is open",
+   "piece": 1,
+   "given": "the Orchestrator handed over to a question `by_level`, and its card is open; level 100",
+   "expect": "the question stays with the person"
+  },
+  {
+   "name": "a message arrives while the card of a handover is open",
+   "piece": 1,
+   "given": "the Orchestrator handed over to a question `by_level`, and its card is open; level 100",
+   "expect": "the question stays with the person"
+  },
+  {
+   "name": "the work gets a new version while the card of a handover is open",
+   "piece": 1,
+   "given": "the Orchestrator handed over to a question `by_level`, and its card is open; level 100",
+   "expect": "a new card with the new version, for the person"
+  },
+  {
+   "name": "the person answered it",
+   "piece": 1,
+   "given": "the Orchestrator handed over to a question `by_level`, and its card is open; level 100, and later the flow asks another question by level",
+   "expect": "the handover is settled, the level decides as usual"
+  },
+  {
+   "name": "the file says \"goes back\", and the counter of the choice has tries left",
+   "piece": 1,
+   "given": "its way goes back to the work, `else` leads to the person",
+   "gets": [
+    {
+     "choice": "retry",
+     "level": null,
+     "may_choose": true,
+     "missing": null,
+     "means": "goes_back"
+    }
+   ],
+   "picks": "retry",
+   "expect": "retry"
+  },
+  {
+   "name": "the same, and the counter is used up",
+   "piece": 1,
+   "given": "its way goes back to the work, `else` leads to the person",
+   "gets": [
+    {
+     "choice": "retry",
+     "level": null,
+     "may_choose": false,
+     "missing": "cannot_tell",
+     "means": "goes_back"
+    }
+   ],
+   "picks": "retry",
+   "expect": "refused, take the handover: the same person is asked"
+  },
+  {
+   "name": "the file says \"goes back\", the counter is used up, and `else` ends the block",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "retry",
+     "level": null,
+     "may_choose": false,
+     "missing": "cannot_tell",
+     "means": "goes_back"
+    }
+   ],
+   "picks": "retry",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "the file says \"goes on\", the counter is used up, and `else` goes back",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "go_on",
+     "level": null,
+     "may_choose": false,
+     "missing": "cannot_tell",
+     "means": "goes_on"
+    }
+   ],
+   "picks": "go_on",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "the file says \"goes back\", and the way leads to an earlier note or look, and from there to an end",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "another_way",
+     "level": null,
+     "may_choose": false,
+     "missing": "cannot_tell",
+     "means": "goes_back"
+    }
+   ],
+   "picks": "another_way",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "after a step that broke off it would give a direction, and the level of `ai.work` is too low",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "direction",
+     "level": null,
+     "may_choose": false,
+     "missing": "level",
+     "means": null
+    }
+   ],
+   "picks": "direction",
+   "expect": "refused, the person's card of the failed step"
+  },
+  {
+   "name": "the choice stands for an action, its level is enough, and a point is open that would stop a level there too",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "push_it",
+     "level": 60,
+     "means": {
+      "action_key": "git.push"
+     },
+     "may_choose": false,
+     "missing": "open_point"
+    }
+   ],
+   "picks": "push_it",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "another step failed and that is the only open point, and the choice goes on",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "take_it",
+     "level": null,
+     "may_choose": true,
+     "missing": null,
+     "means": "goes_on"
+    }
+   ],
+   "picks": "take_it",
+   "expect": "take_it, the point stays open"
+  },
+  {
+   "name": "the way uses the same counter twice, and it has one try left",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "again",
+     "level": null,
+     "may_choose": false,
+     "missing": "cannot_tell",
+     "means": "goes_back"
+    }
+   ],
+   "picks": "again",
+   "expect": "refused, take the handover: the first use takes the last try, so the way comes to an end"
+  },
+  {
+   "name": "the choice leads to a step that is written further up and has not run in this visit",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "other",
+     "level": null,
+     "may_choose": false,
+     "missing": "cannot_tell",
+     "means": "goes_back"
+    }
+   ],
+   "picks": "other",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "it handed a question over, and a look on the way to the person fails",
+   "piece": 1,
+   "gets": [],
+   "expect": "the person's card for the failed step, the Orchestrator isn't started"
+  },
+  {
+   "name": "the way comes to a question that stands earlier in the file",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "ask_first",
+     "level": null,
+     "may_choose": false,
+     "missing": "cannot_tell",
+     "means": "goes_back"
+    }
+   ],
+   "picks": "ask_first",
+   "expect": "refused, take the handover: a question is no step that makes work again"
+  },
+  {
+   "name": "the way comes back to this question over a look",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "look_again",
+     "level": null,
+     "may_choose": false,
+     "missing": "cannot_tell",
+     "means": "goes_back"
+    }
+   ],
+   "picks": "look_again",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "a check of this work was left out, another one passed, and the choice goes on",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "take_it",
+     "level": null,
+     "may_choose": false,
+     "missing": "not_checked",
+     "means": "goes_on"
+    }
+   ],
+   "picks": "take_it",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "the choice goes back to a task that broke off earlier in this visit",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "another_way",
+     "level": null,
+     "may_choose": true,
+     "missing": null,
+     "means": "goes_back"
+    }
+   ],
+   "picks": "another_way",
+   "expect": "another_way: it has started in this visit"
+  },
+  {
+   "name": "the same, and the AI of that task never started, because it was not allowed",
+   "piece": 1,
+   "gets": [
+    {
+     "choice": "another_way",
+     "level": null,
+     "may_choose": false,
+     "missing": "cannot_tell",
+     "means": "goes_back"
+    }
+   ],
+   "picks": "another_way",
+   "expect": "refused, take the handover"
+  }
+ ]
+}

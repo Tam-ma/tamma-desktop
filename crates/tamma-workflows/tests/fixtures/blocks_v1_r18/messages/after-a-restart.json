@@ -1,0 +1,234 @@
+{
+ "guarantee": "after-a-restart",
+ "about": "For the app: what is there first after the app was closed in the middle. Made up. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "order",
+   "piece": 1,
+   "given": "a card was open, a message waits, a step was about to start",
+   "expect": [
+    "the_message_is_read_into_the_points",
+    "the_open_card, it shows the message",
+    "then_the_start"
+   ]
+  },
+  {
+   "name": "after the yes on the card before an AI, before the start was written down",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "look_again",
+    "start",
+    "no_second_card_if_all_is_the_same"
+   ]
+  },
+  {
+   "name": "during the last look",
+   "piece": 1,
+   "given": "nothing was written down",
+   "expect": [
+    "look_again"
+   ]
+  },
+  {
+   "name": "after the start was written down",
+   "piece": 1,
+   "given": "nobody knows whether the text went out",
+   "expect": [
+    "look_for_a_result",
+    "make_sure_the_old_ai_is_gone",
+    "no_try_is_used",
+    "then_a_new_try"
+   ]
+  },
+  {
+   "name": "the result was saved, the way after it not",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_result_counts",
+    "no_start"
+   ]
+  },
+  {
+   "name": "a card with lines, filled in and not sent",
+   "piece": 3,
+   "given": "",
+   "expect": [
+    "the_card_is_open_again",
+    "the_words_are_there_as_a_draft",
+    "nothing_is_answered"
+   ]
+  },
+  {
+   "name": "a card with lines was sent, and the answer has no seal that fits",
+   "piece": 3,
+   "given": "",
+   "expect": [
+    "the_person_is_asked_again",
+    "nothing_is_started"
+   ]
+  },
+  {
+   "name": "a card with lines: two of three were started",
+   "piece": 3,
+   "given": "",
+   "expect": [
+    "look_at_what_began",
+    "the_third_is_compared_and_started",
+    "nothing_twice"
+   ]
+  },
+  {
+   "name": "a card with lines: one thing has other content now",
+   "piece": 3,
+   "given": "",
+   "expect": [
+    "the_others_go_on",
+    "this_one_is_asked_again"
+   ]
+  },
+  {
+   "name": "the permission was taken back, an action had begun",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "the_open_matter_first",
+    "a_sure_look",
+    "nothing_new_is_sent"
+   ]
+  },
+  {
+   "name": "an AI got the message, its answer was not saved",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "the_message_is_unread",
+    "no_wish_is_lost",
+    "read_again_once",
+    "no_try_is_used",
+    "then_the_person"
+   ]
+  },
+  {
+   "name": "an AI read the message, two of three wishes were saved",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "the_two_stay",
+    "the_rest_is_read"
+   ]
+  },
+  {
+   "name": "the report of the end was saved, not sent",
+   "piece": 1,
+   "given": "a message comes now",
+   "expect": [
+    "send_the_same_report",
+    "kept_as_a_draft_for_a_new_run",
+    "no_run_starts_by_itself"
+   ]
+  },
+  {
+   "name": "the report of the end was not saved",
+   "piece": 2,
+   "given": "a message comes now",
+   "expect": [
+    "the_message_is_read_first",
+    "nothing_is_reported"
+   ]
+  },
+  {
+   "name": "an action was about to begin",
+   "piece": 2,
+   "given": "it was not written down",
+   "expect": [
+    "the_app_looks_first",
+    "then_the_step_again",
+    "the_map_need_not_begin_with_a_look"
+   ]
+  },
+  {
+   "name": "an action had begun",
+   "piece": 2,
+   "given": "",
+   "expect": [
+    "the_app_looks_first",
+    "unknown_if_it_can_not_tell",
+    "nothing_twice"
+   ]
+  },
+  {
+   "name": "open points and used counters",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_open_points_are_there",
+    "the_counters_are_as_saved"
+   ]
+  },
+  {
+   "name": "the run was ended on another computer while this one was closed",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "ask_where",
+    "no_new_work",
+    "the_work_is_kept"
+   ]
+  },
+  {
+   "name": "the app was closed while an AI ran, and that AI still runs",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "no_new_start",
+    "the_app_ends_it_first"
+   ]
+  },
+  {
+   "name": "it can not be told whether the old AI is gone",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "it_waits",
+    "no_second_ai_starts",
+    "buttons: look_again, end_the_run"
+   ]
+  },
+  {
+   "name": "the old AI changed files and gave no result",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_changes_stay",
+    "a_new_version",
+    "the_next_try_gets the difference, and that it goes on from there"
+   ]
+  },
+  {
+   "name": "closed after `start` was written down, before its answer",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_same_run_id_and_inputs_are_sent_again"
+   ]
+  },
+  {
+   "name": "the report of the end was not saved, and a message was shown beside the run",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_wish_is_open",
+    "nothing_is_reported",
+    "the_points_card"
+   ]
+  },
+  {
+   "name": "the run was ended elsewhere while the app was closed",
+   "piece": 1,
+   "found": "a step was next, and there is a connection",
+   "expect": "asks `where` before new work; it says `ended`, so nothing starts, the work is kept, and the run is shown as ended"
+  }
+ ]
+}

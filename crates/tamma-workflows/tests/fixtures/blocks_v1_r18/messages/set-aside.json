@@ -1,0 +1,90 @@
+{
+ "about": "For the app: an action set other changes of the person aside, and its `ended_by` puts them back. Made up. No message is sent for any of it.",
+ "cases": [
+  {
+   "name": "the run is over",
+   "piece": 2,
+   "given": "nothing else touched the files",
+   "expect": {
+    "back": true,
+    "copy_deleted": true
+   }
+  },
+  {
+   "name": "new and staged files",
+   "piece": 2,
+   "given": "one file is new to git, one was staged",
+   "expect": {
+    "back": true,
+    "new_file_back": true,
+    "staged_again": true,
+    "copy_deleted": true
+   }
+  },
+  {
+   "name": "stopped by the person",
+   "piece": 2,
+   "given": "the changes are still set aside",
+   "expect": {
+    "run": "stopped at once, before they are put back",
+    "back": true
+   }
+  },
+  {
+   "name": "the app is closed and started again",
+   "piece": 2,
+   "given": "the run is over",
+   "expect": {
+    "back": true,
+    "before_any_new_work": true
+   }
+  },
+  {
+   "name": "ended from another computer",
+   "piece": 2,
+   "given": "the app reads it later",
+   "expect": {
+    "back": true
+   }
+  },
+  {
+   "name": "a file was changed meanwhile",
+   "piece": 2,
+   "given": "putting back would overwrite it",
+   "expect": {
+    "overwritten": 0,
+    "copy_deleted": false,
+    "open_matter": true,
+    "shown_to_the_person": true
+   }
+  },
+  {
+   "name": "one file is missing after putting back",
+   "piece": 2,
+   "given": "the comparison finds it",
+   "expect": {
+    "copy_deleted": false,
+    "open_matter": true,
+    "shown_to_the_person": true
+   }
+  },
+  {
+   "name": "closed while putting back",
+   "piece": 2,
+   "given": "nobody saved that it was finished",
+   "expect": {
+    "compares_first": true,
+    "put_back_twice": false
+   }
+  },
+  {
+   "name": "the person leaves it",
+   "piece": 2,
+   "given": "it did not go back cleanly",
+   "expect": {
+    "copy_deleted": false,
+    "open_matter": true
+   }
+  }
+ ]
+}

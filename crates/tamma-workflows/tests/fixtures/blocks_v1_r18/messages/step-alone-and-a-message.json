@@ -1,0 +1,79 @@
+{
+ "about": "For the app: a step runs alone and a message of the person comes. Made up. The server gets the usual report of each run and nothing about the message.",
+ "cases": [
+  {
+   "name": "it changes nothing",
+   "piece": 3,
+   "given": "the message is a question",
+   "expect": {
+    "answered": true,
+    "new_runs": 0,
+    "the_step": "goes on at the same place"
+   }
+  },
+  {
+   "name": "it changes the work",
+   "piece": 3,
+   "given": "the step had pushed nothing",
+   "expect": {
+    "first_run": "begun again",
+    "link_to_the_new_run": true,
+    "new_runs": 1,
+    "shown_as_failed": false,
+    "asked": 0,
+    "new_run_reads_first": "the message"
+   }
+  },
+  {
+   "name": "closed right after the first run ended",
+   "piece": 3,
+   "given": "the new run was not saved yet",
+   "expect": {
+    "new_runs": 1
+   }
+  },
+  {
+   "name": "closed right after the new run was saved",
+   "piece": 3,
+   "given": "the first run was not shown as ended yet",
+   "expect": {
+    "new_runs": 1
+   }
+  },
+  {
+   "name": "the push was done already",
+   "piece": 3,
+   "given": "the message changes something else",
+   "expect": {
+    "new_runs": 1,
+    "pushes_of_the_same_content": 1
+   }
+  },
+  {
+   "name": "the push was refused",
+   "piece": 3,
+   "given": "the message says something else",
+   "expect": {
+    "new_runs": 1,
+    "pushes": 0
+   }
+  },
+  {
+   "name": "it is not known whether the push arrived",
+   "piece": 3,
+   "given": "the new run begins",
+   "expect": {
+    "looks_first": true
+   }
+  },
+  {
+   "name": "two messages",
+   "piece": 3,
+   "given": "both change the work",
+   "expect": {
+    "new_runs": 2,
+    "each_message_read": "once"
+   }
+  }
+ ]
+}

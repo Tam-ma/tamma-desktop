@@ -1,0 +1,89 @@
+{
+ "about": "For the app: a question to the person is open, and a part that still ran comes back. `closed`: without an answer, on to the first step of the block. `stays`: the question waits on.",
+ "cases": [
+  {
+   "name": "the person stopped that part",
+   "piece": 3,
+   "comes_back": "stopped_by_the_person",
+   "says_so": "own_record",
+   "expect": "closed"
+  },
+  {
+   "name": "another run has the issue",
+   "piece": 3,
+   "comes_back": "another_run_has_it",
+   "says_so": "owner_read_freshly",
+   "expect": "closed"
+  },
+  {
+   "name": "only the AI says that it was stopped",
+   "piece": 3,
+   "comes_back": "stopped_by_the_person",
+   "says_so": "report_of_an_ai",
+   "expect": "stays"
+  },
+  {
+   "name": "the owner can't be read",
+   "piece": 3,
+   "comes_back": "another_run_has_it",
+   "says_so": "unreadable",
+   "expect": "stays"
+  },
+  {
+   "name": "the part failed",
+   "piece": 3,
+   "comes_back": "failed",
+   "says_so": "own_record",
+   "expect": "stays"
+  },
+  {
+   "name": "an action is an open matter",
+   "piece": 3,
+   "comes_back": "stopped_by_the_person",
+   "says_so": "own_record",
+   "open_matter": true,
+   "expect": "stays"
+  },
+  {
+   "name": "the person's answer was saved first",
+   "piece": 3,
+   "comes_back": "stopped_by_the_person",
+   "says_so": "own_record",
+   "answer": "saved_first",
+   "expect": "the_answer_counts"
+  },
+  {
+   "name": "the answer comes after the closing",
+   "piece": 3,
+   "comes_back": "stopped_by_the_person",
+   "says_so": "own_record",
+   "answer": "after_the_closing",
+   "expect": "the_answer_is_refused"
+  },
+  {
+   "name": "the same report comes twice",
+   "piece": 3,
+   "comes_back": "stopped_by_the_person",
+   "says_so": "own_record",
+   "times": 2,
+   "expect": "closed_once"
+  }
+ ],
+ "afterwards": [
+  {
+   "name": "a yes from before, exactly the same plan, never begun",
+   "piece": 3,
+   "expect": "goes_on"
+  },
+  {
+   "name": "a yes from before, another plan",
+   "piece": 3,
+   "expect": "asks_the_person"
+  },
+  {
+   "name": "a no from before",
+   "piece": 3,
+   "expect": "the_no_stays"
+  }
+ ]
+}

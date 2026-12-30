@@ -1,0 +1,55 @@
+{
+ "about": "For the app: an action with `needs`. Made up. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "the saved result is for exactly this command",
+   "piece": 2,
+   "same": true,
+   "expect": "the_action_goes_its_usual_way"
+  },
+  {
+   "name": "the command is another one now",
+   "piece": 2,
+   "same": false,
+   "expect": "nothing_is_started: check_failed"
+  },
+  {
+   "name": "the version is another one now",
+   "piece": 2,
+   "same": false,
+   "expect": "nothing_is_started: check_failed"
+  },
+  {
+   "name": "there is no saved result",
+   "piece": 2,
+   "saved": null,
+   "expect": "nothing_is_started: check_failed"
+  },
+  {
+   "name": "the saved result can't be read",
+   "piece": 2,
+   "saved": "unreadable",
+   "expect": "nothing_is_started: check_failed"
+  },
+  {
+   "name": "the saved result says no",
+   "piece": 2,
+   "saved": "not_sure",
+   "expect": "nothing_is_started: check_failed"
+  },
+  {
+   "name": "the same for an action of its own",
+   "piece": 2,
+   "kind": "action",
+   "same": false,
+   "expect": "nothing_is_started: the option named in `changed`"
+  },
+  {
+   "name": "the person says \"do it\" on a card, the result is missing",
+   "piece": 2,
+   "saved": null,
+   "card": "yes",
+   "expect": "nothing_is_started: check_failed"
+  }
+ ]
+}

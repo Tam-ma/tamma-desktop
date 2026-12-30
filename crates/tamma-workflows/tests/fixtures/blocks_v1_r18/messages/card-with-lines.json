@@ -1,0 +1,146 @@
+{
+ "about": "For the app: valid/card-with-lines.json. Three points a, b, c. The words of a line: `yes` is `start`, `no` is `leave`, `later` is `later`, which is also the word of a line nobody touched. The list, the lines, their content and the action are named once and belong together. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "one yes",
+   "piece": 3,
+   "lines": {
+    "a": "start"
+   },
+   "expect": {
+    "saved": {
+     "a": "start",
+     "b": "later",
+     "c": "later"
+    },
+    "started": [
+     "a"
+    ]
+   }
+  },
+  {
+   "name": "nothing touched",
+   "piece": 3,
+   "lines": {},
+   "expect": {
+    "saved": {
+     "a": "later",
+     "b": "later",
+     "c": "later"
+    },
+    "started": []
+   }
+  },
+  {
+   "name": "a yes, a no and one untouched",
+   "piece": 3,
+   "lines": {
+    "a": "start",
+    "b": "leave"
+   },
+   "expect": {
+    "started": [
+     "a"
+    ],
+    "a_no_is_kept_for": [
+     "b"
+    ],
+    "comes_again": [
+     "c"
+    ]
+   }
+  },
+  {
+   "name": "closed while saving",
+   "piece": 3,
+   "lines": {
+    "a": "start"
+   },
+   "restart": true,
+   "expect": {
+    "saved": "all lines or none"
+   }
+  },
+  {
+   "name": "a point joined the list while the card was open",
+   "piece": 3,
+   "lines": {
+    "a": "start"
+   },
+   "expect": {
+    "started": [
+     "a"
+    ],
+    "new_point": "not covered"
+   }
+  },
+  {
+   "name": "a point has other content now",
+   "piece": 3,
+   "lines": {
+    "a": "start"
+   },
+   "changed": "a",
+   "expect": {
+    "started": [],
+    "asked_again": [
+     "a"
+    ]
+   }
+  },
+  {
+   "name": "stop on the card",
+   "piece": 3,
+   "lines": {
+    "a": "start"
+   },
+   "button": "stop",
+   "expect": {
+    "started": [],
+    "saved": "the no to the card"
+   }
+  },
+  {
+   "name": "an open draft",
+   "piece": 3,
+   "lines": {
+    "a": "start"
+   },
+   "button": null,
+   "restart": true,
+   "expect": {
+    "started": [],
+    "saved": "nothing",
+    "the_card": "open again, the words as a draft"
+   }
+  },
+  {
+   "name": "the action is another one now",
+   "piece": 3,
+   "lines": {
+    "a": "start"
+   },
+   "changed": "the target of the action",
+   "expect": {
+    "started": [],
+    "asked_again": [
+     "a"
+    ]
+   }
+  },
+  {
+   "name": "the first was started, the second can not be",
+   "piece": 3,
+   "lines": {
+    "a": "start",
+    "b": "start"
+   },
+   "expect": {
+    "started": [
+     "a"
+    ],
+    "b": "its own result, a stays started"
+   }
+  }
+ ]
+}

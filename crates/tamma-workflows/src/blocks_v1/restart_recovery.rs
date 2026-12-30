@@ -28,7 +28,7 @@ use crate::error::Result;
 use super::one_move::{self, global_run_locks};
 use super::SUPPORTED_BLOCKS_V1_PIECE;
 
-/// Ensures `blocks_v1_run_recovery` table exists.
+/// Ensures `blocks_v1_run_recovery` and `blocks_v1_sent_starts` tables exist.
 pub fn ensure_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS blocks_v1_run_recovery (
@@ -37,9 +37,56 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             pending_report_json TEXT,
             report_status TEXT NOT NULL DEFAULT 'none',
             updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_sent_starts (
+            run_id TEXT PRIMARY KEY,
+            flow TEXT NOT NULL,
+            sent_at TEXT NOT NULL
         );",
     )?;
     Ok(())
+}
+
+/// Durably records BEFORE `POST /v1/runs/start` goes out that `run_id` has been sent once.
+/// Survives restarts so an already-sent start never falls back to the old way.
+pub fn record_start_sent(conn: &mut Connection, run_id: &str, flow: &str, now: &str) -> Result<()> {
+    global_run_locks().with_lock(run_id, || -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO blocks_v1_sent_starts (run_id, flow, sent_at)
+             VALUES (?1, ?2, ?3)",
+            params![run_id, flow, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Returns `true` if `run_id` was ever sent via `POST /v1/runs/start` (persisted on disk).
+pub fn was_start_ever_sent(conn: &Connection, run_id: &str) -> Result<bool> {
+    let row: Option<String> = conn
+        .query_row(
+            "SELECT run_id FROM blocks_v1_sent_starts WHERE run_id = ?1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(row.is_some())
+}
+
+/// Returns `true` ONLY when `run_id` may start the old way:
+/// - NEVER if `was_start_ever_sent(conn, run_id)` is `true` (not after switch-off, not when
+///   `blocks_v1` disappears from capabilities, not after a restart).
+/// - NEVER if the flow's catalog entry has a `form_version`.
+pub fn may_start_old_way(
+    conn: &Connection,
+    run_id: &str,
+    catalog_entry_has_form_version: bool,
+) -> Result<bool> {
+    if catalog_entry_has_form_version {
+        return Ok(false);
+    }
+    Ok(!was_start_ever_sent(conn, run_id)?)
 }
 
 /// Server's current `blocks_v1` capability state, read fresh per connection.

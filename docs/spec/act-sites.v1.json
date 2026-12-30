@@ -7120,6 +7120,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
+      "function": "record_start_sent",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
       "function": "upsert_local_run",
       "kind": "durable_state",
       "site": "tx.execute("

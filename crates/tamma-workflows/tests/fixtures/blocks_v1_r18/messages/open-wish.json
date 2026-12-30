@@ -1,0 +1,439 @@
+{
+ "guarantee": "open-wish",
+ "about": "For the app: something the person wrote in this run isn't settled yet. Made up. Three states: `unread`, `open` (taken into the work, not settled), `done` or `left`. It decides who answers. `person` always means: the card shows what they wrote. `no` means: it counts like a no on the card of this action, which isn't done. The level allows everything here, so without the message nobody would be asked. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "nothing is open",
+   "piece": 1,
+   "wish": null,
+   "question": "by_level",
+   "decides": "push",
+   "expect": "level"
+  },
+  {
+   "name": "written before the work began, still open",
+   "piece": 1,
+   "wish": "open",
+   "written": "before_the_work",
+   "question": "by_level",
+   "decides": "push",
+   "expect": "person"
+  },
+  {
+   "name": "written while the work ran",
+   "piece": 1,
+   "wish": "open",
+   "written": "during_the_work",
+   "question": "by_level",
+   "decides": "push",
+   "expect": "person"
+  },
+  {
+   "name": "saved right before the level decides",
+   "piece": 1,
+   "wish": "open",
+   "written": "right_at_the_decision",
+   "saved_first": "message",
+   "question": "by_level",
+   "decides": "push",
+   "expect": "person"
+  },
+  {
+   "name": "the decision was saved first",
+   "piece": 2,
+   "wish": "open",
+   "written": "right_at_the_decision",
+   "saved_first": "decision",
+   "question": "by_level",
+   "decides": "push",
+   "expect": "level, and before the push begins the app sees the message and asks the person"
+  },
+  {
+   "name": "the same three in a flow that shows messages beside the run",
+   "piece": 1,
+   "on_message": "beside",
+   "wish": "open",
+   "written": "during_the_work",
+   "question": "by_level",
+   "decides": "accept_the_result",
+   "expect": "person"
+  },
+  {
+   "name": "beside, written before the work began",
+   "piece": 1,
+   "on_message": "beside",
+   "wish": "open",
+   "written": "before_the_work",
+   "question": "by_level",
+   "decides": "accept_the_result",
+   "expect": "person"
+  },
+  {
+   "name": "beside, right at the decision",
+   "piece": 1,
+   "on_message": "beside",
+   "wish": "open",
+   "written": "right_at_the_decision",
+   "saved_first": "message",
+   "question": "by_level",
+   "decides": "accept_the_result",
+   "expect": "person"
+  },
+  {
+   "name": "beside, and a step of the flow says that it reads messages",
+   "piece": 1,
+   "on_message": "beside",
+   "wish": "open",
+   "written": "during_the_work",
+   "expect": "the step does not get the message; the block counts as one that reads words"
+  },
+  {
+   "name": "the Orchestrator would accept the work as it is",
+   "piece": 1,
+   "wish": "open",
+   "question": "orchestrator",
+   "decides": "accept_the_result",
+   "expect": "may_choose: false, missing: open_wish"
+  },
+  {
+   "name": "the Orchestrator would end the run",
+   "piece": 1,
+   "wish": "open",
+   "question": "orchestrator",
+   "decides": "end_the_run",
+   "expect": "may_choose: false, missing: open_wish"
+  },
+  {
+   "name": "the Orchestrator would only try another way",
+   "piece": 1,
+   "wish": "open",
+   "question": "orchestrator",
+   "decides": "try_again",
+   "expect": "may_choose: true"
+  },
+  {
+   "name": "the message comes while the Orchestrator thinks",
+   "piece": 1,
+   "wish": "open",
+   "written": "right_at_the_decision",
+   "saved_first": "message",
+   "question": "orchestrator",
+   "decides": "accept_the_result",
+   "expect": "refused, take the handover"
+  },
+  {
+   "name": "it can not be told what the choice does",
+   "piece": 1,
+   "wish": "open",
+   "question": "orchestrator",
+   "decides": "unknown",
+   "expect": "may_choose: false, missing: cannot_tell"
+  },
+  {
+   "name": "a step may push without a card at this level",
+   "piece": 2,
+   "wish": "open",
+   "question": "action_in_a_step",
+   "decides": "push",
+   "expect": "person"
+  },
+  {
+   "name": "a local commit, and the words are about something else",
+   "piece": 2,
+   "wish": "open",
+   "words": "use shorter names",
+   "question": "action_in_a_step",
+   "decides": "commit",
+   "expect": "level"
+  },
+  {
+   "name": "the words are against the commit",
+   "piece": 2,
+   "wish": "open",
+   "words": "don't commit yet",
+   "question": "action_in_a_step",
+   "decides": "commit",
+   "expect": "no"
+  },
+  {
+   "name": "the words are against the commit, after a restart",
+   "piece": 2,
+   "wish": "open",
+   "words": "don't commit yet",
+   "restart": true,
+   "question": "action_in_a_step",
+   "decides": "commit",
+   "expect": "no"
+  },
+  {
+   "name": "the words are against the commit, and the step wants to push",
+   "piece": 2,
+   "wish": "open",
+   "words": "don't commit yet",
+   "question": "action_in_a_step",
+   "decides": "push",
+   "expect": "person"
+  },
+  {
+   "name": "the words are against the push",
+   "piece": 2,
+   "wish": "open",
+   "words": "don't push this",
+   "question": "action_in_a_step",
+   "decides": "push",
+   "expect": "no"
+  },
+  {
+   "name": "the words are against the push, and the step wants to commit",
+   "piece": 2,
+   "wish": "open",
+   "words": "don't push this",
+   "question": "action_in_a_step",
+   "decides": "commit",
+   "expect": "level"
+  },
+  {
+   "name": "it is not clear whether the words mean the commit",
+   "piece": 2,
+   "wish": "open",
+   "words": "wait a bit with that",
+   "question": "action_in_a_step",
+   "decides": "commit",
+   "expect": "person"
+  },
+  {
+   "name": "the words ask for the commit",
+   "piece": 2,
+   "wish": "open",
+   "words": "commit it",
+   "question": "action_in_a_step",
+   "decides": "commit",
+   "expect": "level, the words are no yes"
+  },
+  {
+   "name": "the words ask for the push",
+   "piece": 2,
+   "wish": "open",
+   "words": "and push it",
+   "question": "action_in_a_step",
+   "decides": "push",
+   "expect": "person"
+  },
+  {
+   "name": "it can not be told whether the action leaves the computer",
+   "piece": 2,
+   "wish": "open",
+   "words": "use shorter names",
+   "question": "action_in_a_step",
+   "decides": "unknown",
+   "expect": "person"
+  },
+  {
+   "name": "a question by level about a local commit",
+   "piece": 1,
+   "wish": "open",
+   "words": "use shorter names",
+   "question": "by_level",
+   "decides": "commit",
+   "expect": "person"
+  },
+  {
+   "name": "the wish is done",
+   "piece": 1,
+   "wish": "done",
+   "question": "by_level",
+   "decides": "push",
+   "expect": "level"
+  },
+  {
+   "name": "the person left the wish out",
+   "piece": 1,
+   "wish": "left",
+   "question": "by_level",
+   "decides": "push",
+   "expect": "level"
+  },
+  {
+   "name": "two wishes, one is done",
+   "piece": 1,
+   "wish": "open",
+   "wishes_left": 1,
+   "question": "by_level",
+   "decides": "push",
+   "expect": "person"
+  },
+  {
+   "name": "the message is saved but nobody has read it yet",
+   "piece": 2,
+   "wish": "unread",
+   "question": "by_level",
+   "decides": "push",
+   "expect": "person"
+  },
+  {
+   "name": "it can not be read whether a wish is open",
+   "piece": 1,
+   "wish": "unreadable",
+   "question": "by_level",
+   "decides": "push",
+   "expect": "person"
+  },
+  {
+   "name": "after a restart",
+   "piece": 1,
+   "wish": "open",
+   "restart": true,
+   "question": "by_level",
+   "decides": "push",
+   "expect": "person"
+  },
+  {
+   "name": "unread, and the next AI would start",
+   "piece": 2,
+   "wish": "unread",
+   "next": "an_ai_starts",
+   "expect": "it does not start"
+  },
+  {
+   "name": "unread, and the block would report",
+   "piece": 2,
+   "wish": "unread",
+   "next": "a_report",
+   "expect": "nothing is reported"
+  },
+  {
+   "name": "unread, and an AI may read the message",
+   "piece": 2,
+   "wish": "unread",
+   "next": "the_ai_that_reads_it",
+   "expect": "this one AI starts"
+  },
+  {
+   "name": "open, and a new version of the work is there",
+   "piece": 1,
+   "wish": "open",
+   "written": "for_an_older_version",
+   "question": "by_level",
+   "decides": "accept_the_result",
+   "expect": "person"
+  },
+  {
+   "name": "open, and a task ends the block with a result in `ends_as_done`",
+   "piece": 1,
+   "wish": "open",
+   "ends_as_done": [
+    "good"
+   ],
+   "result": "good",
+   "expect": "not reported, the person decides"
+  },
+  {
+   "name": "open, and the result only goes on to the next block",
+   "piece": 1,
+   "wish": "open",
+   "ends_as_done": [],
+   "result": "ready",
+   "expect": "reported"
+  },
+  {
+   "name": "open, and the result is `stopped` by the person",
+   "piece": 1,
+   "wish": "open",
+   "ends_as_done": [
+    "good"
+   ],
+   "result": "stopped",
+   "expect": "reported, and the report on this computer names the wish"
+  },
+  {
+   "name": "the person closes the wish on the card",
+   "piece": 1,
+   "wish": "left",
+   "ends_as_done": [
+    "good"
+   ],
+   "result": "good",
+   "expect": "reported"
+  },
+  {
+   "name": "a message can't be read, and no AI is there to read it",
+   "piece": 1,
+   "wish": "unreadable",
+   "on_message": "beside",
+   "expect": "a card at once: try_again, go_on_without_it, end_the_run"
+  },
+  {
+   "name": "the same, and the person goes on without it",
+   "piece": 1,
+   "wish": "unreadable",
+   "on_message": "beside",
+   "answer": "go_on_without_it",
+   "expect": "it stays an open wish, and the report names it"
+  },
+  {
+   "name": "a second message that can't be read comes while the card of the first is open",
+   "piece": 1,
+   "wish": "unreadable",
+   "on_message": "beside",
+   "answer": "go_on_without_it",
+   "expect": "the answer is only for the first, and a card for the second comes at once"
+  },
+  {
+   "name": "beside, and the person presses \"Work on it again, with your message\"",
+   "piece": 1,
+   "wish": "open",
+   "on_message": "beside",
+   "written": "during_the_work",
+   "expect": "the next round gets the message, cleaned; it stays open"
+  },
+  {
+   "name": "beside, and the person writes words with a button",
+   "piece": 1,
+   "wish": "open",
+   "on_message": "beside",
+   "written": "with_a_button",
+   "expect": "the step the way leads to gets the words; a message received beside the run it does not get"
+  },
+  {
+   "name": "a message can't be read, a check is open too, and the person goes on without it, with the tick",
+   "piece": 1,
+   "wish": "unreadable",
+   "on_message": "beside",
+   "answer": "go_on_without_it",
+   "tick": true,
+   "expect": "the check is settled; the wish stays open, and the report names it"
+  },
+  {
+   "name": "a message can't be read, the person went on without it, and sets the tick on a later card",
+   "piece": 1,
+   "wish": "unreadable",
+   "on_message": "beside",
+   "answer": "yes",
+   "tick": true,
+   "expect": "the wish stays open; the other points of that card are settled"
+  },
+  {
+   "name": "the hint next to a button that leads to a finished result, while such a message and another point are open",
+   "piece": 1,
+   "wish": "unreadable",
+   "on_message": "beside",
+   "expect": "it says that the tick takes the other point as it is, and names the message as one that stays open"
+  },
+  {
+   "name": "the same, and the person presses \"Take it as it is\" on the card of the points",
+   "piece": 1,
+   "wish": "unreadable",
+   "on_message": "beside",
+   "answer": "take_it_as_it_is",
+   "expect": "the card names the message that can't be read; it is left out for good, and the report names it"
+  },
+  {
+   "name": "the same message can be read later",
+   "piece": 1,
+   "wish": "unreadable",
+   "on_message": "beside",
+   "answer": "try_again",
+   "expect": "from then on a wish like every other; the tick settles it"
+  }
+ ]
+}

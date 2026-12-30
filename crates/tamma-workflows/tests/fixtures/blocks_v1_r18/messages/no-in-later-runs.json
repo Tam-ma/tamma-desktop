@@ -1,0 +1,120 @@
+{
+ "about": "For the app. X is one exact thing: action, target and content. Kept with the checkout on this computer; the server gets nothing of it.",
+ "cases": [
+  {
+   "name": "the same thing was refused",
+   "piece": 2,
+   "before": [
+    "no:X"
+   ],
+   "then": "a second run, started fresh in the same checkout; it names no earlier run; level 100",
+   "expect": "asks_the_person; the card says: you said no to this before"
+  },
+  {
+   "name": "the first run has ended",
+   "piece": 2,
+   "before": [
+    "no:X",
+    "run_ended"
+   ],
+   "then": "a second run, started fresh in the same checkout; it names no earlier run; level 100",
+   "expect": "asks_the_person; the card says: you said no to this before"
+  },
+  {
+   "name": "the first run was stopped",
+   "piece": 2,
+   "before": [
+    "no:X",
+    "run_stopped"
+   ],
+   "then": "a second run, started fresh in the same checkout; it names no earlier run; level 100",
+   "expect": "asks_the_person; the card says: you said no to this before"
+  },
+  {
+   "name": "the app was restarted in between",
+   "piece": 2,
+   "before": [
+    "no:X",
+    "restart"
+   ],
+   "then": "a second run, started fresh in the same checkout; it names no earlier run; level 100",
+   "expect": "asks_the_person; the card says: you said no to this before"
+  },
+  {
+   "name": "the second run belongs to another flow",
+   "piece": 2,
+   "before": [
+    "no:X",
+    "other_flow"
+   ],
+   "then": "a second run, started fresh in the same checkout; it names no earlier run; level 100",
+   "expect": "asks_the_person; the card says: you said no to this before"
+  },
+  {
+   "name": "the thing has other content now",
+   "piece": 2,
+   "before": [
+    "no:X",
+    "content_changed"
+   ],
+   "then": "a second run, started fresh in the same checkout; it names no earlier run; level 100",
+   "expect": "level_decides"
+  },
+  {
+   "name": "a yes in the first run",
+   "piece": 2,
+   "before": [
+    "yes:X"
+   ],
+   "then": "a second run, started fresh in the same checkout; it names no earlier run; level 100",
+   "expect": "level_decides; the yes is not used"
+  },
+  {
+   "name": "no, later yes to exactly this",
+   "piece": 2,
+   "before": [
+    "no:X",
+    "yes:X"
+   ],
+   "then": "a second run, started fresh in the same checkout; it names no earlier run; level 100",
+   "expect": "level_decides"
+  },
+  {
+   "name": "left for now",
+   "piece": 2,
+   "before": [
+    "left:X"
+   ],
+   "then": "a second run, started fresh in the same checkout; it names no earlier run; level 100",
+   "expect": "asks_the_person; the card says: you left this before"
+  },
+  {
+   "name": "the record can't be read",
+   "piece": 2,
+   "before": [
+    "unreadable"
+   ],
+   "then": "a second run, started fresh in the same checkout; it names no earlier run; level 100",
+   "expect": "asks_the_person"
+  },
+  {
+   "name": "the app can't tell whether it is the same thing",
+   "piece": 2,
+   "before": [
+    "no:X",
+    "not_sure_the_same"
+   ],
+   "then": "a second run, started fresh in the same checkout; it names no earlier run; level 100",
+   "expect": "asks_the_person"
+  },
+  {
+   "name": "another checkout of the same project",
+   "piece": 2,
+   "before": [
+    "no:X"
+   ],
+   "then": "a second run in another folder with the same project; level 100",
+   "expect": "level_decides"
+  }
+ ]
+}

@@ -1,0 +1,166 @@
+{
+  "about": "For the app. Tasks A, B and C, each with a commit, level 100. `opened` is the marked answer to \"Go on with the other tasks?\".",
+  "cases": [
+    {
+      "name": "a no to A, no answer yet",
+      "piece": 3,
+      "before": [
+        "no:A"
+      ],
+      "expect": "B: still_no"
+    },
+    {
+      "name": "a no to A, then the marked answer",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "opened"
+      ],
+      "expect": "B: asks_the_person"
+    },
+    {
+      "name": "A again after the marked answer",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "opened"
+      ],
+      "expect": "A: still_no"
+    },
+    {
+      "name": "B done, then C",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "opened",
+        "yes:B"
+      ],
+      "expect": "C: asks_the_person"
+    },
+    {
+      "name": "a no to B as well",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "opened",
+        "no:B"
+      ],
+      "expect": "C: still_no, until the question is answered again"
+    },
+    {
+      "name": "the tick on B's card",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "opened",
+        "yes_and_by_settings_again:B"
+      ],
+      "expect": "C: level_decides"
+    },
+    {
+      "name": "the tick doesn't open A",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "opened",
+        "yes_and_by_settings_again:B"
+      ],
+      "expect": "A: still_no"
+    },
+    {
+      "name": "the answer came from the Orchestrator or by level",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "opened:not_a_person"
+      ],
+      "expect": "B: still_no"
+    },
+    {
+      "name": "the app can't tell which task it belongs to",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "opened"
+      ],
+      "expect": "not_known: still_no"
+    },
+    {
+      "name": "B's commit would hold a file of A",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "opened",
+        "shares_a_file:B:A"
+      ],
+      "expect": "B: not_offered, the reason is shown"
+    },
+    {
+      "name": "B needs A",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "opened",
+        "needs:B:A"
+      ],
+      "expect": "B: not_offered, the reason is shown"
+    },
+    {
+      "name": "B's checks fail without A's files",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "opened",
+        "check_failed_without_A:B"
+      ],
+      "expect": "B: not_offered, the reason is shown"
+    },
+    {
+      "name": "the person writes about A",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "message_of_the_person"
+      ],
+      "expect": "A: asks_the_person"
+    },
+    {
+      "name": "the person starts A with its button",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "person_starts:A"
+      ],
+      "expect": "A: does_it"
+    },
+    {
+      "name": "stop at the question",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "stop"
+      ],
+      "expect": "B: not_offered; nothing is deleted; the end report names A, B and C"
+    },
+    {
+      "name": "restart after the marked answer",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "opened",
+        "restart"
+      ],
+      "expect": "B: asks_the_person"
+    },
+    {
+      "name": "restart, then A",
+      "piece": 3,
+      "before": [
+        "no:A",
+        "opened",
+        "restart"
+      ],
+      "expect": "A: still_no"
+    }
+  ]
+}

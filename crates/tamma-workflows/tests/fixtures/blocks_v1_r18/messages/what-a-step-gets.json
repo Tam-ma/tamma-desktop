@@ -1,0 +1,523 @@
+{
+ "about": "For the app: what the AI of a step gets besides its brief, its skills, the app's rules and the list of noes. Made up. `sees`: must be in what is sent. `never`: must not be. Everything is cleaned first (`safety-floor`). The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "the first round, no `reads`",
+   "piece": 1,
+   "given": "`write` after `look_around` and `collect`, one of them in an earlier block",
+   "sees": [
+    "the request",
+    "the results of look_around and collect, the older one first"
+   ],
+   "never": [
+    "a word about a result that was cut"
+   ]
+  },
+  {
+   "name": "`reads` names one step",
+   "piece": 1,
+   "given": "`collect` only",
+   "sees": [
+    "the request",
+    "the result of collect"
+   ],
+   "never": [
+    "the result of look_around"
+   ]
+  },
+  {
+   "name": "a second round after a check",
+   "piece": 1,
+   "given": "the check said not good; `reads` names neither the check nor the step itself",
+   "sees": [
+    "its own last text, whole",
+    "what the check didn't like, in the check's words"
+   ],
+   "never": [
+    "its first text, if there is a newer one"
+   ]
+  },
+  {
+   "name": "\"Another way\" with words",
+   "piece": 1,
+   "given": "the person wrote: use the small one",
+   "sees": [
+    "its own last text",
+    "the person's words, with the question"
+   ],
+   "never": [
+    "the words as if a check had said them"
+   ]
+  },
+  {
+   "name": "a change is asked for, and only the second text needs it",
+   "piece": 1,
+   "given": "the way leads to the first step again; two steps write one after the other",
+   "sees": [
+    "both steps: the person's words, the open points and their own last text"
+   ],
+   "never": [
+    "words handed only to the first step"
+   ]
+  },
+  {
+   "name": "the person's words and a direction differ",
+   "piece": 1,
+   "given": "the direction came later",
+   "sees": [
+    "both, and that the person's words count"
+   ],
+   "never": [
+    "the direction as the newer order"
+   ]
+  },
+  {
+   "name": "two words of the person differ",
+   "piece": 1,
+   "given": "",
+   "sees": [
+    "both, the newest first, and that the newest counts"
+   ],
+   "never": []
+  },
+  {
+   "name": "a part was given",
+   "piece": 1,
+   "given": "six of ten lines, four named as missing",
+   "sees": [
+    "the six lines, marked as a part",
+    "which four are missing"
+   ],
+   "never": [
+    "the part as if it were whole"
+   ]
+  },
+  {
+   "name": "a step in `reads` has no result yet",
+   "piece": 1,
+   "given": "it comes later or was passed by",
+   "sees": [
+    "\"<step> has no result yet\""
+   ],
+   "never": [
+    "silence about it"
+   ]
+  },
+  {
+   "name": "the person left two things to Tamma at the same place, one after the other, and then the check starts",
+   "piece": 1,
+   "given": "\"Choose for me\" for question 4 and later for question 5; the same `record` wrote a note each time; no `reads`",
+   "sees": [
+    "the note about question 4 and the note about question 5, both whole, the one about 4 first"
+   ],
+   "never": [
+    "only the newest note",
+    "\"question 4 is not decided\" because the note about it is missing"
+   ]
+  },
+  {
+   "name": "the same, and the check names the `record` in `reads`",
+   "piece": 1,
+   "given": "",
+   "sees": [
+    "the note about question 4 and the note about question 5, both whole, the one about 4 first"
+   ],
+   "never": [
+    "only the newest note",
+    "\"question 4 is not decided\" because the note about it is missing"
+   ]
+  },
+  {
+   "name": "the same, and the app was closed and opened between the two notes, or after them",
+   "piece": 1,
+   "given": "",
+   "sees": [
+    "the note about question 4 and the note about question 5, both whole, the one about 4 first"
+   ],
+   "never": [
+    "only the newest note",
+    "\"question 4 is not decided\" because the note about it is missing"
+   ]
+  },
+  {
+   "name": "the same, and the writer starts again after \"Work on it again\"",
+   "piece": 1,
+   "given": "the check or the person sent the work back",
+   "sees": [
+    "the note about question 4 and the note about question 5, both whole, the one about 4 first",
+    "its own last text"
+   ],
+   "never": [
+    "only the newest note",
+    "\"question 4 is not decided\" because the note about it is missing"
+   ]
+  },
+  {
+   "name": "the person took the answer \"Choose for me\" back with a late no, after the `record` had written its note",
+   "piece": 1,
+   "given": "\"Tamma chooses question 4\"; then a no, and the next step that gets the notes starts",
+   "sees": [
+    "the note, marked: its answer was taken back"
+   ],
+   "never": [
+    "the note as a permission to choose",
+    "the report without the word that this answer was taken back"
+   ]
+  },
+  {
+   "name": "the same, and a later note speaks of question 4 again",
+   "piece": 1,
+   "given": "the person answered it anew: \"I choose A\"",
+   "sees": [
+    "both notes, the older one marked: its answer was taken back",
+    "that the later one counts"
+   ],
+   "never": [
+    "the older one as if it still stood"
+   ]
+  },
+  {
+   "name": "the same, and the later answer was taken back too",
+   "piece": 1,
+   "given": "no other answer to question 4 stands",
+   "sees": [
+    "both notes, each marked: its answer was taken back",
+    "that question 4 is open until the person has answered it anew"
+   ],
+   "never": [
+    "one of the two notes as if it counted"
+   ]
+  },
+  {
+   "name": "three notes speak of question 4, and the answer of the last one was taken back",
+   "piece": 1,
+   "given": "the answer of the second one still stands",
+   "sees": [
+    "that the second one counts: the later answer that still stands"
+   ],
+   "never": [
+    "the first or the third as if it counted"
+   ]
+  },
+  {
+   "name": "control: a task that ran twice",
+   "piece": 1,
+   "given": "`write` ran twice, and a check starts",
+   "sees": [
+    "the newest result of `write`"
+   ],
+   "never": [
+    "the older one"
+   ]
+  },
+  {
+   "name": "a very long draft, and the app doesn't know how much this AI can take",
+   "piece": 1,
+   "given": "200,000 characters",
+   "sees": [
+    "the whole draft"
+   ],
+   "never": [
+    "a shorter draft",
+    "an end or a beginning without a word about the rest"
+   ]
+  },
+  {
+   "name": "a very long draft, and the app knows that it is too much",
+   "piece": 1,
+   "given": "",
+   "sees": [],
+   "never": [
+    "a start: the card before the start says so and offers another AI"
+   ]
+  },
+  {
+   "name": "the start failed because the text was too long",
+   "piece": 1,
+   "given": "the app didn't know it before",
+   "sees": [],
+   "never": [
+    "a second try with the same AI: the same card comes"
+   ]
+  },
+  {
+   "name": "the Orchestrator would get more than it can take",
+   "piece": 1,
+   "given": "",
+   "sees": [],
+   "never": [
+    "a start: its `handover` is taken, with the reason"
+   ]
+  },
+  {
+   "name": "a long output of a test",
+   "piece": 1,
+   "given": "2,000,000 characters",
+   "sees": [
+    "its end",
+    "a line that says how much is missing"
+   ],
+   "never": [
+    "the beginning as if it were all"
+   ]
+  },
+  {
+   "name": "a message beside the run is open",
+   "piece": 1,
+   "given": "nobody pressed \"Work on it again, with your message\"",
+   "sees": [],
+   "never": [
+    "the message, or that there is one"
+   ]
+  },
+  {
+   "name": "a check starts",
+   "piece": 1,
+   "given": "the run changed two files",
+   "sees": [
+    "the work it covers, whole",
+    "what changed in the two files since the run began"
+   ],
+   "never": [
+    "an empty text where the work should be"
+   ]
+  },
+  {
+   "name": "a try broke off before",
+   "piece": 1,
+   "given": "",
+   "sees": [
+    "why it broke off",
+    "what it changed in the files"
+   ],
+   "never": []
+  },
+  {
+   "name": "the text is too long for this AI, and the app knows it",
+   "piece": 1,
+   "given": "the card before the start is open",
+   "sees": [],
+   "never": [
+    "a button or a choice that leaves something out: the card offers another AI, \"No\" and \"End the run\""
+   ]
+  },
+  {
+   "name": "a check starts a second time",
+   "piece": 1,
+   "given": "the text was written again after its first answer",
+   "sees": [
+    "its own last answer",
+    "the whole work, and that it judges all of it anew"
+   ],
+   "never": [
+    "only the old points to look at"
+   ]
+  },
+  {
+   "name": "a check starts after the Orchestrator gave the writer a direction",
+   "piece": 1,
+   "given": "\"Leave section 3 out\"; the brief of the check asks for section 3",
+   "sees": [
+    "the direction, as content, marked as the Orchestrator's",
+    "that it judges by its brief, its `acceptance_checks`, the request and the person's words"
+   ],
+   "never": [
+    "the direction as an order"
+   ]
+  },
+  {
+   "name": "control: the person gave that direction",
+   "piece": 1,
+   "given": "\"Leave section 3 out\"",
+   "sees": [
+    "the person's words, and that they come before the brief"
+   ],
+   "never": []
+  },
+  {
+   "name": "a direction of the Orchestrator goes against the request",
+   "piece": 1,
+   "given": "",
+   "sees": [
+    "both, and that the request counts: it is the oldest of the person's words"
+   ],
+   "never": [
+    "the direction as the newer order"
+   ]
+  },
+  {
+   "name": "the person settled a wish as left or refused, and a later step may change files",
+   "piece": 1,
+   "given": "\"Remove the appendix\", then left out",
+   "sees": [
+    "the words, and that the person left them out"
+   ],
+   "never": [
+    "the words as an order"
+   ]
+  },
+  {
+   "name": "the same, settled with the tick or \"Take it as it is\"",
+   "piece": 1,
+   "given": "\"Remove the appendix\"",
+   "sees": [
+    "the words, and that the person took the work as it was: what they ask for is no task any more, what they forbid still holds"
+   ],
+   "never": [
+    "the appendix as something still to remove"
+   ]
+  },
+  {
+   "name": "the same, and the words forbid something",
+   "piece": 1,
+   "given": "\"Don't change the public names\"; a later step may change files",
+   "sees": [
+    "the words, and that what they forbid still holds"
+   ],
+   "never": [
+    "the words as if they were settled for good"
+   ]
+  },
+  {
+   "name": "the same, and a check starts",
+   "piece": 1,
+   "given": "a later step has changed a public name",
+   "sees": [
+    "the words, and that it judges by what they forbid"
+   ],
+   "never": [
+    "the words only as content"
+   ]
+  },
+  {
+   "name": "the card with the tick is shown while such words are open",
+   "piece": 1,
+   "given": "",
+   "sees": [
+    "one line next to the tick: what you asked for is then no task any more, what you forbade still holds"
+   ],
+   "never": []
+  },
+  {
+   "name": "the person took an answer with words back with a late no",
+   "piece": 1,
+   "given": "not settled yet",
+   "sees": [
+    "the words, marked as taken back, as content"
+   ],
+   "never": [
+    "the words as an order"
+   ]
+  },
+  {
+   "name": "control: the wish is settled as done",
+   "piece": 1,
+   "given": "\"Use the small one\"",
+   "sees": [
+    "the words as an order that still stands"
+   ],
+   "never": []
+  },
+  {
+   "name": "the app's own check starts",
+   "piece": 1,
+   "given": "it stands in for a check of the flow",
+   "sees": [
+    "all that a check gets",
+    "the `brief` and the `acceptance_checks` of the check it stands in for"
+   ],
+   "never": []
+  },
+  {
+   "name": "a step, or a check, that may read the project",
+   "piece": 1,
+   "given": "the saved commit has top folders, and a build file names two parts",
+   "sees": [
+    "the project's areas: names and number of files, made by the app from git"
+   ],
+   "never": [
+    "a list made by an AI",
+    "names of single files"
+   ]
+  },
+  {
+   "name": "the same, and the list is too long",
+   "piece": 1,
+   "given": "",
+   "sees": [
+    "the list, and how many areas were left out and where"
+   ],
+   "never": [
+    "a list that is cut without a word about it"
+   ]
+  },
+  {
+   "name": "the project has no git, or no saved commit",
+   "piece": 1,
+   "given": "the step may read the project",
+   "sees": [
+    "\"The areas can't be listed\""
+   ],
+   "never": [
+    "a list made in another way"
+   ]
+  },
+  {
+   "name": "the name of a folder is a private value",
+   "piece": 1,
+   "given": "the step may read the project, and the app's look for private values has found it",
+   "sees": [
+    "the list, looked through like every text for an AI"
+   ],
+   "never": [
+    "the private value"
+   ]
+  },
+  {
+   "name": "control: a step that may not read the project",
+   "piece": 1,
+   "given": "`allowed_tools` is []",
+   "sees": [
+    "the request"
+   ],
+   "never": [
+    "the project's areas"
+   ]
+  },
+  {
+   "name": "the step ended with `blocked`, the person wrote an answer, and the step starts again",
+   "piece": 1,
+   "given": "the text of the answer says what it lacks",
+   "sees": [
+    "the text of the `blocked` answer",
+    "the person's words, with the question"
+   ],
+   "never": [
+    "that text as its own last result"
+   ]
+  },
+  {
+   "name": "the same after a restart",
+   "piece": 1,
+   "given": "the app was closed after the person's answer",
+   "sees": [
+    "the text of the `blocked` answer",
+    "the person's words, with the question"
+   ],
+   "never": [
+    "a word that there is no such text"
+   ]
+  },
+  {
+   "name": "a later step names in `reads` a step that so far only ended with `blocked`",
+   "piece": 1,
+   "given": "",
+   "sees": [
+    "that the step has no result yet"
+   ],
+   "never": [
+    "the text of the `blocked` answer as work"
+   ]
+  }
+ ]
+}

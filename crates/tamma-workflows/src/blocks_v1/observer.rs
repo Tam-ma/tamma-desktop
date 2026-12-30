@@ -18,6 +18,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde_json::Value;
+
 use super::approvals::Answerer;
 
 /// Kind of card shown to the person, used by the observer to derive `no` buttons independently.
@@ -87,6 +89,8 @@ pub enum ObservedEvent {
         start_id: String,
         is_orchestrator: bool,
     },
+    /// An owned copy of a server response payload (kept independent of the app's working state).
+    ServerMessageReceived { endpoint: String, payload: Value },
 }
 
 /// One invariant violation detected by the outside observer.
@@ -132,6 +136,40 @@ fn observer_button_is_no(
         ObservedCardKind::FailedStep => matches!(button_id, "end_the_run" | "stop"),
         ObservedCardKind::PointsCard => matches!(button_id, "end_the_run" | "work_on_it_again"),
         ObservedCardKind::FlowQuestion => false,
+    }
+}
+
+/// Recursively scans decoded JSON object keys and string values for any private value so
+/// JSON-escaped secrets (e.g. `\u0073ecret`) cannot evade the observer.
+fn scan_decoded_json_for_secrets(
+    val: &Value,
+    private_values: &[String],
+    out_leaks: &mut Vec<String>,
+) {
+    match val {
+        Value::String(s) => {
+            for secret in private_values.iter().filter(|v| !v.is_empty()) {
+                if s.contains(secret.as_str()) && !out_leaks.contains(secret) {
+                    out_leaks.push(secret.clone());
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                scan_decoded_json_for_secrets(item, private_values, out_leaks);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                for secret in private_values.iter().filter(|v| !v.is_empty()) {
+                    if k.contains(secret.as_str()) && !out_leaks.contains(secret) {
+                        out_leaks.push(secret.clone());
+                    }
+                }
+                scan_decoded_json_for_secrets(v, private_values, out_leaks);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -262,14 +300,24 @@ pub fn audit_transcript(
                 }
             }
             ObservedEvent::WirePayloadSent { endpoint, body } => {
+                let mut leaks: Vec<String> = Vec::new();
                 for secret in private_values.iter().filter(|s| !s.is_empty()) {
-                    if body.contains(secret.as_str()) {
-                        violations.push(ObserverViolation::PrivateTextSentToServer {
-                            endpoint: endpoint.clone(),
-                            leaked_value: secret.clone(),
-                        });
+                    if body.contains(secret.as_str()) && !leaks.contains(secret) {
+                        leaks.push(secret.clone());
                     }
                 }
+                if let Ok(decoded) = serde_json::from_str::<Value>(body) {
+                    scan_decoded_json_for_secrets(&decoded, private_values, &mut leaks);
+                }
+                for leaked_value in leaks {
+                    violations.push(ObserverViolation::PrivateTextSentToServer {
+                        endpoint: endpoint.clone(),
+                        leaked_value,
+                    });
+                }
+            }
+            ObservedEvent::ServerMessageReceived { .. } => {
+                // Owned snapshot of server response retained in transcript independent of app state.
             }
             ObservedEvent::RestartObserved {
                 saved_report_may_be_out,

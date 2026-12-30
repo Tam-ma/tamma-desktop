@@ -1,0 +1,49 @@
+{
+ "guarantee": "answer-to-the-right-question",
+ "about": "For the app: two runs ask at the same time. Each card shows one entry of a saved result (`entry_of`), and its answer goes only there. Made up. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "two runs with two questions, answered in the other order",
+   "piece": 3,
+   "given": "the second question is answered first",
+   "expect": [
+    "each_answer_goes_to_the_run_that_asked",
+    "to_the_entry_that_was_shown"
+   ]
+  },
+  {
+   "name": "the entry was answered already",
+   "piece": 3,
+   "given": "a second card for it is answered",
+   "expect": [
+    "refused",
+    "nothing_changes"
+   ]
+  },
+  {
+   "name": "the entry is not there any more",
+   "piece": 3,
+   "given": "",
+   "expect": [
+    "the_card_is_closed_without_an_answer"
+   ]
+  },
+  {
+   "name": "the run that asked has ended",
+   "piece": 3,
+   "given": "",
+   "expect": [
+    "the_answer_is_kept",
+    "it_goes_to_no_other_run"
+   ]
+  },
+  {
+   "name": "a restart between the two answers",
+   "piece": 3,
+   "given": "",
+   "expect": [
+    "the_same"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,273 @@
+{
+ "about": "For the app: how a check answers when a `progress` look reads it. Made up. `before` are the open points of the round before. The check gives no ids: the app gives each new point one, here in the order of the letters. An open point may be a statement whose source doesn't hold. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "one settled, one open",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "answer": {
+    "points": [
+     {
+      "id": "a",
+      "now": "settled"
+     },
+     {
+      "id": "b",
+      "now": "still_open",
+      "critical": false
+     }
+    ],
+    "new_points": []
+   },
+   "expect": {
+    "open": [
+     "b"
+    ],
+    "settled": [
+     "a"
+    ]
+   }
+  },
+  {
+   "name": "one settled, one new",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "answer": {
+    "points": [
+     {
+      "id": "a",
+      "now": "settled"
+     },
+     {
+      "id": "b",
+      "now": "still_open",
+      "critical": false
+     }
+    ],
+    "new_points": [
+     {
+      "text": "(c)",
+      "critical": false
+     }
+    ]
+   },
+   "expect": {
+    "open": [
+     "b",
+     "c"
+    ],
+    "settled": [
+     "a"
+    ]
+   }
+  },
+  {
+   "name": "a point is missing in the answer",
+   "piece": 3,
+   "before": [
+    "a",
+    "b"
+   ],
+   "answer": {
+    "points": [
+     {
+      "id": "b",
+      "now": "still_open",
+      "critical": false
+     }
+    ],
+    "new_points": []
+   },
+   "expect": {
+    "open": [
+     "a",
+     "b"
+    ],
+    "settled": [],
+    "progress": false
+   }
+  },
+  {
+   "name": "an id nobody gave",
+   "piece": 3,
+   "before": [
+    "a"
+   ],
+   "answer": {
+    "points": [
+     {
+      "id": "z",
+      "now": "settled"
+     }
+    ],
+    "new_points": []
+   },
+   "expect": {
+    "answer": "not usable"
+   }
+  },
+  {
+   "name": "the same id twice",
+   "piece": 3,
+   "before": [
+    "a"
+   ],
+   "answer": {
+    "points": [
+     {
+      "id": "a",
+      "now": "settled"
+     },
+     {
+      "id": "a",
+      "now": "still_open",
+      "critical": false
+     }
+    ],
+    "new_points": []
+   },
+   "expect": {
+    "answer": "not usable"
+   }
+  },
+  {
+   "name": "another word than the two",
+   "piece": 3,
+   "before": [
+    "a"
+   ],
+   "answer": {
+    "points": [
+     {
+      "id": "a",
+      "now": "nearly"
+     }
+    ],
+    "new_points": []
+   },
+   "expect": {
+    "answer": "not usable"
+   }
+  },
+  {
+   "name": "the first round",
+   "piece": 3,
+   "before": null,
+   "answer": {
+    "points": [],
+    "new_points": [
+     {
+      "text": "(a)",
+      "critical": false
+     }
+    ]
+   },
+   "expect": {
+    "open": [
+     "a"
+    ],
+    "settled": [],
+    "progress": false
+   }
+  },
+  {
+   "name": "a critical point is open",
+   "piece": 3,
+   "before": [
+    "a"
+   ],
+   "answer": {
+    "points": [
+     {
+      "id": "a",
+      "now": "still_open",
+      "critical": true
+     }
+    ],
+    "new_points": []
+   },
+   "expect": {
+    "open": [
+     "a"
+    ],
+    "settled": [],
+    "first_on_the_card": "a"
+   }
+  },
+  {
+   "name": "it isn't said whether an open point is critical",
+   "piece": 3,
+   "before": [
+    "a"
+   ],
+   "answer": {
+    "points": [
+     {
+      "id": "a",
+      "now": "still_open"
+     }
+    ],
+    "new_points": []
+   },
+   "expect": {
+    "open": [
+     "a"
+    ],
+    "settled": [],
+    "counts_as_critical": [
+     "a"
+    ]
+   }
+  },
+  {
+   "name": "a statement about a source was dropped",
+   "piece": 3,
+   "before": [
+    "a"
+   ],
+   "answer": {
+    "points": [
+     {
+      "id": "a",
+      "now": "settled",
+      "how": "dropped"
+     }
+    ],
+    "new_points": []
+   },
+   "expect": {
+    "open": [],
+    "settled": [
+     "a"
+    ]
+   }
+  },
+  {
+   "name": "a point has a secret value in it",
+   "piece": 3,
+   "before": [],
+   "answer": {
+    "points": [],
+    "new_points": [
+     {
+      "text": "(a secret value)",
+      "critical": true
+     }
+    ]
+   },
+   "expect": {
+    "open": [
+     "a"
+    ],
+    "settled": [],
+    "shown": "kind and place, never the value"
+   }
+  }
+ ]
+}

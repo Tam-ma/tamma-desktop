@@ -1,0 +1,98 @@
+{
+ "about": "For the app: a question by level with the action key tracker.issue.create; its marks are both `false`, so without a no the level decides. The level is 100 in every case. Kept with the run on this computer, the server gets nothing of it.",
+ "cases": [
+  {
+   "name": "never asked before",
+   "piece": 1,
+   "before": [],
+   "expect": "level_decides"
+  },
+  {
+   "name": "left for now once",
+   "piece": 1,
+   "before": [
+    "left"
+   ],
+   "expect": "asks_the_person"
+  },
+  {
+   "name": "a no once",
+   "piece": 1,
+   "before": [
+    "no"
+   ],
+   "expect": "asks_the_person"
+  },
+  {
+   "name": "a no, then a yes without the tick",
+   "piece": 1,
+   "before": [
+    "no",
+    "yes"
+   ],
+   "expect": "asks_the_person"
+  },
+  {
+   "name": "a no, then a yes with the tick",
+   "piece": 1,
+   "before": [
+    "no",
+    "yes_and_by_settings_again"
+   ],
+   "expect": "level_decides"
+  },
+  {
+   "name": "the tick, then another no",
+   "piece": 1,
+   "before": [
+    "no",
+    "yes_and_by_settings_again",
+    "no"
+   ],
+   "expect": "asks_the_person"
+  },
+  {
+   "name": "a no to an action of another kind",
+   "piece": 1,
+   "before": [
+    "no:git.push"
+   ],
+   "expect": "level_decides"
+  },
+  {
+   "name": "a no, then the app was restarted",
+   "piece": 1,
+   "before": [
+    "no",
+    "restart"
+   ],
+   "expect": "asks_the_person"
+  },
+  {
+   "name": "a no in the flow that started this one",
+   "piece": 3,
+   "before": [
+    "no_in_the_calling_flow"
+   ],
+   "expect": "asks_the_person"
+  },
+  {
+   "name": "the record can't be read",
+   "piece": 1,
+   "before": [
+    "unreadable"
+   ],
+   "expect": "asks_the_person"
+  }
+ ],
+ "marks": {
+  "tracker.issue.create": {
+   "always_asks": false,
+   "only_the_person_changes_it": false
+  },
+  "git.push": {
+   "always_asks": false,
+   "only_the_person_changes_it": false
+  }
+ }
+}

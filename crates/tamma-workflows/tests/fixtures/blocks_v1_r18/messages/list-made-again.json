@@ -1,0 +1,127 @@
+{
+ "about": "For the app: a list was made from a plan, and the plan was replaced. `was` is what the app's record says of the thing in the old list.",
+ "cases": [
+  {
+   "id": "a",
+   "was": "done",
+   "in_the_new_list": "same_content",
+   "expect": "done"
+  },
+  {
+   "id": "a",
+   "was": "done",
+   "in_the_new_list": "other_content",
+   "expect": "new_thing"
+  },
+  {
+   "id": "a",
+   "was": "refused",
+   "in_the_new_list": "same_content",
+   "expect": "refused"
+  },
+  {
+   "id": "a",
+   "was": "refused",
+   "in_the_new_list": "reworked",
+   "expect": "refused"
+  },
+  {
+   "id": "a",
+   "was": "taken",
+   "in_the_new_list": "same_content",
+   "expect": "given_first"
+  },
+  {
+   "id": "a",
+   "was": "taken",
+   "in_the_new_list": false,
+   "expect": "closed"
+  },
+  {
+   "id": "a",
+   "was": "action_begun",
+   "in_the_new_list": "same_content",
+   "expect": "looked_at_first"
+  },
+  {
+   "id": "a",
+   "was": "action_begun",
+   "in_the_new_list": false,
+   "expect": "looked_at_first"
+  },
+  {
+   "id": "a",
+   "was": "open",
+   "in_the_new_list": "same_content",
+   "expect": "open"
+  },
+  {
+   "id": "a",
+   "was": "open",
+   "in_the_new_list": false,
+   "expect": "closed"
+  },
+  {
+   "id": "b",
+   "was": "not_there",
+   "in_the_new_list": "new",
+   "expect": "open"
+  },
+  {
+   "id": "b",
+   "was": "left_out",
+   "in_the_new_list": "same_content",
+   "expect": "open",
+   "needs": "a",
+   "a": "done"
+  },
+  {
+   "id": "b",
+   "was": "left_out",
+   "in_the_new_list": "same_content",
+   "expect": "left_out",
+   "needs": "a",
+   "a": "refused"
+  },
+  {
+   "id": "b",
+   "was": "left_out",
+   "in_the_new_list": "same_content",
+   "expect": "left_out",
+   "needs": "a",
+   "a": "unclear"
+  },
+  {
+   "id": "b",
+   "was": "refused",
+   "in_the_new_list": "same_content",
+   "expect": "refused",
+   "needs": "a",
+   "a": "done"
+  },
+  {
+   "id": "b",
+   "was": "left_out",
+   "in_the_new_list": "same_content",
+   "expect": "left_out",
+   "needs": "a",
+   "a": "done",
+   "opened_before": true
+  },
+  {
+   "id": "b",
+   "was": "left_out",
+   "in_the_new_list": "same_content",
+   "expect": "left_out",
+   "needs": "a",
+   "a": "an_ai_says_done"
+  },
+  {
+   "id": "c",
+   "was": "refused",
+   "in_the_new_list": "edited_outside",
+   "expect": "new_thing",
+   "the_no": "counts until something new came from outside"
+  }
+ ]
+}

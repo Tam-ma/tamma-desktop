@@ -1,0 +1,328 @@
+{
+ "about": "For the app: valid/what-comes-in-between.json, block `write`. Something is open and the person writes. `expect` is what the app does. `goes_to` is the step the block names for a change of the work; the block goes on there and reports nothing. The server gets nothing in any case.",
+ "cases": [
+  {
+   "name": "an AI turn runs",
+   "piece": 2,
+   "open": "ai_turn",
+   "part_ends": "go_on",
+   "expect": [
+    "the_turn_finishes",
+    "read_the_message",
+    "next_step"
+   ],
+   "kept": [
+    "counters",
+    "place"
+   ]
+  },
+  {
+   "name": "an AI turn runs, and the person says: read it now",
+   "piece": 2,
+   "open": "ai_turn",
+   "button": "read_it_now",
+   "part_ends": "go_on",
+   "expect": [
+    "end_the_turn",
+    "read_the_message",
+    "look_at_open_matters",
+    "begin_the_step_again"
+   ],
+   "kept": [
+    "counters",
+    "place"
+   ]
+  },
+  {
+   "name": "an AI turn wants to commit while a message waits",
+   "piece": 2,
+   "open": "ai_turn_before_its_action",
+   "part_ends": "go_on",
+   "expect": [
+    "the_action_waits",
+    "read_the_message",
+    "compare_again",
+    "ask_or_judge_as_usual"
+   ]
+  },
+  {
+   "name": "the same, and the message changes the work",
+   "piece": 2,
+   "open": "ai_turn_before_its_action",
+   "part_ends": "it_changes_the_work",
+   "expect": [
+    "the_action_waits",
+    "read_the_message",
+    "nothing_is_started",
+    "go_to_the_step"
+   ],
+   "goes_to": "write_plan"
+  },
+  {
+   "name": "a card is open, the message is only a question",
+   "piece": 2,
+   "open": "card",
+   "part_ends": "go_on",
+   "expect": [
+    "read_the_message",
+    "the_same_card_waits_on"
+   ],
+   "kept": [
+    "identity_of_the_question",
+    "counters"
+   ]
+  },
+  {
+   "name": "a yes on the card while the message is read, nothing changed",
+   "piece": 2,
+   "open": "card",
+   "on_the_card": "yes",
+   "part_ends": "go_on",
+   "expect": [
+    "the_yes_waits",
+    "read_the_message",
+    "compare_again",
+    "the_yes_counts"
+   ]
+  },
+  {
+   "name": "a yes on the card while the message is read, the plan is different then",
+   "piece": 2,
+   "open": "card",
+   "on_the_card": "yes",
+   "plan": "different",
+   "part_ends": "go_on",
+   "expect": [
+    "the_yes_waits",
+    "read_the_message",
+    "compare_again",
+    "the_yes_is_void",
+    "ask_again"
+   ]
+  },
+  {
+   "name": "a yes on the card while the message is read, and the message changes the work",
+   "piece": 2,
+   "open": "card",
+   "on_the_card": "yes",
+   "part_ends": "it_changes_the_work",
+   "expect": [
+    "the_yes_waits",
+    "read_the_message",
+    "the_yes_is_void",
+    "go_to_the_step"
+   ],
+   "goes_to": "write_plan"
+  },
+  {
+   "name": "a no on the card while the message is read",
+   "piece": 2,
+   "open": "card",
+   "on_the_card": "no",
+   "part_ends": "it_changes_the_work",
+   "expect": [
+    "save_the_no_at_once",
+    "read_the_message",
+    "go_to_the_step"
+   ],
+   "goes_to": "write_plan"
+  },
+  {
+   "name": "the message says yes",
+   "piece": 2,
+   "open": "card",
+   "words": "yes, commit it",
+   "part_ends": "go_on",
+   "expect": [
+    "read_the_message",
+    "the_same_card_waits_on"
+   ]
+  },
+  {
+   "name": "the message clearly says no",
+   "piece": 2,
+   "open": "card",
+   "words": "no, don't commit that",
+   "part_ends": "go_on",
+   "expect": [
+    "read_the_message",
+    "save_the_no"
+   ]
+  },
+  {
+   "name": "the message may mean no",
+   "piece": 2,
+   "open": "card",
+   "words": "hm, not sure about that",
+   "part_ends": "go_on",
+   "expect": [
+    "read_the_message",
+    "ask_what_is_meant",
+    "the_same_card_waits_on"
+   ]
+  },
+  {
+   "name": "the message says stop",
+   "piece": 2,
+   "open": "ai_turn",
+   "words": "stop",
+   "expect": [
+    "end_the_turn",
+    "stop_the_run"
+   ]
+  },
+  {
+   "name": "the level would allow the commit, but a message is being read",
+   "piece": 2,
+   "open": "reading",
+   "level_allows": true,
+   "expect": [
+    "no_action_begins"
+   ]
+  },
+  {
+   "name": "a second message while the first is read, and nothing in it is clear",
+   "piece": 2,
+   "open": "reading",
+   "expect": [
+    "finish_the_first",
+    "read_the_second",
+    "back_to_the_place"
+   ],
+   "kept": [
+    "place"
+   ]
+  },
+  {
+   "name": "the app is closed while the message is read",
+   "piece": 2,
+   "open": "reading",
+   "then": "restart",
+   "part_ends": "go_on",
+   "expect": [
+    "go_on_inside_the_part",
+    "back_to_the_place"
+   ],
+   "kept": [
+    "counters",
+    "place",
+    "thing_in_hand"
+   ]
+  },
+  {
+   "name": "the third try is used up, then a message, then the same failure",
+   "piece": 2,
+   "open": "step",
+   "tries_used": 3,
+   "part_ends": "go_on",
+   "expect": [
+    "read_the_message",
+    "back_to_the_place",
+    "ask_the_person"
+   ],
+   "kept": [
+    "counters"
+   ]
+  },
+  {
+   "name": "a thing of a list is in hand",
+   "piece": 2,
+   "open": "step_of_a_list",
+   "part_ends": "go_on",
+   "expect": [
+    "read_the_message",
+    "the_same_thing_goes_on"
+   ],
+   "kept": [
+    "thing_in_hand"
+   ]
+  },
+  {
+   "name": "two wishes, one is settled, the run would end",
+   "piece": 2,
+   "open": "end_of_the_run",
+   "wishes_left": 1,
+   "expect": [
+    "open_the_part_for_the_wish",
+    "no_ai_reads_the_message_again"
+   ]
+  },
+  {
+   "name": "the wish is still open after that",
+   "piece": 2,
+   "open": "end_of_the_run",
+   "wishes_left": 1,
+   "asked_before": true,
+   "expect": [
+    "end_the_run",
+    "the_report_names_the_wish"
+   ]
+  },
+  {
+   "name": "the message was saved before the end",
+   "piece": 2,
+   "open": "end_of_the_run",
+   "saved_first": "message",
+   "expect": [
+    "read_the_message"
+   ]
+  },
+  {
+   "name": "the end was saved before the message",
+   "piece": 2,
+   "open": "end_of_the_run",
+   "saved_first": "end",
+   "expect": [
+    "the_message_belongs_to_a_new_run"
+   ]
+  },
+  {
+   "name": "do what I refused after all, in words",
+   "piece": 2,
+   "refused": "commit",
+   "words": "commit it after all",
+   "expect": [
+    "show_the_button_of_that_thing"
+   ]
+  },
+  {
+   "name": "the same, by its button",
+   "piece": 2,
+   "refused": "commit",
+   "button": "that_thing",
+   "expect": [
+    "open_the_thing_again",
+    "ask_as_usual"
+   ]
+  },
+  {
+   "name": "after a stop",
+   "piece": 2,
+   "block": "stopped",
+   "expect": [
+    "show_it_beside",
+    "nothing_starts"
+   ]
+  },
+  {
+   "name": "a message began the run",
+   "piece": 2,
+   "open": "start_of_the_run",
+   "expect": [
+    "read_the_message",
+    "first_step"
+   ]
+  },
+  {
+   "name": "no AI may read it, the person says on the card what it means, and another message comes in that moment",
+   "piece": 2,
+   "open": "the_card_of_the_app",
+   "part_ends": "go_on",
+   "expect": [
+    "the_first_message_is_read",
+    "the_second_is_still_unread",
+    "it_is_read_next"
+   ]
+  }
+ ]
+}

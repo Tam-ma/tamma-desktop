@@ -1,0 +1,166 @@
+{
+ "guarantee": "taken-back",
+ "about": "For the app: a permission that is taken back works at once, also for an AI that already runs. Made up. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "the permission is taken back",
+   "piece": 1,
+   "given": "an AI runs",
+   "expect": [
+    "stop_the_ai_at_once",
+    "keep_saved_parts",
+    "not_allowed",
+    "no_card",
+    "no_try_is_used",
+    "no_no_of_the_person: nothing is added to the list of noes",
+    "the point \"not done\" is open, and the person hasn't seen it yet"
+   ]
+  },
+  {
+   "name": "the account is switched off or signed out",
+   "piece": 1,
+   "given": "an AI runs",
+   "expect": [
+    "stop_the_ai_at_once",
+    "keep_saved_parts",
+    "not_allowed"
+   ]
+  },
+  {
+   "name": "the same, and a push had begun",
+   "piece": 2,
+   "given": "an open matter",
+   "expect": [
+    "stop_the_ai_at_once",
+    "keep_saved_parts",
+    "unknown",
+    "look"
+   ]
+  },
+  {
+   "name": "between the last look and the start",
+   "piece": 1,
+   "given": "the withdrawal is saved first",
+   "expect": [
+    "nothing_is_sent",
+    "the_apps_card",
+    "not_allowed only after a no, because nothing had begun yet"
+   ]
+  },
+  {
+   "name": "the same, and the person says no on the card",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "nothing_is_sent",
+    "not_allowed"
+   ]
+  },
+  {
+   "name": "right after the start was written down",
+   "piece": 1,
+   "given": "the text may have gone out",
+   "expect": [
+    "stop_the_ai_at_once",
+    "no_try_is_used",
+    "not_allowed"
+   ]
+  },
+  {
+   "name": "an action is about to begin",
+   "piece": 2,
+   "given": "the withdrawal is saved first",
+   "expect": [
+    "the_action_does_not_begin"
+   ]
+  },
+  {
+   "name": "an action has begun",
+   "piece": 2,
+   "given": "it may have arrived",
+   "expect": [
+    "open_matter",
+    "a_sure_look",
+    "unknown before not_allowed"
+   ]
+  },
+  {
+   "name": "the level is lowered, this kind of work is still allowed",
+   "piece": 1,
+   "given": "an AI runs",
+   "expect": [
+    "the_ai_goes_on",
+    "the_new_level_counts_from_its_next_action"
+   ]
+  },
+  {
+   "name": "the level is lowered, this kind of work is not allowed any more",
+   "piece": 1,
+   "given": "an AI runs",
+   "expect": [
+    "stop_the_ai_at_once",
+    "keep_saved_parts",
+    "not_allowed"
+   ]
+  },
+  {
+   "name": "the level is lowered, and it can not be told",
+   "piece": 1,
+   "given": "an AI runs",
+   "expect": [
+    "stop_the_ai_at_once",
+    "keep_saved_parts",
+    "not_allowed"
+   ]
+  },
+  {
+   "name": "the permission is taken back, and the way of `not_allowed` ends the run",
+   "piece": 1,
+   "given": "an AI ran; what it had saved stays",
+   "expect": [
+    "the_points_card before the end: not done, and what the AI had saved"
+   ]
+  },
+  {
+   "name": "the permission is taken back while a check runs",
+   "piece": 1,
+   "given": "another AI checks the work",
+   "expect": [
+    "stop_the_ai_at_once",
+    "not_allowed",
+    "the_check_was_not_done: the rules for a missing check hold",
+    "never: checked"
+   ]
+  },
+  {
+   "name": "the permission is taken back while the Orchestrator is thinking",
+   "piece": 1,
+   "given": "its question has no `not_allowed`",
+   "expect": [
+    "stop_the_ai_at_once",
+    "the_handover_is_taken",
+    "no_try_is_used"
+   ]
+  },
+  {
+   "name": "the AI is through, and the withdrawal is saved before the app takes up its result",
+   "piece": 1,
+   "given": "both wait under the lock",
+   "expect": [
+    "the_result_does_not_count",
+    "not_allowed",
+    "keep_saved_parts: the card names them",
+    "no_try_is_used"
+   ]
+  },
+  {
+   "name": "control: the result was taken up first, then the permission is taken back",
+   "piece": 1,
+   "given": "both wait under the lock",
+   "expect": [
+    "the_result_counts",
+    "the_next_start_shows_the_apps_card"
+   ]
+  }
+ ]
+}

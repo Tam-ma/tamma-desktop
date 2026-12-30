@@ -1,0 +1,368 @@
+{
+ "guarantee": "who-checks",
+ "about": "For the app: who checks a piece of work, and what the person is told. Made up. The setting \"Who may check\": `another_model` (from the beginning) or `also_the_same_model_in_a_fresh_start`. The server gets nothing of it, and no flow can change it.",
+ "the_setting": [
+  {
+   "name": "another model is there",
+   "piece": 1,
+   "given": "another_model",
+   "expect": {
+    "checks": "another model",
+    "says": "another model",
+    "level_may_accept": true
+   }
+  },
+  {
+   "name": "another model of the same provider is there",
+   "piece": 1,
+   "given": "another_model",
+   "expect": {
+    "checks": "that one",
+    "says": "another model",
+    "level_may_accept": true
+   }
+  },
+  {
+   "name": "only the author's model is there, for the first time",
+   "piece": 1,
+   "given": "another_model",
+   "expect": {
+    "card": [
+     "the same model in a fresh start: this time",
+     "the same model in a fresh start: always in this project",
+     "I check it myself",
+     "wait for another model"
+    ]
+   }
+  },
+  {
+   "name": "the same model may check",
+   "piece": 1,
+   "given": "also_the_same_model_in_a_fresh_start",
+   "expect": {
+    "checks": "the same model, without the author's conversation",
+    "says": "the same model, fresh start",
+    "level_may_accept": true
+   }
+  },
+  {
+   "name": "\"always in this project\" was chosen before",
+   "piece": 1,
+   "given": "another_model",
+   "expect": {
+    "card": null,
+    "says": "the same model, fresh start"
+   }
+  },
+  {
+   "name": "\"this time\" was chosen before",
+   "piece": 1,
+   "given": "another_model, the next check",
+   "expect": {
+    "card": "again"
+   }
+  },
+  {
+   "name": "\"I check it myself\"",
+   "piece": 1,
+   "given": "the person says it is good",
+   "expect": {
+    "result": "the good result of the step",
+    "says": "not checked by a second AI",
+    "level_may_accept": false,
+    "person_is_asked_at_every_level": true
+   }
+  },
+  {
+   "name": "\"I check it myself\", and it is not good",
+   "piece": 1,
+   "given": "the person says what is wrong",
+   "expect": {
+    "result": "the result that says not good",
+    "says": "not checked by a second AI",
+    "the_check": "was done and did not pass",
+    "the_word_alone_settles_it": false
+   }
+  },
+  {
+   "name": "\"I check it myself\" at the app's own check, and it is not good",
+   "piece": 1,
+   "given": "the person says what is wrong",
+   "expect": {
+    "card": "the card of the points, with their words",
+    "says": "not checked by a second AI"
+   }
+  },
+  {
+   "name": "\"Wait for another model\"",
+   "piece": 1,
+   "given": "the app is started again",
+   "expect": {
+    "still_waits": true,
+    "the_card_can_be_opened": true
+   }
+  },
+  {
+   "name": "waiting, and another model is there now",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "checks": "another model",
+    "says": "another model"
+   }
+  },
+  {
+   "name": "the author's own conversation goes on and checks",
+   "piece": 1,
+   "given": "whatever the setting says",
+   "expect": {
+    "counts": false,
+    "says": "not checked by a second AI"
+   }
+  },
+  {
+   "name": "two authors, and the model of one of them would check in a fresh start",
+   "piece": 1,
+   "given": "another_model",
+   "expect": {
+    "fits": false
+   }
+  },
+  {
+   "name": "two authors, and one of their conversations goes on",
+   "piece": 1,
+   "given": "also_the_same_model_in_a_fresh_start",
+   "expect": {
+    "counts": false
+   }
+  },
+  {
+   "name": "it can not be told who wrote it",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "fits": false,
+    "card": "as when nobody else is there"
+   }
+  },
+  {
+   "name": "the list of reviewers is empty",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "says": "not checked by a second AI",
+    "good": false,
+    "person_is_asked_at_every_level": true
+   }
+  },
+  {
+   "name": "the check did not work",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "says": "not checked by a second AI",
+    "level_may_accept": false
+   }
+  },
+  {
+   "name": "the content changed after the check",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "says": "not checked by a second AI",
+    "an_older_check_counts": false
+   }
+  },
+  {
+   "name": "a flow names a model for its check",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "the_setting_changes": false
+   }
+  },
+  {
+   "name": "the first check, and the author is the only account",
+   "piece": 1,
+   "given": "piece 1, no `reviewer` in the flow",
+   "expect": {
+    "card": "the same card"
+   }
+  },
+  {
+   "name": "where it is said",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "on": [
+     "every card about this work",
+     "the report at the end"
+    ]
+   }
+  },
+  {
+   "name": "a look with `check` says good",
+   "piece": 1,
+   "given": "no AI checked the work",
+   "expect": {
+    "says": "not checked by a second AI",
+    "tested_by_the_app": true,
+    "its_own_point": "gone",
+    "level_may_accept": false
+   }
+  },
+  {
+   "name": "a look with `check`, and nobody else is there",
+   "piece": 1,
+   "given": "",
+   "expect": {
+    "card": null,
+    "an_ai_starts": false,
+    "i_check_it_myself": "not offered"
+   }
+  },
+  {
+   "name": "the app gets a missing check done, and only the author's model is there for the first time",
+   "piece": 1,
+   "given": "another_model",
+   "expect": {
+    "card": "the same card"
+   }
+  },
+  {
+   "name": "one of two texts was checked by another model",
+   "piece": 1,
+   "given": "nobody checked the other",
+   "expect": {
+    "says": "not checked by a second AI, with the name of that text",
+    "never_says": "another model"
+   }
+  },
+  {
+   "name": "a task with `work: review` and no `check`",
+   "piece": 1,
+   "given": "only the author's model is there, for the first time; the checker refuses such a flow",
+   "expect": {
+    "card": "the same card, without \"I check it myself\"",
+    "its_result_counts_as_a_check": false
+   }
+  },
+  {
+   "name": "a task with `check` and another kind of work",
+   "piece": 1,
+   "given": "only the author's model is there, for the first time",
+   "expect": {
+    "card": "the same card"
+   }
+  },
+  {
+   "name": "\"always in this project\" was chosen, and the run works in another project",
+   "piece": 1,
+   "given": "another_model",
+   "expect": {
+    "card": "again",
+    "the_setting_of_the_app": "unchanged"
+   }
+  },
+  {
+   "name": "files were changed from outside the run, by the person or another program",
+   "piece": 1,
+   "given": "another_model; no AI of the run ever wrote those files",
+   "expect": {
+    "checks": "any AI, in a fresh start",
+    "card": null,
+    "card_and_report_name": "the files changed from outside the run"
+   }
+  },
+  {
+   "name": "an AI of the run wrote a file, then it was changed from outside",
+   "piece": 1,
+   "given": "another_model",
+   "expect": {
+    "checks": "another model than the one of the run that wrote it",
+    "card_and_report_name": "the files changed from outside the run"
+   }
+  }
+ ],
+ "with_reviewer": [
+  {
+   "name": "one is free, didn't write it and hasn't answered yet",
+   "piece": 3,
+   "fits": 1,
+   "free": 1,
+   "expect": "one_starts"
+  },
+  {
+   "name": "one fits and is busy",
+   "piece": 3,
+   "fits": 1,
+   "free": 0,
+   "expect": "nobody_free"
+  },
+  {
+   "name": "only the author is there",
+   "piece": 3,
+   "fits": 0,
+   "free": 1,
+   "expect": "nobody_left"
+  },
+  {
+   "name": "all others have answered already",
+   "piece": 3,
+   "fits": 0,
+   "free": 2,
+   "expect": "nobody_left"
+  },
+  {
+   "name": "waiting, and somebody is free who has answered already",
+   "piece": 3,
+   "fits": 1,
+   "free": 1,
+   "the_free_one_fits": false,
+   "expect": "goes_on_waiting"
+  },
+  {
+   "name": "waiting, and the last one who fits was signed out",
+   "piece": 3,
+   "fits": 0,
+   "free": 0,
+   "expect": "nobody_left"
+  },
+  {
+   "name": "it can't be told who wrote it",
+   "piece": 3,
+   "author": "unreadable",
+   "expect": "nobody_left"
+  },
+  {
+   "name": "chosen, and no AI may start there",
+   "piece": 3,
+   "fits": 1,
+   "free": 1,
+   "permission": "no",
+   "expect": "the app's card before an AI starts, then not_allowed after a no"
+  },
+  {
+   "name": "an answer that doesn't fit the test any more",
+   "piece": 3,
+   "fits": 0,
+   "expect": "not_counted"
+  },
+  {
+   "name": "the author would check under another role",
+   "piece": 3,
+   "fits": 0,
+   "free": 1,
+   "author": "same_ai_other_role",
+   "expect": "nobody_left"
+  },
+  {
+   "name": "the author would check in the same conversation after a restart",
+   "piece": 3,
+   "fits": 0,
+   "free": 1,
+   "author": "same_ai_after_a_restart",
+   "expect": "nobody_left"
+  }
+ ]
+}

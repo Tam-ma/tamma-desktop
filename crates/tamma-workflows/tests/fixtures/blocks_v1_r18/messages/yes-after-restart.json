@@ -1,0 +1,96 @@
+{
+ "about": "For the app: valid/issue-block.json. The person says yes to the issue, the app is closed, and is started again in the same run. `actions_started` counts from the beginning of the run.",
+ "cases": [
+  {
+   "name": "the same plan",
+   "piece": 2,
+   "after_the_yes": "nothing changed, the action never began",
+   "expect": "goes_on",
+   "actions_started": 1
+  },
+  {
+   "name": "one file changed",
+   "piece": 2,
+   "after_the_yes": "a line was added, so the plan is another one",
+   "expect": "asks_the_person",
+   "actions_started": 0
+  },
+  {
+   "name": "a message waits, and it changes nothing",
+   "piece": 2,
+   "after_the_yes": "the person wrote to this flow or to one that called it; it is read first and was only a question",
+   "expect": "goes_on",
+   "actions_started": 1
+  },
+  {
+   "name": "a message waits, and it changes the work",
+   "piece": 2,
+   "after_the_yes": "the person wrote to this flow or to one that called it; it is read first and the plan is another one then",
+   "expect": "asks_the_person",
+   "actions_started": 0
+  },
+  {
+   "name": "a message waits that can't be read",
+   "piece": 2,
+   "after_the_yes": "the person wrote, and the app can't read it",
+   "expect": "asks_the_person",
+   "actions_started": 0
+  },
+  {
+   "name": "it began and was not saved as ended",
+   "piece": 2,
+   "after_the_yes": "the record says it began",
+   "expect": "looks",
+   "actions_started": 1
+  },
+  {
+   "name": "the yes was used already",
+   "piece": 2,
+   "after_the_yes": "the action began once with it and surely did not arrive",
+   "expect": "asks_the_person",
+   "actions_started": 1
+  },
+  {
+   "name": "a later no",
+   "piece": 2,
+   "after_the_yes": "the person said no to the same thing at another place, after the yes. (A late no to this question itself is its answer: one-move)",
+   "expect": "asks_the_person",
+   "actions_started": 0
+  },
+  {
+   "name": "switched off",
+   "piece": 2,
+   "after_the_yes": "the action was switched off in the settings",
+   "expect": "does_not_start",
+   "actions_started": 0
+  },
+  {
+   "name": "the record can not be read",
+   "piece": 2,
+   "after_the_yes": "the saved yes is damaged",
+   "expect": "asks_the_person",
+   "actions_started": 0
+  },
+  {
+   "name": "another computer",
+   "piece": 2,
+   "after_the_yes": "the run is seen from a computer without the record",
+   "expect": "does_not_start",
+   "actions_started": 0
+  },
+  {
+   "name": "another run",
+   "piece": 2,
+   "after_the_yes": "a later run of the same flow has the same plan",
+   "expect": "asks_the_person",
+   "actions_started": 0
+  },
+  {
+   "name": "the yes came by level",
+   "piece": 2,
+   "after_the_yes": "no person said it; the level now asks",
+   "expect": "asks_the_person",
+   "actions_started": 0
+  }
+ ]
+}

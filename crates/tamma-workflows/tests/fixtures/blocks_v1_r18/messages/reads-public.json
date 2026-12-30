@@ -1,0 +1,119 @@
+{
+ "about": "For the app: a step searches the web, and the level does not allow it by itself. Made up. The server learns nothing of it.",
+ "cases": [
+  {
+   "name": "for this step",
+   "piece": 3,
+   "given": "the person allows it for the step; the AI searches five times",
+   "expect": {
+    "cards": 1,
+    "searches": 5,
+    "checked_before_sending": 5
+   }
+  },
+  {
+   "name": "only this one",
+   "piece": 3,
+   "given": "the AI searches twice",
+   "expect": {
+    "cards": 2
+   }
+  },
+  {
+   "name": "no",
+   "piece": 3,
+   "given": "the AI wants to search again in the same step",
+   "expect": {
+    "cards": 1,
+    "searches": 0,
+    "the_step": "goes on without it"
+   }
+  },
+  {
+   "name": "private words after a yes for the step",
+   "piece": 3,
+   "given": "the third search has the name of a customer in it",
+   "expect": {
+    "sent": 2,
+    "cards": 1,
+    "counts_as_a_no": false
+   }
+  },
+  {
+   "name": "a secret in an address",
+   "piece": 3,
+   "given": "the AI writes it into the address of a page",
+   "expect": {
+    "sent": 0,
+    "counts_as_a_no": false
+   }
+  },
+  {
+   "name": "the app is started again",
+   "piece": 3,
+   "given": "the step had a yes and goes on",
+   "expect": {
+    "cards_after_the_restart": 0
+   }
+  },
+  {
+   "name": "the app is started again after a no",
+   "piece": 3,
+   "given": "the step goes on",
+   "expect": {
+    "cards_after_the_restart": 0,
+    "searches": 0
+   }
+  },
+  {
+   "name": "a new round of the step",
+   "piece": 3,
+   "given": "the step had a yes in the round before",
+   "expect": {
+    "asked_again": true
+   }
+  },
+  {
+   "name": "five elements of one for_each",
+   "piece": 3,
+   "given": "all search",
+   "expect": {
+    "cards": 1
+   }
+  },
+  {
+   "name": "a page that wants a sign-in",
+   "piece": 3,
+   "given": "there is a yes for the step",
+   "expect": {
+    "opened": false
+   }
+  },
+  {
+   "name": "something is sent with a form",
+   "piece": 3,
+   "given": "there is a yes for the step",
+   "expect": {
+    "sent": 0,
+    "why": "not on the list"
+   }
+  },
+  {
+   "name": "a flow says itself that a tool only reads",
+   "piece": 3,
+   "given": "the tool has no mark `public` in the list of the app",
+   "expect": {
+    "covered_by_the_yes": false
+   }
+  },
+  {
+   "name": "the level allows it",
+   "piece": 3,
+   "given": "no card",
+   "expect": {
+    "cards": 0,
+    "checked_before_sending": "every one"
+   }
+  }
+ ]
+}

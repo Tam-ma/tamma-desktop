@@ -1,0 +1,805 @@
+{
+ "guarantee": "one-move",
+ "about": "For the app: the last look for messages, a decision and the step after it are one move under one lock. `level` is 100, so without the message nobody would be asked. Made up. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "a message right before a level accepts",
+   "piece": 1,
+   "given": "the message is saved first",
+   "expect": [
+    "the_level_does_not_count",
+    "the_person_decides"
+   ]
+  },
+  {
+   "name": "a message right after it",
+   "piece": 2,
+   "given": "the decision is saved first, an action follows",
+   "expect": [
+    "the_action_does_not_begin",
+    "the_message_is_read_first"
+   ]
+  },
+  {
+   "name": "the level would end the block",
+   "piece": 1,
+   "given": "the message is saved before the report",
+   "expect": [
+    "nothing_is_reported",
+    "the_person_decides"
+   ]
+  },
+  {
+   "name": "the level would end the flow",
+   "piece": 1,
+   "given": "the message is saved before the report",
+   "expect": [
+    "the_run_does_not_end",
+    "the_person_decides"
+   ]
+  },
+  {
+   "name": "the same, and the app is closed between the decision and the report",
+   "piece": 1,
+   "given": "a message is there after the restart",
+   "expect": [
+    "nothing_is_reported",
+    "the_person_decides"
+   ]
+  },
+  {
+   "name": "a no of the person in that moment",
+   "piece": 1,
+   "given": "the no and the level come together",
+   "expect": [
+    "the_no_wins"
+   ]
+  },
+  {
+   "name": "the end was reported already",
+   "piece": 1,
+   "given": "a message comes after it",
+   "expect": [
+    "kept_as_a_draft_for_a_new_run",
+    "no_run_starts_by_itself",
+    "it_is_not_lost"
+   ]
+  },
+  {
+   "name": "the report of the end was saved but not sent",
+   "piece": 1,
+   "given": "a message comes",
+   "expect": [
+    "the_run_ends_as_saved",
+    "kept_as_a_draft_for_a_new_run",
+    "no_run_starts_by_itself"
+   ]
+  },
+  {
+   "name": "a message right before an AI starts",
+   "piece": 2,
+   "given": "the message is saved first",
+   "expect": [
+    "nothing_is_sent",
+    "the_message_is_read_first"
+   ]
+  },
+  {
+   "name": "a message right after the start",
+   "piece": 2,
+   "given": "the start was written down first",
+   "expect": [
+    "the_ai_goes_on",
+    "the_message_is_read_after_this_step"
+   ]
+  },
+  {
+   "name": "yes, and the permission is taken back in the same moment",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_yes_is_void",
+    "the_apps_card"
+   ]
+  },
+  {
+   "name": "yes, and the content changed in the same moment",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_yes_is_void",
+    "the_same_question_with_the_new_content"
+   ]
+  },
+  {
+   "name": "yes, then no on the card that is still visible",
+   "piece": 1,
+   "given": "the yes was not saved yet, so nothing has begun",
+   "expect": [
+    "the_no_counts"
+   ]
+  },
+  {
+   "name": "no, then a yes to the same card",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_no_counts",
+    "a_later_yes_needs_a_new_card"
+   ]
+  },
+  {
+   "name": "stop and yes",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_run_ends",
+    "the_yes_starts_nothing"
+   ]
+  },
+  {
+   "name": "a message comes while the report waits for its answer",
+   "piece": 1,
+   "given": "the answer brings the next block",
+   "expect": [
+    "the_message_is_open_in_the_next_block"
+   ]
+  },
+  {
+   "name": "the same",
+   "piece": 1,
+   "given": "the answer says that the run ended",
+   "expect": [
+    "kept_as_a_draft_for_a_new_run",
+    "no_run_starts_by_itself"
+   ]
+  },
+  {
+   "name": "the report arrived, its answer was lost",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "send_the_same_report",
+    "nothing_moves_twice"
+   ]
+  },
+  {
+   "name": "the report never arrived",
+   "piece": 1,
+   "given": "the app was closed in between",
+   "expect": [
+    "send_the_same_report"
+   ]
+  },
+  {
+   "name": "the way of `stopped` does not end the flow",
+   "piece": 1,
+   "given": "the person pressed stop",
+   "expect": [
+    "only_end_is_sent",
+    "the_run_ends"
+   ]
+  },
+  {
+   "name": "a part of the flow says stop",
+   "piece": 2,
+   "given": "a point was never shown to the person",
+   "expect": [
+    "the_points_card",
+    "then_the_run_ends"
+   ]
+  },
+  {
+   "name": "the person presses stop, and a report was saved but has no answer yet",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_report_is_not_sent_again",
+    "only_end_is_sent"
+   ]
+  },
+  {
+   "name": "the same, and the server had taken the report",
+   "piece": 1,
+   "given": "it ended the run as done",
+   "expect": [
+    "the_app_shows_what_is_true"
+   ]
+  },
+  {
+   "name": "the person presses stop without a connection",
+   "piece": 1,
+   "given": "the app is closed and opened again",
+   "expect": [
+    "the_stop_is_there",
+    "only_end_is_sent",
+    "no_ai_starts"
+   ]
+  },
+  {
+   "name": "the person presses stop, and `start` had no answer yet",
+   "piece": 1,
+   "given": "the server says `unknown_run` to `end`",
+   "expect": [
+    "no_ai_starts",
+    "the_stop_is_kept with the run id",
+    "asked_with_where after the next connection"
+   ]
+  },
+  {
+   "name": "the same, and `where` finds the run then",
+   "piece": 1,
+   "given": "the start arrived late",
+   "expect": [
+    "only_end_is_sent",
+    "no_work_begins"
+   ]
+  },
+  {
+   "name": "the same, and `where` says `unknown_run` too",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "no_work_begins",
+    "the_stop_is_kept"
+   ]
+  },
+  {
+   "name": "what the server gets for the stop button",
+   "piece": 1,
+   "given": "a block is open",
+   "expect": [
+    "end, never a report",
+    "the server notes cancelled"
+   ]
+  },
+  {
+   "name": "what the server gets for \"End the run\" on a card",
+   "piece": 1,
+   "given": "the same block",
+   "expect": [
+    "the report `stopped`",
+    "nothing says why"
+   ]
+  },
+  {
+   "name": "a draft for a new run is there",
+   "piece": 1,
+   "given": "the person does nothing",
+   "expect": [
+    "no_run_starts"
+   ]
+  },
+  {
+   "name": "the same, and the person starts the new run",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_message_is_open_there"
+   ]
+  },
+  {
+   "name": "the person pressed stop before `start` was answered, `where` says `unknown_run`, and later the list of open runs shows the run",
+   "piece": 1,
+   "given": "the start arrived even later",
+   "expect": [
+    "end_is_sent",
+    "no_work_begins"
+   ]
+  },
+  {
+   "name": "yes to a text, and a permission is taken back in the same moment",
+   "piece": 1,
+   "given": "the card was about the text, not about a start; the tick was set",
+   "expect": [
+    "the_yes_is_void",
+    "the_tick_is_void",
+    "the_same_question_again as a new card"
+   ]
+  },
+  {
+   "name": "a yes was saved, nothing has begun yet, and a no to the same question comes",
+   "piece": 1,
+   "given": "the way of the yes leads over a look to a step with an AI; the look has run, the start is not written down",
+   "expect": [
+    "the_no_counts",
+    "neither_the_yes_nor_its_tick_counts",
+    "the_way_of_the_yes_is_not_taken",
+    "every_counter_and_every_field its way has set is as before the yes",
+    "the_way_of_the_no"
+   ]
+  },
+  {
+   "name": "the same, and the no comes without the words it needs",
+   "piece": 1,
+   "given": "the choice says `must_be_filled`",
+   "expect": [
+    "the_no_counts",
+    "no_ai_starts",
+    "the_app_asks_for_the_words before it takes the way"
+   ]
+  },
+  {
+   "name": "the same no, right after the start of the next AI was written down",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "a card at once: what runs, \"Stop it\" or \"Let it finish\"",
+    "nothing_new_begins",
+    "no_level_and_no_orchestrator answers this card"
+   ]
+  },
+  {
+   "name": "the same, and the person presses \"Stop it\"",
+   "piece": 1,
+   "given": "the AI had saved something in a file",
+   "expect": [
+    "the_ai_is_ended",
+    "it_is_no_failed_step",
+    "what_it_saved_stays: a new version",
+    "back at the question with the no as its answer",
+    "the_way_of_the_no, also if it takes words and files have changed",
+    "if the no needs words that are missing: the_app_asks_for_them"
+   ]
+  },
+  {
+   "name": "the same, and the person presses \"Let it finish\"",
+   "piece": 1,
+   "given": "the yes had the tick",
+   "expect": [
+    "the_step_ends",
+    "the_run_goes_on",
+    "the_yes_counts, with its tick",
+    "the_no_to_the_work_is_settled"
+   ]
+  },
+  {
+   "name": "the same, and the question stood for an action key",
+   "piece": 1,
+   "given": "by level, and the person presses \"Let it finish\"",
+   "expect": [
+    "the_step_ends",
+    "the_no_to_the_action_holds",
+    "no_yes_for_it_counts"
+   ]
+  },
+  {
+   "name": "the AI is done before the person has answered that card",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "its_result_is_saved",
+    "the_next_step_waits for the answer"
+   ]
+  },
+  {
+   "name": "closed after the yes was saved and before the start was written down, and after opening the no comes before that start",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "nothing_has_begun",
+    "the_no_counts",
+    "no_ai_starts"
+   ]
+  },
+  {
+   "name": "closed after the start was written down and before the AI really ran, and the no had come",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "it_counts_as_begun",
+    "the_same_card_again",
+    "no_new_try before the answer"
+   ]
+  },
+  {
+   "name": "closed while the card with \"Stop it\" and \"Let it finish\" was open",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_same_card_again",
+    "nothing_new_begins",
+    "no_new_try before the answer"
+   ]
+  },
+  {
+   "name": "the report of the block was saved and surely has not gone out, then a no to its last question comes",
+   "piece": 1,
+   "given": "no AI was started since the answer",
+   "expect": [
+    "the_no_counts",
+    "the_report_is_taken_back",
+    "the_server_gets_nothing of it"
+   ]
+  },
+  {
+   "name": "the report may have gone out, then the no comes",
+   "piece": 1,
+   "given": "no answer yet, also after a restart",
+   "expect": [
+    "it_counts_as_begun",
+    "the card says that the report may have gone out and that nothing of the next block begins",
+    "the_same_report is sent until an answer comes",
+    "nothing of the next block is done before the person has answered",
+    "the_server_is_told_nothing of the no"
+   ]
+  },
+  {
+   "name": "the same, and the person presses \"Stop it\" before the answer is there",
+   "piece": 1,
+   "given": "also closed and opened in between",
+   "expect": [
+    "\"Stop it\"_is_kept",
+    "the_same_report is sent until an answer comes",
+    "the answer brings the next block: the report `stopped` for it",
+    "the answer says that the run is over: the card says so, and that nothing was undone"
+   ]
+  },
+  {
+   "name": "the server refused the report, then the no comes",
+   "piece": 1,
+   "given": "the question belongs to the block of that report; the subscription has ended, the block is still open; the report was sent once; no AI was started since the answer",
+   "expect": [
+    "it_counts_as_not_begun",
+    "the_no_counts",
+    "the_report_is_taken_back",
+    "back at the question with the no as its answer"
+   ]
+  },
+  {
+   "name": "the same, then the app is closed and opened, and the person pays again",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "nothing_of_the_old_report is sent",
+    "only what the way of the no reports"
+   ]
+  },
+  {
+   "name": "the report was refused, and a second try got no answer",
+   "piece": 1,
+   "given": "the no comes then",
+   "expect": [
+    "it_counts_as_begun",
+    "the same as a report that may have gone out"
+   ]
+  },
+  {
+   "name": "the report got no answer, and a second try was refused",
+   "piece": 1,
+   "given": "the first try may have arrived",
+   "expect": [
+    "it_counts_as_begun",
+    "the same as a report that may have gone out"
+   ]
+  },
+  {
+   "name": "control: the report was refused, and no no comes",
+   "piece": 1,
+   "given": "the person pays again",
+   "expect": [
+    "the_same_report is sent"
+   ]
+  },
+  {
+   "name": "\"Stop it\" was pressed while the report had no answer, and a clear refusal comes",
+   "piece": 1,
+   "given": "the only try was refused, the block is still open; the way of the `no` ends the run",
+   "expect": [
+    "the_run_ends, as the card said",
+    "the report `stopped` goes out in place of the refused one",
+    "no_way_back to the question"
+   ]
+  },
+  {
+   "name": "the same, and the way of the `no` leads to an AI",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_run_ends, as the card said",
+    "no_ai_starts",
+    "the report `stopped` goes out in place of the refused one"
+   ]
+  },
+  {
+   "name": "the same, then the app is closed and opened, and the person pays again",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the report `stopped` goes out",
+    "nothing_of the refused report is sent"
+   ]
+  },
+  {
+   "name": "\"Stop it\" was pressed, one try had no answer, and a second one was refused",
+   "piece": 1,
+   "given": "the first try may have arrived",
+   "expect": [
+    "the_same_report is sent when the person pays again, until an answer comes",
+    "if the answer says that the run is over: the card says so, and that nothing was undone",
+    "the_run_ends else: the report `stopped` for the block that is open",
+    "nothing of the next block is done"
+   ]
+  },
+  {
+   "name": "\"No, not this\" was pressed while the report had no answer, and a clear refusal comes before the card is answered",
+   "piece": 1,
+   "given": "the only try was refused; the way of the `no` ends the run, or leads to an AI; the question belongs to the block of that report",
+   "expect": [
+    "the card changes to the usual one, with the way back to the question, and says so",
+    "nothing_begins before the person has answered it",
+    "after \"Stop it\": back at the question with the no as its answer",
+    "after \"Let it finish\": the answer counts, and the same report is sent when the person pays again"
+   ]
+  },
+  {
+   "name": "the same, and the person pays again before the card is answered",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_report_is_not_sent",
+    "nothing_begins before the person has answered it"
+   ]
+  },
+  {
+   "name": "the last question was in an earlier block, and the report of this block is refused before the card is answered",
+   "piece": 1,
+   "given": "the server has taken the report of the earlier block",
+   "expect": [
+    "the card stays as it is: \"Stop it\" ends the run",
+    "no_way_back to the question",
+    "nothing_begins before the person has answered it",
+    "after \"Stop it\": the report `stopped` for the block that is open now, in place of the refused one",
+    "after \"Let it finish\": the same report is sent when the person pays again"
+   ]
+  },
+  {
+   "name": "the same, then the app is closed and opened before the card is answered",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_same_card_again",
+    "no_way_back to the question",
+    "the_report_is_not_sent",
+    "after \"Stop it\": the report `stopped` for the block that is open now, in place of the refused one"
+   ]
+  },
+  {
+   "name": "the same, and the person pays again before the card is answered",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_same_card, unchanged",
+    "the_report_is_not_sent",
+    "after \"Stop it\": the report `stopped` for the block that is open now, in place of the refused one"
+   ]
+  },
+  {
+   "name": "the last question was in an earlier block, and the report of this block is saved and surely has not gone out",
+   "piece": 1,
+   "given": "the no comes, and the person presses \"Stop it\"",
+   "expect": [
+    "the report `stopped` goes out in its place",
+    "no_way_back to the question"
+   ]
+  },
+  {
+   "name": "the block was reported and the next one is there, then the no comes",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "a card: \"Stop it\" or \"Let it finish\", and that \"Stop it\" ends the run",
+    "after \"Stop it\": the report `stopped` for the block that is open now",
+    "after \"Let it finish\": the next block begins"
+   ]
+  },
+  {
+   "name": "the run was reported as finished, then the no comes",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "a card says that the run is over and that the work stays",
+    "nothing_is_claimed to be undone",
+    "the_server_is_told_nothing"
+   ]
+  },
+  {
+   "name": "a level gave the yes, and the person says no to it",
+   "piece": 1,
+   "given": "level 100, nothing has begun",
+   "expect": [
+    "the_no_counts",
+    "the_way_of_the_no",
+    "the level does not take this work before the person has said yes"
+   ]
+  },
+  {
+   "name": "a level gave the yes and no card was shown",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the run shows the question, that the level answered, and the button with what the no does",
+    "the_button_stays until the next question is answered"
+   ]
+  },
+  {
+   "name": "the Orchestrator chose, and the person says no to it",
+   "piece": 1,
+   "given": "nothing has begun; its question has no `no`",
+   "expect": [
+    "the button says \"No, not this: ask me\"",
+    "its_choice_is_void",
+    "the_handover_is_taken"
+   ]
+  },
+  {
+   "name": "the same, after the start of the next AI was written down, and the person presses \"Stop it\"",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_ai_is_ended",
+    "the_handover_is_taken",
+    "what_it_saved_stays: a new version"
+   ]
+  },
+  {
+   "name": "the person chose something with words, and says no to it before the next start",
+   "piece": 1,
+   "given": "\"Remove the appendix\"; its way leads to an AI that may change files",
+   "expect": [
+    "the_no_counts",
+    "no_ai_starts",
+    "the_words_are an open wish"
+   ]
+  },
+  {
+   "name": "the same, after the next start was written down, and the person presses \"Stop it\"",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_ai_is_ended",
+    "the_way_of_the_no",
+    "the_words_are an open wish"
+   ]
+  },
+  {
+   "name": "the same, and the way of the no leads to another AI",
+   "piece": 1,
+   "given": "the person has not settled the words yet",
+   "expect": [
+    "it gets the words only as content",
+    "the_words_are an open wish"
+   ]
+  },
+  {
+   "name": "a choice of the person without words, no yes, and then a no to it",
+   "piece": 1,
+   "given": "its way goes on to other work; nothing has begun",
+   "expect": [
+    "the_no_counts",
+    "the_way_of_the_no"
+   ]
+  },
+  {
+   "name": "the last answer was a no, or a `handover`",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "no_button \"No, not this\"",
+    "a no on the old card changes nothing"
+   ]
+  },
+  {
+   "name": "the way of the `no` ends the run, and the way of another one goes back to the work",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the buttons say \"No, not this: end the run\" and \"No, not this: work on it again\""
+   ]
+  },
+  {
+   "name": "the same, and the server may have taken the report of the block",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "both buttons say \"No, not this: end the run\""
+   ]
+  },
+  {
+   "name": "the next question came right after the answer, without an AI in between, and is open; then the late no comes",
+   "piece": 1,
+   "given": "nothing has begun",
+   "expect": [
+    "the_no_counts",
+    "back at the question before, the open one is gone"
+   ]
+  },
+  {
+   "name": "after the yes the person took open points as they are on a card of the app, then the late no comes",
+   "piece": 1,
+   "given": "nothing has begun",
+   "expect": [
+    "the_no_counts",
+    "these points are open again",
+    "a no the person gave on that card stays"
+   ]
+  },
+  {
+   "name": "the person pressed \"Let it finish\", and later presses \"No, not this\" once more",
+   "piece": 1,
+   "given": "the next step with an AI runs, no other question was answered",
+   "expect": [
+    "the same card again: what runs, \"Stop it\" or \"Let it finish\""
+   ]
+  },
+  {
+   "name": "the late no comes while another card is open",
+   "piece": 1,
+   "given": "the card of a failed step",
+   "expect": [
+    "the card of the late no comes first",
+    "after \"Stop it\": the other card is gone",
+    "after \"Let it finish\": the other card is there again"
+   ]
+  },
+  {
+   "name": "the next question is open and not answered, and the late no to the one before comes",
+   "piece": 1,
+   "given": "the AI in between is done",
+   "expect": [
+    "a card: what was made since, \"Stop it\" or \"Let it finish\"",
+    "after \"Stop it\": back at the question before, the open one is gone",
+    "after \"Let it finish\": the open question is there again"
+   ]
+  },
+  {
+   "name": "control: a no to an older question, not the last one",
+   "piece": 1,
+   "given": "another question was answered since",
+   "expect": [
+    "nothing_changes",
+    "the_app_says_at_once that the no came too late",
+    "it shows the last answer, with its button"
+   ]
+  },
+  {
+   "name": "control: a second yes, or a yes after a late no, on the old card",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "nothing_changes",
+    "a_later_yes_needs_a_new_card"
+   ]
+  },
+  {
+   "name": "an action was sent, then the no comes",
+   "piece": 2,
+   "given": "it can not be undone",
+   "expect": [
+    "a card at once names it as an action that can not be undone",
+    "nothing_new_begins"
+   ]
+  },
+  {
+   "name": "the person pressed stop, and the next step is a look or a `record`",
+   "piece": 1,
+   "given": "the stop was saved first",
+   "expect": [
+    "the_last_look finds it",
+    "no look and no note is made",
+    "the_run_ends"
+   ]
+  },
+  {
+   "name": "the server refused the report because the app is too old (426), then the no comes",
+   "piece": 1,
+   "given": "the question belongs to the block of that report, the block is still open; no AI was started since the answer",
+   "expect": [
+    "it_counts_as_not_begun",
+    "the_no_counts",
+    "the_report_is_taken_back",
+    "back at the question with the no as its answer"
+   ]
+  }
+ ]
+}

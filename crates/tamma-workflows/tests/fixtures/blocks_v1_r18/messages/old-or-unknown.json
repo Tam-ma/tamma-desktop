@@ -1,0 +1,164 @@
+{
+ "guarantee": "old-or-unknown",
+ "about": "For the app and the server: a flow in another version of the form, or with something this app has not got yet. Made up. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "the list of flows names another `form_version`",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "not_offered",
+    "this version of Tamma can not do that yet"
+   ]
+  },
+  {
+   "name": "the answer to `start` has another `form_version`, or none",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "nothing_of_it_is_done",
+    "end_the_run",
+    "the_same_sentence"
+   ]
+  },
+  {
+   "name": "the piece is higher than the one of the app",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "not_offered"
+   ]
+  },
+  {
+   "name": "a kind of step the app does not know",
+   "piece": 1,
+   "given": "the version is right",
+   "expect": [
+    "nothing_of_the_block_is_done",
+    "end_the_run"
+   ]
+  },
+  {
+   "name": "the server knows only the old way",
+   "piece": 1,
+   "given": "`start` gets no answer that knows the form",
+   "expect": [
+    "the_flow_is_not_started_the_old_way if it is written in the new form"
+   ]
+  },
+  {
+   "name": "a flow that was always in the old form",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_old_way_as_today"
+   ]
+  },
+  {
+   "name": "a second app or an older one gets the block",
+   "piece": 1,
+   "given": "the list said piece 1, the block needs more",
+   "expect": [
+    "nothing_of_the_block_is_done",
+    "end_the_run"
+   ]
+  },
+  {
+   "name": "a newer version came between the list and `start`",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_version_in_the_answer_counts"
+   ]
+  },
+  {
+   "name": "the answer to `start` or `report` says a higher `piece` than the one of the app",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "nothing_of_the_block_is_done",
+    "end_the_run",
+    "the_same_sentence"
+   ]
+  },
+  {
+   "name": "the answer has no `piece`",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "nothing_of_the_block_is_done",
+    "end_the_run"
+   ]
+  },
+  {
+   "name": "a block asks and has two results besides `stopped`, a field or a counter with state",
+   "piece": 1,
+   "given": "the flow needs piece 1",
+   "expect": [
+    "nothing_of_the_block_is_done",
+    "end_the_run"
+   ]
+  },
+  {
+   "name": "a block comes back that asks",
+   "piece": 1,
+   "given": "it was opened before in this run with another `number`; whether anybody was asked in it makes no difference",
+   "expect": [
+    "nothing_of_the_block_is_done",
+    "end_the_run"
+   ]
+  },
+  {
+   "name": "the same block after a restart, with the same `number`",
+   "piece": 1,
+   "given": "it asks",
+   "expect": [
+    "it_is_worked_on"
+   ]
+  },
+  {
+   "name": "a block has two results besides `stopped` or a field, after one that asks or reads words",
+   "piece": 1,
+   "given": "that block was opened before in this run; whether anybody was asked in it makes no difference",
+   "expect": [
+    "nothing_of_the_block_is_done",
+    "end_the_run"
+   ]
+  },
+  {
+   "name": "a block with two results before any question",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "it_is_worked_on"
+   ]
+  },
+  {
+   "name": "the same, and the person answered a card of the app in an earlier block",
+   "piece": 1,
+   "given": "no earlier block asks by its form",
+   "expect": [
+    "it_is_worked_on"
+   ]
+  },
+  {
+   "name": "a level answered the question of an earlier block, and this one has two results",
+   "piece": 1,
+   "given": "nobody was asked",
+   "expect": [
+    "nothing_of_the_block_is_done",
+    "end_the_run"
+   ]
+  },
+  {
+   "name": "`done_when` in a block has a word the app doesn't know",
+   "piece": 1,
+   "given": "such as `changed_files` or a wish in words",
+   "expect": [
+    "nothing_of_the_block_is_done",
+    "end_the_run",
+    "never_guessed"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,736 @@
+{
+ "guarantee": "step-broke-off",
+ "about": "For the app: a step gave no usable result, or a task says `failed`. Made up. `opens`: the repair part the flow names. `standard_help`: the app's own help, where the flow names no way. `asks`: only the last part of it, the card of the person. `own_way`: the step's own result counts, nothing is repaired. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "the AI stopped answering",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "ai_broke_off",
+   "expect": "opens"
+  },
+  {
+   "name": "no account may be used",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "no_account",
+   "expect": "the app's card before an AI starts, no repair"
+  },
+  {
+   "name": "the answer can't be used",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "unusable_answer",
+   "expect": "opens"
+  },
+  {
+   "name": "the step names another part",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_files",
+   "what": "tool_did_not_start",
+   "expect": "opens recover_files"
+  },
+  {
+   "name": "the step names none",
+   "piece": 1,
+   "step": "look",
+   "on_failed": "none",
+   "what": "tool_did_not_start",
+   "expect": "standard_help"
+  },
+  {
+   "name": "the flow names no part",
+   "piece": 1,
+   "step": "task",
+   "on_failed": null,
+   "what": "ai_broke_off",
+   "expect": "standard_help"
+  },
+  {
+   "name": "a check found mistakes",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "result:check_failed",
+   "expect": "own_way"
+  },
+  {
+   "name": "the person said no",
+   "piece": 3,
+   "step": "do",
+   "on_failed": "recover_here",
+   "what": "result:refused",
+   "expect": "own_way"
+  },
+  {
+   "name": "nobody knows whether the push went out",
+   "piece": 3,
+   "step": "do",
+   "on_failed": "recover_here",
+   "what": "result:unknown",
+   "expect": "own_way"
+  },
+  {
+   "name": "the step broke off after its commit began",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "ai_broke_off",
+   "open_matter": "commit",
+   "first": "look_at_the_open_matter",
+   "never": "commit_again",
+   "expect": "opens"
+  },
+  {
+   "name": "a step of the repair broke off",
+   "piece": 3,
+   "step": "look",
+   "inside": "recover_here",
+   "what": "tool_did_not_start",
+   "expect": "asks"
+  },
+  {
+   "name": "the third pause is used up",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "ai_broke_off",
+   "used": {
+    "pauses": 3
+   },
+   "then": "ask_person",
+   "expect": "opens"
+  },
+  {
+   "name": "the same after a restart",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "ai_broke_off",
+   "used": {
+    "pauses": 3
+   },
+   "restart": true,
+   "then": "ask_person",
+   "expect": "opens"
+  },
+  {
+   "name": "the same after a message that changed nothing",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "ai_broke_off",
+   "used": {
+    "pauses": 3
+   },
+   "message": "go_on",
+   "then": "ask_person",
+   "expect": "opens"
+  },
+  {
+   "name": "another step breaks off",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "ai_broke_off",
+   "used": {
+    "pauses": 0
+   },
+   "used_by_other_steps": {
+    "pauses": 3
+   },
+   "then": "wait",
+   "expect": "opens"
+  },
+  {
+   "name": "the step got through in between",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "ai_broke_off",
+   "used_before_it_got_through": {
+    "pauses": 3
+   },
+   "used": {
+    "pauses": 0
+   },
+   "then": "wait",
+   "expect": "opens"
+  },
+  {
+   "name": "the next thing of a list",
+   "piece": 3,
+   "step": "task",
+   "of": "comments",
+   "on_failed": "recover_here",
+   "what": "ai_broke_off",
+   "used": {
+    "pauses": 0
+   },
+   "used_by_the_thing_before": {
+    "pauses": 3
+   },
+   "then": "wait",
+   "expect": "opens"
+  },
+  {
+   "name": "a message comes during the repair",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "ai_broke_off",
+   "message": "go_on",
+   "then": "read_the_message, back into the repair",
+   "expect": "opens"
+  },
+  {
+   "name": "the person goes on without the AI",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "ai_broke_off",
+   "ends": "not_allowed",
+   "then": "the way of `not_allowed` of the step",
+   "expect": "opens"
+  },
+  {
+   "name": "the person says the work changes",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "ai_broke_off",
+   "ends": "it_changes_the_work",
+   "then": "the option the block names for it",
+   "expect": "opens"
+  },
+  {
+   "name": "the repair ends with `not_allowed`, but the step has no AI",
+   "piece": 3,
+   "step": "look",
+   "on_failed": "recover_here",
+   "what": "tool_did_not_start",
+   "ends": "not_allowed",
+   "expect": "asks"
+  },
+  {
+   "name": "the repair ends with `again`, and the permission is gone",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "ai_broke_off",
+   "ends": "again",
+   "then": "nothing_is_sent, the app's card",
+   "expect": "opens"
+  },
+  {
+   "name": "the AI wasn't allowed to start",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "result:not_allowed",
+   "expect": "own_way"
+  },
+  {
+   "name": "a step breaks off while a message is read",
+   "piece": 2,
+   "step": "look",
+   "inside": "your_message",
+   "what": "tool_did_not_start",
+   "expect": "asks"
+  },
+  {
+   "name": "two parts of the step are saved, a third one is new",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "ai_broke_off",
+   "used": {
+    "pauses": 0
+   },
+   "used_before_the_new_part": {
+    "pauses": 3
+   },
+   "then": "wait",
+   "expect": "opens"
+  },
+  {
+   "name": "the same part is saved a second time",
+   "piece": 3,
+   "step": "task",
+   "on_failed": "recover_here",
+   "what": "ai_broke_off",
+   "used": {
+    "pauses": 3
+   },
+   "then": "ask_person",
+   "expect": "opens"
+  },
+  {
+   "name": "the first step can not work, and there is no result yet",
+   "piece": 1,
+   "step": "task",
+   "on_failed": null,
+   "what": "ai_broke_off",
+   "tries_so_far": 0,
+   "expect": "standard_help"
+  },
+  {
+   "name": "the own card is answered with: end the run",
+   "piece": 1,
+   "step": "task",
+   "on_failed": null,
+   "what": "ai_broke_off",
+   "answer": "end_the_run",
+   "expect": "standard_help, then the block ends as `stopped`"
+  },
+  {
+   "name": "the flow says none",
+   "piece": 1,
+   "step": "task",
+   "on_failed": "none",
+   "what": "ai_broke_off",
+   "expect": "standard_help"
+  },
+  {
+   "name": "a check saves something and breaks off, again and again",
+   "piece": 1,
+   "step": "task",
+   "what": "ai_broke_off",
+   "tries": 2,
+   "expect": "3 starts, then the Orchestrator or the card: a check makes no work, so nothing starts its count again"
+  },
+  {
+   "name": "a step without a title gave a part, and somebody took it",
+   "piece": 1,
+   "step": "task",
+   "what": "part",
+   "expect": "the report names it `block/step`"
+  },
+  {
+   "name": "the flow has ways of its own, and the report about the failure fails too",
+   "piece": 1,
+   "step": "task",
+   "what": "result:failed",
+   "expect": "a card about the report: write the report again, try the draft again, end the run"
+  },
+  {
+   "name": "the same flow, and the report was written",
+   "piece": 1,
+   "step": "task",
+   "what": "result:done",
+   "expect": "the draft is still missing, so the card of the points comes before the end"
+  },
+  {
+   "name": "the Orchestrator helped once, the step failed again and nothing new was saved; the flow has a way of its own for `failed`",
+   "piece": 1,
+   "step": "task",
+   "what": "result:failed",
+   "expect": "the flow's way is taken; if the step comes again and breaks off, the person's card comes, the Orchestrator doesn't help a second time"
+  },
+  {
+   "name": "the Orchestrator said \"Check again\", and the result didn't count either",
+   "piece": 1,
+   "step": "task",
+   "what": "ai_broke_off",
+   "expect": "no progress: for a check only a result that counts is progress, so the person's card comes"
+  },
+  {
+   "name": "the Orchestrator helped once without progress, and a question of the flow leads to the step again: the person answered with words",
+   "piece": 1,
+   "step": "task",
+   "on_failed": null,
+   "what": "ai_broke_off",
+   "expect": "standard_help, and the Orchestrator may help again, like after \"Give a direction\"; only this count starts again"
+  },
+  {
+   "name": "the same, but the way of the answer comes first to an earlier step, and this one breaks off later on the way",
+   "piece": 1,
+   "step": "task",
+   "on_failed": null,
+   "what": "ai_broke_off",
+   "expect": "standard_help, but the Orchestrator's help isn't given again: the person's card comes"
+  },
+  {
+   "name": "the Orchestrator helped once without progress, and a question of the flow leads to the step again: the person answered without words",
+   "piece": 1,
+   "step": "task",
+   "on_failed": null,
+   "what": "ai_broke_off",
+   "expect": "standard_help, but the Orchestrator's help isn't given again: the person's card comes"
+  },
+  {
+   "name": "the Orchestrator helped once without progress, and a question of the flow leads to the step again: a level answered",
+   "piece": 1,
+   "step": "task",
+   "on_failed": null,
+   "what": "ai_broke_off",
+   "expect": "standard_help, but the Orchestrator's help isn't given again: the person's card comes"
+  },
+  {
+   "name": "the Orchestrator helped once without progress, and a question of the flow leads to the step again: the Orchestrator answered",
+   "piece": 1,
+   "step": "task",
+   "on_failed": null,
+   "what": "ai_broke_off",
+   "expect": "standard_help, but the Orchestrator's help isn't given again: the person's card comes"
+  }
+ ],
+ "standard_help": [
+  {
+   "name": "the order",
+   "piece": 1,
+   "given": "2 tries of its own, the Orchestrator may answer",
+   "expect": [
+    "try 1",
+    "try 2",
+    "orchestrator",
+    "person"
+   ]
+  },
+  {
+   "name": "the Orchestrator may not answer, or can not start",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "own tries",
+    "person"
+   ]
+  },
+  {
+   "name": "the setting says no tries of its own",
+   "piece": 1,
+   "given": "0",
+   "expect": [
+    "orchestrator",
+    "person"
+   ]
+  },
+  {
+   "name": "a task ends with `failed` and the flow has no way for it",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "own tries",
+    "orchestrator",
+    "person"
+   ]
+  },
+  {
+   "name": "the flow has a way for `failed`",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the way of the flow"
+   ]
+  },
+  {
+   "name": "what the Orchestrator can choose",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "try_again",
+    "give_it_a_direction",
+    "ask_the_person"
+   ]
+  },
+  {
+   "name": "the card of the person",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "try_again",
+    "give_a_direction, with words",
+    "end_the_run"
+   ]
+  },
+  {
+   "name": "the flow has `without_it`",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "try_again",
+    "give_a_direction, with words",
+    "go_on_without_it",
+    "end_the_run"
+   ]
+  },
+  {
+   "name": "\"Try again\" of the person",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the count of tries starts again"
+   ]
+  },
+  {
+   "name": "a part of the step was saved",
+   "piece": 1,
+   "given": "one try was used before",
+   "expect": [
+    "the count of tries starts again"
+   ]
+  },
+  {
+   "name": "the same part is saved once more",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the count goes on"
+   ]
+  },
+  {
+   "name": "\"Go on without it\"",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the way in `without_it`",
+    "later cards say that this step is missing"
+   ]
+  },
+  {
+   "name": "\"End the run\"",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the block ends as `stopped`",
+    "the server can not tell why"
+   ]
+  },
+  {
+   "name": "an open wish",
+   "piece": 1,
+   "given": "the step says `failed`",
+   "expect": [
+    "no level and no Orchestrator ends or accepts anything"
+   ]
+  },
+  {
+   "name": "no AI may start for another try",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the app's card before an AI starts"
+   ]
+  },
+  {
+   "name": "the Orchestrator helped once, and nothing new was saved",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "person"
+   ]
+  },
+  {
+   "name": "the Orchestrator helped once, and the step saved a new part",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "own tries",
+    "orchestrator",
+    "person"
+   ]
+  },
+  {
+   "name": "five times helped, each time with a new part",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "goes_on: progress is never stopped by a count"
+   ]
+  },
+  {
+   "name": "the Orchestrator wants to give a direction, its level is too low",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "refused",
+    "person"
+   ]
+  },
+  {
+   "name": "the Orchestrator gives a direction",
+   "piece": 1,
+   "given": "its level allows it",
+   "expect": [
+    "recorded_as_the_orchestrators",
+    "covers_no_safety_floor",
+    "answers_no_question_of_the_person"
+   ]
+  },
+  {
+   "name": "a direction of the person, and the step fails again",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "own tries",
+    "orchestrator",
+    "person"
+   ]
+  },
+  {
+   "name": "the step failed and was tried again with success",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_open_point_is_gone"
+   ]
+  },
+  {
+   "name": "\"End the run\"",
+   "piece": 1,
+   "given": "two other points are open",
+   "expect": [
+    "nothing_more_is_asked"
+   ]
+  },
+  {
+   "name": "the block has two results or a field",
+   "piece": 1,
+   "given": "the step failed",
+   "expect": [
+    "\"give a direction\" is not offered",
+    "try_again",
+    "end_the_run"
+   ]
+  },
+  {
+   "name": "\"Go on without it\"",
+   "piece": 1,
+   "given": "two other points are open",
+   "expect": [
+    "only_this_failure_is_settled",
+    "the_report_names_what_is_missing"
+   ]
+  },
+  {
+   "name": "the flow goes in a circle",
+   "piece": 1,
+   "given": "a step comes again, nothing new was saved, no counter rose, the person did not answer",
+   "expect": [
+    "the_card \"This flow is going in a circle without getting further\"",
+    "go_on",
+    "end_the_run"
+   ]
+  },
+  {
+   "name": "the same, and the circle goes over three blocks",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_card \"This flow is going in a circle without getting further\"",
+    "go_on",
+    "end_the_run"
+   ]
+  },
+  {
+   "name": "the same, and only a level or the Orchestrator answered in it",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_card \"This flow is going in a circle without getting further\""
+   ]
+  },
+  {
+   "name": "the same, and something new was saved each time",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "goes_on: work that gets further is never stopped"
+   ]
+  },
+  {
+   "name": "the Orchestrator is left out because it can not be kept to its rules",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "person",
+    "the_card_says_why_in_one_line"
+   ]
+  },
+  {
+   "name": "a step that may change files broke off, and it had changed two of them",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "how_the_files_were_before is kept",
+    "the_changes_stay",
+    "the_next_try_gets the difference, and that it goes on from there",
+    "both_states_can_be_viewed"
+   ]
+  },
+  {
+   "name": "the same, and the next try did the first change once more",
+   "piece": 1,
+   "given": "nothing can surely prevent it",
+   "expect": [
+    "the_check_gets_the_difference_of_both_tries",
+    "both_tries_can_be_viewed"
+   ]
+  },
+  {
+   "name": "two tries broke off, then one succeeds",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "every_difference_is_kept",
+    "the_check_gets_all_of_it"
+   ]
+  },
+  {
+   "name": "an inner count decides a field, and the person answers a card of the app",
+   "piece": 1,
+   "given": "the start of an AI, \"Try again\" on a failed step",
+   "expect": [
+    "the_inner_count_goes_on",
+    "only_the_count_of_tries_starts_again",
+    "the_report_is_the_same_as_without_the_card"
+   ]
+  },
+  {
+   "name": "the same, and the person answers a question of the flow",
+   "piece": 1,
+   "given": "the block has one result and no field",
+   "expect": [
+    "the_inner_count_starts_again"
+   ]
+  },
+  {
+   "name": "\"Go on without it\" at a check",
+   "piece": 1,
+   "given": "",
+   "expect": [
+    "the_button_says that the app still tries a check of its own before the end"
+   ]
+  }
+ ],
+ "several_at_once": [
+  {
+   "name": "an action may have begun, and the permission is gone",
+   "piece": 2,
+   "given": "",
+   "expect": "unknown"
+  },
+  {
+   "name": "the permission is gone, and a usable result was saved",
+   "piece": 1,
+   "given": "",
+   "expect": "not_allowed, the saved result stays on this computer"
+  },
+  {
+   "name": "a usable result, and the AI broke off after it",
+   "piece": 1,
+   "given": "",
+   "expect": "the result"
+  },
+  {
+   "name": "no usable result",
+   "piece": 1,
+   "given": "",
+   "expect": "failed"
+  }
+ ]
+}

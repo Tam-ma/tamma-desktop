@@ -1,0 +1,55 @@
+{
+ "about": "For the app: the action `start_run` starts another flow as a run of its own. Made up. The server gets the usual `start` of the new run, from this app, and nothing about who caused it.",
+ "cases": [
+  {
+   "name": "two points with a yes",
+   "piece": 3,
+   "expect": {
+    "cards": 1,
+    "runs": 2
+   }
+  },
+  {
+   "name": "a no to one",
+   "piece": 3,
+   "answer": "no",
+   "expect": {
+    "runs": 0,
+    "the_no_is_kept_with": "the point"
+   }
+  },
+  {
+   "name": "a later run finds the same point",
+   "piece": 3,
+   "before": "no",
+   "expect": {
+    "offered_as_new": false,
+    "the_card_says": "you said no to this before"
+   }
+  },
+  {
+   "name": "the report at the end",
+   "piece": 3,
+   "expect": {
+    "names": "the runs that were started",
+    "says_how_they_ended": false
+   }
+  },
+  {
+   "name": "the first run has a yes to push",
+   "piece": 3,
+   "expect": {
+    "the_new_run_has_it": false
+   }
+  },
+  {
+   "name": "closed while it was starting",
+   "piece": 3,
+   "result": "unknown",
+   "expect": {
+    "looks_first": true,
+    "runs": 1
+   }
+  }
+ ]
+}

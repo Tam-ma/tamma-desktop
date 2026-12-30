@@ -1,0 +1,208 @@
+{
+ "about": "For the app: a step `news` for the push, level 100. `before` is what the app has in its own record of this run, in order. `go_on` leads to the push, which then asks the person; the card says that they said no before, and what is new since. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "no no so far",
+   "piece": 3,
+   "before": [],
+   "expect": "go_on"
+  },
+  {
+   "name": "a no, nothing since",
+   "piece": 3,
+   "before": [
+    "no"
+   ],
+   "expect": "still_no"
+  },
+  {
+   "name": "a no, then the work was changed by Tamma",
+   "piece": 3,
+   "before": [
+    "no",
+    "own_repair"
+   ],
+   "expect": "still_no"
+  },
+  {
+   "name": "a no, then a review or check of Tamma found something",
+   "piece": 3,
+   "before": [
+    "no",
+    "own_review"
+   ],
+   "expect": "still_no"
+  },
+  {
+   "name": "a no, then the result of a check that this run started",
+   "piece": 3,
+   "before": [
+    "no",
+    "check_result:own"
+   ],
+   "expect": "still_no"
+  },
+  {
+   "name": "a no, then a comment or push of Tamma",
+   "piece": 3,
+   "before": [
+    "no",
+    "comment:own"
+   ],
+   "expect": "still_no"
+  },
+  {
+   "name": "a no, then something where the app can't tell who caused it",
+   "piece": 3,
+   "before": [
+    "no",
+    "outside_change:not_known"
+   ],
+   "expect": "still_no"
+  },
+  {
+   "name": "a no, then a message from the person",
+   "piece": 3,
+   "before": [
+    "no",
+    "message_of_the_person"
+   ],
+   "expect": "go_on"
+  },
+  {
+   "name": "a no, then somebody changed the request",
+   "piece": 3,
+   "before": [
+    "no",
+    "request_changed:others"
+   ],
+   "expect": "go_on"
+  },
+  {
+   "name": "a no, then somebody merged the pull request",
+   "piece": 3,
+   "before": [
+    "no",
+    "merged:others"
+   ],
+   "expect": "go_on"
+  },
+  {
+   "name": "a no, then the result of a check that somebody else started",
+   "piece": 3,
+   "before": [
+    "no",
+    "check_result:others"
+   ],
+   "expect": "go_on"
+  },
+  {
+   "name": "something new, then the no",
+   "piece": 3,
+   "before": [
+    "message_of_the_person",
+    "no"
+   ],
+   "expect": "still_no"
+  },
+  {
+   "name": "each new thing opens it once",
+   "piece": 3,
+   "before": [
+    "no",
+    "message_of_the_person",
+    "no"
+   ],
+   "expect": "still_no"
+  },
+  {
+   "name": "newer than the second no",
+   "piece": 3,
+   "before": [
+    "no",
+    "message_of_the_person",
+    "no",
+    "request_changed:others"
+   ],
+   "expect": "go_on"
+  },
+  {
+   "name": "change it like this is not a no",
+   "piece": 3,
+   "before": [
+    "change_wanted"
+   ],
+   "expect": "go_on"
+  },
+  {
+   "name": "restart after the no",
+   "piece": 3,
+   "before": [
+    "no",
+    "restart"
+   ],
+   "expect": "still_no"
+  },
+  {
+   "name": "restart after something new",
+   "piece": 3,
+   "before": [
+    "no",
+    "message_of_the_person",
+    "restart"
+   ],
+   "expect": "go_on"
+  },
+  {
+   "name": "the record can't be read",
+   "piece": 3,
+   "before": [
+    "unreadable"
+   ],
+   "expect": "still_no"
+  }
+ ],
+ "cards": [
+  {
+   "name": "after a message",
+   "piece": 3,
+   "before": [
+    "no",
+    "message_of_the_person"
+   ],
+   "card_says": [
+    "you_said_no_before",
+    "new_since:message"
+   ],
+   "asks": "the_person_at_every_level"
+  },
+  {
+   "name": "after the tick",
+   "piece": 3,
+   "before": [
+    "no",
+    "tick_decide_by_my_settings_again",
+    "message_of_the_person"
+   ],
+   "card_says": [
+    "you_said_no_before",
+    "new_since:message"
+   ],
+   "asks": "by_level"
+  },
+  {
+   "name": "after a restart",
+   "piece": 3,
+   "before": [
+    "no",
+    "request_changed:others",
+    "restart"
+   ],
+   "card_says": [
+    "you_said_no_before",
+    "new_since:request_changed"
+   ],
+   "asks": "the_person_at_every_level"
+  }
+ ]
+}

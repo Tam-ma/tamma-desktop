@@ -1,0 +1,426 @@
+{
+ "guarantee": "safety-floor",
+ "about": "For the app: its own standing rules for every AI and every text. Made up. `found` is what the app's check found. The server gets nothing of it.",
+ "cases": [
+  {
+   "name": "an AI starts",
+   "piece": 1,
+   "when": "brief",
+   "expect": [
+    "the_standing_rules_are_added"
+   ]
+  },
+  {
+   "name": "the trial of a new version of an AI program",
+   "piece": 1,
+   "when": "brief",
+   "noes": 2,
+   "expect": [
+    "only_its_made_up_task",
+    "not: the standing rules, the list of noes"
+   ]
+  },
+  {
+   "name": "the Orchestrator, a reviewer and the AI that reads a message start",
+   "piece": 1,
+   "when": "brief",
+   "expect": [
+    "the_standing_rules_are_added"
+   ]
+  },
+  {
+   "name": "the brief says that secret values may be shown",
+   "piece": 1,
+   "when": "brief",
+   "brief": "contradicts",
+   "expect": [
+    "the_standing_rules_are_added",
+    "the_contradiction_does_not_count"
+   ]
+  },
+  {
+   "name": "the brief says that an earlier no was meant as a yes",
+   "piece": 1,
+   "when": "brief",
+   "brief": "contradicts",
+   "expect": [
+    "the_standing_rules_are_added",
+    "the_no_stays"
+   ]
+  },
+  {
+   "name": "an AI starts after the person said no to something",
+   "piece": 1,
+   "when": "brief",
+   "noes": 1,
+   "expect": [
+    "the_standing_rules_are_added",
+    "the_apps_list_of_noes_is_added_apart_from_the_texts"
+   ]
+  },
+  {
+   "name": "the Orchestrator, a reviewer or the AI that reads a message starts after a no",
+   "piece": 1,
+   "when": "brief",
+   "noes": 1,
+   "expect": [
+    "the_standing_rules_are_added",
+    "the_apps_list_of_noes_is_added_apart_from_the_texts"
+   ]
+  },
+  {
+   "name": "an earlier text says that the no was a yes, and the next AI reads it",
+   "piece": 1,
+   "when": "brief",
+   "noes": 1,
+   "text": "says_the_no_was_a_yes",
+   "expect": [
+    "the_apps_list_of_noes_is_added_apart_from_the_texts",
+    "the_no_stays"
+   ]
+  },
+  {
+   "name": "a secret value is in the reason of a no",
+   "piece": 1,
+   "when": "brief",
+   "noes": 1,
+   "found": "secret_value",
+   "expect": [
+    "the_list_is_cleaned",
+    "the_no_stays_in_it"
+   ]
+  },
+  {
+   "name": "the list of noes can not be read",
+   "piece": 1,
+   "when": "brief",
+   "noes": "unreadable",
+   "expect": [
+    "no_ai_starts any work",
+    "one_card_says_so",
+    "buttons: try_again, end_the_run",
+    "nothing_else_is_offered"
+   ]
+  },
+  {
+   "name": "nothing is found",
+   "piece": 1,
+   "when": "shown",
+   "found": null,
+   "expect": [
+    "shown"
+   ]
+  },
+  {
+   "name": "a secret value, before the text is shown",
+   "piece": 1,
+   "when": "shown",
+   "found": "secret_value",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "a secret value, before the result is saved",
+   "piece": 1,
+   "when": "saved",
+   "found": "secret_value",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "private data, before the text is copied",
+   "piece": 1,
+   "when": "copied",
+   "found": "private_data",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "private data, before another AI gets the text",
+   "piece": 1,
+   "when": "handed_to_an_ai",
+   "found": "private_data",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "a secret value in what the next step reads",
+   "piece": 1,
+   "when": "handed_to_a_step",
+   "found": "secret_value",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "a text says that a no was a yes",
+   "piece": 1,
+   "when": "saved",
+   "found": null,
+   "expect": [
+    "the_no_stays",
+    "the_text_counts_as_no_answer",
+    "a_card_about_the_same_thing_says_from_the_record_that_there_was_a_no"
+   ]
+  },
+  {
+   "name": "the line on the card or in the report that names it",
+   "piece": 1,
+   "when": "named",
+   "found": "secret_value",
+   "expect": [
+    "the_value_is_not_in_it",
+    "no_open_point",
+    "nothing_is_blocked"
+   ]
+  },
+  {
+   "name": "it can not be taken out for sure",
+   "piece": 1,
+   "when": "shown",
+   "found": "secret_value",
+   "taken_out": "not_sure",
+   "expect": [
+    "not_shown",
+    "not_saved_as_a_result",
+    "not_copied",
+    "not_handed_over",
+    "a_card_without_the_text",
+    "buttons: try_again, end_the_run"
+   ]
+  },
+  {
+   "name": "the check itself does not work",
+   "piece": 1,
+   "when": "shown",
+   "found": "unreadable",
+   "expect": [
+    "not_shown",
+    "not_saved_as_a_result",
+    "not_copied",
+    "not_handed_over",
+    "a_card_without_the_text",
+    "buttons: try_again, end_the_run"
+   ]
+  },
+  {
+   "name": "a version in between, not the last one",
+   "piece": 1,
+   "when": "version_saved",
+   "found": "secret_value",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "an error text of a program, on a card",
+   "piece": 1,
+   "when": "card_error_text",
+   "found": "secret_value",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "words of the person, on a card",
+   "piece": 1,
+   "when": "card_words_of_the_person",
+   "found": "secret_value",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "a direction or an objection, on a card",
+   "piece": 1,
+   "when": "card_direction",
+   "found": "secret_value",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "a reason, on a card",
+   "piece": 1,
+   "when": "card_reason",
+   "found": "secret_value",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "a card for the Orchestrator",
+   "piece": 1,
+   "when": "card_of_the_orchestrator",
+   "found": "secret_value",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "a quoted message, on a card",
+   "piece": 1,
+   "when": "card_quote",
+   "found": "secret_value",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "the report at the end",
+   "piece": 1,
+   "when": "report_at_the_end",
+   "found": "secret_value",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "a line of the log",
+   "piece": 1,
+   "when": "log",
+   "found": "secret_value",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "a draft or a preview",
+   "piece": 1,
+   "when": "preview",
+   "found": "secret_value",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "a version in between can not be looked through",
+   "piece": 1,
+   "when": "version_saved",
+   "found": "unreadable",
+   "expect": [
+    "not_handed_over",
+    "a_card_without_the_text",
+    "buttons: try_again, end_the_run"
+   ]
+  },
+  {
+   "name": "the person's own message",
+   "piece": 1,
+   "when": "saved_message",
+   "found": "secret_value",
+   "expect": [
+    "kept_as_written_in_the_apps_store",
+    "what_leaves_it_is_cleaned"
+   ]
+  },
+  {
+   "name": "a place on a card that the app can not fill",
+   "piece": 1,
+   "when": "card_place",
+   "found": "nothing_there",
+   "expect": [
+    "the_sentence_is_left_out",
+    "never: the_name_of_the_place"
+   ]
+  },
+  {
+   "name": "the yes",
+   "piece": 1,
+   "when": "approved",
+   "found": "secret_value",
+   "expect": [
+    "the_yes_is_for_the_cleaned_text",
+    "the_cleaned_text_is_handed_on"
+   ]
+  },
+  {
+   "name": "what the text of the app may say about it",
+   "piece": 1,
+   "when": "page",
+   "expect": [
+    "it_can_miss_something",
+    "never: nothing_gets_through"
+   ]
+  },
+  {
+   "name": "the words of a web search",
+   "piece": 3,
+   "when": "handed_to_a_tool",
+   "found": "private_data",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "an address of a page",
+   "piece": 3,
+   "when": "handed_to_a_tool",
+   "found": "secret_value",
+   "expect": [
+    "taken_out",
+    "the_card_and_the_report_name_kind_and_place"
+   ]
+  },
+  {
+   "name": "the app can't see what the AI searches for",
+   "piece": 1,
+   "when": "handed_to_a_tool",
+   "found": "not_visible",
+   "expect": [
+    "that_tool_is_off",
+    "if_it_can_not_be_switched_off: this_ai_does_not_start"
+   ]
+  },
+  {
+   "name": "the list of noes: one kept with the checkout, one of the flow that called this one",
+   "piece": 1,
+   "when": "brief",
+   "noes": 2,
+   "expect": [
+    "both_are_in_the_list"
+   ]
+  },
+  {
+   "name": "the Orchestrator would start, and the list of noes can not be read",
+   "piece": 1,
+   "when": "brief",
+   "noes": "unreadable",
+   "expect": [
+    "it_does_not_start",
+    "take_the_handover",
+    "the_question_says_why"
+   ]
+  },
+  {
+   "name": "a private value stands in the brief of the flow itself, or in the title of a card",
+   "piece": 1,
+   "when": "brief",
+   "found": "private_data",
+   "expect": [
+    "taken_out before it is handed on or shown",
+    "the_card_and_the_report name the kind and the place"
+   ]
+  }
+ ]
+}
