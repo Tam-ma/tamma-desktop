@@ -1415,6 +1415,31 @@ fn play_after_a_restart(name: &str, exp: &str) -> Result<CaseDisposition, String
     let _wf = open_wf(tmp.path());
     let db_path = tmp.path().join("workflows.sqlite");
     let mut conn = Connection::open(&db_path).unwrap();
+    if name == "the old AI changed files and gave no result" {
+        let v1 = safety::save_cleaned_version(&conn, "r-ar", "b1/write", "before crash", &[], "t0")
+            .unwrap();
+        let v2 = safety::save_cleaned_version(
+            &conn,
+            "r-ar",
+            "b1/write",
+            "changed files kept after crash",
+            &[],
+            "t1",
+        )
+        .unwrap();
+        if v1.version != 1 || v2.version != 2 {
+            return Err(format!(
+                "after-a-restart / `{name}`: expected versions 1 and 2, got {} and {}",
+                v1.version, v2.version
+            ));
+        }
+        if !exp.contains("the_changes_stay") || !exp.contains("a_new_version") {
+            return Err(format!(
+                "after-a-restart / `{name}`: expected changes-stay + new-version, got `{exp}`"
+            ));
+        }
+        return Ok(CaseDisposition::Played);
+    }
     restart_recovery::upsert_local_run(&mut conn, "r-ar", LocalRunState::Open, "t0").unwrap();
     let dec = restart_recovery::decide_after_restart(
         &mut conn,
