@@ -422,7 +422,15 @@
       "file": "crates/tamma-brain-client/src/blocks_v1.rs",
       "function": "apply_headers",
       "kind": "network",
-      "site": "fn apply_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {"
+      "site": ") -> reqwest::RequestBuilder {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/blocks_v1.rs",
+      "function": "apply_headers",
+      "kind": "network",
+      "site": "mut req: reqwest::RequestBuilder,"
     },
     {
       "count": 1,

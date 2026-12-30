@@ -19,6 +19,8 @@
 //!     the old way).
 //!   - HTTP 426 -> [`RunsStartOutcome::UpgradeRequired426`].
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -43,11 +45,24 @@ pub enum ServerBlocksSupport {
     Unreadable,
 }
 
-/// Optional bearer + device-bound DPoP credentials attached to Brain gateway requests.
-#[derive(Debug, Clone, Default)]
+/// Per-request DPoP proof generator bound to `(http_method, path)`.
+pub type DpopSigner = Arc<dyn Fn(&str, &str) -> String + Send + Sync>;
+
+/// Optional seat `Bearer` token and per-request `(method, path)`-bound DPoP signer matching the
+/// Brain gateway's authentication contract.
+#[derive(Clone, Default)]
 pub struct RequestAuth {
     pub bearer_token: Option<String>,
-    pub dpop_proof: Option<String>,
+    pub dpop_signer: Option<DpopSigner>,
+}
+
+impl std::fmt::Debug for RequestAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestAuth")
+            .field("has_bearer", &self.bearer_token.is_some())
+            .field("has_dpop_signer", &self.dpop_signer.is_some())
+            .finish()
+    }
 }
 
 /// Request body for `POST /v1/runs/start`.
@@ -146,15 +161,20 @@ impl BlocksV1Client {
         self
     }
 
-    fn apply_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    fn apply_headers(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        method: &str,
+        path: &str,
+    ) -> reqwest::RequestBuilder {
         if let Some(caps) = &self.client_capabilities_header {
             req = req.header(CLIENT_CAPABILITIES_HEADER, caps);
         }
         if let Some(bearer) = &self.auth.bearer_token {
-            req = req.header("authorization", format!("DPoP {bearer}"));
+            req = req.header("authorization", format!("Bearer {bearer}"));
         }
-        if let Some(dpop) = &self.auth.dpop_proof {
-            req = req.header(DPOP_HEADER, dpop);
+        if let Some(signer) = &self.auth.dpop_signer {
+            req = req.header(DPOP_HEADER, signer(method, path));
         }
         req
     }
@@ -163,7 +183,11 @@ impl BlocksV1Client {
     /// Returns [`ServerBlocksSupport::Unreadable`] if the endpoint fails or returns invalid JSON.
     pub async fn probe_server_capabilities(&self) -> ServerBlocksSupport {
         let url = format!("{}{}", self.base_url, runs_paths::CAPABILITIES);
-        let resp = match self.apply_headers(self.http.get(&url)).send().await {
+        let resp = match self
+            .apply_headers(self.http.get(&url), "GET", runs_paths::CAPABILITIES)
+            .send()
+            .await
+        {
             Ok(r) => r,
             Err(_) => return ServerBlocksSupport::Unreadable,
         };
@@ -225,7 +249,11 @@ impl BlocksV1Client {
         }
         let url = format!("{}{}", self.base_url, runs_paths::ACTIVE);
         let resp = self
-            .apply_headers(self.http.post(&url).json(&Value::Object(map)))
+            .apply_headers(
+                self.http.post(&url).json(&Value::Object(map)),
+                "POST",
+                runs_paths::ACTIVE,
+            )
             .send()
             .await
             .map_err(|e| BrainClientError::Transport(e.to_string()))?;
@@ -252,7 +280,7 @@ impl BlocksV1Client {
     pub async fn start_run(&self, req: &RunsStartRequest, was_ever_sent: bool) -> RunsStartOutcome {
         let url = format!("{}{}", self.base_url, runs_paths::START);
         let resp = match self
-            .apply_headers(self.http.post(&url).json(req))
+            .apply_headers(self.http.post(&url).json(req), "POST", runs_paths::START)
             .send()
             .await
         {
@@ -293,7 +321,7 @@ impl BlocksV1Client {
     async fn post_run_endpoint<T: Serialize>(&self, path: &str, body: &T) -> RunsCallOutcome {
         let url = format!("{}{}", self.base_url, path);
         let resp = match self
-            .apply_headers(self.http.post(&url).json(body))
+            .apply_headers(self.http.post(&url).json(body), "POST", path)
             .send()
             .await
         {

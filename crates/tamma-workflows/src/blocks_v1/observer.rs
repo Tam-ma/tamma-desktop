@@ -197,6 +197,7 @@ pub fn audit_transcript(
                 card_required,
             } => {
                 let was_shown = pending_shown_questions.remove(question_id.as_str());
+                pending_shown_by_card.retain(|_, qid| *qid != question_id.as_str());
                 if *card_required && !was_shown {
                     violations.push(ObserverViolation::QuestionAnsweredWithoutCard {
                         question_id: question_id.clone(),

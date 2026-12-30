@@ -15,9 +15,7 @@ use serde_json::Value;
 
 use crate::error::{Result, WorkflowError};
 
-use super::approvals::{
-    self, AnswerOutcome, CardAnswer, LiveWorkSnapshot, OpenPointKind, ShownCard,
-};
+use super::approvals::{self, AnswerOutcome, CardAnswer, LiveWorkSnapshot, ShownCard};
 use super::observer::{ObservedCardKind, ObservedEvent};
 use super::one_move::{self, global_run_locks};
 use super::open_points;
@@ -599,6 +597,33 @@ impl<'a> BlockRunner<'a> {
         Ok(RunnerStepOutcome::AskEvaluated(outcome))
     }
 
+    /// Recursively scrubs string values inside a JSON `Value` without mutating object keys or
+    /// structural JSON syntax.
+    fn scrub_json_values(val: &Value, private_values: &[String]) -> Result<Value> {
+        match val {
+            Value::String(s) => Ok(Value::String(
+                safety::scan_and_clean(s, private_values)
+                    .map_err(|e| WorkflowError::invalid(e.reason))?
+                    .text,
+            )),
+            Value::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(scrub_json_values(item, private_values)?);
+                }
+                Ok(Value::Array(out))
+            }
+            Value::Object(map) => {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    out.insert(k.clone(), scrub_json_values(v, private_values)?);
+                }
+                Ok(Value::Object(out))
+            }
+            other => Ok(other.clone()),
+        }
+    }
+
     /// Evaluates block completion and saves the full `RunsReportRequest`-shaped payload durably
     /// BEFORE transmission:
     /// - If `meta.ends_as_done == true` and any open point exists (or open points are unreadable),
@@ -653,25 +678,44 @@ impl<'a> BlockRunner<'a> {
             });
         }
 
-        let report_payload = serde_json::json!({
-            "computer": meta.computer,
-            "run_id": run_id,
-            "flow": meta.flow,
-            "version": meta.version,
-            "block": meta.block_id,
-            "number": meta.number,
-            "result": meta.result,
-            "state": meta.state,
-        })
-        .to_string();
-
         let wire_body = if self.faults.leak_private_text_on_wire {
             let secret = private_values.first().cloned().unwrap_or_default();
-            format!("{report_payload} {secret}")
+            serde_json::json!({
+                "computer": meta.computer,
+                "run_id": run_id,
+                "flow": meta.flow,
+                "version": meta.version,
+                "block": meta.block_id,
+                "number": meta.number,
+                "result": format!("{} {secret}", meta.result),
+                "state": meta.state,
+            })
+            .to_string()
         } else {
-            safety::scan_and_clean(&report_payload, private_values)
+            let clean_flow = safety::scan_and_clean(meta.flow, private_values)
                 .map_err(|e| WorkflowError::invalid(e.reason))?
-                .text
+                .text;
+            let clean_version = safety::scan_and_clean(meta.version, private_values)
+                .map_err(|e| WorkflowError::invalid(e.reason))?
+                .text;
+            let clean_block = safety::scan_and_clean(meta.block_id, private_values)
+                .map_err(|e| WorkflowError::invalid(e.reason))?
+                .text;
+            let clean_result = safety::scan_and_clean(meta.result, private_values)
+                .map_err(|e| WorkflowError::invalid(e.reason))?
+                .text;
+            let clean_state = scrub_json_values(&meta.state, private_values)?;
+            serde_json::json!({
+                "computer": meta.computer,
+                "run_id": run_id,
+                "flow": clean_flow,
+                "version": clean_version,
+                "block": clean_block,
+                "number": meta.number,
+                "result": clean_result,
+                "state": clean_state,
+            })
+            .to_string()
         };
 
         let saved_state = one_move::save_pending_report(self.conn, run_id, &wire_body, now)?;

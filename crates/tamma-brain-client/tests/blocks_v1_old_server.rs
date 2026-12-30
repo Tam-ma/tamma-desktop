@@ -39,16 +39,18 @@ async fn spawn_mock_gateway(state: Arc<MockState>) -> String {
                     return;
                 }
                 let raw = String::from_utf8_lossy(&buf[..n]);
-                let lower = raw.to_ascii_lowercase();
-                if lower.contains("authorization: dpop seat-tok-1")
-                    && lower.contains("dpop: proof-1")
-                {
-                    st.saw_auth_and_dpop.store(true, Ordering::SeqCst);
-                }
                 let first_line = raw.lines().next().unwrap_or("");
                 let mut parts = first_line.split_whitespace();
-                let _method = parts.next().unwrap_or("");
+                let method = parts.next().unwrap_or("");
                 let path = parts.next().unwrap_or("");
+                let expected_dpop = format!("x-tamma-dpop: proof:{method}:{path}");
+                let has_bearer = raw
+                    .lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: bearer seat-tok-1"));
+                let has_dpop = raw.lines().any(|l| l.eq_ignore_ascii_case(&expected_dpop));
+                if has_bearer && has_dpop {
+                    st.saw_auth_and_dpop.store(true, Ordering::SeqCst);
+                }
                 let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
                 let mode = st.mode.load(Ordering::SeqCst);
 
@@ -139,7 +141,7 @@ async fn old_server_compatibility_rollback_unreadable_caps_503_and_404_after_sen
     let client = BlocksV1Client::new(base_url, Some("reads_stages,blocks_v1".into())).with_auth(
         RequestAuth {
             bearer_token: Some("seat-tok-1".into()),
-            dpop_proof: Some("proof-1".into()),
+            dpop_signer: Some(Arc::new(|method, path| format!("proof:{method}:{path}"))),
         },
     );
 
