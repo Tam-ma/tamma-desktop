@@ -160,22 +160,22 @@ fn where_returned_blocks_pass_same_validation_gate_and_mismatched_number_is_reje
     }
 }
 
+fn open_wf(dir: &std::path::Path) -> tamma_workflows::Workflows {
+    let cfg = tamma_workflows::WorkflowsConfig::new(
+        dir.to_path_buf(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let wf = tamma_workflows::Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
+    wf.set_blocks_v1_private_values(vec!["priv-daemon-secret-42".to_owned()]);
+    wf
+}
+
 #[test]
 fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_and_full_late_no() {
     let tmp = tempfile::tempdir().unwrap();
     let draft_file = tmp.path().join("draft.md");
     std::fs::write(&draft_file, "Version 1 on disk").unwrap();
     let db_path = tmp.path().join("workflows.sqlite");
-
-    let open_wf = |dir: &std::path::Path| {
-        let cfg = tamma_workflows::WorkflowsConfig::new(
-            dir.to_path_buf(),
-            tamma_core::agent_pids::AgentPidRegistry::new(),
-        );
-        let wf = tamma_workflows::Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
-        wf.set_blocks_v1_private_values(vec!["priv-daemon-secret-42".to_owned()]);
-        wf
-    };
 
     let wf = open_wf(tmp.path());
 
@@ -206,6 +206,8 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
         let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
         let b1 = valid_block("run-9b", 1, "b1");
         let _ = drv.init_or_resume_block(&b1, "t0").unwrap();
+        let _ = safety::save_cleaned_version(&conn, "run-9b", "b1/s_draft", "Draft v1", &[], "t0")
+            .unwrap();
         open_points::save_step_work_and_points(
             &mut conn,
             "run-9b",
@@ -242,6 +244,8 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
             tracked_files: vec![draft_file.to_string_lossy().into_owned()],
             work_showable: true,
             offers_tick: true,
+            block_json: None,
+            card_display_json: None,
             buttons: vec![
                 SavedCardButton {
                     id: "yes".into(),
@@ -278,20 +282,20 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
     );
 
     // 3b. Mutate the REAL file `draft.md` on disk AFTER card opened -> pressing `yes` returns
-    //     `void_reask` (production disk hash detects outside change with zero mocks!).
+    //     `void_reask` AND opens a fresh replacement card (`new_card_id`) in the same transaction!
     std::fs::write(&draft_file, "Modified from outside on disk!").unwrap();
-    assert_eq!(
-        wf.blocks_v1_answer(json!({
+    let reask1 = wf
+        .blocks_v1_answer(json!({
             "card_id": card_id,
             "button_id": "yes",
             "tick_checked": true
         }))
-        .unwrap()["status"],
-        "void_reask"
-    );
+        .unwrap();
+    assert_eq!(reask1["status"], "void_reask");
+    let card_id_2 = reask1["new_card_id"].as_str().unwrap().to_owned();
+    assert_ne!(card_id_2, card_id);
 
-    // 3c. Restore `draft.md` to v1, then add an unseen open point -> STILL `void_reask`!
-    std::fs::write(&draft_file, "Version 1 on disk").unwrap();
+    // 3c. Add an unseen open point after `card_id_2` opened -> STILL `void_reask` with `card_id_3`!
     {
         let mut conn = Connection::open(&db_path).unwrap();
         open_points::save_step_work_and_points(
@@ -314,23 +318,24 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
         )
         .unwrap();
     }
-    assert_eq!(
-        wf.blocks_v1_answer(json!({
-            "card_id": card_id,
+    let reask2 = wf
+        .blocks_v1_answer(json!({
+            "card_id": card_id_2,
             "button_id": "yes",
             "tick_checked": true
         }))
-        .unwrap()["status"],
-        "void_reask"
-    );
+        .unwrap();
+    assert_eq!(reask2["status"], "void_reask");
+    let card_id_3 = reask2["new_card_id"].as_str().unwrap().to_owned();
 
-    // 4. Answer with a non-yes onward choice + words (containing a daemon-owned private value),
-    //    verify second click returns `already_answered`, restart (reopen DB), and invoke
-    //    `blocks_v1_late_no` -> deletes answer, records refusal, converts withdrawn words into
-    //    an info-only wish, restores driver cursor, and reopens card!
+    // 4. Answer `card_id_3` with a non-yes onward choice + words (containing a daemon-owned
+    //    private value), verify second click returns `already_answered`, restart (reopen DB), and
+    //    invoke `blocks_v1_late_no` -> deletes answer + pending words, records refusal, converts
+    //    withdrawn words into an info-only wish + OpenPointKind::Wish point, restores driver
+    //    cursor, and reopens card!
     let ans_revise = wf
         .blocks_v1_answer(json!({
-            "card_id": card_id,
+            "card_id": card_id_3,
             "button_id": "revise_with_words",
             "words": "Fix priv-daemon-secret-42 please"
         }))
@@ -338,7 +343,7 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
     assert_eq!(ans_revise["status"], "accepted");
 
     assert_eq!(
-        wf.blocks_v1_answer(json!({ "card_id": card_id, "button_id": "yes" }))
+        wf.blocks_v1_answer(json!({ "card_id": card_id_3, "button_id": "yes" }))
             .unwrap()["status"],
         "already_answered"
     );
@@ -369,6 +374,8 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
             tracked_files: vec![],
             work_showable: true,
             offers_tick: false,
+            block_json: None,
+            card_display_json: None,
             buttons: vec![],
         })
         .unwrap();
@@ -379,8 +386,12 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
     let pending_acts = wf.blocks_v1_pending_card_actions("run-9b").unwrap();
     assert_eq!(pending_acts.len(), 1);
     assert_eq!(pending_acts[0].action, "look_again");
-    wf.blocks_v1_consume_card_action(&pending_acts[0].action_id)
-        .unwrap();
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let applied = drv.apply_pending_card_actions("run-9b", "t3").unwrap();
+        assert_eq!(applied, vec!["look_again".to_owned()]);
+    }
     assert!(wf
         .blocks_v1_pending_card_actions("run-9b")
         .unwrap()
@@ -401,6 +412,8 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
             tracked_files: vec![],
             work_showable: true,
             offers_tick: false,
+            block_json: None,
+            card_display_json: None,
             buttons: vec![],
         })
         .unwrap();
@@ -412,7 +425,7 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
         .blocks_v1_late_no(json!({ "run_id": "run-9b" }))
         .unwrap();
     assert_eq!(late["outcome"], "reverted_to_question_with_no");
-    assert_eq!(late["reopened_card_id"], "card-q1");
+    assert_eq!(late["reopened_card_id"], card_id_3);
 
     {
         let conn = Connection::open(&db_path).unwrap();
@@ -462,13 +475,23 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
             info_wishes, 1,
             "withdrawn words must become an info-only wish"
         );
+        let wish_pts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM blocks_v1_open_points WHERE run_id = 'run-9b' AND kind = 'wish' AND point_id LIKE 'wish:withdrawn-words:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(wish_pts, 1);
     }
 
-    // 5. Re-answer cleanly, then mark report in flight and invoke late-No -> opens daemon-owned
-    //    `late_no` card; clicking `stop_it` builds a complete `stopped` report inside the daemon!
+    // 5. Re-answer cleanly, mark report in flight, and invoke late-No -> opens daemon-owned
+    //    `late_no` card (readable via `blocks_v1.open_card` across reload!); clicking `stop_it`
+    //    while a report is ALREADY in flight keeps the in-flight report intact AND keeps
+    //    `late_no_stop_pressed = true` even after `clear_accepted_report` clears that earlier report!
     assert_eq!(
         wf2.blocks_v1_answer(json!({
-            "card_id": "card-q1",
+            "card_id": card_id_3,
             "button_id": "revise_with_words",
             "words": "Second direction"
         }))
@@ -486,8 +509,11 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
     assert_eq!(held["outcome"], "held_for_person_decision");
     assert_eq!(held["report_may_be_out"], true);
     let late_card_id = held["card_id"].as_str().unwrap().to_owned();
-    // Opening an ordinary card while `late_no_hold` is active must be refused so the late-No card
-    // can never be superseded.
+    let open_read = wf2
+        .blocks_v1_get_open_card(json!({ "run_id": "run-9b" }))
+        .unwrap();
+    assert_eq!(open_read["card"]["card_id"], late_card_id);
+    assert_eq!(open_read["card"]["card_kind"], "late_no");
     assert!(wf2
         .blocks_v1_open_card(OpenCardSpec {
             card_id: "card-blocked-by-late-no".into(),
@@ -502,6 +528,8 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
             tracked_files: vec![],
             work_showable: true,
             offers_tick: false,
+            block_json: None,
+            card_display_json: None,
             buttons: vec![],
         })
         .is_err());
@@ -511,17 +539,20 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
     assert_eq!(stop_it["status"], "action_applied");
     assert_eq!(stop_it["action"], "stop_it");
     {
-        let conn = Connection::open(&db_path).unwrap();
+        let mut conn = Connection::open(&db_path).unwrap();
         let st = one_move::load_state(&conn, "run-9b").unwrap();
         assert_eq!(
             one_move::next_outbound_action(&st),
             OutboundAction::SendStoppedReport
         );
-        let rep: Value = serde_json::from_str(st.pending_report.as_deref().unwrap()).unwrap();
-        assert_eq!(rep["computer"], "comp-9b");
-        assert_eq!(rep["flow"], "demo");
-        assert_eq!(rep["version"], "1.0.0");
-        assert_eq!(rep["result"], "stopped");
+        assert_eq!(
+            st.pending_report.as_deref(),
+            Some(r#"{"result":"done"}"#),
+            "in-flight report must NOT be overwritten by Stop it"
+        );
+        let st_after_accept = one_move::clear_accepted_report(&mut conn, "run-9b", "t7").unwrap();
+        assert!(st_after_accept.late_no_stop_pressed);
+        assert!(st_after_accept.pending_report.is_none());
     }
 
     // 6. After stop, answering any open card returns `run_not_open`.
@@ -539,6 +570,8 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
             tracked_files: vec![],
             work_showable: true,
             offers_tick: false,
+            block_json: None,
+            card_display_json: None,
             buttons: vec![],
         })
         .unwrap();
@@ -561,13 +594,18 @@ fn every_app_card_button_maps_to_an_explicit_daemon_action() {
             "waiting_for_provider",
             &["choose_another_ai", "wait", "end_the_run"],
         ),
-        ("before_ai_start", &["choose_another_ai", "end_the_run"]),
+        (
+            "before_ai_start",
+            &["yes", "no", "try_again", "choose_another_ai", "end_the_run"],
+        ),
         (
             "who_checks",
             &[
                 "choose_another_ai",
                 "same_model_fresh",
                 "let_same_ai_check",
+                "i_check_myself",
+                "always_in_project",
                 "wait",
                 "end_the_run",
             ],
@@ -578,14 +616,20 @@ fn every_app_card_button_maps_to_an_explicit_daemon_action() {
         ),
         (
             "failed_step",
-            &["try_again", "go_on_without_it", "end_the_run"],
+            &[
+                "try_again",
+                "give_direction",
+                "take_part",
+                "go_on_without_it",
+                "end_the_run",
+            ],
         ),
         (
             "points_card",
             &["take_it_as_is", "work_on_it_again", "end_the_run"],
         ),
         ("late_no", &["stop_it", "let_it_finish"]),
-        ("circle_limit", &["end_the_run"]),
+        ("circle_limit", &["go_on", "end_the_run"]),
     ];
     for (kind, buttons) in table {
         for btn in *buttons {
@@ -621,5 +665,468 @@ fn colliding_cleaned_headings_get_deterministic_parenthesized_suffix_without_ori
     for (h, _) in &res {
         assert!(!h.contains(&secret_a));
         assert!(!h.contains(&secret_b));
+    }
+}
+
+#[test]
+fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behavioral_buttons() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("workflows.sqlite");
+    let wf = open_wf(tmp.path());
+
+    // Build a block with an `ask` step whose `retry` route increments loop counter `tries`
+    // (limit 2 -> else end:limit_hit), sets state field `checked: true`, and whose `yes` ends the
+    // block with `done` and whose `no` ends with `rejected`.
+    let make_counter_block = |run_id: &str| {
+        let mut settings = Map::new();
+        settings.insert(
+            "max_tries".into(),
+            json!({ "type": "number", "default": 2 }),
+        );
+        ServerBlock {
+            run_id: run_id.to_owned(),
+            computer: "comp-9c".into(),
+            flow: "counter-flow".into(),
+            version: "1.0.0".into(),
+            number: 1,
+            definition: json!({
+                "stage_id": "b_main",
+                "options": ["done", "rejected", "limit_hit"],
+                "state": {
+                    "checked": { "type": "bool", "default": false }
+                },
+                "routes": {
+                    "done": { "end": "completed" },
+                    "rejected": { "end": "stopped" },
+                    "limit_hit": { "end": "stopped" }
+                },
+                "inside": {
+                    "stages": [
+                        {
+                            "stage_id": "q_gate",
+                            "kind": "ask",
+                            "who": "person",
+                            "question": "q_gate",
+                            "options": ["yes", "retry", "no"],
+                            "no": "no",
+                            "routes": {
+                                "yes": { "set": { "checked": true }, "end": "done" },
+                                "retry": { "loop": "tries", "goto": "q_gate", "else": { "end": "limit_hit" } },
+                                "no": { "end": "rejected" }
+                            }
+                        }
+                    ],
+                    "loops": {
+                        "tries": { "max": { "setting": "max_tries" } }
+                    }
+                }
+            }),
+            parts: Map::new(),
+            settings,
+            texts: Map::new(),
+            ends_as_done: vec!["done".into()],
+            inputs: Map::new(),
+            initial_state: Map::new(),
+        }
+    };
+
+    // 1. Concurrent runs of the SAME flow answering the SAME `question_id` never overwrite each
+    //    other in `blocks_v1_answers` (Item 1), AND `blocks_v1.answer` runs `compute_transition`
+    //    so counters, state fields, limits with `else`, and block endings all work (Item A)!
+    for rid in ["run-conc-1", "run-conc-2"] {
+        let mut conn = Connection::open(&db_path).unwrap();
+        restart_recovery::upsert_local_run(&mut conn, rid, LocalRunState::Open, "t0").unwrap();
+        let blk = make_counter_block(rid);
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let _ = drv.init_or_resume_block(&blk, "t0").unwrap().unwrap();
+    }
+    let blk1 = make_counter_block("run-conc-1");
+    let blk2 = make_counter_block("run-conc-2");
+
+    // Open cards for both concurrent runs via `blocks_v1_open_card` with `block_json`.
+    let open_counter_card = |rid: &str, cid: &str, blk: &ServerBlock| {
+        wf.blocks_v1_open_card(OpenCardSpec {
+            card_id: cid.into(),
+            run_id: rid.into(),
+            card_kind: "flow_question".into(),
+            question_id: "q_gate".into(),
+            step_id: "b_main/q_gate".into(),
+            computer: "comp-9c".into(),
+            flow: "counter-flow".into(),
+            version: "1.0.0".into(),
+            reads: vec![],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            block_json: Some(serde_json::to_string(blk).unwrap()),
+            card_display_json: Some(json!({ "title": "Approve work?" }).to_string()),
+            buttons: vec![
+                SavedCardButton {
+                    id: "yes".into(),
+                    is_yes: true,
+                    is_no: false,
+                    takes_words: "none".into(),
+                    next_step: "done".into(),
+                },
+                SavedCardButton {
+                    id: "retry".into(),
+                    is_yes: false,
+                    is_no: false,
+                    takes_words: "none".into(),
+                    next_step: "q_gate".into(),
+                },
+                SavedCardButton {
+                    id: "no".into(),
+                    is_yes: false,
+                    is_no: true,
+                    takes_words: "none".into(),
+                    next_step: "rejected".into(),
+                },
+            ],
+        })
+        .unwrap()
+    };
+
+    let c1a = open_counter_card("run-conc-1", "c1-a", &blk1);
+    let c2a = open_counter_card("run-conc-2", "c2-a", &blk2);
+
+    // Run 1: click `retry` twice -> hits loop limit `else: { end: "limit_hit" }`!
+    assert_eq!(
+        wf.blocks_v1_answer(json!({ "card_id": c1a, "button_id": "retry" }))
+            .unwrap()["status"],
+        "accepted"
+    );
+    let c1b = open_counter_card("run-conc-1", "c1-b", &blk1);
+    assert_eq!(
+        wf.blocks_v1_answer(json!({ "card_id": c1b, "button_id": "retry" }))
+            .unwrap()["status"],
+        "accepted"
+    );
+    // Third retry exceeds max=2 -> `else` ends the block with `pending_end_result = Some("limit_hit")`!
+    let c1c = open_counter_card("run-conc-1", "c1-c", &blk1);
+    assert_eq!(
+        wf.blocks_v1_answer(json!({ "card_id": c1c, "button_id": "retry" }))
+            .unwrap()["status"],
+        "accepted"
+    );
+    // Run 2: click `no` (Item 2: records durable refusal), then reopen & click `yes` (clears refusal
+    // AND sets `state.checked = true` AND sets `pending_end_result = Some("done")`)!
+    assert_eq!(
+        wf.blocks_v1_answer(json!({ "card_id": c2a, "button_id": "no" }))
+            .unwrap()["status"],
+        "accepted"
+    );
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        assert!(
+            refusals::is_text_refused(&conn, "run-conc-2", "q_gate").unwrap(),
+            "normal no must record durable text refusal"
+        );
+    }
+    // Restore run-conc-2 active frame so we can answer `yes` and prove refusal is cleared + block ends.
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let mut st = driver::load_driver_state(&conn, "run-conc-2")
+            .unwrap()
+            .unwrap();
+        st.pending_end_result = None;
+        st.frames = vec![driver::DriverFrame {
+            map_name: "inside".into(),
+            stage_id: "q_gate".into(),
+        }];
+        driver::save_driver_state(&mut conn, &st, "t2").unwrap();
+    }
+    let c2b = open_counter_card("run-conc-2", "c2-b", &blk2);
+    assert_eq!(
+        wf.blocks_v1_answer(json!({ "card_id": c2b, "button_id": "yes" }))
+            .unwrap()["status"],
+        "accepted"
+    );
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        assert!(
+            !refusals::is_text_refused(&conn, "run-conc-2", "q_gate").unwrap(),
+            "person yes must clear prior text refusal"
+        );
+        let st1 = driver::load_driver_state(&conn, "run-conc-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(st1.pending_end_result.as_deref(), Some("limit_hit"));
+        let st2 = driver::load_driver_state(&conn, "run-conc-2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(st2.pending_end_result.as_deref(), Some("done"));
+        assert_eq!(st2.state.get("checked"), Some(&json!(true)));
+        let total_ans: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM blocks_v1_answers WHERE question_id = 'q_gate'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            total_ans, 5,
+            "all 5 answers across both concurrent runs must coexist without overwriting"
+        );
+    }
+
+    // 2. Item 3 (late-No takes the `no` route immediately!) & Item B (level answer is recorded in
+    //    `blocks_v1_open_cards` and reversed by `blocks_v1_late_no`!).
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        restart_recovery::upsert_local_run(&mut conn, "run-lvl", LocalRunState::Open, "t0")
+            .unwrap();
+        let blk_lvl = make_counter_block("run-lvl");
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let mut st = drv.init_or_resume_block(&blk_lvl, "t0").unwrap().unwrap();
+        struct LevelPort {
+            last_shown: Option<approvals::LiveWorkSnapshot>,
+        }
+        impl driver::DriverPort for LevelPort {
+            fn work_is_showable(&mut self, _: &str, _: &Value) -> bool {
+                true
+            }
+            fn live_work_snapshot(
+                &mut self,
+                _: &str,
+                _: &Value,
+            ) -> Option<approvals::LiveWorkSnapshot> {
+                self.last_shown.clone()
+            }
+            fn run_task(
+                &mut self,
+                _: &Value,
+                _: &str,
+            ) -> (
+                tamma_workflows::blocks_v1::runner::AiStepReply,
+                Option<String>,
+            ) {
+                unreachable!()
+            }
+            fn answer_question(
+                &mut self,
+                _: &Value,
+                card: &approvals::ShownCard,
+            ) -> approvals::CardAnswer {
+                self.last_shown = Some(approvals::LiveWorkSnapshot {
+                    version: card.shown_version,
+                    digest: card.shown_digest.clone(),
+                    open_points: card.open_points.clone(),
+                });
+                approvals::CardAnswer {
+                    question_id: card.question_id.clone(),
+                    choice: "yes".into(),
+                    is_yes: true,
+                    tick_checked: false,
+                    words: None,
+                    answered_by: approvals::Answerer::Level,
+                    opens_new_point: false,
+                }
+            }
+            fn run_look(&mut self, _: &Value) -> String {
+                unreachable!()
+            }
+            fn run_record(&mut self, _: &Value) -> (String, String) {
+                unreachable!()
+            }
+        }
+        let mut lp = LevelPort { last_shown: None };
+        let lvl_out = drv
+            .step_once(
+                &blk_lvl,
+                &mut st,
+                &mut lp,
+                &[],
+                restart_recovery::ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+                "t1",
+            )
+            .unwrap();
+        assert!(
+            matches!(lvl_out, DriverOutcome::BlockReportReady { .. }),
+            "expected LevelPort answer to finish block, got {lvl_out:?}"
+        );
+    }
+    let late_lvl = wf
+        .blocks_v1_late_no(json!({ "run_id": "run-lvl" }))
+        .unwrap();
+    assert_eq!(late_lvl["outcome"], "reverted_to_question_with_no");
+    assert_eq!(late_lvl["applied_no_choice"], "no");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let st = driver::load_driver_state(&conn, "run-lvl")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            st.pending_end_result.as_deref(),
+            Some("rejected"),
+            "late-No on NotBegun must take the `no` route immediately"
+        );
+    }
+
+    // 3. Item 9 (`EndTheRun` works on `ReportKept426` and `CannotAskNow`), Item 11 (missing `reads`
+    //    step -> `work_showable = false`), and Items 7-8 (concrete DB mutations for `failed_step`,
+    //    `circle_limit`, and `before_ai_start` buttons).
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        restart_recovery::upsert_local_run(
+            &mut conn,
+            "run-426",
+            LocalRunState::ReportKept426,
+            "t0",
+        )
+        .unwrap();
+        restart_recovery::upsert_local_run(&mut conn, "run-btns", LocalRunState::Open, "t0")
+            .unwrap();
+        let blk_b = make_counter_block("run-btns");
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let mut st = drv.init_or_resume_block(&blk_b, "t0").unwrap().unwrap();
+        st.loops.insert("inside.tries".into(), 2);
+        driver::save_driver_state(&mut conn, &st, "t0").unwrap();
+    }
+    let c426 = wf
+        .blocks_v1_open_card(OpenCardSpec {
+            card_id: "card-426".into(),
+            run_id: "run-426".into(),
+            card_kind: "where_block_mismatch".into(),
+            question_id: "where_block_mismatch".into(),
+            step_id: "where_block_mismatch".into(),
+            computer: "comp-9c".into(),
+            flow: "demo".into(),
+            version: "1.0.0".into(),
+            reads: vec![],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            block_json: None,
+            card_display_json: None,
+            buttons: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        wf.blocks_v1_answer(json!({ "card_id": c426, "button_id": "end_the_run" }))
+            .unwrap()["status"],
+        "action_applied",
+        "EndTheRun must succeed on ReportKept426 runs"
+    );
+
+    // Item 11: missing `reads` step sets `work_showable = false` on the saved card!
+    let _c_missing = wf
+        .blocks_v1_open_card(OpenCardSpec {
+            card_id: "card-missing-read".into(),
+            run_id: "run-btns".into(),
+            card_kind: "flow_question".into(),
+            question_id: "q_miss".into(),
+            step_id: "b_main/q_miss".into(),
+            computer: "comp-9c".into(),
+            flow: "demo".into(),
+            version: "1.0.0".into(),
+            reads: vec!["b_main/never_saved".into()],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            block_json: None,
+            card_display_json: None,
+            buttons: vec![],
+        })
+        .unwrap();
+    let open_miss = wf
+        .blocks_v1_get_open_card(json!({ "run_id": "run-btns" }))
+        .unwrap();
+    assert_eq!(open_miss["card"]["work_showable"], false);
+
+    // `before_ai_start` `yes` grants single-use start; `no` records durable ai_start refusal.
+    let c_pre_yes = wf
+        .blocks_v1_open_card(OpenCardSpec {
+            card_id: "card-pre-yes".into(),
+            run_id: "run-btns".into(),
+            card_kind: "before_ai_start".into(),
+            question_id: "before_ai_start".into(),
+            step_id: "write".into(),
+            computer: "comp-9c".into(),
+            flow: "demo".into(),
+            version: "1.0.0".into(),
+            reads: vec![],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            block_json: None,
+            card_display_json: None,
+            buttons: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        wf.blocks_v1_answer(json!({ "card_id": c_pre_yes, "button_id": "yes" }))
+            .unwrap()["status"],
+        "action_applied"
+    );
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        assert!(refusals::consume_single_start_yes(&conn, "run-btns", "write").unwrap());
+    }
+
+    // `circle_limit` `go_on` clears loop counters in driver state.
+    let c_lim = wf
+        .blocks_v1_open_card(OpenCardSpec {
+            card_id: "card-lim".into(),
+            run_id: "run-btns".into(),
+            card_kind: "circle_limit".into(),
+            question_id: "circle_limit".into(),
+            step_id: "b_main/q_gate".into(),
+            computer: "comp-9c".into(),
+            flow: "demo".into(),
+            version: "1.0.0".into(),
+            reads: vec![],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            block_json: None,
+            card_display_json: None,
+            buttons: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        wf.blocks_v1_answer(json!({ "card_id": c_lim, "button_id": "go_on" }))
+            .unwrap()["status"],
+        "action_applied"
+    );
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let st = driver::load_driver_state(&conn, "run-btns")
+            .unwrap()
+            .unwrap();
+        assert!(st.loops.is_empty(), "circle_limit go_on must clear loops");
+    }
+
+    // `failed_step` `go_on_without_it` marks step partial in `blocks_v1_partial_steps`.
+    let c_fail = wf
+        .blocks_v1_open_card(OpenCardSpec {
+            card_id: "card-fail".into(),
+            run_id: "run-btns".into(),
+            card_kind: "failed_step".into(),
+            question_id: "failed_step".into(),
+            step_id: "b_main/write".into(),
+            computer: "comp-9c".into(),
+            flow: "demo".into(),
+            version: "1.0.0".into(),
+            reads: vec![],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            block_json: None,
+            card_display_json: None,
+            buttons: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        wf.blocks_v1_answer(json!({ "card_id": c_fail, "button_id": "go_on_without_it" }))
+            .unwrap()["status"],
+        "action_applied"
+    );
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let partials = safety::list_partial_steps(&conn, "run-btns").unwrap();
+        assert!(partials.iter().any(|p| p.step_id == "b_main/write"));
     }
 }

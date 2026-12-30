@@ -51,11 +51,11 @@ pub struct Wish {
     pub task_settled: bool,
 }
 
-/// Records an open wish and its corresponding `OpenPointKind::Wish` row atomically under the
-/// per-run lock, scrubbing `words` and `forbids` for private values first.
+/// Records an open wish and its corresponding `OpenPointKind::Wish` row inside a caller-owned
+/// SQLite transaction, scrubbing `words` and `forbids` for private values first.
 #[allow(clippy::too_many_arguments)]
-pub fn record_open_wish(
-    conn: &mut Connection,
+pub fn record_open_wish_in_tx(
+    conn: &Connection,
     run_id: &str,
     wish_id: &str,
     words: &str,
@@ -75,33 +75,58 @@ pub fn record_open_wish(
         ),
         None => None,
     };
+    conn.execute(
+        "INSERT OR REPLACE INTO blocks_v1_wishes (
+            run_id, wish_id, words, forbids, as_info_only, task_settled, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+        params![
+            run_id,
+            wish_id,
+            cleaned_words,
+            cleaned_forbids.as_deref(),
+            i64::from(as_info_only),
+            now
+        ],
+    )?;
+    let reason = if as_info_only {
+        format!("withdrawn/refused words (information only): {cleaned_words}")
+    } else {
+        format!("open wish: {cleaned_words}")
+    };
+    conn.execute(
+        "INSERT OR REPLACE INTO blocks_v1_open_points (
+            run_id, point_id, kind, reason, subject_key, subject_version,
+            settled_for_version, settled_for_good, showable, created_at
+        ) VALUES (?1, ?2, 'wish', ?3, ?4, 1, NULL, 0, 1, ?5)",
+        params![run_id, format!("wish:{wish_id}"), reason, wish_id, now],
+    )?;
+    Ok(())
+}
 
+/// Records an open wish and its corresponding `OpenPointKind::Wish` row atomically under the
+/// per-run lock, scrubbing `words` and `forbids` for private values first.
+#[allow(clippy::too_many_arguments)]
+pub fn record_open_wish(
+    conn: &mut Connection,
+    run_id: &str,
+    wish_id: &str,
+    words: &str,
+    forbids: Option<&str>,
+    as_info_only: bool,
+    private_values: &[String],
+    now: &str,
+) -> Result<()> {
     global_run_locks().with_lock(run_id, || -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO blocks_v1_wishes (
-                run_id, wish_id, words, forbids, as_info_only, task_settled, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
-            params![
-                run_id,
-                wish_id,
-                cleaned_words,
-                cleaned_forbids.as_deref(),
-                i64::from(as_info_only),
-                now
-            ],
-        )?;
-        let reason = if as_info_only {
-            format!("withdrawn/refused words (information only): {cleaned_words}")
-        } else {
-            format!("open wish: {cleaned_words}")
-        };
-        tx.execute(
-            "INSERT OR REPLACE INTO blocks_v1_open_points (
-                run_id, point_id, kind, reason, subject_key, subject_version,
-                settled_for_version, settled_for_good, showable, created_at
-            ) VALUES (?1, ?2, 'wish', ?3, ?4, 1, NULL, 0, 1, ?5)",
-            params![run_id, format!("wish:{wish_id}"), reason, wish_id, now],
+        record_open_wish_in_tx(
+            &tx,
+            run_id,
+            wish_id,
+            words,
+            forbids,
+            as_info_only,
+            private_values,
+            now,
         )?;
         tx.commit()?;
         Ok(())

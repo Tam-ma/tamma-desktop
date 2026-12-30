@@ -330,6 +330,10 @@ pub enum DaemonOp {
         step_id: String,
         version: u32,
     },
+    /// Reads the single active daemon-owned open card for `run_id` (`blocks_v1.open_card`).
+    BlocksV1OpenCard {
+        run_id: String,
+    },
     WorkflowResume {
         workflow_id: String,
         #[serde(default)]
@@ -2739,6 +2743,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("step_id".into(), json!(id("step_id", step_id)?));
             m.insert("version".into(), json!(version));
             "blocks_v1.check_text"
+        }
+        DaemonOp::BlocksV1OpenCard { run_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            "blocks_v1.open_card"
         }
         DaemonOp::WorkflowResume {
             workflow_id,

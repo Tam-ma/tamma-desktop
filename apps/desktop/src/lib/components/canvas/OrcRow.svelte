@@ -83,8 +83,124 @@
   let openedCheckText = $state<string | null>(null);
   let blocksV1Submitting = $state(false);
   let blocksV1Feedback = $state<string | null>(null);
-  let blocksV1LateNoCard = $state<import("../../workflows/blocks-v1").BlocksV1CardModel | null>(null);
+  let blocksV1DaemonCard = $state<import("../../workflows/blocks-v1").BlocksV1CardModel | null>(null);
+
+  function mapDaemonOpenCard(raw: unknown): import("../../workflows/blocks-v1").BlocksV1CardModel | null {
+    if (!raw || typeof raw !== "object") return null;
+    const c = raw as {
+      card_id?: string;
+      card_kind?: string;
+      question_id?: string;
+      step_id?: string;
+      work_showable?: boolean;
+      offers_tick?: boolean;
+      buttons?: { id: string; is_yes: boolean; takes_words?: string }[];
+      shown_open_points?: { point_id: string; kind: string }[];
+      display?: {
+        title?: string;
+        question?: string;
+        status_line?: string;
+        more?: string;
+        report_may_be_out?: boolean;
+        sections?: { heading: string; body: string }[];
+        buttons?: { id: string; label: string }[];
+      };
+    };
+    if (typeof c.card_id !== "string") return null;
+    const display = c.display ?? {};
+    if (c.card_kind === "late_no") {
+      const reportOut = Boolean(display.report_may_be_out);
+      return {
+        cardId: c.card_id,
+        kind: "late_no",
+        question: reportOut
+          ? "The report may already have gone out. What do you want to do?"
+          : "Work has already begun. What do you want to do?",
+        statusLine:
+          typeof display.status_line === "string"
+            ? display.status_line
+            : reportOut
+              ? "The report may already be with the server."
+              : "Nothing new will start until you choose.",
+        sections: [],
+        openPointsUnreadable: false,
+        workShowable: true,
+        openPoints: [],
+        partialSteps: [],
+        offersTick: false,
+        options: [
+          { id: "stop_it", label: "Stop it", isYes: false, takesWords: "none" },
+          { id: "let_it_finish", label: "Let it finish", isYes: false, takesWords: "none" },
+        ],
+      };
+    }
+    const opts = Array.isArray(c.buttons)
+      ? c.buttons.map((b) => ({
+          id: b.id,
+          label: b.id,
+          isYes: Boolean(b.is_yes),
+          takesWords: (b.takes_words === "must_be_filled" || b.takes_words === "may_stay_empty"
+            ? b.takes_words
+            : "none") as "none" | "may_stay_empty" | "must_be_filled",
+        }))
+      : Array.isArray(display.buttons)
+        ? display.buttons.map((b) => ({
+            id: b.id,
+            label: b.label,
+            isYes: false,
+            takesWords: "none" as const,
+          }))
+        : [];
+    return {
+      cardId: c.card_id,
+      kind: (c.card_kind as import("../../workflows/blocks-v1").BlocksV1CardKind) ?? "flow_question",
+      question:
+        (typeof display.title === "string" && display.title) ||
+        (typeof display.question === "string" && display.question) ||
+        c.question_id ||
+        "",
+      statusLine: typeof display.status_line === "string" ? display.status_line : "",
+      ...(typeof display.more === "string" ? { more: display.more } : {}),
+      sections: Array.isArray(display.sections)
+        ? display.sections.map((s) => ({ heading: s.heading, body: s.body, sourceStep: c.step_id ?? "" }))
+        : [],
+      openPointsUnreadable: false,
+      workShowable: c.work_showable !== false,
+      openPoints: Array.isArray(c.shown_open_points)
+        ? c.shown_open_points.map((p) => ({
+            pointId: p.point_id,
+            reason: p.kind,
+            showable: true,
+          }))
+        : [],
+      partialSteps: [],
+      offersTick: Boolean(c.offers_tick),
+      options: opts,
+    };
+  }
+
+  async function refreshBlocksV1OpenCard(runId: string) {
+    try {
+      const res = (await daemon.call({
+        op: "blocks_v1_open_card",
+        run_id: runId,
+      })) as { card?: unknown } | undefined;
+      if (res && "card" in res) {
+        blocksV1DaemonCard = mapDaemonOpenCard(res.card);
+      }
+    } catch {
+      // Keep current card if daemon open-card query is unavailable.
+    }
+  }
+
+  $effect(() => {
+    if (item.kind === "blocks_v1_card") {
+      void refreshBlocksV1OpenCard(item.runId);
+    }
+  });
+
   async function handleBlocksV1Choose(
+    runId: string,
     card: import("../../workflows/blocks-v1").BlocksV1CardModel,
     optionId: string,
     payload: { tickChecked: boolean; words?: string },
@@ -99,9 +215,11 @@
         button_id: optionId,
         tick_checked: payload.tickChecked,
         ...(payload.words !== undefined ? { words: payload.words } : {}),
-      })) as { status?: string; message?: string };
+      })) as { status?: string; message?: string; new_card_id?: string };
       if (card.kind === "late_no" && res?.status === "action_applied") {
-        blocksV1LateNoCard = null;
+        blocksV1DaemonCard = null;
+      } else if (res?.status === "void_reask" && typeof res.new_card_id === "string") {
+        await refreshBlocksV1OpenCard(runId);
       }
       if (typeof res?.message === "string" && res.message.length > 0) {
         blocksV1Feedback = res.message;
@@ -124,7 +242,7 @@
         run_id: runId,
       })) as { outcome?: string; card_id?: string; report_may_be_out?: boolean };
       if (res?.outcome === "held_for_person_decision" && typeof res.card_id === "string") {
-        blocksV1LateNoCard = {
+        blocksV1DaemonCard = {
           cardId: res.card_id,
           kind: "late_no",
           question: res.report_may_be_out
@@ -146,6 +264,10 @@
         };
       } else if (res?.outcome === "reverted_to_question_with_no") {
         blocksV1Feedback = "Last answer taken back.";
+        await refreshBlocksV1OpenCard(runId);
+      } else if (res?.outcome === "needs_words_for_no") {
+        blocksV1Feedback = "Please write your direction for this no.";
+        await refreshBlocksV1OpenCard(runId);
       } else if (typeof res?.outcome === "string") {
         blocksV1Feedback = res.outcome;
       }
@@ -344,13 +466,13 @@
 {:else if item.kind === "blocks_v1_card"}
   <div class="thread-col py-1.5" data-testid="orc-row-blocks-v1-card">
     <BlocksV1Card
-      card={blocksV1LateNoCard ?? item.card}
-      {...(!blocksV1LateNoCard && item.lastAnswerState ? { lastAnswerState: item.lastAnswerState } : {})}
+      card={blocksV1DaemonCard ?? item.card}
+      {...(!blocksV1DaemonCard && item.lastAnswerState ? { lastAnswerState: item.lastAnswerState } : {})}
       submitting={blocksV1Submitting}
       feedbackMessage={blocksV1Feedback}
       onChoose={(optionId, payload) => {
         if (item.kind === "blocks_v1_card") {
-          void handleBlocksV1Choose(blocksV1LateNoCard ?? item.card, optionId, payload);
+          void handleBlocksV1Choose(item.runId, blocksV1DaemonCard ?? item.card, optionId, payload);
         }
       }}
       onLastAnswerAction={() => {

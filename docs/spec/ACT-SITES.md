@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 569 | 452 |
 | network | 130 | 117 |
-| durable_state | 917 | 435 |
-| **all** | **1619** | **1004** |
+| durable_state | 925 | 443 |
+| **all** | **1627** | **1012** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -211,19 +211,19 @@ acts **Tamma itself** performs outside a turn.
 | File | Function: sites | Event today |
 |---|---|---|
 | `approval_memory.rs` | `governance_memory_remove`: 1 durable_state; `open`: 1 durable_state; `remember`: 2 durable_state | (event via helper), APPROVAL.MEMORY.REMEMBERED [APPROVAL.MEMORY.REMOVED] |
-| `blocks_v1/approvals.rs` | `ensure_tables`: 1 durable_state; `validate_and_record_answer`: 1 durable_state | none |
+| `blocks_v1/approvals.rs` | `ensure_tables`: 3 durable_state; `validate_and_record_answer`: 1 durable_state | none |
 | `blocks_v1/choice_with_words.rs` | `ensure_tables`: 1 durable_state; `handle_choice_with_words`: 3 durable_state; `mark_words_delivered_to_ai`: 1 durable_state; `save_pending_words_in_tx`: 1 durable_state | none |
-| `blocks_v1/driver.rs` | `ensure_tables`: 3 durable_state; `save_driver_state_in_tx`: 1 durable_state | none |
+| `blocks_v1/driver.rs` | `apply_pending_card_actions`: 1 durable_state; `ensure_tables`: 3 durable_state; `save_driver_state_in_tx`: 1 durable_state; `step_once`: 2 durable_state | none |
 | `blocks_v1/one_move.rs` | `apply_late_no`: 1 durable_state; `ensure_tables`: 1 durable_state; `save_state`: 1 durable_state | none |
 | `blocks_v1/open_points.rs` | `ensure_tables`: 1 durable_state; `save_step_work_and_points`: 3 durable_state; `settle_points`: 3 durable_state | none |
-| `blocks_v1/open_wish.rs` | `ensure_tables`: 1 durable_state; `mark_wish_info_only`: 2 durable_state; `record_open_wish`: 2 durable_state; `settle_wish_task`: 2 durable_state | none |
+| `blocks_v1/open_wish.rs` | `ensure_tables`: 1 durable_state; `mark_wish_info_only`: 2 durable_state; `record_open_wish_in_tx`: 2 durable_state; `settle_wish_task`: 2 durable_state | none |
 | `blocks_v1/orchestrator_boundary.rs` | `clear_handover_on_person_answer`: 1 durable_state; `ensure_tables`: 1 durable_state; `evaluate_orchestrator_choice`: 6 durable_state; `record_handover`: 1 durable_state | none |
 | `blocks_v1/pre_start.rs` | `check_and_record_ai_start`: 1 durable_state; `ensure_tables`: 1 durable_state; `grant_local_reads`: 1 durable_state; `mark_ai_start_finished`: 1 durable_state | none |
 | `blocks_v1/refusals.rs` | `clear_text_refusal_by_person_yes`: 1 durable_state; `consume_single_start_yes`: 1 durable_state; `ensure_tables`: 1 durable_state; `grant_single_start_yes`: 1 durable_state; `record_no_to_action`: 1 durable_state; `record_no_to_ai_start`: 1 durable_state; `record_no_to_text`: 1 durable_state; `restore_settings_for_work_kind`: 1 durable_state; `void_unused_yes`: 1 durable_state | none |
 | `blocks_v1/restart_recovery.rs` | `claim_kept_report_once`: 1 durable_state; `clear_sent_start`: 1 durable_state; `confirm_kept_report_sent`: 1 durable_state; `ensure_tables`: 2 durable_state; `handle_server_capability_change`: 1 durable_state; `invalidate_stale_checks_after_restart`: 2 durable_state; `keep_report_after_426`: 1 durable_state; `record_start_sent`: 1 durable_state; `upsert_local_run`: 1 durable_state | none |
 | `blocks_v1/runner.rs` | `run_ai_task_step_with_tx_hook`: 2 durable_state | none |
 | `blocks_v1/safety.rs` | `ensure_tables`: 2 durable_state; `save_cleaned_version_with_part_flag`: 1 durable_state | none |
-| `blocks_v1/service_ipc.rs` | `blocks_v1_answer`: 8 durable_state; `blocks_v1_consume_card_action`: 1 durable_state; `blocks_v1_late_no`: 8 durable_state; `blocks_v1_open_card`: 2 durable_state; `ensure_tables`: 1 durable_state | none |
+| `blocks_v1/service_ipc.rs` | `blocks_v1_answer`: 7 durable_state; `blocks_v1_consume_card_action`: 1 durable_state; `blocks_v1_late_no`: 9 durable_state; `ensure_tables`: 2 durable_state; `persist_open_card_on_conn`: 2 durable_state; `reopen_card_with_fresh_snapshot_in_tx`: 2 durable_state | none |
 | `blocks_v1/step_progress.rs` | `append_record_note_in_tx`: 1 durable_state; `ensure_tables`: 3 durable_state; `mark_record_note_withdrawn`: 1 durable_state; `record_blocked_text_in_tx`: 1 durable_state; `record_step_try_with_reason_in_tx`: 1 durable_state; `reset_orc_help_for_first_step`: 1 durable_state; `set_awaiting_missing_document`: 1 durable_state; `try_use_orchestrator_help`: 1 durable_state | none |
 | `blocks_v1/taken_back.rs` | `ensure_tables`: 1 durable_state; `record_withdrawal_during_run`: 2 durable_state; `try_accept_ai_result`: 1 durable_state | none |
 | `blocks_v1/who_checks.rs` | `ensure_tables`: 1 durable_state; `record_check_result`: 3 durable_state; `record_outside_change`: 1 durable_state; `record_work_author`: 1 durable_state | none |

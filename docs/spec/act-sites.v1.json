@@ -269,8 +269,24 @@
       "events": [],
       "file": "apps/desktop/src-tauri/src/single_instance.rs",
       "function": "try_own",
+      "kind": "network",
+      "site": "ServerOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "apps/desktop/src-tauri/src/single_instance.rs",
+      "function": "try_own",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(&socket);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "apps/desktop/src-tauri/src/single_instance.rs",
+      "function": "try_own",
+      "kind": "network",
+      "site": "let listener = UnixListener::bind(&socket)?;"
     },
     {
       "count": 1,
@@ -295,22 +311,6 @@
       "function": "try_own",
       "kind": "fs_write",
       "site": "std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/single_instance.rs",
-      "function": "try_own",
-      "kind": "network",
-      "site": "ServerOptions::new()"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "apps/desktop/src-tauri/src/single_instance.rs",
-      "function": "try_own",
-      "kind": "network",
-      "site": "let listener = UnixListener::bind(&socket)?;"
     },
     {
       "count": 1,
@@ -1285,16 +1285,16 @@
       "events": [],
       "file": "crates/tamma-connectors/src/db.rs",
       "function": "open",
-      "kind": "durable_state",
-      "site": "let conn = Connection::open_with_flags("
+      "kind": "fs_write",
+      "site": "let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));"
     },
     {
       "count": 1,
       "events": [],
       "file": "crates/tamma-connectors/src/db.rs",
       "function": "open",
-      "kind": "fs_write",
-      "site": "let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));"
+      "kind": "durable_state",
+      "site": "let conn = Connection::open_with_flags("
     },
     {
       "count": 1,
@@ -2167,16 +2167,16 @@
       "events": [],
       "file": "crates/tamma-context/src/project.rs",
       "function": "recover",
-      "kind": "durable_state",
-      "site": "self.conn.execute("
+      "kind": "fs_write",
+      "site": "match std::fs::remove_dir_all(&tmp) {"
     },
     {
       "count": 1,
       "events": [],
       "file": "crates/tamma-context/src/project.rs",
       "function": "recover",
-      "kind": "fs_write",
-      "site": "match std::fs::remove_dir_all(&tmp) {"
+      "kind": "durable_state",
+      "site": "self.conn.execute("
     },
     {
       "count": 1,
@@ -2199,16 +2199,16 @@
       "events": [],
       "file": "crates/tamma-context/src/project.rs",
       "function": "seal",
-      "kind": "durable_state",
-      "site": "self.conn.execute("
+      "kind": "fs_write",
+      "site": "perms::write_atomic(&tmp, &sealed_dir, &name, &packed)?;"
     },
     {
       "count": 1,
       "events": [],
       "file": "crates/tamma-context/src/project.rs",
       "function": "seal",
-      "kind": "fs_write",
-      "site": "perms::write_atomic(&tmp, &sealed_dir, &name, &packed)?;"
+      "kind": "durable_state",
+      "site": "self.conn.execute("
     },
     {
       "count": 1,
@@ -5075,14 +5075,6 @@
       "events": [],
       "file": "crates/tamma-providers/src/turns.rs",
       "function": "open",
-      "kind": "durable_state",
-      "site": "let conn = rusqlite::Connection::open(path)?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/turns.rs",
-      "function": "open",
       "kind": "fs_write",
       "site": "let _ = std::fs::create_dir_all(&turns_dir);"
     },
@@ -5090,9 +5082,9 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-providers/src/turns.rs",
-      "function": "save_record",
+      "function": "open",
       "kind": "durable_state",
-      "site": "let res = conn.execute("
+      "site": "let conn = rusqlite::Connection::open(path)?;"
     },
     {
       "count": 1,
@@ -5117,6 +5109,14 @@
       "function": "save_record",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(&tmp_path);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/turns.rs",
+      "function": "save_record",
+      "kind": "durable_state",
+      "site": "let res = conn.execute("
     },
     {
       "count": 1,
@@ -6155,8 +6155,24 @@
       "events": [],
       "file": "crates/tamma-threads/src/db.rs",
       "function": "open",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-threads/src/db.rs",
+      "function": "open",
       "kind": "durable_state",
       "site": "let conn = Connection::open_with_flags("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-threads/src/db.rs",
+      "function": "open",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(dir)?;"
     },
     {
       "count": 1,
@@ -6197,22 +6213,6 @@
       "function": "open",
       "kind": "durable_state",
       "site": "tx.execute_batch(&format!("
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-threads/src/db.rs",
-      "function": "open",
-      "kind": "fs_write",
-      "site": "let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-threads/src/db.rs",
-      "function": "open",
-      "kind": "fs_write",
-      "site": "std::fs::create_dir_all(dir)?;"
     },
     {
       "count": 1,
@@ -6813,7 +6813,7 @@
       "site": "conn.execute("
     },
     {
-      "count": 1,
+      "count": 3,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/approvals.rs",
       "function": "ensure_tables",
@@ -6861,28 +6861,44 @@
       "site": "tx.execute("
     },
     {
-      "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
-      "function": "ensure_tables",
-      "kind": "durable_state",
-      "site": "conn.execute(",
-      "count": 2,
-      "events": []
-    },
-    {
-      "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
-      "function": "ensure_tables",
-      "kind": "durable_state",
-      "site": "conn.execute_batch(",
       "count": 1,
-      "events": []
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
+      "function": "apply_pending_card_actions",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
       "function": "save_driver_state_in_tx",
       "kind": "durable_state",
-      "site": "tx.execute(",
-      "count": 1,
-      "events": []
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
+      "function": "step_once",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 1,
@@ -6952,9 +6968,9 @@
       "count": 2,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/open_wish.rs",
-      "function": "record_open_wish",
+      "function": "record_open_wish_in_tx",
       "kind": "durable_state",
-      "site": "tx.execute("
+      "site": "conn.execute("
     },
     {
       "count": 2,
@@ -7205,7 +7221,7 @@
       "site": "conn.execute("
     },
     {
-      "count": 8,
+      "count": 7,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "blocks_v1_answer",
@@ -7221,18 +7237,10 @@
       "site": "conn.execute("
     },
     {
-      "count": 8,
+      "count": 9,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "blocks_v1_late_no",
-      "kind": "durable_state",
-      "site": "tx.execute("
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
-      "function": "blocks_v1_open_card",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7242,7 +7250,31 @@
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "ensure_tables",
       "kind": "durable_state",
+      "site": "conn.execute(ddl, [])?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
       "site": "conn.execute_batch("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "persist_open_card_on_conn",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "reopen_card_with_fresh_snapshot_in_tx",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 1,
@@ -11489,14 +11521,6 @@
       "events": [],
       "file": "crates/tammad/src/ipc/transport.rs",
       "function": "bind",
-      "kind": "fs_write",
-      "site": "std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/ipc/transport.rs",
-      "function": "bind",
       "kind": "network",
       "site": "let inner = UnixListener::bind(&path)?;"
     },
@@ -11507,6 +11531,14 @@
       "function": "bind",
       "kind": "network",
       "site": "let next = ServerOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/ipc/transport.rs",
+      "function": "bind",
+      "kind": "fs_write",
+      "site": "std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;"
     },
     {
       "count": 1,
