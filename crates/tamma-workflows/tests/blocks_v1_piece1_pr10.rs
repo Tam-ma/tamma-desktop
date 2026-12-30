@@ -461,7 +461,10 @@ async fn end_to_end_multi_block_flow_against_reference_server_over_http() {
             true,
         )
         .await;
-    assert!(matches!(repeated_start, RunsStartOutcome::Ended(_)));
+    match repeated_start {
+        RunsStartOutcome::Ended(v) => assert_eq!(v["ended"], "completed"),
+        other => panic!("expected RunsStartOutcome::Ended after completion, got {other:?}"),
+    }
 
     let (_, active_after) = client
         .active_runs_fresh(&ActiveRunsRequest::default(), &computer_id)
@@ -488,7 +491,6 @@ async fn end_to_end_multi_block_flow_against_reference_server_over_http() {
     let ended2 = client
         .end_run(&RunsEndRequest {
             run_id: cancel_run_id.clone(),
-            computer: computer_id.clone(),
         })
         .await;
     match ended2 {
