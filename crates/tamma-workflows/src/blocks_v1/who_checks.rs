@@ -130,7 +130,7 @@ pub fn record_outside_change(
     now: &str,
 ) -> Result<()> {
     let cleaned = safety::scan_and_clean(paths_summary, private_values)
-        .map_err(|e| WorkflowError::InvalidInput(e.reason))?
+        .map_err(|e| WorkflowError::invalid(e.reason))?
         .text;
     global_run_locks().with_lock(run_id, || -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

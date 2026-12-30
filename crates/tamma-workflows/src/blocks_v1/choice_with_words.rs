@@ -110,7 +110,7 @@ pub fn handle_choice_with_words(
     let cleaned_words = match trimmed {
         Some(raw) => Some(
             safety::scan_and_clean(raw, private_values)
-                .map_err(|e| WorkflowError::InvalidInput(e.reason))?
+                .map_err(|e| WorkflowError::invalid(e.reason))?
                 .text,
         ),
         None => None,

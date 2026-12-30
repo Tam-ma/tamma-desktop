@@ -96,18 +96,18 @@ fn verify_ai_start_owner(
         )
         .optional()?;
     let Some((owner_run, owner_step, owner_is_orc)) = row else {
-        return Err(WorkflowError::InvalidInput(format!(
+        return Err(WorkflowError::invalid(format!(
             "unknown AI start `{start_id}`"
         )));
     };
     if owner_run != run_id {
-        return Err(WorkflowError::InvalidInput(format!(
+        return Err(WorkflowError::invalid(format!(
             "AI start `{start_id}` belongs to run `{owner_run}`, not `{run_id}`"
         )));
     }
     if let Some((step_id, is_orchestrator)) = expected_step_and_role {
         if owner_step != step_id || (owner_is_orc != 0) != is_orchestrator {
-            return Err(WorkflowError::InvalidInput(format!(
+            return Err(WorkflowError::invalid(format!(
                 "AI start `{start_id}` does not match step `{step_id}` / role"
             )));
         }
@@ -137,7 +137,7 @@ pub fn record_withdrawal_during_run(
     let cleaned_saved = match saved_artifacts_summary {
         Some(raw) => Some(
             safety::scan_and_clean(raw, private_values)
-                .map_err(|e| WorkflowError::InvalidInput(e.reason))?
+                .map_err(|e| WorkflowError::invalid(e.reason))?
                 .text,
         ),
         None => None,

@@ -65,12 +65,12 @@ pub fn record_open_wish(
     now: &str,
 ) -> Result<()> {
     let cleaned_words = safety::scan_and_clean(words, private_values)
-        .map_err(|e| WorkflowError::InvalidInput(e.reason))?
+        .map_err(|e| WorkflowError::invalid(e.reason))?
         .text;
     let cleaned_forbids = match forbids {
         Some(f) => Some(
             safety::scan_and_clean(f, private_values)
-                .map_err(|e| WorkflowError::InvalidInput(e.reason))?
+                .map_err(|e| WorkflowError::invalid(e.reason))?
                 .text,
         ),
         None => None,
