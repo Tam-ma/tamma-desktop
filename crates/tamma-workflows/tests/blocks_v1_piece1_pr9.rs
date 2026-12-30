@@ -359,9 +359,9 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
         .blocks_v1_open_card(OpenCardSpec {
             card_id: "card-mismatch-1".into(),
             run_id: "run-9b".into(),
-            card_kind: "server_mismatch".into(),
-            question_id: "server_mismatch".into(),
-            step_id: "server_mismatch".into(),
+            card_kind: "where_block_mismatch".into(),
+            question_id: "where_block_mismatch".into(),
+            step_id: "where_block_mismatch".into(),
             computer: "comp-9b".into(),
             flow: "demo".into(),
             version: "1.0.0".into(),
