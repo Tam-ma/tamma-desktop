@@ -216,10 +216,6 @@ pub fn evaluate_checker(
             reason: "checker must run in a fresh start",
         });
     }
-    if outside_change_summary(conn, run_id, item_key, version)?.is_some() {
-        return Ok(CheckerEligibility::Allowed);
-    }
-
     let authors = list_authors(conn, run_id, item_key)?;
     if authors
         .iter()
@@ -228,6 +224,9 @@ pub fn evaluate_checker(
         return Ok(CheckerEligibility::Refused {
             reason: "author conversation cannot check its own work",
         });
+    }
+    if outside_change_summary(conn, run_id, item_key, version)?.is_some() {
+        return Ok(CheckerEligibility::Allowed);
     }
     match policy {
         WhoMayCheck::AnyFreshStart | WhoMayCheck::OtherConversation => {}
@@ -314,9 +313,10 @@ pub fn record_check_result(
             {
                 return Ok(CheckOutcome::RefusedIneligibleChecker { reason });
             }
-        } else if !started_digest.trim().is_empty()
-            && !live_digest.trim().is_empty()
-            && (live_version != started_version || live_digest != started_digest)
+        } else if live_version != started_version
+            || (!started_digest.trim().is_empty()
+                && !live_digest.trim().is_empty()
+                && live_digest != started_digest)
         {
             return Ok(CheckOutcome::VoidedContentChanged);
         }
@@ -340,6 +340,9 @@ pub fn record_check_result(
             )
             .optional()?;
         if let Some((prev_ver, prev_status)) = existing {
+            if i64::from(started_version) < prev_ver {
+                return Ok(CheckOutcome::VoidedContentChanged);
+            }
             if prev_ver == i64::from(started_version)
                 && prev_status == "not_good"
                 && status == "not_done"
@@ -369,7 +372,7 @@ pub fn record_check_result(
         if status == "passed" {
             tx.execute(
                 "UPDATE blocks_v1_open_points
-                 SET settled_for_version = ?3
+                 SET subject_version = ?3, settled_for_version = ?3
                  WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
                 params![run_id, point_id, i64::from(started_version)],
             )?;

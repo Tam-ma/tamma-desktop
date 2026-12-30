@@ -343,6 +343,19 @@ fn who_checks_retains_earlier_authors_handles_outside_changes_and_independent_ch
         .unwrap(),
         CheckerEligibility::Allowed
     );
+    // Author conversation is STILL refused even on externally changed v3.
+    assert!(matches!(
+        who_checks::evaluate_checker(
+            &conn,
+            "run-wc",
+            "doc",
+            3,
+            WhoMayCheck::OtherModel,
+            &author_conv,
+        )
+        .unwrap(),
+        CheckerEligibility::Refused { .. }
+    ));
 
     let fresh_other = CheckerIdentity {
         conversation_id: "conv-d".into(),
@@ -512,6 +525,54 @@ fn who_checks_retains_earlier_authors_handles_outside_changes_and_independent_ch
         .unwrap()
         .iter()
         .any(|p| p.point_id == "check:doc:check_2" && p.is_open()));
+
+    // Stale non-passing verdict with empty digests is still rejected on version mismatch.
+    assert_eq!(
+        who_checks::record_check_result(
+            &mut conn,
+            "run-wc",
+            "doc",
+            "check_2",
+            WhoMayCheck::OtherModel,
+            None,
+            true,
+            1,
+            "",
+            2,
+            "",
+            "not_allowed",
+            "good",
+            "t6b",
+        )
+        .unwrap(),
+        CheckOutcome::VoidedContentChanged
+    );
+
+    // Passing `check_2` on v3 closes the check point that was opened on v2.
+    assert_eq!(
+        who_checks::record_check_result(
+            &mut conn,
+            "run-wc",
+            "doc",
+            "check_2",
+            WhoMayCheck::OtherModel,
+            Some(&fresh_other),
+            true,
+            3,
+            "d3",
+            3,
+            "d3",
+            "good",
+            "good",
+            "t7",
+        )
+        .unwrap(),
+        CheckOutcome::RecordedPassed
+    );
+    assert!(open_points::list_points(&conn, "run-wc")
+        .unwrap()
+        .iter()
+        .any(|p| p.point_id == "check:doc:check_2" && !p.is_open()));
 }
 
 #[test]
