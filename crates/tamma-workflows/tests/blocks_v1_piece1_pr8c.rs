@@ -28,7 +28,7 @@ use tamma_workflows::blocks_v1::driver::{
 };
 use tamma_workflows::blocks_v1::observer;
 use tamma_workflows::blocks_v1::one_move;
-use tamma_workflows::blocks_v1::open_points;
+use tamma_workflows::blocks_v1::open_points::{self, OpenPoint};
 use tamma_workflows::blocks_v1::open_wish;
 use tamma_workflows::blocks_v1::orchestrator_boundary;
 use tamma_workflows::blocks_v1::pre_start::{self, PreStartInput, ProgramVerification};
@@ -302,15 +302,22 @@ fn what_a_step_gets_delivers_all_contract_items_look_results_and_newest_first_pe
     restart_recovery::upsert_local_run(&mut conn, "run-brief", LocalRunState::Open, "t0").unwrap();
 
     // Seed an open point so item #4 ("every open point with its reason") is verified in the brief.
-    open_points::record_point(
+    open_points::save_step_work_and_points(
         &mut conn,
         "run-brief",
-        "pt-1",
-        approvals::OpenPointKind::Check,
-        "lint warning in module A",
-        "b1/s_task",
-        1,
-        true,
+        None,
+        &[OpenPoint {
+            run_id: "run-brief".into(),
+            point_id: "pt-1".into(),
+            kind: approvals::OpenPointKind::Check,
+            reason: "lint warning in module A".into(),
+            subject_key: "b1/s_task".into(),
+            subject_version: 1,
+            settled_for_version: None,
+            settled_for_good: false,
+            showable: true,
+        }],
+        false,
         "t0",
     )
     .unwrap();
@@ -376,6 +383,16 @@ fn what_a_step_gets_delivers_all_contract_items_look_results_and_newest_first_pe
                         "partly": [],
                         "brief": "Produce the final notes",
                         "options": ["done", "not_allowed"],
+                        "routes": { "done": { "goto": "s_task2" }, "not_allowed": { "end": "done" } }
+                    },
+                    {
+                        "stage_id": "s_task2",
+                        "kind": "task",
+                        "work": "write",
+                        "partly": [],
+                        "brief": "Polish the notes",
+                        "allowed_tools": [],
+                        "options": ["done", "not_allowed"],
                         "routes": { "done": { "end": "done" }, "not_allowed": { "end": "done" } }
                     }
                 ]
@@ -391,6 +408,7 @@ fn what_a_step_gets_delivers_all_contract_items_look_results_and_newest_first_pe
 
     struct FullBriefPort {
         captured_brief: Option<String>,
+        second_task_brief: Option<String>,
         last_shown: Option<LiveWorkSnapshot>,
     }
     impl DriverPort for FullBriefPort {
@@ -408,8 +426,12 @@ fn what_a_step_gets_delivers_all_contract_items_look_results_and_newest_first_pe
             self.last_shown.clone()
         }
         // Leave `project_areas_summary` as default `None` to verify `"The areas can't be listed"`!
-        fn run_task(&mut self, _stage: &Value, brief: &str) -> (AiStepReply, Option<String>) {
-            self.captured_brief = Some(brief.to_owned());
+        fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>) {
+            match stage["stage_id"].as_str().unwrap() {
+                "s_task" => self.captured_brief = Some(brief.to_owned()),
+                "s_task2" => self.second_task_brief = Some(brief.to_owned()),
+                _ => {}
+            }
             (
                 AiStepReply::Done {
                     text: "Final release notes".into(),
@@ -452,6 +474,7 @@ fn what_a_step_gets_delivers_all_contract_items_look_results_and_newest_first_pe
 
     let mut port = FullBriefPort {
         captured_brief: None,
+        second_task_brief: None,
         last_shown: None,
     };
     let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
@@ -483,20 +506,51 @@ fn what_a_step_gets_delivers_all_contract_items_look_results_and_newest_first_pe
     assert!(brief.contains("[read b1/s_look]\nLOOK_INSPECTION_SUMMARY"));
     assert!(brief.contains("[record b1/s_record] RECORD_NOTE_BEFORE_TASK"));
     // Open point with reason MUST be in the brief.
-    assert!(brief.contains("[open point pt-1 (check)] lint warning in module A"));
-    // Person words survived intermediate `s_record` AND appear newest-first!
+    assert!(brief.contains("[open point pt-1] lint warning in module A"));
+    // Person words survived intermediate `s_record`, include question context, AND appear
+    // newest-first!
     let idx_newer = brief
-        .find("NEWER_PERSON_DIRECTION")
-        .expect("newer person direction missing");
+        .find("[question q2, choice yes] NEWER_PERSON_DIRECTION")
+        .expect("newer person direction with question context missing");
     let idx_older = brief
-        .find("OLDER_PERSON_DIRECTION")
-        .expect("older person direction missing");
+        .find("[question q1, choice yes] OLDER_PERSON_DIRECTION")
+        .expect("older person direction with question context missing");
     assert!(
         idx_newer < idx_older,
         "person words must appear newest-first in brief"
     );
+    // Person words MUST STILL appear on the 2nd AI step (never disappear after one AI start)!
+    let brief2 = port
+        .second_task_brief
+        .expect("s_task2 must have received brief");
+    assert!(brief2.contains("[question q2, choice yes] NEWER_PERSON_DIRECTION"));
+    assert!(brief2.contains("[question q1, choice yes] OLDER_PERSON_DIRECTION"));
     // `may_read_project == true` with `None` areas summary MUST emit `"The areas can't be listed"`.
     assert!(brief.contains("[project areas]\nThe areas can't be listed"));
+
+    // Program-output capping MUST retain the TAIL (CONTRACT line 308), not the prefix!
+    let tail_brief = step_progress::assemble_full_step_brief(
+        &conn,
+        &step_progress::StepBriefInputs {
+            run_id: "run-brief",
+            step_id: "b1/s_task",
+            reads_steps: &[],
+            step_texts: &[],
+            person_words: &[],
+            project_areas_summary: None,
+            program_output: Some("HEAD_SECTION_DROPPED_0000000000_TAIL_MARKER_KEPT"),
+            max_program_output_bytes: 16,
+            max_total_brief_bytes: 10_000,
+            private_values: &[],
+        },
+        &step_progress::ExtraBriefInputs::default(),
+    )
+    .unwrap();
+    let step_progress::AssembledBrief::Ready { text: tail_text } = tail_brief else {
+        panic!("expected ready brief");
+    };
+    assert!(tail_text.contains("TAIL_MARKER_KEPT"));
+    assert!(!tail_text.contains("HEAD_SECTION_DROPPED"));
 
     // Verify `what-a-step-gets.json` case accounting (all 47 piece-1 cases accounted for).
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blocks_v1_r18");
@@ -647,14 +701,15 @@ fn step_broke_off_counts_unusable_replies_keeps_text_and_allows_three_starts_for
 
 #[test]
 fn yes_to_what_was_shown_fails_closed_by_default_and_ignores_fenced_code_headings() {
-    // 1. `extract_markdown_headings` ignores `#` inside ``` and ~~~ fenced code blocks.
+    // 1. `extract_markdown_headings` ignores `#` inside ```, ```` and ~~~ fenced code blocks
+    //    (3 backticks MUST NOT prematurely close a 4-backtick fence!).
     let md = "\
 # Real One
 body one
-```python
-# not a heading inside backticks
-## also not a heading
+````markdown
 ```
+# still inside 4-backtick fence
+````
 ~~~sh
 # not a heading inside tildes
 ~~~
@@ -664,9 +719,15 @@ body two
     let headings = BlockDriver::extract_markdown_headings(md);
     assert_eq!(headings.len(), 2);
     assert_eq!(headings[0].0, "Real One");
-    assert!(headings[0].1.contains("# not a heading inside backticks"));
+    assert!(headings[0].1.contains("# still inside 4-backtick fence"));
     assert_eq!(headings[1].0, "Real Two");
     assert_eq!(headings[1].1, "body two");
+
+    // 1b. `lookup_and_clean_sections` avoids colliding with an already-existing `Title (2)`.
+    let sec_collision =
+        safety::lookup_and_clean_sections(&["Title (2)", "Title", "Title"], &[], &[]).unwrap();
+    let col_names: Vec<&str> = sec_collision.iter().map(|(h, _)| h.as_str()).collect();
+    assert_eq!(col_names, vec!["Title (2)", "Title", "Title (3)"]);
 
     // 2. Default `DriverPort` (without overriding `work_is_showable` or `live_work_snapshot`)
     //    MUST take `yes` away (fail closed), while still allowing `no`.
@@ -742,7 +803,7 @@ body two
             .unwrap();
         assert_eq!(
             out,
-            DriverOutcome::AskNotAccepted(AnswerOutcome::WorkNotShowableYesDisabled)
+            DriverOutcome::AskNotAccepted(AnswerOutcome::RefusedUnshowable)
         );
     }
 

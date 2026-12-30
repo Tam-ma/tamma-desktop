@@ -448,10 +448,15 @@ impl<'a> BlockDriver<'a> {
         }
     }
 
-    /// Resolves `stage["reads"]` into canonical step names:
-    /// - Explicit `box/step` entries are kept as-is.
-    /// - Bare `step` entries resolve to `{current_block_id}/{step}` (falling back to bare `step`
-    ///   only if no prefixed version exists and a legacy bare row exists).
+    /// Resolves `stage["reads"]` into canonical step names (CONTRACT line 337):
+    /// - Explicit `box/step` (or `box/part/step`) entries are kept as-is.
+    /// - Bare `step` entries resolve in priority order:
+    ///   1. Same sub-part (`{block_id}/{map_name}/{step}`) when inside a sub-part.
+    ///   2. Same block (`{block_id}/{step}`).
+    ///   3. Unique step with matching trailing `/{step}` in an earlier block of this run.
+    ///   4. Legacy bare `step` row if present.
+    ///   5. Default canonical name in the current map so `[read ...] ... has no result yet` names
+    ///      the step canonically.
     /// - When `reads` is absent (not present on `stage`), returns the newest saved version of
     ///   every task and look that ran before this step across all blocks, oldest first (excluding
     ///   `current_canonical_step`, which is provided separately as own last result).
@@ -459,29 +464,54 @@ impl<'a> BlockDriver<'a> {
         conn: &Connection,
         run_id: &str,
         block_id: &str,
+        map_name: &str,
         stage: &Value,
         current_canonical_step: &str,
     ) -> Result<Vec<String>> {
+        let all_prior = super::safety::list_all_latest_versions_oldest_first(conn, run_id)?;
         if let Some(arr) = stage.get("reads").and_then(Value::as_array) {
             let mut out = Vec::with_capacity(arr.len());
             for raw in arr.iter().filter_map(Value::as_str) {
                 if raw.contains('/') {
                     out.push(raw.to_owned());
+                    continue;
+                }
+                let part_prefixed = if map_name != "inside" {
+                    Some(format!("{block_id}/{map_name}/{raw}"))
                 } else {
-                    let prefixed = format!("{block_id}/{raw}");
-                    if super::safety::latest_version(conn, run_id, &prefixed)?.is_some() {
-                        out.push(prefixed);
-                    } else if super::safety::latest_version(conn, run_id, raw)?.is_some() {
-                        out.push(raw.to_owned());
-                    } else {
-                        out.push(prefixed);
+                    None
+                };
+                if let Some(ref pp) = part_prefixed {
+                    if super::safety::latest_version(conn, run_id, pp)?.is_some() {
+                        out.push(pp.clone());
+                        continue;
                     }
+                }
+                let block_prefixed = format!("{block_id}/{raw}");
+                if super::safety::latest_version(conn, run_id, &block_prefixed)?.is_some() {
+                    out.push(block_prefixed);
+                    continue;
+                }
+                // Check for a unique step with trailing `/{raw}` in earlier blocks (CONTRACT 337).
+                let suffix = format!("/{raw}");
+                let matches: Vec<&str> = all_prior
+                    .iter()
+                    .map(|v| v.step_id.as_str())
+                    .filter(|id| id.ends_with(&suffix))
+                    .collect();
+                if matches.len() == 1 {
+                    out.push(matches[0].to_owned());
+                    continue;
+                }
+                if super::safety::latest_version(conn, run_id, raw)?.is_some() {
+                    out.push(raw.to_owned());
+                } else {
+                    out.push(part_prefixed.unwrap_or(block_prefixed));
                 }
             }
             return Ok(out);
         }
-        let prior = super::safety::list_all_latest_versions_oldest_first(conn, run_id)?;
-        Ok(prior
+        Ok(all_prior
             .into_iter()
             .map(|v| v.step_id)
             .filter(|id| id != current_canonical_step)
@@ -888,6 +918,7 @@ impl<'a> BlockDriver<'a> {
                     self.conn,
                     &block.run_id,
                     &st.block_id,
+                    &top_frame.map_name,
                     stage,
                     &canonical_step,
                 )?;
@@ -983,16 +1014,22 @@ impl<'a> BlockDriver<'a> {
                 };
                 pre.step_id = canonical_step.clone();
 
-                // Load pending person's words newest-first (CONTRACT: newest first).
-                let pending_words_raw =
-                    super::choice_with_words::undelivered_words(self.conn, &block.run_id)?;
-                let pending_word_ids: Vec<String> =
-                    pending_words_raw.iter().map(|(id, _)| id.clone()).collect();
-                let person_words_newest_first: Vec<String> = pending_words_raw
+                // Load ALL recorded person's words newest-first with question & choice context
+                // (CONTRACT lines 299 & 305: person's words remain visible to every subsequent
+                // step, never disappearing after one AI start).
+                let all_words = super::choice_with_words::list_all_person_words_newest_first(
+                    self.conn,
+                    &block.run_id,
+                )?;
+                let person_words_newest_first: Vec<String> = all_words
                     .into_iter()
-                    .rev()
-                    .map(|(_, w)| w)
+                    .map(|(qid, choice, w)| format!("[question {qid}, choice {choice}] {w}"))
                     .collect();
+                let pending_word_ids: Vec<String> =
+                    super::choice_with_words::undelivered_words(self.conn, &block.run_id)?
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
 
                 let project_areas = port.project_areas_summary(&block.run_id, &cleaned_stage);
                 let changed_files = if is_check {
@@ -1071,23 +1108,28 @@ impl<'a> BlockDriver<'a> {
                                         }
                                     }
                                 }
-                                AiStepReply::OnlyAPart { text } => {
-                                    if let Some(ref w) = opt {
-                                        if w != "a_part"
-                                            && !valid_options.is_empty()
-                                            && !valid_options.iter().any(|v| v == w)
-                                        {
-                                            return AiStepReply::Unusable {
-                                                maybe_text: Some(text),
-                                                reason: format!(
-                                                    "AI reply used unknown option word `{w}`"
-                                                ),
-                                            };
+                                AiStepReply::OnlyAPart { text } => match opt {
+                                    None => AiStepReply::Unusable {
+                                        maybe_text: Some(text),
+                                        reason: "AI reply did not include an option word"
+                                            .to_owned(),
+                                    },
+                                    Some(ref w)
+                                        if !valid_options.is_empty()
+                                            && !valid_options.iter().any(|v| v == w) =>
+                                    {
+                                        AiStepReply::Unusable {
+                                            maybe_text: Some(text),
+                                            reason: format!(
+                                                "AI reply used unknown option word `{w}`"
+                                            ),
                                         }
                                     }
-                                    *chosen_override.borrow_mut() = opt;
-                                    AiStepReply::OnlyAPart { text }
-                                }
+                                    Some(w) => {
+                                        *chosen_override.borrow_mut() = Some(w);
+                                        AiStepReply::OnlyAPart { text }
+                                    }
+                                },
                                 other => {
                                     *chosen_override.borrow_mut() = opt;
                                     other
@@ -1271,6 +1313,7 @@ impl<'a> BlockDriver<'a> {
                     self.conn,
                     &block.run_id,
                     &st.block_id,
+                    &top_frame.map_name,
                     stage,
                     &canonical_step,
                 )?;
@@ -1369,7 +1412,7 @@ impl<'a> BlockDriver<'a> {
                                 ));
                             }
                         };
-                    let (live_ver, live_dig) = if ans.is_yes {
+                    let (live_ver, live_dig) = if ans.is_yes || ans.tick_checked {
                         (
                             card.shown_version.saturating_add(1),
                             "live-work-snapshot-unavailable".to_owned(),
@@ -1411,26 +1454,35 @@ impl<'a> BlockDriver<'a> {
                         old_ai_confirmed_gone,
                         now,
                         |tx, outcome| {
-                            if matches!(outcome, AnswerOutcome::Accepted { .. }) {
+                            if matches!(
+                                outcome,
+                                AnswerOutcome::Accepted { .. } | AnswerOutcome::VoidReask { .. }
+                            ) {
                                 if let Some(raw_words) =
                                     ans.words.as_deref().filter(|w| !w.trim().is_empty())
                                 {
                                     let word_id =
                                         format!("{canonical_step}:w:{}", uuid::Uuid::new_v4());
+                                    let choice_label =
+                                        if matches!(outcome, AnswerOutcome::Accepted { .. }) {
+                                            ans.choice.as_str()
+                                        } else {
+                                            "void"
+                                        };
                                     let _ = super::choice_with_words::save_pending_words_in_tx(
                                         tx,
                                         &block.run_id,
                                         &word_id,
                                         &qid,
-                                        &ans.choice,
+                                        choice_label,
                                         raw_words,
                                         private_values,
                                         now,
                                     )?;
                                 }
-                                if !split_fault {
-                                    save_driver_state_in_tx(tx, &next_st, now)?;
-                                }
+                            }
+                            if matches!(outcome, AnswerOutcome::Accepted { .. }) && !split_fault {
+                                save_driver_state_in_tx(tx, &next_st, now)?;
                             }
                             Ok(())
                         },
@@ -1682,18 +1734,19 @@ impl<'a> BlockDriver<'a> {
 
     /// Extracts markdown `#` / `##` / `###` heading sections from saved step text so `sections`
     /// lookups find real section bodies before cleaning. Ignores `#` lines inside fenced code
-    /// blocks (```` ``` ```` or `~~~`).
+    /// blocks (```` ``` ```` or `~~~`), respecting opening fence length so 3 backticks never close
+    /// a 4-backtick fence.
     pub fn extract_markdown_headings(text: &str) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
         let mut current_heading: Option<String> = None;
         let mut current_body = String::new();
-        let mut active_fence: Option<char> = None;
+        let mut active_fence: Option<(char, usize)> = None;
         for line in text.lines() {
             let trimmed = line.trim_start();
-            if let Some(fence_ch) = active_fence {
-                if (fence_ch == '`' && trimmed.starts_with("```"))
-                    || (fence_ch == '~' && trimmed.starts_with("~~~"))
-                {
+            if let Some((fence_ch, open_len)) = active_fence {
+                let run_len = trimmed.chars().take_while(|&c| c == fence_ch).count();
+                let rest = trimmed[run_len..].trim();
+                if run_len >= open_len && rest.is_empty() {
                     active_fence = None;
                 }
                 if current_heading.is_some() {
@@ -1704,8 +1757,9 @@ impl<'a> BlockDriver<'a> {
                 }
                 continue;
             }
-            if trimmed.starts_with("```") {
-                active_fence = Some('`');
+            let backticks = trimmed.chars().take_while(|&c| c == '`').count();
+            if backticks >= 3 {
+                active_fence = Some(('`', backticks));
                 if current_heading.is_some() {
                     if !current_body.is_empty() {
                         current_body.push('\n');
@@ -1714,8 +1768,9 @@ impl<'a> BlockDriver<'a> {
                 }
                 continue;
             }
-            if trimmed.starts_with("~~~") {
-                active_fence = Some('~');
+            let tildes = trimmed.chars().take_while(|&c| c == '~').count();
+            if tildes >= 3 {
+                active_fence = Some(('~', tildes));
                 if current_heading.is_some() {
                     if !current_body.is_empty() {
                         current_body.push('\n');

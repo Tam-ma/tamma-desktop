@@ -207,6 +207,26 @@ pub fn save_pending_words_in_tx(
     Ok(Some(word_id.to_owned()))
 }
 
+/// Lists ALL recorded person words for `run_id` newest-first (`ORDER BY created_at DESC, rowid
+/// DESC`) with their `(question_id, choice, words)` context, regardless of whether an earlier AI
+/// step already saw them (CONTRACT: every step gets the person's earlier words newest-first with
+/// which question each came from).
+pub fn list_all_person_words_newest_first(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Vec<(String, String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT question_id, choice, words
+         FROM blocks_v1_pending_words
+         WHERE run_id = ?1
+         ORDER BY created_at DESC, rowid DESC",
+    )?;
+    let rows = stmt
+        .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// Returns all pending words that have not yet been delivered to an AI step.
 /// Intermediate `look` and `record` steps MUST NOT mark these delivered.
 pub fn undelivered_words(conn: &Connection, run_id: &str) -> Result<Vec<(String, String)>> {

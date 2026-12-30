@@ -664,18 +664,21 @@ pub fn assemble_full_step_brief(
         parts.push("[project areas]\nThe areas can't be listed".to_owned());
     }
 
-    // 8. Program output: the ONLY part allowed to be capped, with an explicit notice.
+    // 8. Program output: the ONLY part allowed to be capped, retaining the TAIL (CONTRACT line
+    //    308) with an explicit omission notice.
     if let Some(raw_out) = inputs.program_output {
         let cleaned = clean(raw_out)?;
         if cleaned.len() > inputs.max_program_output_bytes {
-            let mut cut = inputs.max_program_output_bytes;
-            while cut > 0 && !cleaned.is_char_boundary(cut) {
-                cut -= 1;
+            let mut start = cleaned
+                .len()
+                .saturating_sub(inputs.max_program_output_bytes);
+            while start < cleaned.len() && !cleaned.is_char_boundary(start) {
+                start += 1;
             }
-            let omitted = cleaned.len().saturating_sub(cut);
+            let omitted = start;
             parts.push(format!(
-                "[program output]\n{}\n[... {omitted} bytes omitted ...]",
-                &cleaned[..cut]
+                "[program output]\n[... {omitted} bytes omitted ...]\n{}",
+                &cleaned[start..]
             ));
         } else {
             parts.push(format!("[program output]\n{cleaned}"));
@@ -758,20 +761,23 @@ pub fn assemble_step_brief(
         parts.push(format!("[project areas]\n{cleaned}"));
     }
 
-    // 6. Program output: the ONLY part allowed to be capped, with an explicit notice.
+    // 6. Program output: the ONLY part allowed to be capped, retaining the TAIL (CONTRACT line
+    //    308) with an explicit omission notice.
     if let Some(raw_out) = inputs.program_output {
         let cleaned = safety::scan_and_clean(raw_out, inputs.private_values)
             .map_err(|e| WorkflowError::invalid(e.reason))?
             .text;
         if cleaned.len() > inputs.max_program_output_bytes {
-            let mut cut = inputs.max_program_output_bytes;
-            while cut > 0 && !cleaned.is_char_boundary(cut) {
-                cut -= 1;
+            let mut start = cleaned
+                .len()
+                .saturating_sub(inputs.max_program_output_bytes);
+            while start < cleaned.len() && !cleaned.is_char_boundary(start) {
+                start += 1;
             }
-            let omitted = cleaned.len().saturating_sub(cut);
+            let omitted = start;
             parts.push(format!(
-                "[program output]\n{}\n[... {omitted} bytes omitted ...]",
-                &cleaned[..cut]
+                "[program output]\n[... {omitted} bytes omitted ...]\n{}",
+                &cleaned[start..]
             ));
         } else {
             parts.push(format!("[program output]\n{cleaned}"));

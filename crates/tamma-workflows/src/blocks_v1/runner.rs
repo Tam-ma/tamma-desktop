@@ -605,27 +605,15 @@ impl<'a> BlockRunner<'a> {
                 })
             }
             AiStepReply::Failed { maybe_text } => {
-                // `cases/077-failure-back`: read durable `awaiting_missing_document`, record try,
-                // and run driver state hook in ONE immediate transaction.
+                // `cases/077-failure-back`: a failed try's error message is NOT saved work
+                // progress — pass `None` as `new_digest` so changing error messages never reset
+                // `try_count` indefinitely, while keeping the cleaned failure reason for the next
+                // try's brief and the failed-step card.
                 let attempt =
                     global_run_locks().with_lock(run_id, || -> Result<TryAttemptOutcome> {
                         let tx = self
                             .conn
                             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-                        let awaiting_doc = step_progress::get_step_try_state(
-                            &tx,
-                            run_id,
-                            &pre_start_input.step_id,
-                        )?
-                        .awaiting_missing_document;
-                        let digest_for_try = if awaiting_doc {
-                            None
-                        } else {
-                            maybe_text
-                                .as_deref()
-                                .filter(|t| !t.trim().is_empty())
-                                .map(|t| safety::sha256_hex(t.as_bytes()))
-                        };
                         let cleaned_reason = maybe_text
                             .as_deref()
                             .filter(|t| !t.trim().is_empty())
@@ -639,7 +627,7 @@ impl<'a> BlockRunner<'a> {
                             &tx,
                             run_id,
                             &pre_start_input.step_id,
-                            digest_for_try.as_deref(),
+                            None,
                             None,
                             Some(&cleaned_reason),
                             max_tries,

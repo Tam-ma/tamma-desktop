@@ -520,8 +520,7 @@ pub fn lookup_and_clean_sections(
     private_values: &[String],
 ) -> Result<Vec<(String, Option<String>)>> {
     let mut out = Vec::with_capacity(sections_requested.len());
-    let mut seen_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
+    let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for &orig_heading in sections_requested {
         let matched_body = headings_in_work
             .iter()
@@ -530,22 +529,28 @@ pub fn lookup_and_clean_sections(
         let base_heading = scan_and_clean(orig_heading, private_values)
             .map_err(|e| WorkflowError::invalid(e.reason))?
             .text;
-        let count = seen_counts.entry(base_heading.clone()).or_insert(0);
-        *count += 1;
-        let clean_heading = if *count == 1 {
+        let clean_heading = if used_names.insert(base_heading.clone()) {
             base_heading
         } else {
-            let mut n = *count;
+            let mut n = 2usize;
             let mut chosen: Option<String> = None;
             for _ in 0..1024 {
                 let candidate = format!("{base_heading} ({n})");
-                if scan_and_clean(&candidate, private_values).is_ok_and(|c| c.redacted_count == 0) {
+                if !used_names.contains(&candidate)
+                    && scan_and_clean(&candidate, private_values)
+                        .is_ok_and(|c| c.redacted_count == 0)
+                {
+                    used_names.insert(candidate.clone());
                     chosen = Some(candidate);
                     break;
                 }
                 n += 1;
             }
-            chosen.unwrap_or_else(|| format!("{base_heading} {n}"))
+            chosen.unwrap_or_else(|| {
+                let fallback = format!("{base_heading} {n}");
+                used_names.insert(fallback.clone());
+                fallback
+            })
         };
         let clean_body = match matched_body {
             Some(body) => Some(
