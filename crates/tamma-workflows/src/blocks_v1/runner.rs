@@ -532,6 +532,11 @@ impl<'a> BlockRunner<'a> {
                          WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
                             params![run_id, format!("part:{}", pre_start_input.step_id)],
                         )?;
+                        tx.execute(
+                            "DELETE FROM blocks_v1_step_tries
+                             WHERE run_id = ?1 AND step_id = ?2",
+                            params![run_id, format!("__partial__:{}", pre_start_input.step_id)],
+                        )?;
                         let _ = step_progress::record_step_try_in_tx(
                             &tx,
                             run_id,
@@ -586,10 +591,11 @@ impl<'a> BlockRunner<'a> {
                                 now,
                             ],
                         )?;
+                        let partial_try_key = format!("__partial__:{}", pre_start_input.step_id);
                         let attempt = step_progress::record_step_try_with_reason_in_tx(
                             &tx,
                             run_id,
-                            &pre_start_input.step_id,
+                            &partial_try_key,
                             None,
                             Some(true),
                             Some("step made only a part"),
@@ -601,10 +607,17 @@ impl<'a> BlockRunner<'a> {
                         Ok((saved, attempt))
                     },
                 )?;
+                let (try_count, cap_reached) = match attempt {
+                    TryAttemptOutcome::NoProgress {
+                        try_count,
+                        cap_reached,
+                    } => (try_count, cap_reached),
+                    TryAttemptOutcome::ProgressRecorded { try_count } => (try_count, false),
+                };
                 Ok(RunnerStepOutcome::StepPartialRetryOrCard {
                     saved,
-                    try_count: attempt.try_count,
-                    cap_reached: attempt.cap_reached,
+                    try_count,
+                    cap_reached,
                 })
             }
             AiStepReply::Blocked { explanation } => {

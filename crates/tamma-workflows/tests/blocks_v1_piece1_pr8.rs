@@ -1567,6 +1567,7 @@ fn points_card_persists_pending_end_result_and_resumes_directly_to_same_report_w
             other => panic!("expected NeedsFailedStepCard after 2 partial tries, got {other:?}"),
         }
         assert_eq!(port.task_calls, 2);
+        drop(drv);
         let persisted = driver::load_driver_state(&conn, "run-pts")
             .unwrap()
             .unwrap();
@@ -1583,6 +1584,7 @@ fn points_card_persists_pending_end_result_and_resumes_directly_to_same_report_w
         taken.last_partial_option = None;
         driver::save_driver_state(&mut conn, &taken, "t1b").unwrap();
 
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
         let out2 = drv
             .drive_block_to_report(
                 &block,

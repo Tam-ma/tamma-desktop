@@ -1280,13 +1280,14 @@ impl<'a> BlockDriver<'a> {
             &canonical_step,
         )?;
         let stage_who = stage.get("who").and_then(Value::as_str).unwrap_or("person");
-        let tracked_files_readable = super::service_ipc::compute_live_work_from_store_and_disk(
+        let single_snapshot = super::service_ipc::compute_live_work_and_changed_files_snapshot(
             self.conn,
             &block.run_id,
             &reads_owned,
             tracked_files,
-        )?
-        .is_some();
+            private_values,
+        )?;
+        let tracked_files_readable = single_snapshot.is_some();
         let work_showable_for_stage =
             port.work_is_showable(&block.run_id, stage) && tracked_files_readable;
 
@@ -1494,11 +1495,10 @@ impl<'a> BlockDriver<'a> {
                 }
             }
         }
-        // R7 / S8: every tracked file hashed into the digest is ALSO listed on the card with its
-        // real state (`modified`, `deleted`, or `binary`) and diff link!
+        // R7 / S8: reuse the single snapshot read above so the card displays the EXACT bytes
+        // hashed into `shown_digest` (and fails closed if any tracked file was unreadable).
         let changed_files_json: Vec<Value> =
-            super::service_ipc::build_changed_files_display(tracked_files, private_values)?
-                .unwrap_or_default();
+            single_snapshot.map(|(_, _, cf)| cf).unwrap_or_default();
 
         let live_points_full: Vec<open_points::OpenPoint> =
             open_points::list_points(self.conn, &block.run_id)?
@@ -2463,8 +2463,7 @@ impl<'a> BlockDriver<'a> {
                     if !goes_back_cleanly {
                         return Ok(DriverOutcome::AskNotAccepted(
                             AnswerOutcome::RefusedNeedsPerson {
-                                reason: "orchestrator may only go back while an open point remains; take handover"
-                                    .to_owned(),
+                                reason: "orchestrator_open_point_requires_handover",
                             },
                         ));
                     }

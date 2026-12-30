@@ -511,6 +511,23 @@ pub fn on_report_clearly_refused(
                                         .into(),
                                 ),
                             );
+                            if let Some(arr) = obj
+                                .get_mut("buttons")
+                                .and_then(serde_json::Value::as_array_mut)
+                            {
+                                for btn in arr {
+                                    if btn.get("id").and_then(serde_json::Value::as_str)
+                                        == Some("stop_it")
+                                    {
+                                        if let Some(bobj) = btn.as_object_mut() {
+                                            bobj.insert(
+                                                "label".into(),
+                                                serde_json::Value::String("Stop it".into()),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
                         let mut btns_val = serde_json::from_str::<serde_json::Value>(&btns_raw)
                             .unwrap_or_else(|_| serde_json::json!([]));

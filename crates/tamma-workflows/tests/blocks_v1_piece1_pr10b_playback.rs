@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use rusqlite::Connection;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use tamma_core::agent_pids::AgentPidRegistry;
 use tamma_workflows::blocks_v1::approvals::OpenPointKind;
