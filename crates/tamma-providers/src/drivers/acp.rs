@@ -2403,15 +2403,14 @@ impl ProviderDriver for AcpDriver {
                 "tool allowlist enforced via verified ACP session/request_permission + fs/read_text_file gate (and mandatory read-only/plan mode on strictly read-only turns)"
                     .into(),
             );
-            c.notes.push(
-                "built-in web tools cannot be disabled via CLI flags on this transport".into(),
-            );
         } else {
             c.notes.push(
                 "unverified ACP registry agent: enforces_tool_allowlist stays false (fail closed)"
                     .into(),
             );
         }
+        c.notes
+            .push("built-in web tools cannot be disabled via CLI flags on this transport".into());
         c.notes
             .push("transport: persistent ACP stdio (JSON-RPC 2.0)".into());
         c.notes

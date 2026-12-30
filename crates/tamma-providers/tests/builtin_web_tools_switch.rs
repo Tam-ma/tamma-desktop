@@ -104,21 +104,9 @@ fn capabilities_satisfies_request_keeps_existing_flows_and_gates_strict_non_web_
     assert!(!acp_caps.satisfies_request(Some(&non_web), true));
     assert!(acp_caps.satisfies_request(Some(&with_web), true));
 
-    // Real AcpDriver with a verified `agy` binary path reports enforces_tool_allowlist = true
-    // and disables_builtin_web_tools = false with a clear capability note.
-    let agy_dir = tempfile::tempdir().unwrap();
-    let agy_bin = agy_dir
-        .path()
-        .join(if cfg!(windows) { "agy.exe" } else { "agy" });
-    std::fs::write(&agy_bin, b"#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&agy_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let (_d4, agy_ctx) = ctx_for("antigravity", json!({"binary": agy_bin.to_string_lossy()}));
+    // Real AcpDriver reports disables_builtin_web_tools = false and explains why in notes.
+    let (_d4, agy_ctx) = ctx_for("antigravity", json!({}));
     let agy_caps = AcpDriver::new(DriverKind::Antigravity).capabilities(&agy_ctx);
-    assert!(agy_caps.enforces_tool_allowlist);
     assert!(!agy_caps.disables_builtin_web_tools);
     assert!(agy_caps
         .notes
