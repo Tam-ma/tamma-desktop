@@ -1,14 +1,18 @@
-//! Guarantee 11 (`choice-with-words`): validation of `takes_words` choices, Orchestrator
-//! exclusion, durable retention of words until an AI receives them (even across `look`/`record`
-//! steps), `no` with words racing a file change, and scoped reset of the Orchestrator help count.
+//! Guarantee 11 (`choice-with-words`): validation of `takes_words` choices, Orchestrator and
+//! automation-level exclusion, private-value scrubbing, durable retention of words until an AI
+//! receives them (even across `look`/`record` steps), `no` with words racing a file change, and
+//! scoped reset of the Orchestrator help count.
 //!
 //! Rules enforced here:
-//! - The Orchestrator NEVER takes a choice that takes words (hands over to the person).
+//! - Neither the Orchestrator nor an automation level EVER takes a choice that takes words (only
+//!   the person may take a choice with words).
+//! - Words are scrubbed for private values before persisting or showing on any card.
 //! - Words stay queued until an AI step actually receives them, even if `look` or `record` steps
 //!   run in between.
 //! - A `no` with words while a file changes (test 12):
-//!   - If the file changed BEFORE the answer was handled: the `no` still counts, the words become
-//!     an open wish, no step starts, and the question comes again with the new work.
+//!   - If the file changed BEFORE the answer was handled: the `no` still counts (durably recorded
+//!     in `blocks_v1_refusals`), the scrubbed words become an open wish, no step starts, and the
+//!     question comes again with the new work.
 //!   - If the answer was saved FIRST: its way is taken and the next AI step gets the words.
 //! - Person's words on a flow question (tests 22 & 25) reset ONLY the Orchestrator's help count,
 //!   and ONLY for the step its way comes to first (never for answers without words, level answers,
@@ -16,10 +20,12 @@
 
 use rusqlite::{params, Connection, TransactionBehavior};
 
-use crate::error::Result;
+use crate::error::{Result, WorkflowError};
 
 use super::approvals::Answerer;
 use super::one_move::global_run_locks;
+use super::refusals;
+use super::safety;
 
 /// Ensures `blocks_v1_pending_words` table exists.
 pub fn ensure_tables(conn: &Connection) -> Result<()> {
@@ -51,10 +57,13 @@ pub enum WordsRequirement {
 pub enum ChoiceWithWordsOutcome {
     /// Orchestrator attempted to take a choice that takes words -> must hand over to person.
     OrchestratorCannotTakeWords,
+    /// Automation level attempted to take a choice that takes words -> must ask person.
+    LevelCannotTakeWords,
     /// Choice requires non-empty words (`must_be_filled`) and none were given.
     WordsRequired,
-    /// File changed before the `no` with words was handled: the `no` STILL counts, the words are
-    /// recorded as an open wish, no step starts, and the question is re-asked with the new work.
+    /// File changed before the `no` with words was handled: the `no` STILL counts (durably
+    /// recorded in `blocks_v1_refusals`), the scrubbed words are recorded as an open wish, no step
+    /// starts, and the question is re-asked with the new work.
     NoWithWordsReaskAfterChange { wish_id: String },
     /// Answer saved cleanly: words are durably retained until an AI step receives them (surviving
     /// intermediate `look`/`record` steps), and `resets_orchestrator_help_for_first_step` indicates
@@ -65,7 +74,7 @@ pub enum ChoiceWithWordsOutcome {
     },
 }
 
-/// Validates and durably records a choice with words under the per-run lock.
+/// Validates, scrubs, and durably records a choice with words under the per-run lock.
 #[allow(clippy::too_many_arguments)]
 pub fn handle_choice_with_words(
     conn: &mut Connection,
@@ -78,10 +87,19 @@ pub fn handle_choice_with_words(
     words: Option<&str>,
     answered_by: Answerer,
     content_changed_before_handling: bool,
+    private_values: &[String],
     now: &str,
 ) -> Result<ChoiceWithWordsOutcome> {
-    if requirement != WordsRequirement::None && answered_by == Answerer::Orchestrator {
-        return Ok(ChoiceWithWordsOutcome::OrchestratorCannotTakeWords);
+    if requirement != WordsRequirement::None {
+        match answered_by {
+            Answerer::Orchestrator => {
+                return Ok(ChoiceWithWordsOutcome::OrchestratorCannotTakeWords);
+            }
+            Answerer::Level => {
+                return Ok(ChoiceWithWordsOutcome::LevelCannotTakeWords);
+            }
+            Answerer::Person => {}
+        }
     }
 
     let trimmed = words.map(str::trim).filter(|s| !s.is_empty());
@@ -89,13 +107,24 @@ pub fn handle_choice_with_words(
         return Ok(ChoiceWithWordsOutcome::WordsRequired);
     }
 
-    // Test 12: `no` with words while a file changed before handling -> the `no` counts, words
-    // become an open wish, no step starts, and the question comes again with the new work.
+    let cleaned_words = match trimmed {
+        Some(raw) => Some(
+            safety::scan_and_clean(raw, private_values)
+                .map_err(|e| WorkflowError::InvalidInput(e.reason))?
+                .text,
+        ),
+        None => None,
+    };
+
+    // Test 12: `no` with words while a file changed before handling -> the `no` counts durably,
+    // scrubbed words become an open wish, no step starts, and the question comes again with the
+    // new work.
     if is_no && content_changed_before_handling {
-        if let Some(w) = trimmed {
+        if let Some(w) = cleaned_words.as_deref() {
             let wish_id = format!("no-words:{word_id}");
-            global_run_locks().with_lock(run_id, || {
+            global_run_locks().with_lock(run_id, || -> Result<()> {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                refusals::record_no_to_text(&tx, run_id, question_id, w, now)?;
                 tx.execute(
                     "INSERT OR REPLACE INTO blocks_v1_wishes (
                         run_id, wish_id, words, forbids, as_info_only, task_settled, created_at
@@ -122,8 +151,8 @@ pub fn handle_choice_with_words(
         }
     }
 
-    let saved_id = if let Some(w) = trimmed {
-        global_run_locks().with_lock(run_id, || {
+    let saved_id = if let Some(w) = cleaned_words.as_deref() {
+        global_run_locks().with_lock(run_id, || -> Result<()> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 "INSERT OR REPLACE INTO blocks_v1_pending_words (
@@ -141,7 +170,7 @@ pub fn handle_choice_with_words(
 
     // Tests 22 & 25: ONLY an answer by the person with non-empty words resets the Orchestrator's
     // help count, and ONLY for the first step its way leads to.
-    let resets_orc = answered_by == Answerer::Person && trimmed.is_some();
+    let resets_orc = answered_by == Answerer::Person && cleaned_words.is_some();
 
     Ok(ChoiceWithWordsOutcome::Accepted {
         word_id: saved_id,
@@ -170,7 +199,7 @@ pub fn mark_words_delivered_to_ai(
     run_id: &str,
     word_ids: &[String],
 ) -> Result<()> {
-    global_run_locks().with_lock(run_id, || {
+    global_run_locks().with_lock(run_id, || -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for wid in word_ids {
             tx.execute(

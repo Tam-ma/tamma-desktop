@@ -6861,7 +6861,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 2,
+      "count": 3,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/open_points.rs",
       "function": "settle_points",
@@ -6877,7 +6877,7 @@
       "site": "conn.execute_batch("
     },
     {
-      "count": 1,
+      "count": 2,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/open_wish.rs",
       "function": "mark_wish_info_only",
@@ -7053,10 +7053,18 @@
       "site": "conn.execute_batch("
     },
     {
-      "count": 1,
+      "count": 3,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/who_checks.rs",
       "function": "record_check_result",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/who_checks.rs",
+      "function": "record_outside_change",
       "kind": "durable_state",
       "site": "tx.execute("
     },

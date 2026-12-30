@@ -2,18 +2,22 @@
 //! words, withdrawn answers from a late `no`, or a `no` with words while a file changed).
 //!
 //! Rules enforced here:
-//! - Every open wish is also tracked as an `OpenPointKind::Wish` point.
-//! - Words from a withdrawn or refused answer are marked `as_info_only = true`: they are NO
-//!   longer an order; later steps receive them only with that mark until settled.
-//! - When settled with a tick: what the words ask for is no task any more (`task_settled = true`),
-//!   while any prohibition (`forbids`) STILL holds (including for checks!).
+//! - Every open wish is scrubbed for private values before persisting and tracked atomically as an
+//!   `OpenPointKind::Wish` point.
+//! - Words from a withdrawn or refused answer are marked `as_info_only = true` AND their card
+//!   point reason is updated in the same transaction: they are NO longer an order; later steps
+//!   receive them only with that mark until settled.
+//! - When settled with a tick (either via `settle_wish_task` or via `open_points::settle_points`):
+//!   what the words ask for is no task any more (`task_settled = true`), while any prohibition
+//!   (`forbids`) STILL holds (including for checks!).
 //! - Unlike other tick-settled points, a settled wish does NOT reopen on later work.
 
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
-use crate::error::Result;
+use crate::error::{Result, WorkflowError};
 
 use super::one_move::global_run_locks;
+use super::safety;
 
 /// Ensures `blocks_v1_wishes` table exists.
 pub fn ensure_tables(conn: &Connection) -> Result<()> {
@@ -48,7 +52,7 @@ pub struct Wish {
 }
 
 /// Records an open wish and its corresponding `OpenPointKind::Wish` row atomically under the
-/// per-run lock.
+/// per-run lock, scrubbing `words` and `forbids` for private values first.
 #[allow(clippy::too_many_arguments)]
 pub fn record_open_wish(
     conn: &mut Connection,
@@ -57,9 +61,22 @@ pub fn record_open_wish(
     words: &str,
     forbids: Option<&str>,
     as_info_only: bool,
+    private_values: &[String],
     now: &str,
 ) -> Result<()> {
-    global_run_locks().with_lock(run_id, || {
+    let cleaned_words = safety::scan_and_clean(words, private_values)
+        .map_err(|e| WorkflowError::InvalidInput(e.reason))?
+        .text;
+    let cleaned_forbids = match forbids {
+        Some(f) => Some(
+            safety::scan_and_clean(f, private_values)
+                .map_err(|e| WorkflowError::InvalidInput(e.reason))?
+                .text,
+        ),
+        None => None,
+    };
+
+    global_run_locks().with_lock(run_id, || -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT OR REPLACE INTO blocks_v1_wishes (
@@ -68,16 +85,16 @@ pub fn record_open_wish(
             params![
                 run_id,
                 wish_id,
-                words,
-                forbids,
+                cleaned_words,
+                cleaned_forbids.as_deref(),
                 i64::from(as_info_only),
                 now
             ],
         )?;
         let reason = if as_info_only {
-            format!("withdrawn/refused words (information only): {words}")
+            format!("withdrawn/refused words (information only): {cleaned_words}")
         } else {
-            format!("open wish: {words}")
+            format!("open wish: {cleaned_words}")
         };
         tx.execute(
             "INSERT OR REPLACE INTO blocks_v1_open_points (
@@ -92,14 +109,33 @@ pub fn record_open_wish(
 }
 
 /// Marks a wish as `as_info_only = true` (e.g. after a late no withdraws the answer that carried
-/// it): no longer an order for later steps, only information until settled.
+/// it) and updates its `blocks_v1_open_points` card reason in the same transaction.
 pub fn mark_wish_info_only(conn: &mut Connection, run_id: &str, wish_id: &str) -> Result<()> {
-    global_run_locks().with_lock(run_id, || {
+    global_run_locks().with_lock(run_id, || -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let words: Option<String> = tx
+            .query_row(
+                "SELECT words FROM blocks_v1_wishes WHERE run_id = ?1 AND wish_id = ?2",
+                params![run_id, wish_id],
+                |r| r.get(0),
+            )
+            .optional()?;
         tx.execute(
             "UPDATE blocks_v1_wishes SET as_info_only = 1 WHERE run_id = ?1 AND wish_id = ?2",
             params![run_id, wish_id],
         )?;
+        if let Some(words) = words {
+            tx.execute(
+                "UPDATE blocks_v1_open_points
+                 SET reason = ?3
+                 WHERE run_id = ?1 AND point_id = ?2",
+                params![
+                    run_id,
+                    format!("wish:{wish_id}"),
+                    format!("withdrawn/refused words (information only): {words}"),
+                ],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     })
@@ -108,7 +144,7 @@ pub fn mark_wish_info_only(conn: &mut Connection, run_id: &str, wish_id: &str) -
 /// Settles the task portion of `wish_id` (e.g. via tick). Any `forbids` clause remains active for
 /// later steps and checks.
 pub fn settle_wish_task(conn: &mut Connection, run_id: &str, wish_id: &str) -> Result<()> {
-    global_run_locks().with_lock(run_id, || {
+    global_run_locks().with_lock(run_id, || -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE blocks_v1_wishes SET task_settled = 1 WHERE run_id = ?1 AND wish_id = ?2",
@@ -117,7 +153,7 @@ pub fn settle_wish_task(conn: &mut Connection, run_id: &str, wish_id: &str) -> R
         tx.execute(
             "UPDATE blocks_v1_open_points
              SET settled_for_version = subject_version
-             WHERE run_id = ?1 AND point_id = ?2",
+             WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
             params![run_id, format!("wish:{wish_id}")],
         )?;
         tx.commit()?;
