@@ -138,8 +138,11 @@ fn where_returned_blocks_pass_same_validation_gate_and_mismatched_number_replace
 #[test]
 fn workflows_blocks_v1_ipc_methods_gate_start_and_enforce_fail_closed_answer_and_stop() {
     let tmp = tempfile::tempdir().unwrap();
-    let db_path = tmp.path().join("wf_ipc.sqlite");
-    let wf = tamma_workflows::Workflows::open(&db_path).unwrap();
+    let cfg = tamma_workflows::WorkflowsConfig::new(
+        tmp.path().to_path_buf(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let wf = tamma_workflows::Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
 
     // 1. status reports piece 0 / disabled, and start always refuses while piece == 0.
     let status = wf.blocks_v1_status().unwrap();
