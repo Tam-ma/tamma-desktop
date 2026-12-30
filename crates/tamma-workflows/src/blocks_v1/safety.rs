@@ -351,16 +351,23 @@ pub fn clean_json_value_everywhere(
                 let final_k = if !out.contains_key(&clean_k) {
                     clean_k
                 } else {
-                    let mut suffix = 2usize;
-                    loop {
-                        let candidate = format!("{clean_k} #{suffix}");
-                        let safe = scan_and_clean(&candidate, private_values)
-                            .is_ok_and(|c| c.redacted_count == 0);
-                        if safe && !out.contains_key(&candidate) {
-                            break candidate;
+                    let mut chosen: Option<String> = None;
+                    'outer: for sep in [" #", " ", "_", "-"] {
+                        for suffix in 2usize..=1024 {
+                            let candidate = format!("{clean_k}{sep}{suffix}");
+                            let safe = scan_and_clean(&candidate, private_values)
+                                .is_ok_and(|c| c.redacted_count == 0);
+                            if safe && !out.contains_key(&candidate) {
+                                chosen = Some(candidate);
+                                break 'outer;
+                            }
                         }
-                        suffix += 1;
                     }
+                    chosen.ok_or_else(|| {
+                        WorkflowError::invalid(
+                            "cannot disambiguate colliding cleaned key without reintroducing a private value",
+                        )
+                    })?
                 };
                 out.insert(final_k, clean_json_value_everywhere(v, private_values)?);
             }

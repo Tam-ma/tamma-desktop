@@ -980,11 +980,48 @@ fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swal
         inputs: Map::new(),
         initial_state: Map::new(),
     };
+    struct LeakCheckingPort {
+        secrets: Vec<String>,
+        saw_ask: bool,
+    }
+    impl DriverPort for LeakCheckingPort {
+        fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>) {
+            for s in &self.secrets {
+                assert!(!brief.contains(s.as_str()), "AI brief leaked secret {s}");
+            }
+            HappyMockPort.run_task(stage, brief)
+        }
+        fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer {
+            self.saw_ask = true;
+            let stage_str = stage.to_string();
+            for s in &self.secrets {
+                assert!(
+                    !stage_str.contains(s.as_str()),
+                    "UI port received uncleaned stage with secret {s}"
+                );
+                assert!(
+                    !card.question_id.contains(s.as_str()),
+                    "UI port received uncleaned card.question_id with secret {s}"
+                );
+            }
+            HappyMockPort.answer_question(stage, card)
+        }
+        fn run_look(&mut self, stage: &Value) -> String {
+            HappyMockPort.run_look(stage)
+        }
+        fn run_record(&mut self, stage: &Value) -> (String, String) {
+            HappyMockPort.run_record(stage)
+        }
+    }
+
     let mut conn = Connection::open_in_memory().unwrap();
     init_tables(&conn);
     restart_recovery::upsert_local_run(&mut conn, "run-clean-flow", LocalRunState::Open, "t0")
         .unwrap();
-    let mut port = HappyMockPort;
+    let mut port = LeakCheckingPort {
+        secrets: private_values.clone(),
+        saw_ask: false,
+    };
     let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
     let out = drv
         .drive_block_to_report(
@@ -998,6 +1035,7 @@ fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swal
             "t1",
         )
         .unwrap();
+    assert!(port.saw_ask, "ask step must have been delivered to UI port");
     assert!(matches!(out, DriverOutcome::BlockReportReady { .. }));
     assert!(
         drv.observed_events()
@@ -1007,16 +1045,21 @@ fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swal
     );
     assert!(observer::audit_transcript(drv.observed_events(), &private_values).is_empty());
 
-    // 3. Collision disambiguation never reintroduces a private value like `#2`.
-    let secrets_with_suffix = vec![secret_a.clone(), secret_b.clone(), "#2".to_owned()];
+    // 3. Collision disambiguation never reintroduces a private value like `#2` or `#` (no infinite loop).
+    let secrets_with_hash = vec![
+        secret_a.clone(),
+        secret_b.clone(),
+        "#2".to_owned(),
+        "#".to_owned(),
+    ];
     let colliding = json!({
         format!("Key {secret_a}"): "first",
         format!("Key {secret_b}"): "second",
     });
     let cleaned_colliding =
-        safety::clean_json_value_everywhere(&colliding, &secrets_with_suffix).unwrap();
+        safety::clean_json_value_everywhere(&colliding, &secrets_with_hash).unwrap();
     let colliding_str = serde_json::to_string(&cleaned_colliding).unwrap();
-    assert!(!colliding_str.contains("#2"));
+    assert!(!colliding_str.contains('#'));
     assert_eq!(cleaned_colliding.as_object().unwrap().len(), 2);
 
     // 4. Observer decodes JSON even with a leading space and catches JSON-escaped secrets in BOTH

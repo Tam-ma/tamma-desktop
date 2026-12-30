@@ -623,11 +623,13 @@ impl<'a> BlockDriver<'a> {
                     return Ok(DriverOutcome::BlockedByGate(dec));
                 }
 
-                let qid = stage
+                let raw_qid = stage
                     .get("question")
                     .and_then(Value::as_str)
-                    .unwrap_or(&top_frame.stage_id)
-                    .to_owned();
+                    .unwrap_or(&top_frame.stage_id);
+                let qid = super::safety::scan_and_clean(raw_qid, private_values)
+                    .map_err(|e| WorkflowError::invalid(e.reason))?
+                    .text;
                 let no_opts: Vec<String> = stage
                     .get("no")
                     .and_then(Value::as_str)
@@ -649,9 +651,9 @@ impl<'a> BlockDriver<'a> {
                     digest: "d1".into(),
                     open_points: vec![],
                 };
-                // Clean every flow-supplied card surface field (question/title, more, options,
-                // settings, and sections looked up by original heading) through the single
-                // outbound cleaner BEFORE showing the card, and emit `OutboundSurfaceObserved`.
+                // Clean every flow-supplied card surface field AND the stage passed to the UI port
+                // through the single outbound cleaner BEFORE showing the card, and emit
+                // `OutboundSurfaceObserved`.
                 let requested_sections: Vec<&str> = stage
                     .get("sections")
                     .and_then(Value::as_array)
@@ -662,6 +664,8 @@ impl<'a> BlockDriver<'a> {
                     &[],
                     private_values,
                 )?;
+                let cleaned_stage =
+                    super::safety::clean_json_value_everywhere(stage, private_values)?;
                 let raw_card_surface = serde_json::json!({
                     "stage_id": top_frame.stage_id,
                     "question": qid,
@@ -678,7 +682,7 @@ impl<'a> BlockDriver<'a> {
                     raw_record: cleaned_card_surface.to_string(),
                 });
 
-                let ans = port.answer_question(stage, &card);
+                let ans = port.answer_question(&cleaned_stage, &card);
                 let ask_out = {
                     let mut runner = BlockRunner::with_piece_and_faults(
                         self.conn,
