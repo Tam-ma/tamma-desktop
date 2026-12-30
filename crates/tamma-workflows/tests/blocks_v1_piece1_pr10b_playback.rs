@@ -1253,8 +1253,9 @@ fn play_what_the_orchestrator_gets(
         )
         .unwrap();
         match eval {
-            OrchestratorDecisionOutcome::HandoverToPerson { reason }
-                if reason == "subject was previously refused by the person" => {}
+            OrchestratorDecisionOutcome::HandoverToPerson {
+                reason: "subject was previously refused by the person",
+            } => {}
             other => {
                 return Err(format!(
                     "what-the-orchestrator-gets / `{name}`: expected subject-refused handover, got {other:?}"
@@ -1287,8 +1288,9 @@ fn play_what_the_orchestrator_gets(
         )
         .unwrap();
         match eval {
-            OrchestratorDecisionOutcome::HandoverToPerson { reason }
-                if reason == "open points remain" => {}
+            OrchestratorDecisionOutcome::HandoverToPerson {
+                reason: "open points remain",
+            } => {}
             other => {
                 return Err(format!(
                     "what-the-orchestrator-gets / `{name}`: expected open-points handover, got {other:?}"
@@ -1310,8 +1312,9 @@ fn play_what_the_orchestrator_gets(
         )
         .unwrap();
         match eval {
-            OrchestratorDecisionOutcome::HandoverToPerson { reason }
-                if reason == "orchestrator never takes a choice that takes words" => {}
+            OrchestratorDecisionOutcome::HandoverToPerson {
+                reason: "orchestrator never takes a choice that takes words",
+            } => {}
             other => {
                 return Err(format!(
                     "what-the-orchestrator-gets / `{name}`: expected words handover, got {other:?}"
