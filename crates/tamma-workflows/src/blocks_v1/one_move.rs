@@ -415,7 +415,9 @@ pub fn resolve_message_after_report(
 
 /// Records the person pressing "Stop it" on the late-no card (CONTRACT line 98): persists the
 /// serialized `stopped` block report JSON rather than sending `end`, and keeps its meaning across
-/// restarts and clear refusals.
+/// restarts and clear refusals. If an earlier report is ALREADY in flight (`st.report_in_flight`),
+/// that in-flight report is NOT overwritten — the same report continues going out until the server
+/// answers it, after which `stopped` is sent for the block that is open then.
 pub fn record_late_no_stop_it(
     conn: &mut Connection,
     run_id: &str,
@@ -426,7 +428,7 @@ pub fn record_late_no_stop_it(
         let mut st = load_state(tx, run_id)?;
         st.late_no_stop_pressed = true;
         st.late_no_hold = false;
-        if !st.stopped_by_person {
+        if !st.stopped_by_person && !st.report_in_flight {
             st.pending_report = Some(stopped_report_json.to_owned());
         }
         save_state(tx, &st, now)?;
@@ -487,8 +489,11 @@ pub fn mark_report_in_flight(
     })
 }
 
-/// Clears `pending_report`, `report_in_flight`, and `late_no_stop_pressed` after the server
-/// accepts the report so an accepted report is never resent.
+/// Clears `pending_report` and `report_in_flight` after the server accepts the report so an
+/// accepted report is never resent. When `late_no_stop_pressed` was set while an EARLIER
+/// non-`stopped` report was in flight, `late_no_stop_pressed` is KEPT so the app immediately sends
+/// `stopped` for the block that is open after that answer; it is only cleared once a `stopped`
+/// report itself has been accepted.
 pub fn clear_accepted_report(
     conn: &mut Connection,
     run_id: &str,
@@ -496,9 +501,17 @@ pub fn clear_accepted_report(
 ) -> Result<RunMoveState> {
     with_immediate_tx(conn, run_id, |tx| {
         let mut st = load_state(tx, run_id)?;
+        let accepted_was_stopped = st
+            .pending_report
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|v| v.get("result").and_then(|r| r.as_str()).map(str::to_owned))
+            .is_some_and(|r| r == "stopped");
         st.pending_report = None;
         st.report_in_flight = false;
-        st.late_no_stop_pressed = false;
+        if accepted_was_stopped {
+            st.late_no_stop_pressed = false;
+        }
         st.late_no_hold = false;
         save_state(tx, &st, now)?;
         Ok(st)

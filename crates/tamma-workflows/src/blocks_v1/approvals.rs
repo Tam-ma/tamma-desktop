@@ -107,11 +107,14 @@ pub enum AnswerOutcome {
     RefusedNeedsPerson { reason: &'static str },
 }
 
-/// Ensures the `blocks_v1_answers` table exists.
+/// Ensures the `blocks_v1_answers` table exists (migrating older `question_id`-keyed tables to
+/// `answer_id TEXT PRIMARY KEY` so concurrent runs of the same flow and repeated visits to a
+/// question never overwrite each other).
 pub fn ensure_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS blocks_v1_answers (
-            question_id TEXT PRIMARY KEY,
+            answer_id TEXT PRIMARY KEY,
+            question_id TEXT NOT NULL,
             run_id TEXT NOT NULL,
             step_id TEXT NOT NULL,
             shown_version INTEGER NOT NULL,
@@ -129,6 +132,49 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             reason TEXT NOT NULL,
             handed_over_at TEXT NOT NULL
         );",
+    )?;
+    let mut has_answer_id = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(blocks_v1_answers)")?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in cols {
+            if col?.as_str() == "answer_id" {
+                has_answer_id = true;
+            }
+        }
+    }
+    if !has_answer_id {
+        conn.execute_batch(
+            "ALTER TABLE blocks_v1_answers RENAME TO blocks_v1_answers_legacy;
+             CREATE TABLE blocks_v1_answers (
+                answer_id TEXT PRIMARY KEY,
+                question_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                step_id TEXT NOT NULL,
+                shown_version INTEGER NOT NULL,
+                shown_digest TEXT NOT NULL,
+                choice TEXT NOT NULL,
+                is_yes INTEGER NOT NULL DEFAULT 0,
+                answered_by TEXT NOT NULL,
+                next_step TEXT NOT NULL,
+                settled_points_json TEXT NOT NULL,
+                words TEXT,
+                answered_at TEXT NOT NULL
+             );
+             INSERT INTO blocks_v1_answers (
+                answer_id, question_id, run_id, step_id, shown_version, shown_digest,
+                choice, is_yes, answered_by, next_step, settled_points_json, words, answered_at
+             )
+             SELECT run_id || ':' || question_id || ':' || rowid,
+                    question_id, run_id, step_id, shown_version, shown_digest,
+                    choice, is_yes, answered_by, next_step, settled_points_json, words, answered_at
+             FROM blocks_v1_answers_legacy;
+             DROP TABLE blocks_v1_answers_legacy;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_blocks_v1_answers_run_q
+            ON blocks_v1_answers (run_id, question_id, answered_at);",
     )?;
     Ok(())
 }
@@ -212,12 +258,19 @@ pub fn validate_and_record_answer(
     }
 
     let settled_json = serde_json::to_string(&settled_point_ids)?;
+    let answer_id = format!(
+        "ans:{}:{}:{}",
+        card.run_id,
+        card.question_id,
+        uuid::Uuid::new_v4()
+    );
     conn.execute(
-        "INSERT OR REPLACE INTO blocks_v1_answers (
-            question_id, run_id, step_id, shown_version, shown_digest,
+        "INSERT INTO blocks_v1_answers (
+            answer_id, question_id, run_id, step_id, shown_version, shown_digest,
             choice, is_yes, answered_by, next_step, settled_points_json, words, answered_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
+            answer_id,
             card.question_id,
             card.run_id,
             card.step_id,

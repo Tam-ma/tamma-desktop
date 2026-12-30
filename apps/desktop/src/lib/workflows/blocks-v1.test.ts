@@ -373,12 +373,16 @@ describe('blocks.v1 screens (PR 6)', () => {
   });
 
   it('OrcRow sends only card_id/button_id/tick_checked/words, shows daemon feedback, and routes last-answer end_the_run through blocks_v1_late_no', async () => {
-    const callSpy = vi.spyOn(daemon, 'call').mockResolvedValueOnce({
-      status: 'void_reask',
-      message: 'The work or open points changed while this card was open; please review again.',
-    });
+    // OrcRow queries `blocks_v1_open_card` on mount to restore any persisted daemon card.
+    const callSpy = vi
+      .spyOn(daemon, 'call')
+      .mockResolvedValueOnce({ run_id: 'run-orc-1', card: null })
+      .mockResolvedValueOnce({
+        status: 'void_reask',
+        message: 'The work or open points changed while this card was open; please review again.',
+      });
     try {
-      render(OrcRow, {
+      const first = render(OrcRow, {
         props: {
           item: {
             kind: 'blocks_v1_card',
@@ -442,6 +446,57 @@ describe('blocks.v1 screens (PR 6)', () => {
           button_id: 'stop_it',
           tick_checked: false,
         });
+      });
+
+      // Reload / remount restores an active daemon-owned `late_no` card via `blocks_v1_open_card`!
+      first.unmount();
+      callSpy.mockResolvedValueOnce({
+        run_id: 'run-orc-reload',
+        card: {
+          card_id: 'late-card-reloaded-7',
+          card_kind: 'late_no',
+          question_id: 'late_no',
+          step_id: 'late_no',
+          work_showable: true,
+          offers_tick: false,
+          buttons: [],
+          shown_open_points: [],
+          display: {
+            report_may_be_out: true,
+            status_line: 'A report may already have gone out.',
+          },
+        },
+      });
+      render(OrcRow, {
+        props: {
+          item: {
+            id: 'row-reload',
+            kind: 'blocks_v1_card',
+            at: 1,
+            runId: 'run-orc-reload',
+            card: {
+              cardId: 'stale-window-card',
+              kind: 'flow_question',
+              question: 'Old question before reload',
+              statusLine: '',
+              sections: [],
+              openPointsUnreadable: false,
+              workShowable: true,
+              openPoints: [],
+              partialSteps: [],
+              offersTick: false,
+              options: [{ id: 'yes', label: 'Yes', isYes: true, takesWords: 'none' }],
+            },
+          },
+        },
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('blocks-v1-option-stop_it')).toBeTruthy();
+        expect(screen.getByTestId('blocks-v1-option-let_it_finish')).toBeTruthy();
+      });
+      expect(callSpy).toHaveBeenCalledWith({
+        op: 'blocks_v1_open_card',
+        run_id: 'run-orc-reload',
       });
     } finally {
       callSpy.mockRestore();

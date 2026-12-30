@@ -513,3 +513,240 @@ async fn end_to_end_multi_block_flow_against_reference_server_over_http() {
         other => panic!("expected RunsStartOutcome::Ended after cancel, got {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn end_to_end_via_real_blocks_v1_answer_with_file_change_and_stop_it_with_state() {
+    assert_eq!(SUPPORTED_BLOCKS_V1_PIECE, 0);
+    let (_guard, base_url) = spawn_reference_http_server("valid/two-steps-of-one-name.json");
+    let client = BlocksV1Client::new(&base_url, Some("reads_stages".into()), 1).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("workflows.sqlite");
+    let draft_file = tmp.path().join("live-draft.md");
+    std::fs::write(&draft_file, "Initial draft on disk").unwrap();
+    let tracked = vec![draft_file.to_string_lossy().into_owned()];
+
+    let cfg = tamma_workflows::WorkflowsConfig::for_dir(tmp.path().to_path_buf());
+    let wf = tamma_workflows::Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
+
+    let run_id = Uuid::new_v4().to_string();
+    let computer_id = Uuid::new_v4().to_string();
+    let start_out = client
+        .start_run(
+            &RunsStartRequest {
+                run_id: run_id.clone(),
+                computer: computer_id.clone(),
+                flow: "two-lists".into(),
+                inputs: json!({}),
+            },
+            false,
+        )
+        .await;
+    let mut current_wire = match start_out {
+        RunsStartOutcome::Block(b) => b,
+        other => panic!("expected RunsStartOutcome::Block, got {other:?}"),
+    };
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        restart_recovery::upsert_local_run(&mut conn, &run_id, LocalRunState::Open, "t0").unwrap();
+    }
+
+    let mut port = FakeEndToEndPort {
+        make_list_calls: 0,
+        last_shown: None,
+        saw_second_plan_in_write: false,
+        saw_changed_files_in_check: false,
+    };
+    let mut mutated_once = false;
+    let mut blocks_completed = 0usize;
+    let mut final_ended: Option<String> = None;
+
+    for blk_idx in 0..8 {
+        let block = server_block_from_wire(&computer_id, &current_wire);
+        let block_id = block.definition["stage_id"].as_str().unwrap().to_owned();
+        let report_json = loop {
+            let step_out = {
+                let mut conn = Connection::open(&db_path).unwrap();
+                let mut drv =
+                    BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+                let mut st = drv.init_or_resume_block(&block, "t0").unwrap();
+                drv.step_once_interactive(
+                    &block,
+                    &mut st,
+                    &mut port,
+                    &tracked,
+                    &[],
+                    ServerCapabilitiesState::KnownWithBlocksV1,
+                    true,
+                    true,
+                    &format!("t{blk_idx}"),
+                )
+                .unwrap()
+            };
+            match step_out {
+                DriverOutcome::Stepped { .. } => continue,
+                DriverOutcome::WaitingForCard {
+                    mut card_id,
+                    question_id,
+                } => {
+                    let choice = if question_id.contains("first") || question_id == "ask_first" {
+                        "show"
+                    } else {
+                        "take"
+                    };
+                    // Change the real on-disk file once before a `yes` (`take`) to prove
+                    // `void_reask` returns `new_card_id` and `yes` on `new_card_id` succeeds!
+                    if choice == "take" && !mutated_once {
+                        mutated_once = true;
+                        std::fs::write(&draft_file, "Outside edit before yes!").unwrap();
+                        let reask = wf
+                            .blocks_v1_answer(json!({
+                                "card_id": card_id,
+                                "button_id": choice,
+                            }))
+                            .unwrap();
+                        assert_eq!(reask["status"], "void_reask");
+                        card_id = reask["new_card_id"].as_str().unwrap().to_owned();
+                    }
+                    let ans = wf
+                        .blocks_v1_answer(json!({
+                            "card_id": card_id,
+                            "button_id": choice,
+                        }))
+                        .unwrap();
+                    assert_eq!(
+                        ans["status"], "accepted",
+                        "real blocks_v1.answer failed for `{question_id}` / `{choice}`: {ans}"
+                    );
+                }
+                DriverOutcome::BlockReportReady { report_json, .. } => break report_json,
+                other => panic!("unexpected interactive outcome: {other:?}"),
+            }
+        };
+        let _ = report_json;
+        let mut server_reply_json: Option<Value> = None;
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+            let sent = drv
+                .send_saved_report(&run_id, &block_id, "t9", |payload| {
+                    let req: RunsReportRequest = serde_json::from_str(payload).unwrap();
+                    let resp = tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(client.report_block(&req))
+                    });
+                    match resp {
+                        RunsCallOutcome::Ok(v) => {
+                            server_reply_json = Some(v);
+                            ReportTransportReply::Accepted
+                        }
+                        other => panic!("expected Ok report reply, got {other:?}"),
+                    }
+                })
+                .unwrap();
+            assert_eq!(sent, ReportSendOutcome::Accepted);
+        }
+        blocks_completed += 1;
+        let next_wire = server_reply_json.unwrap();
+        if let Some(ended) = next_wire.get("ended").and_then(Value::as_str) {
+            final_ended = Some(ended.to_owned());
+            break;
+        }
+        current_wire = next_wire;
+    }
+
+    assert!(mutated_once, "must exercise on-disk file change before yes");
+    assert_eq!(blocks_completed, 3);
+    assert_eq!(final_ended.as_deref(), Some("completed"));
+
+    // Now start a second run with non-empty fields in local driver `state`, trigger `late_no`
+    // after step started, click `"Stop it"` via `blocks_v1_answer`, and verify the REAL vendored
+    // `server.py` accepts the resulting `stopped` report (which carries `"state": {}`) with
+    // HTTP 200 `ended: "stopped"`!
+    let stop_run_id = Uuid::new_v4().to_string();
+    let started_stop = client
+        .start_run(
+            &RunsStartRequest {
+                run_id: stop_run_id.clone(),
+                computer: computer_id.clone(),
+                flow: "two-lists".into(),
+                inputs: json!({}),
+            },
+            false,
+        )
+        .await;
+    let stop_wire = match started_stop {
+        RunsStartOutcome::Block(b) => b,
+        other => panic!("expected Block, got {other:?}"),
+    };
+    let stop_blk = server_block_from_wire(&computer_id, &stop_wire);
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        restart_recovery::upsert_local_run(&mut conn, &stop_run_id, LocalRunState::Open, "t0")
+            .unwrap();
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let mut st = drv.init_or_resume_block(&stop_blk, "t0").unwrap();
+        st.state
+            .insert("extra_local_field".into(), json!("value-1"));
+        driver::save_driver_state(&conn, &st, "t0").unwrap();
+    }
+    let cid = wf
+        .blocks_v1_open_card(tamma_workflows::blocks_v1::service_ipc::OpenCardSpec {
+            card_id: "card-stop-1".into(),
+            run_id: stop_run_id.clone(),
+            card_kind: "flow_question".into(),
+            question_id: "ask_first".into(),
+            step_id: "plan/ask_first".into(),
+            computer: computer_id.clone(),
+            flow: "two-lists".into(),
+            version: "1.0.0".into(),
+            reads: vec![],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            block_json: None,
+            card_display_json: None,
+            buttons: vec![tamma_workflows::blocks_v1::service_ipc::SavedCardButton {
+                id: "show".into(),
+                is_yes: false,
+                is_no: false,
+                takes_words: "none".into(),
+                next_step: "make_list".into(),
+            }],
+        })
+        .unwrap();
+    assert_eq!(
+        wf.blocks_v1_answer(json!({ "card_id": cid, "button_id": "show" }))
+            .unwrap()["status"],
+        "accepted"
+    );
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let mut st = one_move::load_state(&conn, &stop_run_id).unwrap();
+        st.begun = one_move::BegunState::AiStartWritten {
+            step_id: "plan/make_list".into(),
+        };
+        one_move::save_state(&conn, &st, "t1").unwrap();
+    }
+    let late = wf
+        .blocks_v1_late_no(json!({ "run_id": stop_run_id }))
+        .unwrap();
+    assert_eq!(late["outcome"], "held_for_person_decision");
+    let late_cid = late["card_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        wf.blocks_v1_answer(json!({ "card_id": late_cid, "button_id": "stop_it" }))
+            .unwrap()["status"],
+        "action_applied"
+    );
+    let stopped_payload = {
+        let conn = Connection::open(&db_path).unwrap();
+        let st = one_move::load_state(&conn, &stop_run_id).unwrap();
+        st.pending_report.expect("stopped report must be saved")
+    };
+    let stopped_req: RunsReportRequest = serde_json::from_str(&stopped_payload).unwrap();
+    assert_eq!(stopped_req.result, "stopped");
+    assert_eq!(stopped_req.state, json!({}));
+    match client.report_block(&stopped_req).await {
+        RunsCallOutcome::Ok(v) => assert_eq!(v["ended"], "stopped"),
+        other => panic!("server.py must accept stopped report with empty state, got {other:?}"),
+    }
+}

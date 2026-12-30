@@ -69,6 +69,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    super::service_ipc::ensure_tables(conn)?;
     Ok(())
 }
 
@@ -98,7 +99,7 @@ pub struct PersistedDriverState {
 }
 
 /// A block handed out by the server (`start`, `report`, or `where`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerBlock {
     pub run_id: String,
     pub computer: String,
@@ -168,6 +169,12 @@ pub trait DriverPort {
 pub enum DriverOutcome {
     /// Advanced one step and persisted the new frame cursor.
     Stepped { next_stage_id: String },
+    /// Stopped at a flow question after saving the authoritative open card in
+    /// `blocks_v1_open_cards`; waiting for `blocks_v1.answer`.
+    WaitingForCard {
+        card_id: String,
+        question_id: String,
+    },
     /// A `task` failed or lacked a required document, but retry budget remains -> stay on
     /// `stage_id` and retry.
     StepRetryScheduled { stage_id: String, try_count: u32 },
@@ -680,9 +687,288 @@ impl<'a> BlockDriver<'a> {
         Err(WorkflowError::invalid("route evaluation exceeded depth"))
     }
 
-    /// Executes one step of `block` from persisted state `st` through `BlockRunner`'s single
-    /// pre-step gate and persists the resulting state transition.
+    /// Pure route transition from `(block, st, chosen_option)` using the active top frame.
+    /// Shared by both `BlockDriver` and `service_ipc::blocks_v1_answer` so person, level, and
+    /// Orchestrator answers all advance counters, resets, limits, state fields, and block endings
+    /// identically.
+    pub fn compute_transition_for_state(
+        block: &ServerBlock,
+        st: &PersistedDriverState,
+        chosen_option: &str,
+    ) -> Result<(PersistedDriverState, String, TransitionTarget)> {
+        let top_frame = st
+            .frames
+            .last()
+            .ok_or_else(|| WorkflowError::invalid("driver state has no active frame"))?;
+        let map = Self::current_map(block, &top_frame.map_name)?;
+        let (stage_idx, stage) = Self::find_stage(map, &top_frame.stage_id)?;
+        Self::compute_transition(
+            block,
+            st,
+            map,
+            &top_frame.map_name,
+            stage_idx,
+            stage,
+            chosen_option,
+        )
+    }
+
+    /// Extracts authoritative `SavedCardButton` records from a flow `ask` stage definition.
+    pub fn extract_ask_buttons(
+        stage: &Value,
+        text_entry: Option<&Value>,
+    ) -> Vec<super::service_ipc::SavedCardButton> {
+        let no_opt = stage.get("no").and_then(Value::as_str);
+        let yes_opt = stage.get("yes").and_then(Value::as_str);
+        let takes_words_map = stage.get("takes_words").and_then(Value::as_object);
+        let text_words_map = text_entry
+            .and_then(|t| t.get("takes_words"))
+            .and_then(Value::as_object);
+        let routes = stage.get("routes").and_then(Value::as_object);
+        let options: Vec<String> = stage
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                routes
+                    .map(|r| r.keys().cloned().collect())
+                    .unwrap_or_default()
+            });
+        options
+            .into_iter()
+            .map(|id| {
+                let is_no = no_opt == Some(id.as_str()) || id == "handover";
+                let is_yes = yes_opt == Some(id.as_str())
+                    || (!is_no && matches!(id.as_str(), "yes" | "take" | "approve" | "accept"));
+                let takes_words = takes_words_map
+                    .and_then(|m| m.get(&id))
+                    .or_else(|| text_words_map.and_then(|m| m.get(&id)))
+                    .and_then(Value::as_str)
+                    .unwrap_or("none")
+                    .to_owned();
+                let next_step = routes
+                    .and_then(|r| r.get(&id))
+                    .and_then(|rv| {
+                        rv.as_str()
+                            .or_else(|| rv.get("goto").and_then(Value::as_str))
+                            .or_else(|| rv.get("end").and_then(Value::as_str))
+                    })
+                    .unwrap_or("next")
+                    .to_owned();
+                super::service_ipc::SavedCardButton {
+                    id,
+                    is_yes,
+                    is_no,
+                    takes_words,
+                    next_step,
+                }
+            })
+            .collect()
+    }
+
+    /// Consumes queued app-card directives from `blocks_v1_card_actions` for `run_id` and applies
+    /// their driver-level effects (e.g. resetting retry/loop state or recording provider/check
+    /// directives), returning the consumed action names.
+    pub fn apply_pending_card_actions(&mut self, run_id: &str, now: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT action_id, action FROM blocks_v1_card_actions
+             WHERE run_id = ?1 AND consumed = 0
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut applied = Vec::with_capacity(rows.len());
+        global_run_locks().with_lock(run_id, || -> Result<()> {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (action_id, action) in &rows {
+                match action.as_str() {
+                    "go_on" => {
+                        if let Some(mut st) = load_driver_state(&tx, run_id)? {
+                            st.loops.clear();
+                            save_driver_state_in_tx(&tx, &st, now)?;
+                        }
+                    }
+                    "work_on_it_again" => {
+                        if let Some(mut st) = load_driver_state(&tx, run_id)? {
+                            st.pending_end_result = None;
+                            save_driver_state_in_tx(&tx, &st, now)?;
+                        }
+                    }
+                    _ => {}
+                }
+                tx.execute(
+                    "UPDATE blocks_v1_card_actions SET consumed = 1 WHERE action_id = ?1",
+                    params![action_id],
+                )?;
+                applied.push(action.clone());
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+        Ok(applied)
+    }
+
+    /// Interactive step helper: runs `task`, `look`, `record`, and `part` calls normally, but when
+    /// it reaches an `ask` step it persists the authoritative open card (including `block_json`,
+    /// `previous_driver_state_json`, `card_display_json`, and real `tracked_files`) in
+    /// `blocks_v1_open_cards` and returns [`DriverOutcome::WaitingForCard`] so the real window or
+    /// caller answers exclusively through `blocks_v1.answer`.
     #[allow(clippy::too_many_arguments)]
+    pub fn step_once_interactive(
+        &mut self,
+        block: &ServerBlock,
+        st: &mut PersistedDriverState,
+        port: &mut dyn DriverPort,
+        tracked_files: &[String],
+        private_values: &[String],
+        server_caps: ServerCapabilitiesState,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+        now: &str,
+    ) -> Result<DriverOutcome> {
+        if let Some(end_word) = st.pending_end_result.clone() {
+            return self.finish_block_with_result(block, st, &end_word, private_values, now);
+        }
+        let Some(top_frame) = st.frames.last().cloned() else {
+            return Err(WorkflowError::invalid(
+                "driver state has no active frame and no pending end result",
+            ));
+        };
+        let map = Self::current_map(block, &top_frame.map_name)?;
+        let (_stage_idx, stage) = Self::find_stage(map, &top_frame.stage_id)?;
+        let kind = stage
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if kind != "ask" {
+            return self.step_once(
+                block,
+                st,
+                port,
+                private_values,
+                server_caps,
+                where_checked_this_session,
+                old_ai_confirmed_gone,
+                now,
+            );
+        }
+
+        let canonical_step = Self::canonical_step_name(&st.block_id, &top_frame);
+        let gate_blocked = {
+            let mut runner =
+                BlockRunner::with_piece_and_faults(self.conn, self.supported_piece, self.faults);
+            let out = runner.check_pre_step_gate(
+                &block.run_id,
+                &canonical_step,
+                server_caps,
+                where_checked_this_session,
+                old_ai_confirmed_gone,
+            )?;
+            self.observed
+                .extend(runner.observed_events().iter().cloned());
+            out
+        };
+        if let Some(RunnerStepOutcome::BlockedByGate(dec)) = gate_blocked {
+            return Ok(DriverOutcome::BlockedByGate(dec));
+        }
+
+        let raw_qid = stage
+            .get("question")
+            .and_then(Value::as_str)
+            .unwrap_or(&top_frame.stage_id);
+        let qid = super::safety::scan_and_clean(raw_qid, private_values)
+            .map_err(|e| WorkflowError::invalid(e.reason))?
+            .text;
+        let reads_owned = Self::resolve_read_step_names(
+            self.conn,
+            &block.run_id,
+            &st.block_id,
+            &top_frame.map_name,
+            stage,
+            &canonical_step,
+        )?;
+        let mut headings_in_work: Vec<(String, String)> = Vec::new();
+        let _ = Self::compute_reads_snapshot(
+            self.conn,
+            &block.run_id,
+            &reads_owned,
+            Some(&mut headings_in_work),
+        )?;
+        let text_entry = block.texts.get(raw_qid);
+        let requested_sections: Vec<&str> = text_entry
+            .and_then(|t| t.get("sections"))
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let cleaned_sections = super::safety::lookup_and_clean_sections(
+            &requested_sections,
+            &headings_in_work,
+            private_values,
+        )?;
+        let rendered_sections_val: Value = cleaned_sections
+            .iter()
+            .map(|(h, b)| serde_json::json!({ "heading": h, "body": b }))
+            .collect();
+        let raw_display = serde_json::json!({
+            "card_kind": "flow_question",
+            "stage_id": top_frame.stage_id,
+            "question": qid,
+            "title": stage.get("title").cloned().unwrap_or(Value::Null),
+            "more": text_entry.and_then(|t| t.get("more")).cloned().unwrap_or(Value::Null),
+            "options": stage.get("options").cloned().unwrap_or(Value::Null),
+            "sections": rendered_sections_val,
+        });
+        let cleaned_display =
+            super::safety::clean_json_value_everywhere(&raw_display, private_values)?;
+        let buttons = Self::extract_ask_buttons(stage, text_entry);
+        let offers_tick = !open_points::list_points(self.conn, &block.run_id)?
+            .into_iter()
+            .filter(|p| p.is_open())
+            .collect::<Vec<_>>()
+            .is_empty();
+        let card_id = format!("card:{}:{}:{}", block.run_id, qid, uuid::Uuid::new_v4());
+        let block_json = serde_json::to_string(block)
+            .map_err(|e| WorkflowError::invalid(format!("serialize block: {e}")))?;
+        let display_json = cleaned_display.to_string();
+        super::service_ipc::persist_open_card_on_conn(
+            self.conn,
+            super::service_ipc::OpenCardSpec {
+                card_id: card_id.clone(),
+                run_id: block.run_id.clone(),
+                card_kind: "flow_question".into(),
+                question_id: qid.clone(),
+                step_id: canonical_step,
+                computer: block.computer.clone(),
+                flow: block.flow.clone(),
+                version: block.version.clone(),
+                reads: reads_owned,
+                tracked_files: tracked_files.to_vec(),
+                work_showable: port.work_is_showable(&block.run_id, stage),
+                offers_tick,
+                buttons,
+                block_json: Some(block_json),
+                card_display_json: Some(display_json),
+            },
+            now,
+        )?;
+        Ok(DriverOutcome::WaitingForCard {
+            card_id,
+            question_id: qid,
+        })
+    }
+
     /// Pure route transition: clones `st`, advances `frames`/`loops`/`state`/`last_chosen_option`
     /// (unwinding completed sub-part frames), and returns `(next_st, next_step_label, target)`
     /// BEFORE any database commit so step writes and driver state commit in ONE transaction.
@@ -1444,6 +1730,30 @@ impl<'a> BlockDriver<'a> {
                     stage,
                     &ans.choice,
                 )?;
+                let buttons_for_card = Self::extract_ask_buttons(stage, text_entry);
+                let block_json_for_card = serde_json::to_string(block)
+                    .map_err(|e| WorkflowError::invalid(format!("serialize block: {e}")))?;
+                let prev_state_json_for_card = serde_json::to_string(st)
+                    .map_err(|e| WorkflowError::invalid(format!("serialize driver state: {e}")))?;
+                let buttons_json_for_card = serde_json::to_string(&buttons_for_card)
+                    .map_err(|e| WorkflowError::invalid(format!("serialize buttons: {e}")))?;
+                let reads_json_for_card = serde_json::to_string(&reads_owned)
+                    .map_err(|e| WorkflowError::invalid(format!("serialize reads: {e}")))?;
+                let shown_pts_json_for_card = serde_json::to_string(
+                    &card
+                        .open_points
+                        .iter()
+                        .map(|p| {
+                            serde_json::json!({
+                                "point_id": p.point_id,
+                                "kind": open_points::kind_as_str(p.kind),
+                                "version": p.version,
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|e| WorkflowError::invalid(format!("serialize shown points: {e}")))?;
+                let is_no_choice = no_opts.iter().any(|n| n == &ans.choice);
                 let split_fault = self.faults.split_driver_state_write;
                 let ask_out = {
                     let mut runner = BlockRunner::with_piece_and_faults(
@@ -1490,8 +1800,90 @@ impl<'a> BlockDriver<'a> {
                                     )?;
                                 }
                             }
-                            if matches!(outcome, AnswerOutcome::Accepted { .. }) && !split_fault {
-                                save_driver_state_in_tx(tx, &next_st, now)?;
+                            if let AnswerOutcome::Accepted {
+                                settled_point_ids, ..
+                            } = outcome
+                            {
+                                if is_no_choice {
+                                    super::refusals::record_no_to_text(
+                                        tx,
+                                        &block.run_id,
+                                        &qid,
+                                        &card.shown_digest,
+                                        now,
+                                    )?;
+                                } else if ans.is_yes && ans.answered_by == Answerer::Person {
+                                    super::refusals::clear_text_refusal_by_person_yes(
+                                        tx,
+                                        &block.run_id,
+                                        &qid,
+                                    )?;
+                                }
+                                for pid in settled_point_ids {
+                                    tx.execute(
+                                        "UPDATE blocks_v1_open_points
+                                         SET settled_for_version = subject_version
+                                         WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
+                                        params![block.run_id, pid],
+                                    )?;
+                                }
+                                // Record an authoritative card row for Person, Level, AND
+                                // Orchestrator answers so `blocks_v1.late_no` sees every answer.
+                                let settled_json = serde_json::to_string(settled_point_ids)
+                                    .map_err(|e| {
+                                        WorkflowError::invalid(format!(
+                                            "serialize settled points: {e}"
+                                        ))
+                                    })?;
+                                let card_id = format!(
+                                    "card:{}:{}:{}",
+                                    block.run_id,
+                                    qid,
+                                    uuid::Uuid::new_v4()
+                                );
+                                tx.execute(
+                                    "INSERT INTO blocks_v1_open_cards (
+                                        card_id, run_id, card_kind, question_id, step_id,
+                                        computer, flow, version, reads_json, tracked_files_json,
+                                        shown_version, shown_digest, shown_open_points_json,
+                                        work_showable, offers_tick, buttons_json, block_json,
+                                        card_display_json, previous_driver_state_json,
+                                        settled_point_ids_json, answered, answered_choice,
+                                        answered_is_no, answered_by, answered_words,
+                                        late_no_needs_words, answered_at, created_at
+                                    ) VALUES (
+                                        ?1, ?2, 'flow_question', ?3, ?4, ?5, ?6, ?7, ?8, '[]',
+                                        ?9, ?10, ?11, ?12, 0, ?13, ?14, ?15, ?16, ?17,
+                                        1, ?18, ?19, ?20, ?21, 0, ?22, ?22
+                                    )",
+                                    params![
+                                        card_id,
+                                        block.run_id,
+                                        qid,
+                                        canonical_step,
+                                        block.computer,
+                                        block.flow,
+                                        block.version,
+                                        reads_json_for_card,
+                                        i64::from(card.shown_version),
+                                        card.shown_digest,
+                                        shown_pts_json_for_card,
+                                        i64::from(card.work_showable),
+                                        buttons_json_for_card,
+                                        block_json_for_card,
+                                        cleaned_card_surface.to_string(),
+                                        prev_state_json_for_card,
+                                        settled_json,
+                                        ans.choice,
+                                        i64::from(is_no_choice),
+                                        ans.answered_by.as_str(),
+                                        ans.words.as_deref(),
+                                        now,
+                                    ],
+                                )?;
+                                if !split_fault {
+                                    save_driver_state_in_tx(tx, &next_st, now)?;
+                                }
                             }
                             Ok(())
                         },
@@ -1912,7 +2304,7 @@ enum RouteTarget {
     EndFrame(String),
 }
 
-enum TransitionTarget {
+pub enum TransitionTarget {
     NextStage(String),
     EndBlock(String),
 }

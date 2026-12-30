@@ -141,6 +141,7 @@ cases! {
     BlocksV1Stop "blocks_v1_stop" => "blocks_v1.stop", r#"{"run_id":"r-1"}"#;
     BlocksV1LateNo "blocks_v1_late_no" => "blocks_v1.late_no", r#"{"run_id":"r-1"}"#;
     BlocksV1CheckText "blocks_v1_check_text" => "blocks_v1.check_text", r#"{"run_id":"r-1","step_id":"b1/check","version":2}"#;
+    BlocksV1OpenCard "blocks_v1_open_card" => "blocks_v1.open_card", r#"{"run_id":"r-1"}"#;
     WorkflowResume "workflow_resume" => "workflow.resume", r#"{"workflow_id":"wf-1","force_retest":true,"wait":false}"#;
     OrcChat "orc_chat" => "orc.chat", r#"{"project_id":"p","text":"message","command_id":"web-id"}"#;
     OrcQueueEnqueue "orc_queue_enqueue" => "orc.queue.enqueue", r#"{"project_id":"p","text":" message ","model":{"instance_id":"claude-1","model":"opus"}}"#
