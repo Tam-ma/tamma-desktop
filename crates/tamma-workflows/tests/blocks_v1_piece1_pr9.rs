@@ -1158,9 +1158,8 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
 
 #[test]
 fn piece1_pr9d_all_items_behavioral_proof() {
-    let tmp = tempfile::tempdir().unwrap();
-    let db_path = tmp.path().join("wf-pr9d.db");
-    let wf = Workflows::open(WorkflowsConfig::new(&db_path)).unwrap();
+    let (tmp, wf) = open_wf();
+    let db_path = tmp.path().join("workflows.sqlite");
 
     let make_rich_block = |run_id: &str| ServerBlock {
         run_id: run_id.to_owned(),
@@ -1243,8 +1242,10 @@ fn piece1_pr9d_all_items_behavioral_proof() {
         let mut conn = Connection::open(&db_path).unwrap();
         restart_recovery::upsert_local_run(&mut conn, "run-1", LocalRunState::Open, "t0").unwrap();
         let blk = make_rich_block("run-1");
-        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
-        let mut st = drv.init_or_resume_block(&blk, "t0").unwrap().unwrap();
+        let mut st = {
+            let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+            drv.init_or_resume_block(&blk, "t0").unwrap().unwrap()
+        };
         st.frames[0].stage_id = "review".into();
         driver::save_driver_state(&mut conn, &st, "t0").unwrap();
         safety::save_cleaned_version(
@@ -1307,6 +1308,7 @@ fn piece1_pr9d_all_items_behavioral_proof() {
         }
 
         let mut p_show = ShowablePort(true);
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
         let out1 = drv
             .step_once_interactive(
                 &blk,
@@ -1428,6 +1430,21 @@ fn piece1_pr9d_all_items_behavioral_proof() {
     assert_eq!(
         reask["status"], "void_reask",
         "first version of previously not_made step must void pending yes"
+    );
+    // Replacement card MUST refresh `work_items` and `not_made_steps` to match the new digest!
+    let refreshed = wf
+        .blocks_v1_get_open_card(json!({ "run_id": "run-1" }))
+        .unwrap();
+    assert_eq!(
+        refreshed["card"]["display"]["work_items"][1]["content"],
+        "First version!"
+    );
+    assert_eq!(
+        refreshed["card"]["display"]["not_made_steps"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
     );
 
     // --- Items 2, 3, 4: true LAST answer in late-No, `begun` reset on new answer, and "Stop it"

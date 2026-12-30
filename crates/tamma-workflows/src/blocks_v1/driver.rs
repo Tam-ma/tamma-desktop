@@ -1208,7 +1208,11 @@ impl<'a> BlockDriver<'a> {
         // If refused as needing the person (`RefusedNeedsPerson`) or work is unshowable, fall
         // through to opening the authoritative person card below.
         let stage_who = stage.get("who").and_then(Value::as_str).unwrap_or("person");
-        let work_showable_for_stage = port.work_is_showable(&block.run_id, stage);
+        let tracked_files_readable = tracked_files
+            .iter()
+            .all(|p| std::fs::read(std::path::Path::new(p)).is_ok());
+        let work_showable_for_stage =
+            port.work_is_showable(&block.run_id, stage) && tracked_files_readable;
         if matches!(stage_who, "by_level" | "orchestrator") && work_showable_for_stage {
             match self.step_once(
                 block,
@@ -2160,7 +2164,26 @@ impl<'a> BlockDriver<'a> {
                     raw_record: cleaned_card_surface.to_string(),
                 });
 
-                let ans = port.answer_question(&cleaned_stage, &card);
+                let buttons_for_card = Self::classify_ask_buttons(
+                    block,
+                    st,
+                    map,
+                    &top_frame.map_name,
+                    stage_idx,
+                    stage,
+                    text_entry,
+                    work_showable,
+                    &reads_owned,
+                    &[],
+                    private_values,
+                )?;
+                let mut ans = port.answer_question(&cleaned_stage, &card);
+                // Enforce route-derived `is_yes` on every port/level/Orchestrator answer so no
+                // caller can bypass stale-work validation by passing `is_yes = false`.
+                ans.is_yes = buttons_for_card
+                    .iter()
+                    .find(|b| b.id == ans.choice)
+                    .is_some_and(|b| b.is_yes);
 
                 // Read LIVE work snapshot AFTER the answer arrives across ALL `reads` steps.
                 // When the port cannot supply a live work snapshot (`None`), unknown MUST take
@@ -2217,19 +2240,6 @@ impl<'a> BlockDriver<'a> {
                     stage,
                     &ans.choice,
                 )?;
-                let buttons_for_card = Self::classify_ask_buttons(
-                    block,
-                    st,
-                    map,
-                    &top_frame.map_name,
-                    stage_idx,
-                    stage,
-                    text_entry,
-                    work_showable,
-                    &reads_owned,
-                    &[],
-                    private_values,
-                )?;
                 let block_json_for_card = serde_json::to_string(block)
                     .map_err(|e| WorkflowError::invalid(format!("serialize block: {e}")))?;
                 let prev_state_json_for_card = serde_json::to_string(st)
@@ -2272,31 +2282,39 @@ impl<'a> BlockDriver<'a> {
                         old_ai_confirmed_gone,
                         now,
                         |tx, outcome| {
-                            if matches!(
-                                outcome,
-                                AnswerOutcome::Accepted { .. } | AnswerOutcome::VoidReask { .. }
-                            ) {
-                                if let Some(raw_words) =
-                                    ans.words.as_deref().filter(|w| !w.trim().is_empty())
-                                {
-                                    let word_id =
-                                        format!("{canonical_step}:w:{}", uuid::Uuid::new_v4());
-                                    let choice_label =
-                                        if matches!(outcome, AnswerOutcome::Accepted { .. }) {
-                                            ans.choice.as_str()
-                                        } else {
-                                            "void"
-                                        };
-                                    let _ = super::choice_with_words::save_pending_words_in_tx(
-                                        tx,
-                                        &block.run_id,
-                                        &word_id,
-                                        &qid,
-                                        choice_label,
-                                        raw_words,
-                                        private_values,
-                                        now,
-                                    )?;
+                            if let Some(raw_words) =
+                                ans.words.as_deref().filter(|w| !w.trim().is_empty())
+                            {
+                                match outcome {
+                                    AnswerOutcome::Accepted { .. } => {
+                                        let word_id =
+                                            format!("{canonical_step}:w:{}", uuid::Uuid::new_v4());
+                                        let _ = super::choice_with_words::save_pending_words_in_tx(
+                                            tx,
+                                            &block.run_id,
+                                            &word_id,
+                                            &qid,
+                                            ans.choice.as_str(),
+                                            raw_words,
+                                            private_values,
+                                            now,
+                                        )?;
+                                    }
+                                    AnswerOutcome::VoidReask { .. } => {
+                                        let wish_id =
+                                            format!("void-words:{}:{}", qid, uuid::Uuid::new_v4());
+                                        super::open_wish::record_open_wish_in_tx(
+                                            tx,
+                                            &block.run_id,
+                                            &wish_id,
+                                            raw_words,
+                                            None,
+                                            false,
+                                            private_values,
+                                            now,
+                                        )?;
+                                    }
+                                    _ => {}
                                 }
                             }
                             if let AnswerOutcome::Accepted {
@@ -2619,6 +2637,7 @@ impl<'a> BlockDriver<'a> {
         for rstep in reads_steps {
             if let Some(saved) = super::safety::latest_version(conn, run_id, rstep)? {
                 version_sum = version_sum.saturating_add(saved.version);
+                digest_input.push_str("step:");
                 digest_input.push_str(rstep);
                 digest_input.push(':');
                 digest_input.push_str(&saved.version.to_string());
@@ -2631,6 +2650,7 @@ impl<'a> BlockDriver<'a> {
             } else {
                 // Item 0 (CONTRACT line 171): a step in `reads` that made nothing yet is
                 // recorded in the digest as `not_made` so a later first version changes it.
+                digest_input.push_str("step:");
                 digest_input.push_str(rstep);
                 digest_input.push_str(":not_made\n");
             }

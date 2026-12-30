@@ -672,7 +672,20 @@ pub fn persist_open_card_on_conn(
         .map_err(|e| WorkflowError::invalid(format!("serialize tracked_files: {e}")))?;
     let pts_json = serde_json::to_string(&live_open_points)
         .map_err(|e| WorkflowError::invalid(format!("serialize open points: {e}")))?;
-    let buttons_json = serde_json::to_string(&spec.buttons)
+    // Defense in depth (CONTRACT line 171): if effective_showable became false (e.g. an
+    // unreadable tracked file), filter flow_question buttons to only `no`, "Work on it again",
+    // and "End the run".
+    let effective_buttons: Vec<SavedCardButton> = if !effective_showable
+        && spec.card_kind == "flow_question"
+    {
+        spec.buttons
+            .into_iter()
+            .filter(|b| b.is_no || b.app_word == "Work on it again" || b.app_word == "End the run")
+            .collect()
+    } else {
+        spec.buttons
+    };
+    let buttons_json = serde_json::to_string(&effective_buttons)
         .map_err(|e| WorkflowError::invalid(format!("serialize buttons: {e}")))?;
     let display_json = spec.card_display_json.unwrap_or_else(|| "{}".to_owned());
 
@@ -763,27 +776,101 @@ fn reopen_card_with_fresh_snapshot_in_tx(
         .map_err(|e| WorkflowError::invalid(format!("serialize tracked_files: {e}")))?;
     let pts_json = serde_json::to_string(&stored_pts)
         .map_err(|e| WorkflowError::invalid(format!("serialize open points: {e}")))?;
-    let buttons_json = serde_json::to_string(&old.buttons)
+    let effective_buttons: Vec<SavedCardButton> = if !effective_showable
+        && old.card_kind == "flow_question"
+    {
+        old.buttons
+            .iter()
+            .filter(|b| b.is_no || b.app_word == "Work on it again" || b.app_word == "End the run")
+            .cloned()
+            .collect()
+    } else {
+        old.buttons.clone()
+    };
+    let buttons_json = serde_json::to_string(&effective_buttons)
         .map_err(|e| WorkflowError::invalid(format!("serialize buttons: {e}")))?;
     let prev_state_json = driver::load_driver_state(tx, &old.run_id)?
         .map(|st| serde_json::to_string(&st))
         .transpose()
         .map_err(|e| WorkflowError::invalid(format!("serialize driver state: {e}")))?;
-    // Refresh `offers_tick`, version/digest/open_points, and requested `sections` using the exact
-    // same markdown-heading + `lookup_and_clean_sections` pipeline as `BlockDriver`. When work is
-    // unshowable or no saved text exists, clear sections so stale sections are never retained.
+    // Refresh `offers_tick`, version/digest/open_points, `status_line`, `work_items`,
+    // `not_made_steps`, `buttons`, and requested `sections` using the exact same pipeline as
+    // `BlockDriver`, so a replacement card NEVER binds a fresh digest to stale displayed content.
     let fresh_offers_tick = if old.card_kind == "flow_question" {
         !live_points.is_empty()
     } else {
         old.offers_tick
     };
+    let live_points_full: Vec<open_points::OpenPoint> = open_points::list_points(tx, &old.run_id)?
+        .into_iter()
+        .filter(|p| p.is_open())
+        .collect();
+    let points_summary = open_points::build_card_points_summary(tx, &old.run_id);
+    let open_points_display: Vec<Value> = live_points_full
+        .iter()
+        .map(|p| {
+            json!({
+                "point_id": p.point_id,
+                "kind": open_points::kind_as_str(p.kind),
+                "version": p.subject_version,
+                "reason": p.reason,
+                "showable": p.showable,
+            })
+        })
+        .collect();
+    let buttons_display: Vec<Value> = effective_buttons
+        .iter()
+        .map(|b| {
+            json!({
+                "id": b.id,
+                "label": b.label,
+                "app_word": b.app_word,
+                "is_yes": b.is_yes,
+                "is_no": b.is_no,
+                "takes_words": b.takes_words,
+            })
+        })
+        .collect();
+    let mut work_items_json: Vec<Value> = Vec::new();
+    let mut not_made_steps: Vec<String> = Vec::new();
+    if effective_showable {
+        if old.reads.is_empty() {
+            for saved in safety::list_all_latest_versions_oldest_first(tx, &old.run_id)? {
+                work_items_json.push(json!({
+                    "step_id": saved.step_id,
+                    "title": saved.step_id,
+                    "content": saved.text,
+                    "version": saved.version,
+                    "is_only_a_part": saved.is_only_a_part,
+                }));
+            }
+        } else {
+            for step in &old.reads {
+                if let Some(saved) = safety::latest_version(tx, &old.run_id, step)? {
+                    work_items_json.push(json!({
+                        "step_id": saved.step_id,
+                        "title": saved.step_id,
+                        "content": saved.text,
+                        "version": saved.version,
+                        "is_only_a_part": saved.is_only_a_part,
+                    }));
+                } else {
+                    not_made_steps.push(step.clone());
+                }
+            }
+        }
+    }
     let mut display_val: Value =
         serde_json::from_str(&old.card_display_json).unwrap_or_else(|_| json!({}));
     if let Some(obj) = display_val.as_object_mut() {
         obj.insert("shown_version".into(), json!(shown_ver));
         obj.insert("shown_digest".into(), json!(shown_dig));
         obj.insert("offers_tick".into(), json!(fresh_offers_tick));
-        obj.insert("open_points".into(), json!(stored_pts));
+        obj.insert("status_line".into(), json!(points_summary.status_line));
+        obj.insert("open_points".into(), Value::Array(open_points_display));
+        obj.insert("buttons".into(), Value::Array(buttons_display));
+        obj.insert("work_items".into(), Value::Array(work_items_json));
+        obj.insert("not_made_steps".into(), json!(not_made_steps));
         // Always clear prior sections before rebuilding so stale sections can never survive.
         obj.insert("sections".into(), Value::Array(Vec::new()));
         if effective_showable {
@@ -827,7 +914,8 @@ fn reopen_card_with_fresh_snapshot_in_tx(
             }
         }
     }
-    let refreshed_display_json = display_val.to_string();
+    let cleaned_display = safety::clean_json_value_everywhere(&display_val, private_values)?;
+    let refreshed_display_json = cleaned_display.to_string();
 
     tx.execute(
         "UPDATE blocks_v1_open_cards
@@ -1369,8 +1457,29 @@ impl Workflows {
                                 );
                             if !report_may_be_out {
                                 // Item 4 (CONTRACT line 97): only the next AI step had begun and
-                                // no block report could have gone out -> end the AI (keeping what
-                                // it saved) and revert back to the question with the `no`!
+                                // no block report could have gone out -> record withdrawal for
+                                // every in-flight AI start so its late result is ignored, leave
+                                // the stop-AI directive unconsumed (`consumed = 0`) for the host
+                                // to cancel the running AI, and revert back to the question with
+                                // `no`!
+                                let running_starts: Vec<String> = {
+                                    let mut stmt = tx.prepare(
+                                        "SELECT start_id FROM blocks_v1_ai_starts
+                                         WHERE run_id = ?1 AND finished_at IS NULL",
+                                    )?;
+                                    let rows = stmt
+                                        .query_map(params![saved_card.run_id], |r| r.get(0))?
+                                        .collect::<rusqlite::Result<Vec<String>>>()?;
+                                    rows
+                                };
+                                for sid in running_starts {
+                                    tx.execute(
+                                        "INSERT OR IGNORE INTO blocks_v1_withdrawals (
+                                            run_id, start_id, kind, outcome, saved_artifacts_summary, recorded_at
+                                        ) VALUES (?1, ?2, 'late_no_stop', 'late_no_stopped', NULL, ?3)",
+                                        params![saved_card.run_id, sid, now],
+                                    )?;
+                                }
                                 let target_card = display_val
                                     .get("target_card_id")
                                     .and_then(Value::as_str)
@@ -1392,7 +1501,7 @@ impl Workflows {
                                     tx.execute(
                                         "INSERT INTO blocks_v1_card_actions (
                                             action_id, run_id, card_id, card_kind, action, consumed, created_at
-                                        ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+                                        ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
                                         params![
                                             action_id,
                                             saved_card.run_id,
@@ -1426,7 +1535,7 @@ impl Workflows {
                                 st.late_no_hold = false;
                                 st.begun = BegunState::NotBegun;
                                 one_move::save_state(&tx, &st, &now)?;
-                                ("action_applied", 1)
+                                ("action_applied", 0)
                             } else {
                                 st.late_no_stop_pressed = true;
                                 st.late_no_hold = false;
@@ -1551,6 +1660,13 @@ impl Workflows {
                                 drv_st.last_chosen_option = Some(action.as_str().to_owned());
                                 driver::save_driver_state_in_tx(&tx, &drv_st, &now)?;
                             }
+                            // Also reset persisted step retry counters for the fresh round.
+                            tx.execute(
+                                "UPDATE blocks_v1_step_tries
+                                 SET try_count = 0, last_failed_reason = NULL, updated_at = ?2
+                                 WHERE run_id = ?1",
+                                params![saved_card.run_id, now],
+                            )?;
                             let reasons: Vec<String> =
                                 open_points::list_points(&tx, &saved_card.run_id)?
                                     .into_iter()
@@ -1658,23 +1774,27 @@ impl Workflows {
                             ("action_applied", 1)
                         }
                         AppCardAction::GiveDirection => {
-                            // Item 13 (CONTRACT lines 182 & 184): not offered in a block with
-                            // several non-stopped results or a state field; resets failure count.
-                            if let Some(raw_blk) = saved_card.block_json.as_deref() {
-                                let blk: ServerBlock =
-                                    serde_json::from_str(raw_blk).map_err(|e| {
-                                        WorkflowError::invalid(format!(
-                                            "corrupt block_json on card: {e}"
-                                        ))
-                                    })?;
-                                if !BlockDriver::block_allows_give_direction(&blk) {
-                                    return Ok(json!({
-                                        "run_id": saved_card.run_id,
-                                        "card_id": saved_card.card_id,
-                                        "status": "unknown_button",
-                                        "message": "Give a direction is not offered in a block with several results or state fields.",
-                                    }));
-                                }
+                            // Item 13 (CONTRACT lines 182 & 184): fail closed when `block_json` is
+                            // missing; not offered in a block with several non-stopped results or
+                            // a state field; resets failure count.
+                            let Some(raw_blk) = saved_card.block_json.as_deref() else {
+                                return Ok(json!({
+                                    "run_id": saved_card.run_id,
+                                    "card_id": saved_card.card_id,
+                                    "status": "unknown_button",
+                                    "message": "Give a direction cannot be verified without the block definition.",
+                                }));
+                            };
+                            let blk: ServerBlock = serde_json::from_str(raw_blk).map_err(|e| {
+                                WorkflowError::invalid(format!("corrupt block_json on card: {e}"))
+                            })?;
+                            if !BlockDriver::block_allows_give_direction(&blk) {
+                                return Ok(json!({
+                                    "run_id": saved_card.run_id,
+                                    "card_id": saved_card.card_id,
+                                    "status": "unknown_button",
+                                    "message": "Give a direction is not offered in a block with several results or state fields.",
+                                }));
                             }
                             let raw_w = raw_words_opt.unwrap_or_default();
                             let wid =
@@ -1699,8 +1819,9 @@ impl Workflows {
                         }
                         AppCardAction::TakePart => {
                             // Item 6 (CONTRACT lines 64 & 182): NEVER overwrite the step's real
-                            // work text! Refuse if unshowable; settle the part point and advance
-                            // along the step's partial result route.
+                            // work text! Refuse if unshowable; require block + driver state so
+                            // the action is never consumed without advancing along the partial
+                            // route.
                             if !saved_card.work_showable {
                                 return Ok(json!({
                                     "run_id": saved_card.run_id,
@@ -1709,62 +1830,65 @@ impl Workflows {
                                     "message": "This partial work cannot be shown and cannot be taken.",
                                 }));
                             }
+                            let Some(raw_blk) = saved_card.block_json.as_deref() else {
+                                return Err(WorkflowError::invalid(
+                                    "cannot apply Take the part without saved block_json",
+                                ));
+                            };
+                            let Some(drv_st) =
+                                driver::load_driver_state(&tx, &saved_card.run_id)?
+                            else {
+                                return Err(WorkflowError::invalid(
+                                    "cannot apply Take the part without saved driver state",
+                                ));
+                            };
+                            let blk: ServerBlock = serde_json::from_str(raw_blk).map_err(|e| {
+                                WorkflowError::invalid(format!("corrupt block_json on card: {e}"))
+                            })?;
+                            let display_val =
+                                serde_json::from_str::<Value>(&saved_card.card_display_json)
+                                    .unwrap_or_else(|_| json!({}));
+                            let partial_opt = display_val
+                                .get("partial_option")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    let top = drv_st.frames.last()?;
+                                    let stages = if top.map_name == "inside" {
+                                        blk.definition
+                                            .pointer("/inside/stages")
+                                            .and_then(Value::as_array)?
+                                    } else {
+                                        blk.parts
+                                            .get(&top.map_name)?
+                                            .get("stages")
+                                            .and_then(Value::as_array)?
+                                    };
+                                    let stage = stages.iter().find(|s| {
+                                        s.get("stage_id").and_then(Value::as_str)
+                                            == Some(top.stage_id.as_str())
+                                    })?;
+                                    stage
+                                        .get("partly")
+                                        .and_then(Value::as_array)
+                                        .and_then(|a| a.first())
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                                .unwrap_or_else(|| "a_part".to_owned());
+                            let (next_st, _next_label, _target) =
+                                BlockDriver::compute_transition_for_state(
+                                    &blk,
+                                    &drv_st,
+                                    &partial_opt,
+                                )?;
                             tx.execute(
                                 "UPDATE blocks_v1_open_points
                                  SET settled_for_good = 1
                                  WHERE run_id = ?1 AND subject_key = ?2 AND kind = 'part'",
                                 params![saved_card.run_id, saved_card.step_id],
                             )?;
-                            if let (Some(raw_blk), Some(drv_st)) = (
-                                saved_card.block_json.as_deref(),
-                                driver::load_driver_state(&tx, &saved_card.run_id)?,
-                            ) {
-                                let blk: ServerBlock =
-                                    serde_json::from_str(raw_blk).map_err(|e| {
-                                        WorkflowError::invalid(format!(
-                                            "corrupt block_json on card: {e}"
-                                        ))
-                                    })?;
-                                let display_val = serde_json::from_str::<Value>(
-                                    &saved_card.card_display_json,
-                                )
-                                .unwrap_or_else(|_| json!({}));
-                                let partial_opt = display_val
-                                    .get("partial_option")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                                    .or_else(|| {
-                                        let top = drv_st.frames.last()?;
-                                        let stages = if top.map_name == "inside" {
-                                            blk.definition
-                                                .pointer("/inside/stages")
-                                                .and_then(Value::as_array)?
-                                        } else {
-                                            blk.parts
-                                                .get(&top.map_name)?
-                                                .get("stages")
-                                                .and_then(Value::as_array)?
-                                        };
-                                        let stage = stages.iter().find(|s| {
-                                            s.get("stage_id").and_then(Value::as_str)
-                                                == Some(top.stage_id.as_str())
-                                        })?;
-                                        stage
-                                            .get("partly")
-                                            .and_then(Value::as_array)
-                                            .and_then(|a| a.first())
-                                            .and_then(Value::as_str)
-                                            .map(str::to_owned)
-                                    })
-                                    .unwrap_or_else(|| "a_part".to_owned());
-                                let (next_st, _next_label, _target) =
-                                    BlockDriver::compute_transition_for_state(
-                                        &blk,
-                                        &drv_st,
-                                        &partial_opt,
-                                    )?;
-                                driver::save_driver_state_in_tx(&tx, &next_st, &now)?;
-                            }
+                            driver::save_driver_state_in_tx(&tx, &next_st, &now)?;
                             ("action_applied", 1)
                         }
                         AppCardAction::GoOn => {
@@ -2271,7 +2395,7 @@ impl Workflows {
                     }));
                 }
 
-                match move_st.begun {
+                match &move_st.begun {
                     BegunState::NotBegun => {
                         let (outcome_str, applied_no_choice) =
                             revert_last_answered_card_to_no_in_tx(

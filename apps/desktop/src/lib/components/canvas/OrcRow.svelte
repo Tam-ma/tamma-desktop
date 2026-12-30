@@ -83,6 +83,7 @@
   let openedCheckText = $state<string | null>(null);
   let blocksV1Submitting = $state(false);
   let blocksV1Feedback = $state<string | null>(null);
+  let blocksV1DaemonLoaded = $state(false);
   let blocksV1DaemonCard = $state<import("../../workflows/blocks-v1").BlocksV1CardModel | null>(null);
 
   function mapDaemonOpenCard(raw: unknown): import("../../workflows/blocks-v1").BlocksV1CardModel | null {
@@ -237,6 +238,7 @@
         run_id: runId,
       })) as { card?: unknown } | undefined;
       if (res && "card" in res) {
+        blocksV1DaemonLoaded = true;
         blocksV1DaemonCard = mapDaemonOpenCard(res.card);
       }
     } catch {
@@ -296,6 +298,7 @@
         run_id: runId,
       })) as { outcome?: string; card_id?: string; report_may_be_out?: boolean };
       if (res?.outcome === "held_for_person_decision" && typeof res.card_id === "string") {
+        blocksV1DaemonLoaded = true;
         blocksV1DaemonCard = {
           cardId: res.card_id,
           kind: "late_no",
@@ -303,7 +306,7 @@
             ? "The report may already have gone out. What do you want to do?"
             : "Work has already begun. What do you want to do?",
           statusLine: res.report_may_be_out
-            ? "The report may already be with the server."
+            ? "The report may already be with the server. Stop it ends the run."
             : "Nothing new will start until you choose.",
           sections: [],
           openPointsUnreadable: false,
@@ -312,7 +315,12 @@
           partialSteps: [],
           offersTick: false,
           options: [
-            { id: "stop_it", label: "Stop it", isYes: false, takesWords: "none" },
+            {
+              id: "stop_it",
+              label: res.report_may_be_out ? "Stop it — end the run" : "Stop it",
+              isYes: false,
+              takesWords: "none",
+            },
             { id: "let_it_finish", label: "Let it finish", isYes: false, takesWords: "none" },
           ],
         };
@@ -518,24 +526,31 @@
 {:else if item.kind === "intervention"}
   <div class="thread-col py-0.5"><InterventionCard card={item} /></div>
 {:else if item.kind === "blocks_v1_card"}
-  <div class="thread-col py-1.5" data-testid="orc-row-blocks-v1-card">
-    <BlocksV1Card
-      card={blocksV1DaemonCard ?? item.card}
-      {...(!blocksV1DaemonCard && item.lastAnswerState ? { lastAnswerState: item.lastAnswerState } : {})}
-      submitting={blocksV1Submitting}
-      feedbackMessage={blocksV1Feedback}
-      onChoose={(optionId, payload) => {
-        if (item.kind === "blocks_v1_card") {
-          void handleBlocksV1Choose(item.runId, blocksV1DaemonCard ?? item.card, optionId, payload);
-        }
-      }}
-      onLastAnswerAction={() => {
-        if (item.kind === "blocks_v1_card") {
-          void handleBlocksV1LastAnswer(item.runId);
-        }
-      }}
-    />
-  </div>
+  {@const activeBlocksV1Card = blocksV1DaemonLoaded ? blocksV1DaemonCard : item.card}
+  {#if activeBlocksV1Card}
+    <div class="thread-col py-1.5" data-testid="orc-row-blocks-v1-card">
+      <BlocksV1Card
+        card={activeBlocksV1Card}
+        {...(!blocksV1DaemonCard && item.lastAnswerState ? { lastAnswerState: item.lastAnswerState } : {})}
+        submitting={blocksV1Submitting}
+        feedbackMessage={blocksV1Feedback}
+        onChoose={(optionId, payload) => {
+          if (item.kind === "blocks_v1_card") {
+            void handleBlocksV1Choose(item.runId, activeBlocksV1Card, optionId, payload);
+          }
+        }}
+        onLastAnswerAction={() => {
+          if (item.kind === "blocks_v1_card") {
+            void handleBlocksV1LastAnswer(item.runId);
+          }
+        }}
+      />
+    </div>
+  {:else if blocksV1Feedback}
+    <p class="thread-col py-1 text-xs text-muted" role="status" data-testid="blocks-v1-action-feedback">
+      {blocksV1Feedback}
+    </p>
+  {/if}
 {:else if item.kind === "blocks_v1_end_report"}
   <div class="thread-col py-1.5" data-testid="orc-row-blocks-v1-end-report">
     <BlocksV1EndReport
