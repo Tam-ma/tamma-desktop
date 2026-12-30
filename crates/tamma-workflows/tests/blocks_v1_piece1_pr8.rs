@@ -747,17 +747,42 @@ fn stop_button_vs_late_no_stop_it_and_unreadable_refusals_card_through_driver() 
             .unwrap(),
             RestartDecision::SendStoppedReport
         );
-        // Once the server accepts the `stopped` report, it is cleared and NOT resent indefinitely.
+        // Because `"ready"` was ALREADY in flight when "Stop it" was pressed, the same in-flight
+        // `"ready"` report goes out until accepted, and `late_no_stop_pressed` STAYS true so
+        // `"stopped"` is sent for the block open next.
         let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
-        let sent = drv
+        let sent_first = drv
             .send_saved_report("run-late", "b1", "t4", |payload| {
+                let parsed: Value = serde_json::from_str(payload).unwrap();
+                assert_eq!(parsed["result"], "ready");
+                ReportTransportReply::Accepted
+            })
+            .unwrap();
+        assert_eq!(sent_first, ReportSendOutcome::Accepted);
+        drop(drv);
+        let mid = one_move::load_state(&conn, "run-late").unwrap();
+        assert_eq!(
+            one_move::next_outbound_action(&mid),
+            OutboundAction::SendStoppedReport
+        );
+        // Now save & send `"stopped"` for the open block; once accepted, it clears completely.
+        one_move::record_late_no_stop_it(
+            &mut conn,
+            "run-late",
+            r#"{"run_id":"run-late","block":"b2","number":2,"result":"stopped","state":{}}"#,
+            "t5",
+        )
+        .unwrap();
+        let mut drv2 = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let sent_stopped = drv2
+            .send_saved_report("run-late", "b2", "t6", |payload| {
                 let parsed: Value = serde_json::from_str(payload).unwrap();
                 assert_eq!(parsed["result"], "stopped");
                 ReportTransportReply::Accepted
             })
             .unwrap();
-        assert_eq!(sent, ReportSendOutcome::Accepted);
-        drop(drv);
+        assert_eq!(sent_stopped, ReportSendOutcome::Accepted);
+        drop(drv2);
         let after = one_move::load_state(&conn, "run-late").unwrap();
         assert_eq!(one_move::next_outbound_action(&after), OutboundAction::None);
     }

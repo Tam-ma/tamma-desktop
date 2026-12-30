@@ -879,7 +879,9 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
         let blk_lvl = make_counter_block("run-lvl");
         let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
         let mut st = drv.init_or_resume_block(&blk_lvl, "t0").unwrap().unwrap();
-        struct LevelPort;
+        struct LevelPort {
+            last_shown: Option<approvals::LiveWorkSnapshot>,
+        }
         impl driver::DriverPort for LevelPort {
             fn work_is_showable(&mut self, _: &str, _: &Value) -> bool {
                 true
@@ -889,11 +891,7 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
                 _: &str,
                 _: &Value,
             ) -> Option<approvals::LiveWorkSnapshot> {
-                Some(approvals::LiveWorkSnapshot {
-                    version: 0,
-                    digest: safety::sha256_hex(b""),
-                    open_points: vec![],
-                })
+                self.last_shown.clone()
             }
             fn run_task(
                 &mut self,
@@ -910,6 +908,11 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
                 _: &Value,
                 card: &approvals::ShownCard,
             ) -> approvals::CardAnswer {
+                self.last_shown = Some(approvals::LiveWorkSnapshot {
+                    version: card.shown_version,
+                    digest: card.shown_digest.clone(),
+                    open_points: card.open_points.clone(),
+                });
                 approvals::CardAnswer {
                     question_id: card.question_id.clone(),
                     choice: "yes".into(),
@@ -927,8 +930,8 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
                 unreachable!()
             }
         }
-        let mut lp = LevelPort;
-        let _ = drv
+        let mut lp = LevelPort { last_shown: None };
+        let lvl_out = drv
             .step_once(
                 &blk_lvl,
                 &mut st,
@@ -940,6 +943,10 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
                 "t1",
             )
             .unwrap();
+        assert!(
+            matches!(lvl_out, DriverOutcome::BlockReportReady { .. }),
+            "expected LevelPort answer to finish block, got {lvl_out:?}"
+        );
     }
     let late_lvl = wf
         .blocks_v1_late_no(json!({ "run_id": "run-lvl" }))
