@@ -412,20 +412,36 @@ describe('blocks.v1 screens (PR 6)', () => {
         tick_checked: false,
       });
 
-      // Clicking "No, not this: end the run" routes to `blocks_v1_late_no` (not plain stop!).
+      // Clicking "No, not this: end the run" routes to `blocks_v1_late_no` and renders the real
+      // `late_no` card with "Stop it" and "Let it finish" buttons bound to the returned `card_id`!
       callSpy.mockResolvedValueOnce({
         outcome: 'held_for_person_decision',
+        card_id: 'late-card-99',
         report_may_be_out: true,
       });
       await fireEvent.click(screen.getByTestId('blocks-v1-last-answer-button'));
       await waitFor(() => {
-        expect(screen.getByTestId('blocks-v1-action-feedback').textContent).toContain(
-          'Stop it or Let it finish',
-        );
+        expect(screen.getByTestId('blocks-v1-option-stop_it')).toBeTruthy();
+        expect(screen.getByTestId('blocks-v1-option-let_it_finish')).toBeTruthy();
       });
       expect(callSpy).toHaveBeenLastCalledWith({
         op: 'blocks_v1_late_no',
         run_id: 'run-orc-1',
+      });
+
+      callSpy.mockResolvedValueOnce({
+        status: 'action_applied',
+        action: 'stop_it',
+        message: 'Action `stop_it` recorded.',
+      });
+      await fireEvent.click(screen.getByTestId('blocks-v1-option-stop_it'));
+      await waitFor(() => {
+        expect(callSpy).toHaveBeenLastCalledWith({
+          op: 'blocks_v1_answer',
+          card_id: 'late-card-99',
+          button_id: 'stop_it',
+          tick_checked: false,
+        });
       });
     } finally {
       callSpy.mockRestore();

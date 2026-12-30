@@ -83,6 +83,7 @@
   let openedCheckText = $state<string | null>(null);
   let blocksV1Submitting = $state(false);
   let blocksV1Feedback = $state<string | null>(null);
+  let blocksV1LateNoCard = $state<import("../../workflows/blocks-v1").BlocksV1CardModel | null>(null);
   async function handleBlocksV1Choose(
     card: import("../../workflows/blocks-v1").BlocksV1CardModel,
     optionId: string,
@@ -99,6 +100,9 @@
         tick_checked: payload.tickChecked,
         ...(payload.words !== undefined ? { words: payload.words } : {}),
       })) as { status?: string; message?: string };
+      if (card.kind === "late_no" && res?.status === "action_applied") {
+        blocksV1LateNoCard = null;
+      }
       if (typeof res?.message === "string" && res.message.length > 0) {
         blocksV1Feedback = res.message;
       } else if (typeof res?.status === "string" && res.status !== "accepted") {
@@ -118,13 +122,32 @@
       const res = (await daemon.call({
         op: "blocks_v1_late_no",
         run_id: runId,
-      })) as { outcome?: string; report_may_be_out?: boolean };
-      if (res?.outcome === "held_for_person_decision") {
-        blocksV1Feedback = res.report_may_be_out
-          ? "The report may already have gone out. Choose Stop it or Let it finish."
-          : "Work has already begun. Choose Stop it or Let it finish.";
+      })) as { outcome?: string; card_id?: string; report_may_be_out?: boolean };
+      if (res?.outcome === "held_for_person_decision" && typeof res.card_id === "string") {
+        blocksV1LateNoCard = {
+          cardId: res.card_id,
+          kind: "late_no",
+          question: res.report_may_be_out
+            ? "The report may already have gone out. What do you want to do?"
+            : "Work has already begun. What do you want to do?",
+          statusLine: res.report_may_be_out
+            ? "The report may already be with the server."
+            : "Nothing new will start until you choose.",
+          sections: [],
+          openPointsUnreadable: false,
+          workShowable: true,
+          openPoints: [],
+          partialSteps: [],
+          offersTick: false,
+          options: [
+            { id: "stop_it", label: "Stop it", isYes: false, takesWords: "none" },
+            { id: "let_it_finish", label: "Let it finish", isYes: false, takesWords: "none" },
+          ],
+        };
       } else if (res?.outcome === "reverted_to_question_with_no") {
         blocksV1Feedback = "Last answer taken back.";
+      } else if (typeof res?.outcome === "string") {
+        blocksV1Feedback = res.outcome;
       }
     } catch (cause) {
       blocksV1Feedback = startFailureMessage(cause, "Could not take back last answer. Try again.");
@@ -321,13 +344,13 @@
 {:else if item.kind === "blocks_v1_card"}
   <div class="thread-col py-1.5" data-testid="orc-row-blocks-v1-card">
     <BlocksV1Card
-      card={item.card}
-      {...(item.lastAnswerState ? { lastAnswerState: item.lastAnswerState } : {})}
+      card={blocksV1LateNoCard ?? item.card}
+      {...(!blocksV1LateNoCard && item.lastAnswerState ? { lastAnswerState: item.lastAnswerState } : {})}
       submitting={blocksV1Submitting}
       feedbackMessage={blocksV1Feedback}
       onChoose={(optionId, payload) => {
         if (item.kind === "blocks_v1_card") {
-          void handleBlocksV1Choose(item.card, optionId, payload);
+          void handleBlocksV1Choose(blocksV1LateNoCard ?? item.card, optionId, payload);
         }
       }}
       onLastAnswerAction={() => {

@@ -434,6 +434,21 @@ pub fn record_late_no_stop_it(
     })
 }
 
+/// Records "Let it finish" on the late-no card: clears `late_no_hold` atomically so the in-flight
+/// work or report can complete without starting a stop.
+pub fn record_late_no_let_it_finish(
+    conn: &mut Connection,
+    run_id: &str,
+    now: &str,
+) -> Result<RunMoveState> {
+    with_immediate_tx(conn, run_id, |tx| {
+        let mut st = load_state(tx, run_id)?;
+        st.late_no_hold = false;
+        save_state(tx, &st, now)?;
+        Ok(st)
+    })
+}
+
 /// Durably marks `report_in_flight = true` and `begun = ReportMayHaveGoneOut` BEFORE the report
 /// leaves the computer. Returns `Ok(None)` if a stop button press, an unresolved late-no hold, or
 /// a missing pending report prevents transmission.
