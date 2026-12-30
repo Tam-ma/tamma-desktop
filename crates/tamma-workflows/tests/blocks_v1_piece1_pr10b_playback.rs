@@ -1581,8 +1581,8 @@ fn play_locked_levels(name: &str, case: &Value, exp: &str) -> Result<CaseDisposi
             "level": 100
         });
         let err = tamma_brain_client::blocks_v1::parse_blocks_v1_200_answer(
-            &server_answer,
             tamma_brain_client::blocks_v1::Runs200Endpoint::Where,
+            &server_answer,
         )
         .unwrap_err();
         if err != "unknown_answer_shape" {
