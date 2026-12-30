@@ -4,7 +4,7 @@
 //! authenticated header propagation.
 #![allow(clippy::disallowed_types, clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -20,7 +20,8 @@ use tamma_brain_client::protocol::ActiveRunsRequest;
 struct MockState {
     mode: AtomicU8,
     report_count: AtomicUsize,
-    saw_auth_and_dpop: AtomicBool,
+    request_count: AtomicUsize,
+    auth_failures: AtomicUsize,
 }
 
 async fn spawn_mock_gateway(state: Arc<MockState>) -> String {
@@ -48,8 +49,9 @@ async fn spawn_mock_gateway(state: Arc<MockState>) -> String {
                     .lines()
                     .any(|l| l.eq_ignore_ascii_case("authorization: bearer seat-tok-1"));
                 let has_dpop = raw.lines().any(|l| l.eq_ignore_ascii_case(&expected_dpop));
-                if has_bearer && has_dpop {
-                    st.saw_auth_and_dpop.store(true, Ordering::SeqCst);
+                st.request_count.fetch_add(1, Ordering::SeqCst);
+                if !(has_bearer && has_dpop) {
+                    st.auth_failures.fetch_add(1, Ordering::SeqCst);
                 }
                 let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
                 let mode = st.mode.load(Ordering::SeqCst);
@@ -134,7 +136,8 @@ async fn old_server_compatibility_rollback_unreadable_caps_503_and_404_after_sen
     let state = Arc::new(MockState {
         mode: AtomicU8::new(0),
         report_count: AtomicUsize::new(0),
-        saw_auth_and_dpop: AtomicBool::new(false),
+        request_count: AtomicUsize::new(0),
+        auth_failures: AtomicUsize::new(0),
     });
     let base_url = spawn_mock_gateway(Arc::clone(&state)).await;
 
@@ -158,7 +161,7 @@ async fn old_server_compatibility_rollback_unreadable_caps_503_and_404_after_sen
         .expect("old /v1/workflows/active must succeed without blocks_v1/computer");
     assert_eq!(cap0, ServerBlocksSupport::NotSupported);
     assert_eq!(legacy_active["runs"][0]["run_id"], json!("legacy-run-1"));
-    assert!(state.saw_auth_and_dpop.load(Ordering::SeqCst));
+    assert_eq!(state.auth_failures.load(Ordering::SeqCst), 0);
 
     // Test 3: 404 without code -> FallBackToOldWay only if never sent; RetryAskAgain if sent.
     let start_req = RunsStartRequest {
@@ -240,4 +243,8 @@ async fn old_server_compatibility_rollback_unreadable_caps_503_and_404_after_sen
         active_while_unreadable["runs"][0]["run_id"],
         json!("legacy-run-1")
     );
+    // Every single HTTP request (GET capabilities, POST active, POST start/where/report) must
+    // have carried valid Bearer + method/path-bound DPoP headers.
+    assert!(state.request_count.load(Ordering::SeqCst) >= 10);
+    assert_eq!(state.auth_failures.load(Ordering::SeqCst), 0);
 }

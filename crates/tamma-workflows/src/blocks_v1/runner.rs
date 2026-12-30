@@ -609,14 +609,14 @@ impl<'a> BlockRunner<'a> {
             Value::Array(arr) => {
                 let mut out = Vec::with_capacity(arr.len());
                 for item in arr {
-                    out.push(scrub_json_values(item, private_values)?);
+                    out.push(Self::scrub_json_values(item, private_values)?);
                 }
                 Ok(Value::Array(out))
             }
             Value::Object(map) => {
                 let mut out = serde_json::Map::with_capacity(map.len());
                 for (k, v) in map {
-                    out.insert(k.clone(), scrub_json_values(v, private_values)?);
+                    out.insert(k.clone(), Self::scrub_json_values(v, private_values)?);
                 }
                 Ok(Value::Object(out))
             }
@@ -704,7 +704,7 @@ impl<'a> BlockRunner<'a> {
             let clean_result = safety::scan_and_clean(meta.result, private_values)
                 .map_err(|e| WorkflowError::invalid(e.reason))?
                 .text;
-            let clean_state = scrub_json_values(&meta.state, private_values)?;
+            let clean_state = Self::scrub_json_values(&meta.state, private_values)?;
             serde_json::json!({
                 "computer": meta.computer,
                 "run_id": run_id,
