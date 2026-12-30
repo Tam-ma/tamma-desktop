@@ -1,0 +1,305 @@
+{
+ "about": "Made up. The app's own list; the real one belongs to the app and comes with it. `actions`: what a step may use by name, with the keys whose levels decide and the reasons the app can give on this computer when a check stopped it; `ended_by` stands at an action that starts something which goes on by itself, `starts_a_run` at one that starts a run. `tools`: every tool a step can name; `reads` says that it only reads, `writes` that it changes the work (no check has one), `public` that it reads something public without a sign-in. `kinds_of_work`: the names for `work`, each with the tools and actions such a task may have at most. `lists`: the lists the app keeps, each with the id that tells one thing from another. `waits`: what a look can wait for. `keys`: every action key with its two marks; a key that isn't here, or without a readable mark, always goes to the person. `always_asks`: the level begins at 101, so the person is always asked. `only_the_person_changes_it`: no flow, AI, Orchestrator or message of a server can lower it. `despite`: the kinds of open points that don't block this action. It lifts only that block: the action still needs its own yes. `project_facts`: the lists a word setting can be filled from. `card_places`: the names the app fills in on a card.",
+ "actions": {
+  "commit": {
+   "action_keys": [
+    "git.commit"
+   ],
+   "reasons": [
+    "project_program",
+    "nothing_to_do",
+    "message_waiting"
+   ],
+   "despite": [
+    "failed",
+    "part",
+    "not_done",
+    "check",
+    "limit",
+    "wish",
+    "handover"
+   ]
+  },
+  "push": {
+   "action_keys": [
+    "git.push"
+   ],
+   "reasons": [
+    "others_pushed_first",
+    "nothing_to_do",
+    "message_waiting"
+   ],
+   "despite": [
+    "check"
+   ]
+  },
+  "open_pull_request": {
+   "action_keys": [
+    "forge.pr.create"
+   ],
+   "reasons": [
+    "nothing_to_do",
+    "message_waiting"
+   ]
+  },
+  "comment_on_issue": {
+   "action_keys": [
+    "tracker.issue.comment"
+   ],
+   "reasons": [
+    "nothing_to_do",
+    "message_waiting"
+   ]
+  },
+  "start_test_server": {
+   "action_keys": [
+    "process.server"
+   ],
+   "reasons": [
+    "message_waiting"
+   ],
+   "ended_by": "stop_test_server"
+  },
+  "stop_test_server": {
+   "action_keys": [
+    "process.server"
+   ],
+   "reasons": [],
+   "despite": [
+    "failed",
+    "part",
+    "not_done",
+    "check",
+    "limit",
+    "wish",
+    "handover"
+   ]
+  },
+  "start_run": {
+   "action_keys": [
+    "run.start"
+   ],
+   "starts_a_run": true,
+   "reasons": [
+    "nothing_to_do",
+    "message_waiting"
+   ]
+  }
+ },
+ "tools": {
+  "read": {
+   "reads": true
+  },
+  "grep": {
+   "reads": true
+  },
+  "glob": {
+   "reads": true
+  },
+  "git_read": {
+   "reads": true
+  },
+  "tracker_read": {
+   "reads": true
+  },
+  "forge_read": {
+   "reads": true
+  },
+  "web_search": {
+   "reads": true,
+   "public": true
+  },
+  "web_fetch": {
+   "reads": true,
+   "public": true
+  },
+  "edit": {
+   "writes": true
+  },
+  "write": {
+   "writes": true
+  },
+  "test_run": {}
+ },
+ "kinds_of_work": {
+  "read_project": {
+   "about": "reads the project and says what is there",
+   "tools": [
+    "read",
+    "grep",
+    "glob",
+    "git_read",
+    "tracker_read",
+    "forge_read",
+    "web_search",
+    "web_fetch"
+   ],
+   "actions": []
+  },
+  "write_text": {
+   "about": "writes a text or a plan",
+   "tools": [
+    "read",
+    "grep",
+    "glob",
+    "git_read",
+    "tracker_read",
+    "forge_read",
+    "web_search",
+    "web_fetch",
+    "write"
+   ],
+   "actions": [
+    "commit",
+    "push",
+    "open_pull_request",
+    "comment_on_issue"
+   ]
+  },
+  "change_files": {
+   "about": "changes files of the project",
+   "tools": [
+    "read",
+    "grep",
+    "glob",
+    "git_read",
+    "tracker_read",
+    "forge_read",
+    "web_search",
+    "web_fetch",
+    "edit",
+    "write",
+    "test_run"
+   ],
+   "actions": [
+    "commit",
+    "push",
+    "open_pull_request"
+   ]
+  },
+  "review": {
+   "about": "checks what somebody else made",
+   "tools": [
+    "read",
+    "grep",
+    "glob",
+    "git_read",
+    "tracker_read",
+    "forge_read",
+    "web_search",
+    "web_fetch",
+    "test_run"
+   ],
+   "actions": []
+  },
+  "read_message": {
+   "about": "reads what the person wrote to the run",
+   "tools": [
+    "read",
+    "grep",
+    "glob",
+    "git_read",
+    "tracker_read",
+    "forge_read"
+   ],
+   "actions": []
+  }
+ },
+ "lists": {
+  "comments": {
+   "id": "the comment's id"
+  },
+  "issue_drafts": {
+   "id": "the draft's id, made by the app"
+  },
+  "message_parts": {
+   "id": "the message and the place of the part in it",
+   "order": [
+    "stop",
+    "could_mean_stop",
+    "permission_taken_back",
+    "as_written"
+   ],
+   "same_thing_twice": "the later one counts; a no stays until the person opens it with its own button"
+  },
+  "reviews": {
+   "id": "the reviewer and the version that was checked"
+  },
+  "to_settle": {
+   "id": "the point's id, made by the app",
+   "about": "what is still open before the work goes out"
+  }
+ },
+ "waits": {
+  "checks_of_a_commit": "the checks of the pushed commit",
+  "a_pause": "a short pause before the next try",
+  "somebody_free": "an account that fits and is free"
+ },
+ "keys": {
+  "vendor.first_use": {
+   "always_asks": true,
+   "only_the_person_changes_it": true
+  },
+  "spend.over_limit": {
+   "always_asks": true,
+   "only_the_person_changes_it": true
+  },
+  "ai.work": {
+   "always_asks": false,
+   "only_the_person_changes_it": false
+  },
+  "run.start": {
+   "always_asks": false,
+   "only_the_person_changes_it": false
+  },
+  "git.commit": {
+   "always_asks": false,
+   "only_the_person_changes_it": false
+  },
+  "git.push": {
+   "always_asks": false,
+   "only_the_person_changes_it": false
+  },
+  "forge.pr.create": {
+   "always_asks": false,
+   "only_the_person_changes_it": false
+  },
+  "tracker.issue.comment": {
+   "always_asks": false,
+   "only_the_person_changes_it": false
+  },
+  "process.server": {
+   "always_asks": false,
+   "only_the_person_changes_it": false
+  }
+ },
+ "project_facts": {
+  "test_place": {
+   "values": [
+    "on_this_computer",
+    "at_the_server",
+    "not_known"
+   ]
+  }
+ },
+ "card_places": {
+  "branch": "the branch of this run",
+  "files": "the files it is about",
+  "open_points": "the points still open, without values that are never shown",
+  "rounds": "how many rounds got no further",
+  "why_not_told": "why the app couldn't tell whether a round got further",
+  "if_one_is_critical_say_so": "a sentence, only if an open point is critical",
+  "if_points_are_still_open_name_them": "a sentence with the open points, only if there are some",
+  "the_question": "the question with its choices",
+  "the_status": "the status that was found",
+  "what_does_not_hold": "the statements whose source does not hold",
+  "what_happened": "why the step did not work",
+  "what_is_missing": "what is missing",
+  "what_is_unclear": "what could not be read",
+  "what_was_denied": "what was not allowed",
+  "why_it_was_not_approved_or_what_is_missing": "the open points, or what is missing",
+  "who_checked": "who checked it: another model, the same model in a fresh start, or nobody",
+  "provider": "the provider the words go to",
+  "limit": "the spending limit"
+ }
+}
