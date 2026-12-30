@@ -567,32 +567,47 @@ pub fn check_server_answer_against_local_record(
                     };
                 }
             }
-        } else if let Some(ref routes) = local.reported_block_routes {
-            if let Some(route_val) = routes.get(res_word) {
-                collect_route_reach(route_val, &local.exhausted_outer_counters, &mut reach, 0);
-                match answer {
-                    Runs200Answer::Ended(v) => {
-                        let ended_word = v.get("ended").and_then(Value::as_str).unwrap_or("");
-                        if ended_word != "cancelled" && !reach.end_words.contains(ended_word) {
-                            return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
-                                reason: format!(
-                                    "reported `{res_word}` cannot end with `{ended_word}`"
-                                ),
-                            };
-                        }
+        } else if let Some(route_val) = local
+            .reported_block_routes
+            .as_ref()
+            .and_then(|routes| routes.get(res_word))
+        {
+            collect_route_reach(route_val, &local.exhausted_outer_counters, &mut reach, 0);
+            match answer {
+                Runs200Answer::Ended(v) => {
+                    let ended_word = v.get("ended").and_then(Value::as_str).unwrap_or("");
+                    if ended_word != "cancelled" && !reach.end_words.contains(ended_word) {
+                        return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
+                            reason: format!("reported `{res_word}` cannot end with `{ended_word}`"),
+                        };
                     }
-                    Runs200Answer::Block(b) => {
-                        let blk_name = b.get("block").and_then(Value::as_str).unwrap_or("");
-                        if !reach.allows_any_next_block && !reach.goto_blocks.contains(blk_name) {
-                            return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
-                                reason: format!(
-                                    "reported `{res_word}` cannot move to block `{blk_name}`"
-                                ),
-                            };
-                        }
-                    }
-                    _ => {}
                 }
+                Runs200Answer::Block(b) => {
+                    let blk_name = b.get("block").and_then(Value::as_str).unwrap_or("");
+                    if !reach.allows_any_next_block && !reach.goto_blocks.contains(blk_name) {
+                        return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
+                            reason: format!(
+                                "reported `{res_word}` cannot move to block `{blk_name}`"
+                            ),
+                        };
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            // Fail closed when a non-stopped report has no matching route on the reported block;
+            // only `ended: "cancelled"` is still permitted (and still subject to Check 2 below).
+            let is_cancelled = matches!(
+                answer,
+                Runs200Answer::Ended(v)
+                    if v.get("ended").and_then(Value::as_str) == Some("cancelled")
+            );
+            if !is_cancelled {
+                return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
+                    reason: format!(
+                        "reported `{res_word}` has no known route on the reported block"
+                    ),
+                };
             }
         }
     }

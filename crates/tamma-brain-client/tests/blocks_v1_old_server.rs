@@ -828,4 +828,32 @@ fn semantic_200_checks_return_contradiction_card_and_raw_fingerprint_is_canonica
         ),
         AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
     ));
+
+    // Missing `reported_block_routes` or unknown reported result fails closed except for
+    // `ended: "cancelled"`.
+    let exp_missing_routes = LocalRunExpectation {
+        reported_result: Some("unknown_res".into()),
+        reported_block_routes: None,
+        ..Default::default()
+    };
+    assert!(matches!(
+        check_server_answer_against_local_record(
+            &Runs200Answer::Ended(json!({
+                "run_id": "r1", "flow": "demo", "version": "1.0.0",
+                "number": 1, "ended": "completed", "state": {}
+            })),
+            &exp_missing_routes
+        ),
+        AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+    ));
+    assert_eq!(
+        check_server_answer_against_local_record(
+            &Runs200Answer::Ended(json!({
+                "run_id": "r1", "flow": "demo", "version": "1.0.0",
+                "number": 1, "ended": "cancelled", "state": {}
+            })),
+            &exp_missing_routes
+        ),
+        AnswerConsistencyOutcome::Consistent
+    );
 }
