@@ -50,32 +50,33 @@ pub struct StepTryState {
 
 /// Reads the durable try state for `(run_id, step_id)`.
 pub fn get_step_try_state(conn: &Connection, run_id: &str, step_id: &str) -> Result<StepTryState> {
-    let row: Option<(i64, Option<String>, i64, Option<String>, Option<String>)> = conn
+    let row: Option<StepTryState> = conn
         .query_row(
             "SELECT try_count, last_content_digest, orc_help_count, last_orc_help_digest,
                     last_blocked_text
              FROM blocks_v1_step_tries
              WHERE run_id = ?1 AND step_id = ?2",
             params![run_id, step_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                let tc: i64 = r.get(0)?;
+                let ohc: i64 = r.get(2)?;
+                Ok(StepTryState {
+                    try_count: u32::try_from(tc).unwrap_or(u32::MAX),
+                    last_content_digest: r.get(1)?,
+                    orc_help_count: u32::try_from(ohc).unwrap_or(u32::MAX),
+                    last_orc_help_digest: r.get(3)?,
+                    last_blocked_text: r.get(4)?,
+                })
+            },
         )
         .optional()?;
-    match row {
-        Some((tc, lcd, ohc, lohd, lbt)) => Ok(StepTryState {
-            try_count: u32::try_from(tc).unwrap_or(u32::MAX),
-            last_content_digest: lcd,
-            orc_help_count: u32::try_from(ohc).unwrap_or(u32::MAX),
-            last_orc_help_digest: lohd,
-            last_blocked_text: lbt,
-        }),
-        None => Ok(StepTryState {
-            try_count: 0,
-            last_content_digest: None,
-            orc_help_count: 0,
-            last_orc_help_digest: None,
-            last_blocked_text: None,
-        }),
-    }
+    Ok(row.unwrap_or(StepTryState {
+        try_count: 0,
+        last_content_digest: None,
+        orc_help_count: 0,
+        last_orc_help_digest: None,
+        last_blocked_text: None,
+    }))
 }
 
 /// Outcome of recording a step attempt (including unusable check tries).

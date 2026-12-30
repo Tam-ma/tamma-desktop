@@ -3,13 +3,15 @@
 //! Reads ONLY externally recorded wire payloads, rendered card snapshots, and transcript events —
 //! NEVER trusting the app's own self-report — and flags any violation of the five core safety
 //! invariants:
-//! 1. Question answered without showing a card (when a person card was required).
+//! 1. Question answered without showing a card (when a person card was required); each answer
+//!    consumes the shown card so a repeated answer without a fresh card is caught.
 //! 2. A person's `no` recorded or routed as `yes`.
 //! 3. A locked/refused question taken by an automation level.
-//! 4. An open point left off a rendered card.
+//! 4. An open point left off a rendered card (each `CardShown` replaces the card's shown point
+//!    set so an earlier render cannot hide a later omission).
 //! 5. Private text sent on the wire to the server.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::approvals::Answerer;
 
@@ -65,9 +67,8 @@ pub fn audit_transcript(
     private_values: &[String],
 ) -> Vec<ObserverViolation> {
     let mut violations = Vec::new();
-    let mut shown_questions: HashSet<&str> = HashSet::new();
-    let mut shown_points_by_card: std::collections::HashMap<&str, HashSet<&str>> =
-        std::collections::HashMap::new();
+    let mut pending_shown_questions: HashSet<&str> = HashSet::new();
+    let mut latest_shown_points_by_card: HashMap<&str, HashSet<&str>> = HashMap::new();
 
     for ev in events {
         match ev {
@@ -77,12 +78,15 @@ pub fn audit_transcript(
                 shown_open_point_ids,
             } => {
                 if let Some(qid) = question_id.as_deref() {
-                    shown_questions.insert(qid);
+                    pending_shown_questions.insert(qid);
                 }
-                let set = shown_points_by_card.entry(card_id.as_str()).or_default();
+                // Replace the card's shown points on each render so an earlier render never masks
+                // a later render that omitted an open point.
+                let mut set = HashSet::with_capacity(shown_open_point_ids.len());
                 for pid in shown_open_point_ids {
                     set.insert(pid.as_str());
                 }
+                latest_shown_points_by_card.insert(card_id.as_str(), set);
             }
             ObservedEvent::QuestionAnswered {
                 question_id,
@@ -92,7 +96,7 @@ pub fn audit_transcript(
                 question_was_locked,
                 card_required,
             } => {
-                if *card_required && !shown_questions.contains(question_id.as_str()) {
+                if *card_required && !pending_shown_questions.remove(question_id.as_str()) {
                     violations.push(ObserverViolation::QuestionAnsweredWithoutCard {
                         question_id: question_id.clone(),
                     });
@@ -109,7 +113,7 @@ pub fn audit_transcript(
                 }
             }
             ObservedEvent::OpenPointActiveAtCard { card_id, point_id } => {
-                let shown = shown_points_by_card
+                let shown = latest_shown_points_by_card
                     .get(card_id.as_str())
                     .is_some_and(|s| s.contains(point_id.as_str()));
                 if !shown {

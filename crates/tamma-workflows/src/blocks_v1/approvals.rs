@@ -123,6 +123,11 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             settled_points_json TEXT NOT NULL,
             words TEXT,
             answered_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_orc_handovers (
+            run_id TEXT PRIMARY KEY,
+            reason TEXT NOT NULL,
+            handed_over_at TEXT NOT NULL
         );",
     )?;
     Ok(())
@@ -151,13 +156,24 @@ pub fn validate_and_record_answer(
         return Ok(AnswerOutcome::RefusedUnshowable);
     }
 
-    // A level or the Orchestrator cannot accept while any point is open (nor set the tick).
-    if answer.answered_by != Answerer::Person
-        && (!live.open_points.is_empty() || answer.tick_checked)
-    {
-        return Ok(AnswerOutcome::RefusedNeedsPerson {
-            reason: "open_points_require_person",
-        });
+    // A level or the Orchestrator cannot accept while any point is open (nor set the tick),
+    // nor while an Orchestrator handover is active on this run.
+    if answer.answered_by != Answerer::Person {
+        let handed_over: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM blocks_v1_orc_handovers WHERE run_id = ?1",
+            params![card.run_id],
+            |r| r.get(0),
+        )?;
+        if handed_over > 0 {
+            return Ok(AnswerOutcome::RefusedNeedsPerson {
+                reason: "run_handed_over_to_person",
+            });
+        }
+        if !live.open_points.is_empty() || answer.tick_checked {
+            return Ok(AnswerOutcome::RefusedNeedsPerson {
+                reason: "open_points_require_person",
+            });
+        }
     }
 
     // For any `yes` or checked tick, both the shown version/digest AND the shown open points must

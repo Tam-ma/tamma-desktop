@@ -6917,7 +6917,7 @@
       "site": "conn.execute_batch("
     },
     {
-      "count": 5,
+      "count": 6,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/orchestrator_boundary.rs",
       "function": "evaluate_orchestrator_choice",
@@ -7048,6 +7048,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
+      "function": "confirm_kept_report_sent",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
       "function": "ensure_tables",
       "kind": "durable_state",
       "site": "conn.execute_batch("
@@ -7057,6 +7065,14 @@
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
       "function": "handle_server_capability_change",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
+      "function": "invalidate_stale_checks_after_restart",
       "kind": "durable_state",
       "site": "tx.execute("
     },
