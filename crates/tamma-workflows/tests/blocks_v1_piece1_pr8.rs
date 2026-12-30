@@ -19,7 +19,7 @@ use tamma_workflows::blocks_v1::driver::{
     self, BlockDriver, DriverOutcome, DriverPort, ReportSendOutcome, ReportTransportReply,
     ServerBlock,
 };
-use tamma_workflows::blocks_v1::observer::{self, ObserverViolation};
+use tamma_workflows::blocks_v1::observer::{self, ObservedEvent, ObserverViolation};
 use tamma_workflows::blocks_v1::one_move::{self, BegunState, OutboundAction};
 use tamma_workflows::blocks_v1::open_points;
 use tamma_workflows::blocks_v1::open_wish;
@@ -889,5 +889,84 @@ fn driver_plays_piece1_multi_block_flow_and_verifies_piece1_messages_fixtures() 
     assert!(
         total_cases >= 700,
         "expected >= 700 piece-1 message cases loaded, got {total_cases}"
+    );
+}
+
+#[test]
+fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swallow_each_other() {
+    let secret_a = "priv-alpha-991".to_owned();
+    let secret_b = "priv-beta-992".to_owned();
+    let private_values = vec![secret_a.clone(), secret_b.clone()];
+
+    // 1. Lookup by ORIGINAL heading before cleaning, then clean both heading and body.
+    //    Two distinct headings (`Section priv-alpha-991` and `Section priv-beta-992`) both clean
+    //    to `Section [REDACTED]` and MUST BOTH remain in the output (neither swallows the other).
+    let headings_in_work = vec![
+        (
+            format!("Section {secret_a}"),
+            format!("Body A with {secret_a}"),
+        ),
+        (
+            format!("Section {secret_b}"),
+            format!("Body B with {secret_b}"),
+        ),
+    ];
+    let requested = [format!("Section {secret_a}"), format!("Section {secret_b}")];
+    let requested_refs: Vec<&str> = requested.iter().map(String::as_str).collect();
+    let cleaned_sections =
+        safety::lookup_and_clean_sections(&requested_refs, &headings_in_work, &private_values)
+            .unwrap();
+    assert_eq!(cleaned_sections.len(), 2);
+    assert_eq!(cleaned_sections[0].0, "Section [REDACTED]");
+    assert_eq!(
+        cleaned_sections[0].1.as_deref(),
+        Some("Body A with [REDACTED]")
+    );
+    assert_eq!(cleaned_sections[1].0, "Section [REDACTED]");
+    assert_eq!(
+        cleaned_sections[1].1.as_deref(),
+        Some("Body B with [REDACTED]")
+    );
+
+    // 2. Put private values in EVERY text a flow can carry (title, option label, heading, brief,
+    //    `more`, setting, and JSON object keys) and pass through the single outbound cleaner.
+    let flow_surface = json!({
+        "title": format!("Approve {secret_a}"),
+        "option_label": format!("Yes for {secret_b}"),
+        "heading": format!("Heading {secret_a}"),
+        "brief": format!("Write about {secret_a} and {secret_b}"),
+        "more": format!("Details for {secret_b}"),
+        "setting": format!("mode-{secret_a}"),
+        "sections_map": {
+            format!("Key {secret_a}"): "first",
+            format!("Key {secret_b}"): "second",
+        }
+    });
+    let cleaned = safety::clean_json_value_everywhere(&flow_surface, &private_values).unwrap();
+    let serialized = serde_json::to_string(&cleaned).unwrap();
+    assert!(!serialized.contains(&secret_a));
+    assert!(!serialized.contains(&secret_b));
+    // Both distinct keys survived cleaning via disambiguation instead of swallowing one another.
+    assert_eq!(cleaned["sections_map"].as_object().unwrap().len(), 2);
+
+    // Clean surface passes observer audit with zero violations.
+    let clean_events = vec![ObservedEvent::OutboundSurfaceObserved {
+        surface: "card".into(),
+        raw_record: serialized,
+    }];
+    assert!(observer::audit_transcript(&clean_events, &private_values).is_empty());
+
+    // 3. Observer decodes JSON even with a leading space and catches JSON-escaped secrets in keys
+    //    and values.
+    let leaked_with_leading_space = vec![ObservedEvent::OutboundSurfaceObserved {
+        surface: "card".into(),
+        raw_record: r#"  {"\u0070riv-alpha-991":"ok"}"#.into(),
+    }];
+    assert_eq!(
+        observer::audit_transcript(&leaked_with_leading_space, &private_values),
+        vec![ObserverViolation::PrivateTextSentToServer {
+            endpoint: "card".into(),
+            leaked_value: secret_a,
+        }]
     );
 }

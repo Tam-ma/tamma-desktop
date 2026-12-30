@@ -636,31 +636,10 @@ impl<'a> BlockRunner<'a> {
         Ok(RunnerStepOutcome::AskEvaluated(outcome))
     }
 
-    /// Recursively scrubs string values inside a JSON `Value` without mutating object keys or
-    /// structural JSON syntax.
+    /// Delegates to the single outbound cleaning entrypoint [`safety::clean_json_value_everywhere`]
+    /// so both object keys and string values are cleaned everywhere.
     fn scrub_json_values(val: &Value, private_values: &[String]) -> Result<Value> {
-        match val {
-            Value::String(s) => Ok(Value::String(
-                safety::scan_and_clean(s, private_values)
-                    .map_err(|e| WorkflowError::invalid(e.reason))?
-                    .text,
-            )),
-            Value::Array(arr) => {
-                let mut out = Vec::with_capacity(arr.len());
-                for item in arr {
-                    out.push(Self::scrub_json_values(item, private_values)?);
-                }
-                Ok(Value::Array(out))
-            }
-            Value::Object(map) => {
-                let mut out = serde_json::Map::with_capacity(map.len());
-                for (k, v) in map {
-                    out.insert(k.clone(), Self::scrub_json_values(v, private_values)?);
-                }
-                Ok(Value::Object(out))
-            }
-            other => Ok(other.clone()),
-        }
+        safety::clean_json_value_everywhere(val, private_values)
     }
 
     /// Evaluates block completion and saves the full `RunsReportRequest`-shaped payload durably

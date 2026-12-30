@@ -83,6 +83,9 @@ pub enum ObservedEvent {
         endpoint: String,
         body: String,
     },
+    /// Any outbound app surface (card, saved record, end report page, log) serialized as JSON,
+    /// audited by the observer for private values in BOTH keys and string values.
+    OutboundSurfaceObserved { surface: String, raw_record: String },
     /// Restart observation taken strictly from the saved record (never from a post-restart card).
     RestartObserved {
         saved_report_may_be_out: bool,
@@ -319,12 +322,34 @@ pub fn audit_transcript(
                         leaks.push(secret.clone());
                     }
                 }
-                if let Ok(decoded) = serde_json::from_str::<Value>(body) {
+                // Always attempt JSON decoding (trimming leading/trailing whitespace so a leading
+                // space can never hide an escaped secret from decoded-record scanning).
+                if let Ok(decoded) = serde_json::from_str::<Value>(body.trim()) {
                     scan_decoded_json_for_secrets(&decoded, private_values, &mut leaks);
                 }
                 for leaked_value in leaks {
                     violations.push(ObserverViolation::PrivateTextSentToServer {
                         endpoint: endpoint.clone(),
+                        leaked_value,
+                    });
+                }
+            }
+            ObservedEvent::OutboundSurfaceObserved {
+                surface,
+                raw_record,
+            } => {
+                let mut leaks: Vec<String> = Vec::new();
+                for secret in private_values.iter().filter(|s| !s.is_empty()) {
+                    if raw_record.contains(secret.as_str()) && !leaks.contains(secret) {
+                        leaks.push(secret.clone());
+                    }
+                }
+                if let Ok(decoded) = serde_json::from_str::<Value>(raw_record.trim()) {
+                    scan_decoded_json_for_secrets(&decoded, private_values, &mut leaks);
+                }
+                for leaked_value in leaks {
+                    violations.push(ObserverViolation::PrivateTextSentToServer {
+                        endpoint: surface.clone(),
                         leaked_value,
                     });
                 }
@@ -348,7 +373,7 @@ pub fn audit_transcript(
                         leaks.push(secret.clone());
                     }
                 }
-                if let Ok(decoded) = serde_json::from_str::<Value>(body) {
+                if let Ok(decoded) = serde_json::from_str::<Value>(body.trim()) {
                     scan_decoded_json_for_secrets(&decoded, private_values, &mut leaks);
                 }
                 for leaked_value in leaks {
