@@ -476,25 +476,6 @@ impl<'a> BlockDriver<'a> {
                     out.push(raw.to_owned());
                     continue;
                 }
-                let part_prefixed = if map_name != "inside" {
-                    Some(format!("{block_id}/{map_name}/{raw}"))
-                } else {
-                    None
-                };
-                if let Some(ref pp) = part_prefixed {
-                    if super::safety::latest_version(conn, run_id, pp)?.is_some() {
-                        out.push(pp.clone());
-                        continue;
-                    }
-                }
-                let block_prefixed = format!("{block_id}/{raw}");
-                if super::safety::latest_version(conn, run_id, &block_prefixed)?.is_some() {
-                    out.push(block_prefixed);
-                    continue;
-                }
-                // Check prior steps across the run with matching trailing `/{raw}` (or legacy
-                // bare `raw`). Per CONTRACT line 337, if ambiguity survives validation and multiple
-                // steps match, include ALL matching steps (oldest-first) rather than dropping work.
                 let suffix = format!("/{raw}");
                 let matches: Vec<&str> = all_prior
                     .iter()
@@ -507,7 +488,12 @@ impl<'a> BlockDriver<'a> {
                     }
                     continue;
                 }
-                out.push(part_prefixed.unwrap_or(block_prefixed));
+                let fallback = if map_name != "inside" {
+                    format!("{block_id}/{map_name}/{raw}")
+                } else {
+                    format!("{block_id}/{raw}")
+                };
+                out.push(fallback);
             }
             return Ok(out);
         }
