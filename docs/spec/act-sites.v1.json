@@ -7232,7 +7232,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/step_progress.rs",
-      "function": "record_blocked_text",
+      "function": "record_blocked_text_in_tx",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7240,7 +7240,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/step_progress.rs",
-      "function": "record_step_try",
+      "function": "record_step_try_in_tx",
       "kind": "durable_state",
       "site": "tx.execute("
     },

@@ -457,22 +457,26 @@ impl<'a> BlockRunner<'a> {
         match reply {
             AiStepReply::Done { text, has_document } => {
                 if done_when_document && !has_document {
-                    // `077-failure-back`: durably persist missing-document wait keyed by (run_id, step_id).
-                    step_progress::set_awaiting_missing_document(
-                        self.conn,
-                        run_id,
-                        &pre_start_input.step_id,
-                        true,
-                        now,
-                    )?;
-                    let attempt = step_progress::record_step_try(
-                        self.conn,
-                        run_id,
-                        &pre_start_input.step_id,
-                        None,
-                        max_tries,
-                        now,
-                    )?;
+                    // `077-failure-back`: atomically persist missing-document flag, try count, and
+                    // driver state transition in ONE immediate transaction.
+                    let attempt =
+                        global_run_locks().with_lock(run_id, || -> Result<TryAttemptOutcome> {
+                            let tx = self
+                                .conn
+                                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                            let attempt = step_progress::record_step_try_in_tx(
+                                &tx,
+                                run_id,
+                                &pre_start_input.step_id,
+                                None,
+                                Some(true),
+                                max_tries,
+                                now,
+                            )?;
+                            after_save_in_tx(&tx, "failed")?;
+                            tx.commit()?;
+                            Ok(attempt)
+                        })?;
                     let (try_count, cap_reached) = match attempt {
                         TryAttemptOutcome::NoProgress {
                             try_count,
@@ -486,7 +490,9 @@ impl<'a> BlockRunner<'a> {
                     });
                 }
 
-                // Atomically save whole result AND settle any earlier `part:{step_id}` open point.
+                // Atomically save whole result, settle any earlier `part:{step_id}` open point,
+                // update step try progress + `awaiting_missing_document = false`, AND run the
+                // driver state hook in ONE immediate transaction.
                 let saved =
                     global_run_locks().with_lock(run_id, || -> Result<SavedTextVersion> {
                         let tx = self
@@ -507,34 +513,28 @@ impl<'a> BlockRunner<'a> {
                          WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
                             params![run_id, format!("part:{}", pre_start_input.step_id)],
                         )?;
+                        let _ = step_progress::record_step_try_in_tx(
+                            &tx,
+                            run_id,
+                            &pre_start_input.step_id,
+                            Some(&saved.sha256),
+                            Some(false),
+                            max_tries,
+                            now,
+                        )?;
                         after_save_in_tx(&tx, "done")?;
                         tx.commit()?;
                         Ok(saved)
                     })?;
 
-                step_progress::set_awaiting_missing_document(
-                    self.conn,
-                    run_id,
-                    &pre_start_input.step_id,
-                    false,
-                    now,
-                )?;
-                let _ = step_progress::record_step_try(
-                    self.conn,
-                    run_id,
-                    &pre_start_input.step_id,
-                    Some(&saved.sha256),
-                    max_tries,
-                    now,
-                )?;
                 Ok(RunnerStepOutcome::StepSaved {
                     saved,
                     next_route_key: "done".to_owned(),
                 })
             }
             AiStepReply::OnlyAPart { text } => {
-                // Atomically save partial result (`is_only_a_part = true`) AND its blocking `Part`
-                // open point in ONE immediate transaction so a crash cannot leave them out of sync.
+                // Atomically save partial result (`is_only_a_part = true`), its blocking `Part`
+                // open point, AND driver state hook in ONE immediate transaction.
                 let saved =
                     global_run_locks().with_lock(run_id, || -> Result<SavedTextVersion> {
                         let tx = self
@@ -573,39 +573,61 @@ impl<'a> BlockRunner<'a> {
                 })
             }
             AiStepReply::Blocked { explanation } => {
-                let cleaned = step_progress::record_blocked_text(
-                    self.conn,
-                    run_id,
-                    &pre_start_input.step_id,
-                    &explanation,
-                    private_values,
-                    now,
-                )?;
+                let cleaned = global_run_locks().with_lock(run_id, || -> Result<String> {
+                    let tx = self
+                        .conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let cleaned = step_progress::record_blocked_text_in_tx(
+                        &tx,
+                        run_id,
+                        &pre_start_input.step_id,
+                        &explanation,
+                        private_values,
+                        now,
+                    )?;
+                    after_save_in_tx(&tx, "blocked")?;
+                    tx.commit()?;
+                    Ok(cleaned)
+                })?;
                 Ok(RunnerStepOutcome::StepBlocked {
                     cleaned_explanation: cleaned,
                 })
             }
             AiStepReply::Failed { maybe_text } => {
-                // `cases/077-failure-back`: read durable `awaiting_missing_document` per (run_id, step_id).
-                let awaiting_doc =
-                    step_progress::get_step_try_state(self.conn, run_id, &pre_start_input.step_id)?
+                // `cases/077-failure-back`: read durable `awaiting_missing_document`, record try,
+                // and run driver state hook in ONE immediate transaction.
+                let attempt =
+                    global_run_locks().with_lock(run_id, || -> Result<TryAttemptOutcome> {
+                        let tx = self
+                            .conn
+                            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        let awaiting_doc = step_progress::get_step_try_state(
+                            &tx,
+                            run_id,
+                            &pre_start_input.step_id,
+                        )?
                         .awaiting_missing_document;
-                let digest_for_try = if awaiting_doc {
-                    None
-                } else {
-                    maybe_text
-                        .as_deref()
-                        .filter(|t| !t.trim().is_empty())
-                        .map(|t| safety::sha256_hex(t.as_bytes()))
-                };
-                let attempt = step_progress::record_step_try(
-                    self.conn,
-                    run_id,
-                    &pre_start_input.step_id,
-                    digest_for_try.as_deref(),
-                    max_tries,
-                    now,
-                )?;
+                        let digest_for_try = if awaiting_doc {
+                            None
+                        } else {
+                            maybe_text
+                                .as_deref()
+                                .filter(|t| !t.trim().is_empty())
+                                .map(|t| safety::sha256_hex(t.as_bytes()))
+                        };
+                        let attempt = step_progress::record_step_try_in_tx(
+                            &tx,
+                            run_id,
+                            &pre_start_input.step_id,
+                            digest_for_try.as_deref(),
+                            None,
+                            max_tries,
+                            now,
+                        )?;
+                        after_save_in_tx(&tx, "failed")?;
+                        tx.commit()?;
+                        Ok(attempt)
+                    })?;
                 let (try_count, cap_reached) = match attempt {
                     TryAttemptOutcome::NoProgress {
                         try_count,

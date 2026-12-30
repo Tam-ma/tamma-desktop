@@ -1258,7 +1258,8 @@ fn atomic_step_writes_survive_crash_at_every_step_kind_and_planted_split_fault_i
     }
 
     // Planted fault: `split_driver_state_write: true` simulates crashing between step write and
-    // driver state write for `record`, `ask`, and `task` -> proves reopening sees the split!
+    // driver state write for `record`, `ask`, and `task` -> proves reopening sees BOTH the
+    // committed step side-effect AND the stale cursor on disk!
     for (label, start_stage) in [("record", "s_record"), ("ask", "s_ask"), ("task", "s_task")] {
         let fault_db = tmp.path().join(format!("split_fault_{label}.sqlite"));
         {
@@ -1266,6 +1267,15 @@ fn atomic_step_writes_survive_crash_at_every_step_kind_and_planted_split_fault_i
             init_tables(&conn);
             restart_recovery::upsert_local_run(&mut conn, "run-atomic", LocalRunState::Open, "t0")
                 .unwrap();
+            let mut st = {
+                let mut drv =
+                    BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+                drv.init_or_resume_block(&block, "t1").unwrap().unwrap()
+            };
+            // Persist the starting cursor on disk BEFORE triggering the planted split fault.
+            st.frames[0].stage_id = start_stage.to_owned();
+            driver::save_driver_state_in_tx(&conn, &st, "t1b").unwrap();
+
             let mut drv = BlockDriver::with_piece_and_faults(
                 &mut conn,
                 1,
@@ -1274,9 +1284,6 @@ fn atomic_step_writes_survive_crash_at_every_step_kind_and_planted_split_fault_i
                     ..RunnerFaults::none()
                 },
             );
-            let mut st = drv.init_or_resume_block(&block, "t1").unwrap().unwrap();
-            st.frames[0].stage_id = start_stage.to_owned();
-            // Save starting cursor before triggering the planted split fault.
             let mut port = HappyMockPort;
             let err = drv
                 .step_once(
@@ -1292,15 +1299,45 @@ fn atomic_step_writes_survive_crash_at_every_step_kind_and_planted_split_fault_i
                 .unwrap_err();
             assert!(err.message.contains("simulated crash"));
         }
-        // Reopen: step side-effect was written, but driver state stayed at `s_look` (stale)!
+        // Reopen: verify BOTH that the step side-effect WAS committed on disk AND that the
+        // driver cursor stayed stuck at `start_stage` (proving the split write occurred)!
         let conn = Connection::open(&fault_db).unwrap();
         let persisted = driver::load_driver_state(&conn, "run-atomic")
             .unwrap()
             .unwrap();
         assert_eq!(
-            persisted.frames[0].stage_id, "s_look",
+            persisted.frames[0].stage_id, start_stage,
             "planted split fault for {label} must leave stale cursor on disk"
         );
+        match label {
+            "record" => assert_eq!(
+                step_progress::list_record_notes_oldest_first(&conn, "run-atomic")
+                    .unwrap()
+                    .len(),
+                1,
+                "record note must have committed before split crash"
+            ),
+            "ask" => {
+                let ans_count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM blocks_v1_answers WHERE run_id = 'run-atomic'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    ans_count, 1,
+                    "ask answer must have committed before split crash"
+                );
+            }
+            "task" => assert!(
+                safety::latest_version(&conn, "run-atomic", "s_task")
+                    .unwrap()
+                    .is_some(),
+                "task text must have committed before split crash"
+            ),
+            _ => unreachable!(),
+        }
     }
 }
 

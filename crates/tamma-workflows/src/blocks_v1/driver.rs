@@ -678,6 +678,7 @@ impl<'a> BlockDriver<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn step_once<P: DriverPort>(
         &mut self,
         block: &ServerBlock,
@@ -816,7 +817,8 @@ impl<'a> BlockDriver<'a> {
                 };
 
                 let split_fault = self.faults.split_driver_state_write;
-                let mut chosen_override: Option<String> = None;
+                let chosen_override: std::cell::RefCell<Option<String>> =
+                    std::cell::RefCell::new(None);
                 let mut committed_transition: Option<(PersistedDriverState, TransitionTarget)> =
                     None;
 
@@ -842,11 +844,16 @@ impl<'a> BlockDriver<'a> {
                         now,
                         |brief| {
                             let (reply, opt) = port.run_task(stage, brief);
-                            chosen_override = opt;
+                            *chosen_override.borrow_mut() = opt;
                             reply
                         },
                         |tx, default_route_key| {
-                            let opt = chosen_override.as_deref().unwrap_or(default_route_key);
+                            let opt_owned = chosen_override.borrow().clone();
+                            let opt = if matches!(default_route_key, "done" | "a_part") {
+                                opt_owned.as_deref().unwrap_or(default_route_key)
+                            } else {
+                                default_route_key
+                            };
                             let (next_st, _label, target) = Self::compute_transition(
                                 block,
                                 st,
@@ -875,7 +882,9 @@ impl<'a> BlockDriver<'a> {
                     RunnerStepOutcome::PreStartBlocked(dec) => {
                         return Ok(DriverOutcome::PreStartBlocked(dec));
                     }
-                    RunnerStepOutcome::StepSaved { .. } => {
+                    RunnerStepOutcome::StepSaved { .. }
+                    | RunnerStepOutcome::StepBlocked { .. }
+                    | RunnerStepOutcome::StepRetryOrFailedCard { .. } => {
                         if split_fault {
                             return Err(WorkflowError::invalid(
                                 "simulated crash between task result write and driver state write",
@@ -884,48 +893,6 @@ impl<'a> BlockDriver<'a> {
                         let (next_st, target) = committed_transition.ok_or_else(|| {
                             WorkflowError::invalid("missing committed task transition")
                         })?;
-                        *st = next_st;
-                        match target {
-                            TransitionTarget::NextStage(next_id) => Ok(DriverOutcome::Stepped {
-                                next_stage_id: next_id,
-                            }),
-                            TransitionTarget::EndBlock(res) => {
-                                self.finish_block_with_result(block, st, &res, private_values, now)
-                            }
-                        }
-                    }
-                    RunnerStepOutcome::StepBlocked { .. } => {
-                        let (next_st, _label, target) = Self::compute_transition(
-                            block,
-                            st,
-                            map,
-                            &top_frame.map_name,
-                            stage_idx,
-                            stage,
-                            "blocked",
-                        )?;
-                        save_driver_state(self.conn, &next_st, now)?;
-                        *st = next_st;
-                        match target {
-                            TransitionTarget::NextStage(next_id) => Ok(DriverOutcome::Stepped {
-                                next_stage_id: next_id,
-                            }),
-                            TransitionTarget::EndBlock(res) => {
-                                self.finish_block_with_result(block, st, &res, private_values, now)
-                            }
-                        }
-                    }
-                    RunnerStepOutcome::StepRetryOrFailedCard { .. } => {
-                        let (next_st, _label, target) = Self::compute_transition(
-                            block,
-                            st,
-                            map,
-                            &top_frame.map_name,
-                            stage_idx,
-                            stage,
-                            "failed",
-                        )?;
-                        save_driver_state(self.conn, &next_st, now)?;
                         *st = next_st;
                         match target {
                             TransitionTarget::NextStage(next_id) => Ok(DriverOutcome::Stepped {
