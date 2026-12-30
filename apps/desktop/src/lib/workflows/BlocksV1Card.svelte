@@ -1,0 +1,157 @@
+<script lang="ts">
+  import {
+    cardShowsTick,
+    deriveLastAnswerButton,
+    effectiveCardOptions,
+    type BlocksV1CardModel,
+    type BlocksV1CardOption,
+    type LastAnswerButtonState,
+  } from './blocks-v1';
+
+  interface Props {
+    card: BlocksV1CardModel;
+    lastAnswerState?: LastAnswerButtonState;
+    onChoose?: (optionId: string, payload: { tickChecked: boolean; words?: string }) => void;
+    onLastAnswerAction?: (action: 'end_the_run' | 'no_not_this') => void;
+  }
+
+  let { card, lastAnswerState, onChoose, onLastAnswerAction }: Props = $props();
+
+  let tickChecked = $state(false);
+  let wordsByOption = $state<Record<string, string>>({});
+
+  let options = $derived(effectiveCardOptions(card));
+  let showTick = $derived(cardShowsTick(card));
+  let lastAnswerBtn = $derived(
+    lastAnswerState ? deriveLastAnswerButton(lastAnswerState) : null,
+  );
+
+  function canSubmit(opt: BlocksV1CardOption): boolean {
+    if (opt.takesWords === 'must_be_filled') {
+      return (wordsByOption[opt.id] ?? '').trim().length > 0;
+    }
+    return true;
+  }
+
+  function submit(opt: BlocksV1CardOption) {
+    if (!canSubmit(opt)) return;
+    const rawWords = wordsByOption[opt.id];
+    const payload: { tickChecked: boolean; words?: string } = {
+      tickChecked: showTick ? tickChecked : false,
+    };
+    if (opt.takesWords !== 'none' && rawWords !== undefined) {
+      payload.words = rawWords;
+    }
+    onChoose?.(opt.id, payload);
+  }
+</script>
+
+<section class="blocks-v1-card" data-testid="blocks-v1-card" data-card-kind={card.kind}>
+  <h3 class="blocks-v1-question" data-testid="blocks-v1-question">{card.question}</h3>
+
+  <!-- App's own unfolded status line directly under the question: NEVER folded -->
+  <p class="blocks-v1-status-line" data-testid="blocks-v1-status-line">{card.statusLine}</p>
+
+  {#if !card.workShowable}
+    <p class="blocks-v1-unshowable" data-testid="blocks-v1-unshowable">
+      {card.unshowableReason ?? 'This work cannot be shown and cannot be accepted.'}
+    </p>
+  {/if}
+
+  {#if card.blockedReplyText}
+    <div class="blocks-v1-blocked-reply" data-testid="blocks-v1-blocked-reply">
+      {card.blockedReplyText}
+    </div>
+  {/if}
+
+  {#if card.sections.length > 0}
+    <div class="blocks-v1-sections" data-testid="blocks-v1-sections">
+      {#each card.sections as sec, idx (`${sec.heading}-${sec.sourceStep}-${idx}`)}
+        <div class="blocks-v1-section" data-testid="blocks-v1-section">
+          <h4>{sec.heading}</h4>
+          {#if sec.body !== null}
+            <p>{sec.body}</p>
+          {:else}
+            <p data-testid="blocks-v1-missing-section">
+              Section missing: {sec.heading}
+            </p>
+          {/if}
+        </div>
+      {/each}
+    </div>
+  {/if}
+
+  {#if card.openPoints.length > 0}
+    <ul class="blocks-v1-open-points" data-testid="blocks-v1-open-points">
+      {#each card.openPoints as pt (pt.pointId)}
+        <li data-testid="blocks-v1-open-point" data-taken-as-is={pt.takenAsIs ? 'true' : 'false'}>
+          {pt.reason}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+
+  {#if card.partialSteps.length > 0}
+    <p class="blocks-v1-partials" data-testid="blocks-v1-partials">
+      Only a part: {card.partialSteps.join(', ')}
+    </p>
+  {/if}
+
+  {#if card.more}
+    <details class="blocks-v1-more" data-testid="blocks-v1-more">
+      <summary>More</summary>
+      <p>{card.more}</p>
+    </details>
+  {/if}
+
+  {#if showTick}
+    <label class="blocks-v1-tick" data-testid="blocks-v1-tick-label">
+      <input
+        type="checkbox"
+        bind:checked={tickChecked}
+        data-testid="blocks-v1-tick"
+      />
+      Accept with these open points
+    </label>
+  {/if}
+
+  <div class="blocks-v1-options" data-testid="blocks-v1-options">
+    {#each options as opt (opt.id)}
+      <div class="blocks-v1-option-row">
+        {#if opt.takesWords !== 'none'}
+          <input
+            type="text"
+            aria-label={`Words for ${opt.label}`}
+            placeholder={opt.takesWords === 'must_be_filled' ? 'Write your direction (required)' : 'Optional note'}
+            value={wordsByOption[opt.id] ?? ''}
+            oninput={(e) => {
+              wordsByOption = { ...wordsByOption, [opt.id]: e.currentTarget.value };
+            }}
+            data-testid={`blocks-v1-words-${opt.id}`}
+          />
+        {/if}
+        <button
+          type="button"
+          disabled={!canSubmit(opt)}
+          onclick={() => submit(opt)}
+          data-testid={`blocks-v1-option-${opt.id}`}
+        >
+          {opt.label}
+        </button>
+      </div>
+    {/each}
+  </div>
+
+  {#if lastAnswerBtn}
+    <div class="blocks-v1-last-answer-bar" data-testid="blocks-v1-last-answer-bar">
+      <button
+        type="button"
+        onclick={() => onLastAnswerAction?.(lastAnswerBtn.action)}
+        data-testid="blocks-v1-last-answer-button"
+        data-ends-run={lastAnswerBtn.endsRun ? 'true' : 'false'}
+      >
+        {lastAnswerBtn.label}
+      </button>
+    </div>
+  {/if}
+</section>

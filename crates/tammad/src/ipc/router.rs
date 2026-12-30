@@ -629,6 +629,7 @@ impl Conn {
                 || m == "decision.jev_calls"
                 || m.starts_with("activity.")
                 || m.starts_with("provider.")
+                || super::blocks_v1::handles(m)
                 || super::workflows::handles(m)
                 || super::connectors::handles(m)
                 || super::threads::handles(m)
@@ -1024,6 +1025,9 @@ async fn dispatch(
     }
     if method == super::run_timing::METHOD {
         return super::run_timing::dispatch(state, raw).await;
+    }
+    if super::blocks_v1::handles(method) {
+        return super::blocks_v1::dispatch(method, raw).await;
     }
     if super::workflows::handles(method) {
         return super::workflows::dispatch(state, peer, method, raw).await;
