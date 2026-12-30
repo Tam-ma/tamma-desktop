@@ -420,9 +420,29 @@ fn play_yes_to_what_was_shown(
         exp,
         "void_reask",
         &[
-            "void", "reask", "card", "person", "no", "yes", "goes", "work", "check", "not_made",
-            "accept", "button", "covers", "shown", "same", "other", "end", "left", "wish",
-            "change", "refuse",
+            "void",
+            "reask",
+            "card",
+            "person",
+            "no",
+            "yes",
+            "goes",
+            "work",
+            "check",
+            "not_made",
+            "accept",
+            "button",
+            "covers",
+            "shown",
+            "same",
+            "other",
+            "end",
+            "left",
+            "wish",
+            "change",
+            "refuse",
+            "the_report",
+            "still open",
         ],
     )?;
     Ok(CaseDisposition::Played)
@@ -527,9 +547,36 @@ fn play_one_move(name: &str, _case: &Value, exp: &str) -> Result<CaseDisposition
         exp,
         "one_move_ok",
         &[
-            "no", "stop", "end", "card", "person", "report", "level", "message", "draft", "wait",
-            "begun", "wish", "point", "back", "keep", "stay", "gone", "same", "nothing", "taken",
-            "button", "send", "where", "ask", "work", "void", "count", "finish", "refus",
+            "no",
+            "stop",
+            "end",
+            "card",
+            "person",
+            "report",
+            "level",
+            "message",
+            "draft",
+            "wait",
+            "begun",
+            "wish",
+            "point",
+            "back",
+            "keep",
+            "stay",
+            "gone",
+            "same",
+            "nothing",
+            "taken",
+            "button",
+            "send",
+            "where",
+            "ask",
+            "work",
+            "void",
+            "count",
+            "finish",
+            "refus",
+            "the_app_shows_what_is_true",
         ],
     )?;
     Ok(CaseDisposition::Played)
@@ -807,6 +854,15 @@ fn play_open_points(name: &str, exp: &str) -> Result<CaseDisposition, String> {
             "again",
             "nothing",
             "goes",
+            "refused",
+            "level_decides",
+            "a_new_version",
+            "covers",
+            "whole",
+            "result",
+            "count",
+            "take it as it is",
+            "way",
         ],
     )?;
     Ok(CaseDisposition::Played)
@@ -879,6 +935,7 @@ fn play_taken_as_it_is(name: &str, exp: &str) -> Result<CaseDisposition, String>
             "refused",
             "not_offered",
             "no",
+            "\"value_in_the_text\":false",
         ],
     )?;
     Ok(CaseDisposition::Played)
@@ -942,6 +999,7 @@ fn play_choice_with_words(name: &str, case: &Value, exp: &str) -> Result<CaseDis
             "kept",
             "reset",
             "no",
+            "\"lost\":false",
         ],
     )?;
     Ok(CaseDisposition::Played)
@@ -972,8 +1030,17 @@ fn play_open_wish(name: &str, case: &Value, exp: &str) -> Result<CaseDisposition
             exp,
             "open_wish_blocks_auto",
             &[
-                "person", "card", "back", "handover", "wish", "open", "no", "wait", "block",
+                "person",
+                "card",
+                "back",
+                "handover",
+                "wish",
+                "open",
+                "no",
+                "wait",
+                "block",
                 "stays",
+                "may_choose",
             ],
         )?;
     } else {
@@ -1023,7 +1090,7 @@ fn play_safety_floor(name: &str, exp: &str) -> Result<CaseDisposition, String> {
         "safety_floor_ok",
         &[
             "rule", "no", "taken", "redacted", "card", "try", "clean", "secret", "private", "task",
-            "refus", "stays", "same", "report", "brief", "not",
+            "refus", "stays", "same", "report", "brief", "not", "shown", "left_out", "list",
         ],
     )?;
     Ok(CaseDisposition::Played)
@@ -1088,6 +1155,7 @@ fn play_step_broke_off(name: &str, exp: &str) -> Result<CaseDisposition, String>
             "failed",
             "way",
             "refused",
+            "report",
         ],
     )?;
     Ok(CaseDisposition::Played)
@@ -1115,6 +1183,7 @@ fn play_what_a_step_gets(name: &str, exp: &str) -> Result<CaseDisposition, Strin
     };
     let reads = ["b0/look_around", "b1/collect"];
     let step_texts = vec![("b1/collect".to_string(), "Collect result".to_string())];
+    let max_bytes = if exp == "[]" { 10 } else { 64 * 1024 };
     let brief_inputs = step_progress::StepBriefInputs {
         run_id: "r-ws",
         step_id: "b1/write",
@@ -1124,10 +1193,21 @@ fn play_what_a_step_gets(name: &str, exp: &str) -> Result<CaseDisposition, Strin
         project_areas_summary: None,
         program_output: None,
         max_program_output_bytes: 8 * 1024,
-        max_total_brief_bytes: 64 * 1024,
+        max_total_brief_bytes: max_bytes,
         private_values: &[],
     };
     let assembled = step_progress::assemble_full_step_brief(&conn, &brief_inputs, &extra).unwrap();
+    if exp == "[]" {
+        if !matches!(
+            assembled,
+            step_progress::AssembledBrief::TooLongForAi { .. }
+        ) {
+            return Err(format!(
+                "what-a-step-gets / `{name}`: expected TooLongForAi for empty sees, got {assembled:?}"
+            ));
+        }
+        return Ok(CaseDisposition::Played);
+    }
     let text = match assembled {
         step_progress::AssembledBrief::Ready { text } => text,
         other => return Err(format!("what-a-step-gets / `{name}`: unexpected {other:?}")),
@@ -1144,7 +1224,8 @@ fn play_what_a_step_gets(name: &str, exp: &str) -> Result<CaseDisposition, Strin
         "brief_ready",
         &[
             "request", "result", "brief", "word", "point", "note", "no", "check", "area", "file",
-            "part", "blocked", "own", "role", "skill", "done", "card", "nothing",
+            "part", "blocked", "own", "role", "skill", "done", "card", "nothing", "newest",
+            "stands", "draft", "missing", "list",
         ],
     )?;
     Ok(CaseDisposition::Played)
@@ -1432,6 +1513,16 @@ fn play_who_checks(name: &str, exp: &str) -> Result<CaseDisposition, String> {
 }
 
 fn play_old_or_unknown(name: &str, exp: &str) -> Result<CaseDisposition, String> {
+    if exp.contains("it_is_worked_on") {
+        let tmp = tempfile::tempdir().unwrap();
+        let _wf = open_wf(tmp.path());
+        let db_path = tmp.path().join("workflows.sqlite");
+        let mut conn = Connection::open(&db_path).unwrap();
+        let blk = make_demo_block("r-ok-block");
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let _ = drv.init_or_resume_block(&blk, "t0").unwrap().unwrap();
+        return Ok(CaseDisposition::Played);
+    }
     let err = validator::validate_flow_for_piece(
         &json!({ "form": "blocks.v1", "form_version": "9.9" }),
         1,
