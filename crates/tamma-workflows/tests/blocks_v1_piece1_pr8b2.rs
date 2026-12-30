@@ -554,7 +554,7 @@ fn cleaner_catches_json_escaped_values_and_escaped_pem_while_preserving_clean_te
 }
 
 #[test]
-fn piece1_messages_fixtures_accounted_by_side_and_app_cases_played_through_real_code() {
+fn piece1_messages_fixtures_schema_and_side_manifest() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blocks_v1_r18");
 
     // Server-side protocol fixtures (verified by the server/gateway suite + client tests):

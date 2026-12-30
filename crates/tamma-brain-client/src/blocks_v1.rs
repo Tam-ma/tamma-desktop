@@ -23,10 +23,12 @@
 //!   - HTTP 404 without an error code -> `FallBackToOldWay` ONLY when `was_ever_sent == false`;
 //!     after a lost answer (`was_ever_sent == true`) it returns `RetryAskAgain`.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::client::{build_http, validate_brain_url, HttpSettings};
 use crate::error::{BrainClientError, BrainResult};
@@ -163,6 +165,10 @@ pub enum RunsCallOutcome {
     ReauthRequired,
     SubscriptionRequired,
     UnknownRun,
+    /// Server answered `not_this_step` or `already_answered`: app must ask `where` next.
+    AskWhere {
+        code: String,
+    },
     RetryAskAgain {
         retry_after_ms: Option<u64>,
     },
@@ -331,6 +337,289 @@ pub fn parse_blocks_v1_200_answer(
             })
         }
     }
+}
+
+/// Computes a canonical SHA-256 hex fingerprint of a raw server JSON value BEFORE cleaning or
+/// numbering so later comparisons never store private values and never drift due to cleaning.
+pub fn raw_server_fingerprint(value: &Value) -> String {
+    fn write_canonical(v: &Value, out: &mut String) {
+        match v {
+            Value::Null => out.push_str("null"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Number(n) => out.push_str(&n.to_string()),
+            Value::String(s) => {
+                if let Ok(encoded) = serde_json::to_string(s) {
+                    out.push_str(&encoded);
+                }
+            }
+            Value::Array(arr) => {
+                out.push('[');
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_canonical(item, out);
+                }
+                out.push(']');
+            }
+            Value::Object(map) => {
+                out.push('{');
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for (i, k) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if let Ok(encoded) = serde_json::to_string(k) {
+                        out.push_str(&encoded);
+                    }
+                    out.push(':');
+                    write_canonical(&map[k], out);
+                }
+                out.push('}');
+            }
+        }
+    }
+    let mut canonical = String::new();
+    write_canonical(value, &mut canonical);
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// What this computer already knows about the run when judging a valid-form HTTP 200 answer.
+#[derive(Debug, Clone, Default)]
+pub struct LocalRunExpectation {
+    /// Result word of the report just sent (e.g. `"done"`, `"stopped"`), if this answer is a reply
+    /// to `POST /v1/runs/report`.
+    pub reported_result: Option<String>,
+    /// The `routes` object of the block whose result was just reported.
+    pub reported_block_routes: Option<serde_json::Map<String, Value>>,
+    /// Names of inputs supplied when the run started; no key in `state` may collide with these.
+    pub run_input_names: BTreeSet<String>,
+    /// Outer loop counters that this computer already observed in `at_limit`.
+    pub exhausted_outer_counters: BTreeSet<String>,
+    /// Optional set of outer loop counters known to belong to the returned block (when empty,
+    /// inferred from the returned block's `definition` / `settings`).
+    pub known_outer_counters_in_block: BTreeSet<String>,
+}
+
+/// Result of comparing a valid-form HTTP 200 server answer against what this computer already
+/// knows of the run. A contradiction NEVER ends the run automatically: the app uses nothing of
+/// the answer, begins nothing new, keeps saved work + saved report, and shows the
+/// `where_block_mismatch` card ("Look again" / "End the run").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerConsistencyOutcome {
+    Consistent,
+    ContradictionShowMismatchCard { reason: String },
+}
+
+#[derive(Default)]
+struct RouteReach {
+    allows_any_next_block: bool,
+    goto_blocks: BTreeSet<String>,
+    end_words: BTreeSet<String>,
+    resets: BTreeSet<String>,
+}
+
+fn collect_route_reach(val: &Value, out: &mut RouteReach, depth: u8) {
+    if depth > 16 {
+        return;
+    }
+    match val {
+        Value::String(s) if s == "next" => {
+            out.allows_any_next_block = true;
+        }
+        Value::String(s) => {
+            out.goto_blocks.insert(s.clone());
+        }
+        Value::Object(obj) => {
+            if let Some(resets) = obj.get("reset").and_then(Value::as_array) {
+                for r in resets.iter().filter_map(Value::as_str) {
+                    out.resets.insert(r.to_owned());
+                }
+            }
+            if let Some(goto) = obj.get("goto").and_then(Value::as_str) {
+                out.goto_blocks.insert(goto.to_owned());
+            }
+            if let Some(end) = obj.get("end").and_then(Value::as_str) {
+                out.end_words.insert(end.to_owned());
+            }
+            if let Some(then_v) = obj.get("then") {
+                collect_route_reach(then_v, out, depth + 1);
+            }
+            if let Some(else_v) = obj.get("else") {
+                collect_route_reach(else_v, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn stage_may_write(stage: &serde_json::Map<String, Value>) -> bool {
+    stage.get("kind").and_then(Value::as_str) == Some("task")
+        && !stage.contains_key("check")
+        && matches!(
+            stage.get("work").and_then(Value::as_str),
+            Some("write_text" | "change_files")
+        )
+}
+
+fn map_missing_partly(map: &Value) -> Option<String> {
+    let stages = map.get("stages").and_then(Value::as_array)?;
+    for s in stages {
+        let Some(obj) = s.as_object() else {
+            continue;
+        };
+        if stage_may_write(obj) {
+            let has_partly_array = obj.get("partly").is_some_and(Value::is_array);
+            if !has_partly_array {
+                let sid = obj
+                    .get("stage_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                return Some(sid.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn block_mentions_counter(block: &Value, counter: &str) -> bool {
+    let in_loops = block
+        .pointer("/definition/inside/loops")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key(counter));
+    let in_settings = block
+        .get("settings")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key(counter));
+    in_loops || in_settings
+}
+
+/// Checks a strictly parsed HTTP 200 answer against what this computer already knows about the
+/// run (the 4 semantic checks beside `parse_blocks_v1_200_answer`):
+/// 1. After a report, the answer must follow a reachable route of the reported result (`stopped`
+///    only allows `Ended`; `goto` names restrict the next block; `next` leaves the name open;
+///    `ended: "cancelled"` is always allowed).
+/// 2. No key in `state` is an input of the run.
+/// 3. Every `task` stage that may write (`write_text` or `change_files`, non-check) declares
+///    `partly` as an array.
+/// 4. Every used-up outer counter stays in `at_limit` unless a reachable route named it in `reset`
+///    or the block does not have that counter.
+pub fn check_server_answer_against_local_record(
+    answer: &Runs200Answer,
+    local: &LocalRunExpectation,
+) -> AnswerConsistencyOutcome {
+    let mut reach = RouteReach::default();
+    if let Some(ref res_word) = local.reported_result {
+        if res_word == "stopped" {
+            if !matches!(answer, Runs200Answer::Ended(_)) {
+                return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
+                    reason: "after reporting `stopped`, server returned a non-ended answer"
+                        .to_owned(),
+                };
+            }
+        } else if let Some(ref routes) = local.reported_block_routes {
+            if let Some(route_val) = routes.get(res_word) {
+                collect_route_reach(route_val, &mut reach, 0);
+                match answer {
+                    Runs200Answer::Ended(v) => {
+                        let ended_word = v.get("ended").and_then(Value::as_str).unwrap_or("");
+                        if ended_word != "cancelled"
+                            && !reach.allows_any_next_block
+                            && !reach.end_words.contains(ended_word)
+                            && reach.goto_blocks.is_empty()
+                        {
+                            return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
+                                reason: format!(
+                                    "reported `{res_word}` cannot end with `{ended_word}`"
+                                ),
+                            };
+                        }
+                    }
+                    Runs200Answer::Block(b) => {
+                        let blk_name = b.get("block").and_then(Value::as_str).unwrap_or("");
+                        if !reach.allows_any_next_block && !reach.goto_blocks.contains(blk_name) {
+                            return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
+                                reason: format!(
+                                    "reported `{res_word}` cannot move to block `{blk_name}`"
+                                ),
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Check 2: no key in `state` is an input of the run.
+    let state_obj = match answer {
+        Runs200Answer::Block(v) | Runs200Answer::Ended(v) => {
+            v.get("state").and_then(Value::as_object)
+        }
+        _ => None,
+    };
+    if let Some(st) = state_obj {
+        for key in st.keys() {
+            if local.run_input_names.contains(key) {
+                return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
+                    reason: format!("state key `{key}` collides with a run input name"),
+                };
+            }
+        }
+    }
+
+    // Checks 3 & 4 apply to returned blocks.
+    if let Runs200Answer::Block(b) = answer {
+        if let Some(inside) = b.pointer("/definition/inside") {
+            if let Some(sid) = map_missing_partly(inside) {
+                return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
+                    reason: format!("writing task stage `{sid}` is missing `partly`"),
+                };
+            }
+        }
+        if let Some(parts) = b.get("parts").and_then(Value::as_object) {
+            for (part_name, part_map) in parts {
+                if let Some(sid) = map_missing_partly(part_map) {
+                    return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
+                        reason: format!(
+                            "writing task stage `{part_name}/{sid}` is missing `partly`"
+                        ),
+                    };
+                }
+            }
+        }
+
+        let at_limit: BTreeSet<&str> = b
+            .get("at_limit")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        for counter in &local.exhausted_outer_counters {
+            if reach.resets.contains(counter) {
+                continue;
+            }
+            let block_has_counter = local.known_outer_counters_in_block.contains(counter)
+                || block_mentions_counter(b, counter);
+            if block_has_counter && !at_limit.contains(counter.as_str()) {
+                return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
+                    reason: format!(
+                        "exhausted outer counter `{counter}` missing from `at_limit` without reset"
+                    ),
+                };
+            }
+        }
+    }
+
+    AnswerConsistencyOutcome::Consistent
 }
 
 /// Caller-side guard required by CONTRACT §10 before acting on [`RunsStartOutcome::FallBackToOldWay`]:
@@ -759,6 +1048,9 @@ impl BlocksV1Client {
         match (status, code.as_deref()) {
             (403, Some("ENTITLEMENT.TAMMA_AI_REQUIRED")) => RunsCallOutcome::SubscriptionRequired,
             (404, Some("unknown_run")) => RunsCallOutcome::UnknownRun,
+            (409, Some(c @ ("not_this_step" | "already_answered"))) => {
+                RunsCallOutcome::AskWhere { code: c.to_owned() }
+            }
             (st, Some(c)) if is_known_refusal_pair(st, c) => RunsCallOutcome::Refused {
                 status: st,
                 code: c.to_owned(),
