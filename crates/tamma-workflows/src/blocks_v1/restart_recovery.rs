@@ -50,11 +50,19 @@ pub enum ServerCapabilitiesState {
     Unreadable,
 }
 
+/// Whether the app may offer or start a `blocks.v1` flow for a given `supported_piece` and
+/// server capability state.
+pub const fn can_offer_or_start_blocks_v1_for_piece(
+    supported_piece: u32,
+    server_caps: ServerCapabilitiesState,
+) -> bool {
+    supported_piece >= 1 && matches!(server_caps, ServerCapabilitiesState::KnownWithBlocksV1)
+}
+
 /// Whether the app may offer or start a `blocks.v1` flow given the current server capability
 /// state and `SUPPORTED_BLOCKS_V1_PIECE`.
 pub const fn can_offer_or_start_blocks_v1(server_caps: ServerCapabilitiesState) -> bool {
-    SUPPORTED_BLOCKS_V1_PIECE >= 1
-        && matches!(server_caps, ServerCapabilitiesState::KnownWithBlocksV1)
+    can_offer_or_start_blocks_v1_for_piece(SUPPORTED_BLOCKS_V1_PIECE, server_caps)
 }
 
 /// Builds the JSON payload for `POST /v1/workflows/active`.
