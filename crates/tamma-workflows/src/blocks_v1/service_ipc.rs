@@ -1071,29 +1071,30 @@ impl Workflows {
                         }
                         tx.commit()?;
                     }
-                    AnswerOutcome::VoidReask { .. } => {
-                        if btn.is_no {
-                            if let Some(raw_w) = raw_words_opt {
-                                let cleaned = safety::scan_and_clean(raw_w, &privs)
-                                    .map_err(|e| WorkflowError::invalid(e.reason))?
-                                    .text;
-                                let wish_id =
-                                    format!("no-words:{}:{}", saved_card.question_id, uuid::Uuid::new_v4());
-                                refusals::record_no_to_text(
-                                    &tx,
-                                    &saved_card.run_id,
-                                    &saved_card.question_id,
-                                    &cleaned,
-                                    &now,
-                                )?;
-                                tx.execute(
-                                    "INSERT OR REPLACE INTO blocks_v1_wishes (
-                                        run_id, wish_id, words, forbids, as_info_only, task_settled, created_at
-                                    ) VALUES (?1, ?2, ?3, NULL, 0, 0, ?4)",
-                                    params![saved_card.run_id, wish_id, cleaned, now],
-                                )?;
-                                tx.commit()?;
-                            }
+                    AnswerOutcome::VoidReask { .. } if btn.is_no => {
+                        if let Some(raw_w) = raw_words_opt {
+                            let cleaned = safety::scan_and_clean(raw_w, &privs)
+                                .map_err(|e| WorkflowError::invalid(e.reason))?
+                                .text;
+                            let wish_id = format!(
+                                "no-words:{}:{}",
+                                saved_card.question_id,
+                                uuid::Uuid::new_v4()
+                            );
+                            refusals::record_no_to_text(
+                                &tx,
+                                &saved_card.run_id,
+                                &saved_card.question_id,
+                                &cleaned,
+                                &now,
+                            )?;
+                            tx.execute(
+                                "INSERT OR REPLACE INTO blocks_v1_wishes (
+                                    run_id, wish_id, words, forbids, as_info_only, task_settled, created_at
+                                ) VALUES (?1, ?2, ?3, NULL, 0, 0, ?4)",
+                                params![saved_card.run_id, wish_id, cleaned, now],
+                            )?;
+                            tx.commit()?;
                         }
                     }
                     _ => {}
