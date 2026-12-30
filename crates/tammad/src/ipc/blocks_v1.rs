@@ -58,7 +58,7 @@ pub async fn dispatch(
 
     let Some(wf) = state.workflows.clone() else {
         return Err(RpcError::new(
-            ErrorCode::Unavailable,
+            ErrorCode::Internal,
             "workflows service is unavailable",
         ));
     };
