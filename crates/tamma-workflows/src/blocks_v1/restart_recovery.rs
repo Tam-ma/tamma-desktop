@@ -385,13 +385,17 @@ pub fn keep_report_after_426(
     })
 }
 
-/// Atomically claims a pending kept report for transmission (`pending` -> `in_flight`), preventing
+/// Atomically claims a kept report for transmission (`pending` -> `in_flight`), preventing
 /// concurrent double-sends while preserving recoverability if transmission fails or returns 426.
 ///
-/// Returns `Ok(None)` if a stop is persisted, a late-no card is open, or no pending report exists.
+/// Pass `allow_reclaim_in_flight = true` ONLY after a restart once `where` has confirmed the
+/// server did not accept the interrupted report.
+///
+/// Returns `Ok(None)` if a stop is persisted, a late-no card is open, or no claimable report exists.
 pub fn claim_kept_report_once(
     conn: &mut Connection,
     run_id: &str,
+    allow_reclaim_in_flight: bool,
     now: &str,
 ) -> Result<Option<String>> {
     global_run_locks().with_lock(run_id, || -> Result<Option<String>> {
@@ -414,7 +418,8 @@ pub fn claim_kept_report_once(
         let Some((Some(json), status)) = row else {
             return Ok(None);
         };
-        if status != "pending" {
+        let claimable = status == "pending" || (allow_reclaim_in_flight && status == "in_flight");
+        if !claimable {
             return Ok(None);
         }
         tx.execute(

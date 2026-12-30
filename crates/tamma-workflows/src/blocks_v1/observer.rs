@@ -96,7 +96,8 @@ pub fn audit_transcript(
                 question_was_locked,
                 card_required,
             } => {
-                if *card_required && !pending_shown_questions.remove(question_id.as_str()) {
+                let was_shown = pending_shown_questions.remove(question_id.as_str());
+                if *card_required && !was_shown {
                     violations.push(ObserverViolation::QuestionAnsweredWithoutCard {
                         question_id: question_id.clone(),
                     });

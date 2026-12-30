@@ -15,7 +15,7 @@ use tamma_workflows::blocks_v1::approvals::{
 use tamma_workflows::blocks_v1::choice_with_words::WordsRequirement;
 use tamma_workflows::blocks_v1::observer::{self, ObservedEvent, ObserverViolation};
 use tamma_workflows::blocks_v1::one_move;
-use tamma_workflows::blocks_v1::open_points::{self, OpenPoint, WorkItem};
+use tamma_workflows::blocks_v1::open_points::{self, OpenPoint};
 use tamma_workflows::blocks_v1::open_wish;
 use tamma_workflows::blocks_v1::orchestrator_boundary::{
     self, OrchestratorDecisionOutcome, PersonCardKind,
@@ -115,17 +115,20 @@ fn orchestrator_boundary_hides_person_text_blocks_level_on_handover_and_checks_d
     let card = ShownCard {
         run_id: "run-orc".into(),
         question_id: "q-1".into(),
+        step_id: "s-1".into(),
         shown_version: 1,
         shown_digest: "d1".into(),
         open_points: vec![],
         work_showable: true,
         is_points_card: false,
+        tick_default: false,
     };
     let lvl_ans = CardAnswer {
         question_id: "q-1".into(),
         choice: "yes".into(),
         is_yes: true,
         tick_checked: false,
+        words: None,
         answered_by: Answerer::Level,
         opens_new_point: false,
     };
@@ -207,14 +210,7 @@ fn orchestrator_boundary_hides_person_text_blocks_level_on_handover_and_checks_d
     open_points::save_step_work_and_points(
         &mut conn,
         "run-orc",
-        &WorkItem {
-            run_id: "run-orc".into(),
-            item_key: "doc".into(),
-            label: "Doc".into(),
-            current_version: 1,
-            content_sha256: "d1".into(),
-            showable: true,
-        },
+        None,
         &[OpenPoint {
             run_id: "run-orc".into(),
             point_id: "chk-1".into(),
@@ -226,6 +222,7 @@ fn orchestrator_boundary_hides_person_text_blocks_level_on_handover_and_checks_d
             settled_for_good: false,
             showable: true,
         }],
+        false,
         "t6",
     )
     .unwrap();
@@ -551,25 +548,32 @@ fn restart_recovery_voids_changed_checks_handles_426_retry_and_blocks_stopped_cl
         .iter()
         .any(|p| p.point_id == "check:doc:chk_a" && p.is_open()));
 
-    // Test 26 & 32: HTTP 426 kept report -> claim -> repeated 426 re-queues -> claim -> confirm sent
-    // -> never claimed again.
+    // Test 26 & 32: HTTP 426 kept report -> claim -> concurrent claim blocked -> restart reclaim
+    // succeeds -> repeated 426 re-queues -> confirm sent -> never claimed again.
     restart_recovery::keep_report_after_426(&mut conn, "run-rr", r#"{"status":"done"}"#, "t2")
         .unwrap();
-    let claimed1 = restart_recovery::claim_kept_report_once(&mut conn, "run-rr", "t3").unwrap();
+    let claimed1 =
+        restart_recovery::claim_kept_report_once(&mut conn, "run-rr", false, "t3").unwrap();
     assert_eq!(claimed1, Some(r#"{"status":"done"}"#.to_owned()));
     // Concurrent claim while in_flight returns None.
     assert_eq!(
-        restart_recovery::claim_kept_report_once(&mut conn, "run-rr", "t3b").unwrap(),
+        restart_recovery::claim_kept_report_once(&mut conn, "run-rr", false, "t3b").unwrap(),
         None
+    );
+    // Restart reclaim after `where` confirms interrupted in_flight report was not accepted.
+    assert_eq!(
+        restart_recovery::claim_kept_report_once(&mut conn, "run-rr", true, "t3c").unwrap(),
+        Some(r#"{"status":"done"}"#.to_owned())
     );
     // Repeated 426 resets status to pending so the report is not lost!
     restart_recovery::keep_report_after_426(&mut conn, "run-rr", r#"{"status":"done"}"#, "t4")
         .unwrap();
-    let claimed2 = restart_recovery::claim_kept_report_once(&mut conn, "run-rr", "t5").unwrap();
+    let claimed2 =
+        restart_recovery::claim_kept_report_once(&mut conn, "run-rr", false, "t5").unwrap();
     assert_eq!(claimed2, Some(r#"{"status":"done"}"#.to_owned()));
     restart_recovery::confirm_kept_report_sent(&mut conn, "run-rr", "t6").unwrap();
     assert_eq!(
-        restart_recovery::claim_kept_report_once(&mut conn, "run-rr", "t7").unwrap(),
+        restart_recovery::claim_kept_report_once(&mut conn, "run-rr", true, "t7").unwrap(),
         None
     );
 
@@ -578,7 +582,7 @@ fn restart_recovery_voids_changed_checks_handles_426_retry_and_blocks_stopped_cl
         .unwrap();
     one_move::record_person_stop(&mut conn, "run-rr", "t9").unwrap();
     assert_eq!(
-        restart_recovery::claim_kept_report_once(&mut conn, "run-rr", "t10").unwrap(),
+        restart_recovery::claim_kept_report_once(&mut conn, "run-rr", true, "t10").unwrap(),
         None
     );
 

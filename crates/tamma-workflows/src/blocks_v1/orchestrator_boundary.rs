@@ -64,7 +64,7 @@ fn orchestrator_status_line(conn: &Connection, run_id: &str, has_open_message: b
             let mut saw_message = false;
             for pt in pts.into_iter().filter(|p| p.is_open()) {
                 match pt.kind {
-                    OpenPointKind::Message | OpenPointKind::UnreadableMessage => {
+                    OpenPointKind::UnreadableMessage => {
                         if !saw_message {
                             items.push("an open message".to_owned());
                             saw_message = true;
