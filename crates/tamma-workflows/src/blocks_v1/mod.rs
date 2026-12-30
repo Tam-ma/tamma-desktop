@@ -5,6 +5,7 @@
 
 pub mod approvals;
 pub mod choice_with_words;
+pub mod driver;
 pub mod observer;
 pub mod one_move;
 pub mod open_points;

@@ -431,7 +431,7 @@ fn runner_gate_blocks_on_pending_report_stop_and_withdrawal_race() {
             .unwrap();
         assert_eq!(
             out,
-            RunnerStepOutcome::BlockedByGate(RestartDecision::SendStoppedReport)
+            RunnerStepOutcome::BlockedByGate(RestartDecision::SendEnd)
         );
         assert!(runner.observed_events().is_empty());
     }

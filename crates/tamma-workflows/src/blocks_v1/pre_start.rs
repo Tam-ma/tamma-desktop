@@ -287,7 +287,19 @@ pub fn check_and_record_ai_start(
         }
 
         // 6. Prior person `no` to this work kind requires a fresh single-start yes.
-        if refusals::ai_start_requires_person(&tx, &input.run_id, &input.work_kind)? {
+        // If the list of noes cannot be read, NO AI starts and the person gets a card with
+        // "Try again" / "End the run" (CONTRACT line 130).
+        let requires_person = match refusals::ai_start_requires_person(&tx, &input.run_id, &input.work_kind) {
+            Ok(v) => v,
+            Err(_) => {
+                return Ok(block(
+                    "the list of noes cannot be read right now".to_owned(),
+                    vec![StartCardButton::TryAgain, StartCardButton::EndTheRun],
+                    false,
+                ));
+            }
+        };
+        if requires_person {
             let consumed =
                 refusals::consume_single_start_yes(&tx, &input.run_id, &input.work_kind)?;
             if !consumed {

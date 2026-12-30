@@ -121,8 +121,10 @@ pub enum LateNoOutcome {
 /// Next outbound server action decided after opening or waking a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboundAction {
-    /// Send `end` (always wins after `stopped_by_person`, even over a saved unsent report).
+    /// Send `end` (always wins after `stopped_by_person`, i.e. the Stop button).
     SendEnd,
+    /// Send a `stopped` report for the open block ("Stop it" on the late-no card, CONTRACT line 98).
+    SendStoppedReport,
     /// Wait while the late-no card is open (no report sent, no step started).
     HoldForLateNoCard,
     /// Send the saved `pending_report`.
@@ -403,12 +405,90 @@ pub fn resolve_message_after_report(
     })
 }
 
+/// Records the person pressing "Stop it" on the late-no card (CONTRACT line 98): reports
+/// `stopped` for the open block rather than sending `end`, and keeps its meaning across restarts
+/// and clear refusals.
+pub fn record_late_no_stop_it(
+    conn: &mut Connection,
+    run_id: &str,
+    now: &str,
+) -> Result<RunMoveState> {
+    with_immediate_tx(conn, run_id, |tx| {
+        let mut st = load_state(tx, run_id)?;
+        st.late_no_stop_pressed = true;
+        st.late_no_hold = false;
+        if !st.stopped_by_person {
+            st.pending_report = Some("stopped".into());
+        }
+        save_state(tx, &st, now)?;
+        Ok(st)
+    })
+}
+
+/// Durably marks `report_in_flight = true` and `begun = ReportMayHaveGoneOut` BEFORE the report
+/// leaves the computer. Returns `Ok(None)` if a stop button press, an unresolved late-no hold, or
+/// a missing pending report prevents transmission.
+pub fn mark_report_in_flight(
+    conn: &mut Connection,
+    run_id: &str,
+    block_id: &str,
+    now: &str,
+) -> Result<Option<String>> {
+    with_immediate_tx(conn, run_id, |tx| {
+        let mut st = load_state(tx, run_id)?;
+        match next_outbound_action(&st) {
+            OutboundAction::SendSavedReport(report_json) => {
+                st.report_in_flight = true;
+                st.begun = BegunState::ReportMayHaveGoneOut {
+                    block_id: block_id.to_owned(),
+                };
+                save_state(tx, &st, now)?;
+                Ok(Some(report_json))
+            }
+            OutboundAction::SendStoppedReport => {
+                let payload = st
+                    .pending_report
+                    .clone()
+                    .unwrap_or_else(|| "stopped".into());
+                st.report_in_flight = true;
+                st.begun = BegunState::ReportMayHaveGoneOut {
+                    block_id: block_id.to_owned(),
+                };
+                save_state(tx, &st, now)?;
+                Ok(Some(payload))
+            }
+            OutboundAction::SendEnd | OutboundAction::HoldForLateNoCard | OutboundAction::None => {
+                Ok(None)
+            }
+        }
+    })
+}
+
+/// Clears `pending_report` and `report_in_flight` after the server accepts the report.
+pub fn clear_accepted_report(
+    conn: &mut Connection,
+    run_id: &str,
+    now: &str,
+) -> Result<RunMoveState> {
+    with_immediate_tx(conn, run_id, |tx| {
+        let mut st = load_state(tx, run_id)?;
+        st.pending_report = None;
+        st.report_in_flight = false;
+        save_state(tx, &st, now)?;
+        Ok(st)
+    })
+}
+
 /// Decides the next outbound server action from durable state (including after a restart).
+/// This is the SINGLE decision function shared by `one_move`, `restart_recovery`, and `runner`.
 pub fn next_outbound_action(st: &RunMoveState) -> OutboundAction {
     if st.stopped_by_person {
         return OutboundAction::SendEnd;
     }
-    if st.late_no_hold && !st.late_no_stop_pressed {
+    if st.late_no_stop_pressed {
+        return OutboundAction::SendStoppedReport;
+    }
+    if st.late_no_hold {
         return OutboundAction::HoldForLateNoCard;
     }
     if let Some(report) = &st.pending_report {

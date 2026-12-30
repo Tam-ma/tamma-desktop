@@ -1,0 +1,820 @@
+//! Integration tests for `blocks.v1` piece 1, PR 8 (`BlockDriver`):
+//! - Full playback of ALL 6 piece-1 `valid/` flows and ALL 85 piece-1 `held/` flows (91 flows
+//!   total) through `BlockDriver::drive_block_to_report` with a deterministic mock `DriverPort`,
+//!   verified strictly by `observer::audit_transcript` (zero violations)
+//! - File-backed SQLite mid-block restart recovery (`init_or_resume_block` resumes exact frame,
+//!   stage, loops, and state after closing and reopening DB, requiring `where` first)
+//! - Loop counters, `if` conditions, `set`/`reset`, `look`, and `record` (preserving undelivered
+//!   person words)
+#![allow(clippy::disallowed_types, clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::PathBuf;
+
+use rusqlite::Connection;
+use serde_json::{json, Map, Value};
+
+use tamma_workflows::blocks_v1::approvals::{self, CardAnswer, ShownCard};
+use tamma_workflows::blocks_v1::choice_with_words::{self, WordsRequirement};
+use tamma_workflows::blocks_v1::driver::{
+    self, BlockDriver, DriverOutcome, DriverPort, ReportSendOutcome, ReportTransportReply,
+    ServerBlock,
+};
+use tamma_workflows::blocks_v1::observer::{self, ObserverViolation};
+use tamma_workflows::blocks_v1::one_move::{self, BegunState, OutboundAction};
+use tamma_workflows::blocks_v1::open_points;
+use tamma_workflows::blocks_v1::open_wish;
+use tamma_workflows::blocks_v1::orchestrator_boundary;
+use tamma_workflows::blocks_v1::pre_start::{self, PreStartDecision, StartCardButton};
+use tamma_workflows::blocks_v1::refusals;
+use tamma_workflows::blocks_v1::restart_recovery::{
+    self, LocalRunState, RestartDecision, ServerCapabilitiesState,
+};
+use tamma_workflows::blocks_v1::runner::{AiStepReply, RunnerFaults};
+use tamma_workflows::blocks_v1::safety;
+use tamma_workflows::blocks_v1::step_progress;
+use tamma_workflows::blocks_v1::taken_back;
+use tamma_workflows::blocks_v1::validator;
+use tamma_workflows::blocks_v1::who_checks;
+use tamma_workflows::blocks_v1::SUPPORTED_BLOCKS_V1_PIECE;
+
+fn init_tables(conn: &Connection) {
+    approvals::ensure_tables(conn).unwrap();
+    choice_with_words::ensure_tables(conn).unwrap();
+    safety::ensure_tables(conn).unwrap();
+    one_move::ensure_tables(conn).unwrap();
+    refusals::ensure_tables(conn).unwrap();
+    open_points::ensure_tables(conn).unwrap();
+    pre_start::ensure_tables(conn).unwrap();
+    taken_back::ensure_tables(conn).unwrap();
+    who_checks::ensure_tables(conn).unwrap();
+    open_wish::ensure_tables(conn).unwrap();
+    orchestrator_boundary::ensure_tables(conn).unwrap();
+    step_progress::ensure_tables(conn).unwrap();
+    restart_recovery::ensure_tables(conn).unwrap();
+    driver::ensure_tables(conn).unwrap();
+}
+
+/// Deterministic mock port that picks the first non-failure/non-stop option declared on each stage
+/// so every piece-1 flow walks its real stages, routes, loops, and sub-parts to a block report.
+struct HappyMockPort;
+
+impl HappyMockPort {
+    fn pick_option(stage: &Value) -> String {
+        let opts: Vec<&str> = stage
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let no_opt = stage.get("no").and_then(Value::as_str);
+        for &o in &opts {
+            if !matches!(
+                o,
+                "failed" | "blocked" | "not_allowed" | "stopped" | "stop" | "a_part"
+            ) && Some(o) != no_opt
+            {
+                return o.to_owned();
+            }
+        }
+        opts.first().copied().unwrap_or("done").to_owned()
+    }
+}
+
+impl DriverPort for HappyMockPort {
+    fn run_task(&mut self, stage: &Value, _brief: &str) -> (AiStepReply, Option<String>) {
+        let opt = Self::pick_option(stage);
+        (
+            AiStepReply::Done {
+                text: format!("completed {}", stage["stage_id"]),
+                has_document: true,
+            },
+            Some(opt),
+        )
+    }
+
+    fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer {
+        let opt = Self::pick_option(stage);
+        let no_opt = stage.get("no").and_then(Value::as_str);
+        driver::person_choice_answer(&card.question_id, &opt, Some(opt.as_str()) != no_opt)
+    }
+
+    fn run_look(&mut self, stage: &Value) -> String {
+        Self::pick_option(stage)
+    }
+
+    fn run_record(&mut self, stage: &Value) -> (String, String) {
+        (
+            format!("recorded note for {}", stage["stage_id"]),
+            Self::pick_option(stage),
+        )
+    }
+}
+
+fn block_from_flow(run_id: &str, flow: &Value, block_idx: usize) -> Option<ServerBlock> {
+    let stages = flow.get("stages")?.as_array()?;
+    let def = stages.get(block_idx)?.clone();
+    // Skip non-block top-level entries if any.
+    def.pointer("/inside/stages/0/stage_id")?;
+
+    let parts = flow
+        .get("parts")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let settings = flow
+        .get("settings")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let texts = flow
+        .get("texts")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let ends_as_done: Vec<String> = flow
+        .get("says_done")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut initial_state = Map::new();
+    if let Some(st_defs) = def.get("state").and_then(Value::as_object) {
+        for (k, v) in st_defs {
+            if let Some(default_val) = v.get("default") {
+                initial_state.insert(k.clone(), default_val.clone());
+            }
+        }
+    }
+
+    Some(ServerBlock {
+        run_id: run_id.to_owned(),
+        computer: "comp-test".into(),
+        flow: flow
+            .get("workflow_id")
+            .and_then(Value::as_str)
+            .unwrap_or("sample")
+            .to_owned(),
+        version: "1.0.0".into(),
+        number: (block_idx as u64) + 1,
+        definition: def,
+        parts,
+        settings,
+        texts,
+        ends_as_done,
+        inputs: Map::new(),
+        initial_state,
+    })
+}
+
+#[test]
+fn driver_plays_all_91_piece_1_valid_and_held_flows_with_zero_observer_violations() {
+    assert_eq!(SUPPORTED_BLOCKS_V1_PIECE, 0);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blocks_v1_r18");
+    let secrets = vec!["driver-secret-404".to_owned()];
+
+    let mut valid_played = 0usize;
+    let mut held_played = 0usize;
+
+    for folder in ["valid", "held"] {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(root.join(folder))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        entries.sort();
+
+        for path in entries {
+            let raw: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let flow = raw.get("flow").unwrap_or(&raw);
+            if validator::validate_flow_for_piece(flow, 1).is_err() {
+                continue;
+            }
+
+            let run_id = format!(
+                "drv-{}-{}",
+                folder,
+                path.file_stem().unwrap().to_string_lossy()
+            );
+            let mut conn = Connection::open_in_memory().unwrap();
+            init_tables(&conn);
+            restart_recovery::upsert_local_run(&mut conn, &run_id, LocalRunState::Open, "t0")
+                .unwrap();
+
+            let Some(block) = block_from_flow(&run_id, flow, 0) else {
+                continue;
+            };
+            let mut port = HappyMockPort;
+            let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+            let outcome = drv
+                .drive_block_to_report(
+                    &block,
+                    &mut port,
+                    &secrets,
+                    ServerCapabilitiesState::KnownWithBlocksV1,
+                    true,
+                    true,
+                    64,
+                    "t1",
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    DriverOutcome::BlockReportReady { .. } | DriverOutcome::NeedsPointsCard { .. }
+                ),
+                "unexpected outcome for {}: {outcome:?}",
+                path.display()
+            );
+            assert!(
+                observer::audit_transcript(drv.observed_events(), &secrets).is_empty(),
+                "observer violation while playing {}",
+                path.display()
+            );
+
+            if folder == "valid" {
+                valid_played += 1;
+            } else {
+                held_played += 1;
+            }
+        }
+    }
+
+    assert_eq!(valid_played, 6, "all 6 piece-1 valid flows must play");
+    assert_eq!(held_played, 85, "all 85 piece-1 held flows must play");
+}
+
+#[test]
+fn driver_walks_loops_if_set_reset_look_record_and_resumes_cleanly_after_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("driver_restart.sqlite");
+
+    // Custom block exercising: look -> record -> loop counter (max 2) -> set state -> if -> task -> end.
+    let block = ServerBlock {
+        run_id: "run-loop".into(),
+        computer: "comp-1".into(),
+        flow: "loop-flow".into(),
+        version: "1.0.0".into(),
+        number: 1,
+        definition: json!({
+            "stage_id": "main_block",
+            "options": ["done", "stopped"],
+            "routes": {
+                "done": { "end": "completed" },
+                "stopped": { "end": "stopped" }
+            },
+            "state": {},
+            "inside": {
+                "loops": {
+                    "retries": { "max": 2 }
+                },
+                "stages": [
+                    {
+                        "stage_id": "s_look",
+                        "kind": "look",
+                        "options": ["ok"],
+                        "routes": {
+                            "ok": { "goto": "s_record", "set": { "checked": true } }
+                        }
+                    },
+                    {
+                        "stage_id": "s_record",
+                        "kind": "record",
+                        "brief": "Record local note",
+                        "options": ["saved"],
+                        "routes": {
+                            "saved": {
+                                "loop": "retries",
+                                "goto": "s_look",
+                                "else": {
+                                    "if": { "field": "checked", "is": true },
+                                    "then": { "goto": "s_task", "reset": ["retries"] },
+                                    "else": { "end": "stopped" }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "stage_id": "s_task",
+                        "kind": "task",
+                        "brief": "Final task",
+                        "allowed_tools": ["read"],
+                        "options": ["done"],
+                        "routes": {
+                            "done": { "end": "done" }
+                        }
+                    }
+                ]
+            }
+        }),
+        parts: Map::new(),
+        settings: Map::new(),
+        texts: Map::new(),
+        ends_as_done: vec!["done".into()],
+        inputs: Map::new(),
+        initial_state: Map::new(),
+    };
+
+    // Session 1: queue person words, run 2 steps (look + record), then close DB to simulate restart!
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        init_tables(&conn);
+        restart_recovery::upsert_local_run(&mut conn, "run-loop", LocalRunState::Open, "t0")
+            .unwrap();
+        choice_with_words::handle_choice_with_words(
+            &mut conn,
+            "run-loop",
+            "pw-1",
+            "q-0",
+            "go",
+            false,
+            WordsRequirement::MayStayEmpty,
+            Some("keep it concise"),
+            approvals::Answerer::Person,
+            false,
+            &[],
+            "t0",
+        )
+        .unwrap();
+
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let mut st = drv.init_or_resume_block(&block, "t1").unwrap().unwrap();
+        let mut port = HappyMockPort;
+
+        let s1 = drv
+            .step_once(
+                &block,
+                &mut st,
+                &mut port,
+                &[],
+                ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+                "t1",
+            )
+            .unwrap();
+        assert_eq!(
+            s1,
+            DriverOutcome::Stepped {
+                next_stage_id: "s_record".into()
+            }
+        );
+
+        let s2 = drv
+            .step_once(
+                &block,
+                &mut st,
+                &mut port,
+                &[],
+                ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+                "t2",
+            )
+            .unwrap();
+        assert_eq!(
+            s2,
+            DriverOutcome::Stepped {
+                next_stage_id: "s_look".into()
+            }
+        );
+        // `look` and `record` MUST NOT consume undelivered person words!
+        assert_eq!(
+            choice_with_words::undelivered_words(&conn, "run-loop")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    // Session 2 (after restart): before `where` is checked, driver blocks with AskWhereFirst;
+    // once `where` is checked, driver resumes at `s_look` with loop count = 1, finishes loop,
+    // resets counter, runs `s_task`, and produces `BlockReportReady`.
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let mut port = HappyMockPort;
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+
+        let blocked = drv
+            .drive_block_to_report(
+                &block,
+                &mut port,
+                &[],
+                ServerCapabilitiesState::KnownWithBlocksV1,
+                false,
+                true,
+                32,
+                "t3",
+            )
+            .unwrap();
+        assert_eq!(
+            blocked,
+            DriverOutcome::BlockedByGate(RestartDecision::AskWhereFirst)
+        );
+
+        let finished = drv
+            .drive_block_to_report(
+                &block,
+                &mut port,
+                &[],
+                ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+                32,
+                "t4",
+            )
+            .unwrap();
+        let DriverOutcome::BlockReportReady {
+            result,
+            report_json,
+            ..
+        } = finished
+        else {
+            panic!("expected BlockReportReady, got {finished:?}");
+        };
+        assert_eq!(result, "done");
+        let parsed: Value = serde_json::from_str(&report_json).unwrap();
+        assert_eq!(parsed["state"]["checked"], json!(true));
+        // Durable record notes from all 3 visits to `s_record` are preserved oldest-first.
+        assert_eq!(
+            step_progress::list_record_notes_oldest_first(&conn, "run-loop")
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(observer::audit_transcript(drv.observed_events(), &[]).is_empty());
+    }
+}
+
+#[test]
+fn driver_persists_report_in_flight_before_sending_and_planted_fault_is_caught_by_observer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("in_flight_order.sqlite");
+
+    let block = ServerBlock {
+        run_id: "run-inf".into(),
+        computer: "comp-1".into(),
+        flow: "demo".into(),
+        version: "1.0.0".into(),
+        number: 1,
+        definition: json!({
+            "stage_id": "b1",
+            "options": ["done"],
+            "routes": { "done": { "end": "completed" } },
+            "state": {},
+            "inside": {
+                "stages": [{
+                    "stage_id": "s1",
+                    "kind": "look",
+                    "options": ["ok"],
+                    "routes": { "ok": { "end": "done" } }
+                }]
+            }
+        }),
+        parts: Map::new(),
+        settings: Map::new(),
+        texts: Map::new(),
+        ends_as_done: vec!["done".into()],
+        inputs: Map::new(),
+        initial_state: Map::new(),
+    };
+
+    // 1. Drive block to report, then persist `report_in_flight = true` BEFORE sending, and close DB.
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        init_tables(&conn);
+        restart_recovery::upsert_local_run(&mut conn, "run-inf", LocalRunState::Open, "t0")
+            .unwrap();
+        let mut port = HappyMockPort;
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let out = drv
+            .drive_block_to_report(
+                &block,
+                &mut port,
+                &[],
+                ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+                16,
+                "t1",
+            )
+            .unwrap();
+        assert!(matches!(out, DriverOutcome::BlockReportReady { .. }));
+
+        // Mark in-flight on disk before sending, then simulate crash between write and send.
+        let marked = one_move::mark_report_in_flight(&mut conn, "run-inf", "b1", "t2").unwrap();
+        assert!(marked.is_some());
+    }
+
+    // 2. Reopen DB between write and send: `report_in_flight` survived on disk and blocks new work.
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let st = one_move::load_state(&conn, "run-inf").unwrap();
+        assert!(st.report_in_flight);
+        assert_eq!(
+            st.begun,
+            BegunState::ReportMayHaveGoneOut {
+                block_id: "b1".into()
+            }
+        );
+
+        // Now driver sends and gets no answer (crash between send and answer).
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let send_out = drv
+            .send_saved_report("run-inf", "b1", "t3", |payload| {
+                assert!(payload.contains("\"run_id\":\"run-inf\""));
+                ReportTransportReply::NoAnswerOrRetry
+            })
+            .unwrap();
+        assert_eq!(send_out, ReportSendOutcome::LeftInFlight);
+        assert!(observer::audit_transcript(drv.observed_events(), &[]).is_empty());
+    }
+
+    // 3. Reopen DB between send and answer: report is still in flight; then retry succeeds.
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let st = one_move::load_state(&conn, "run-inf").unwrap();
+        assert!(st.report_in_flight);
+        assert!(st.pending_report.is_some());
+
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let send_out = drv
+            .send_saved_report("run-inf", "b1", "t4", |_| ReportTransportReply::Accepted)
+            .unwrap();
+        assert_eq!(send_out, ReportSendOutcome::Accepted);
+        assert!(observer::audit_transcript(drv.observed_events(), &[]).is_empty());
+
+        let cleared = one_move::load_state(&conn, "run-inf").unwrap();
+        assert!(!cleared.report_in_flight);
+        assert!(cleared.pending_report.is_none());
+    }
+
+    // 4. Planted fault: "sent first, written afterwards" MUST be caught by the outside observer!
+    {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_tables(&conn);
+        restart_recovery::upsert_local_run(&mut conn, "run-fault", LocalRunState::Open, "t0")
+            .unwrap();
+        one_move::save_pending_report(&mut conn, "run-fault", r#"{"result":"done"}"#, "t1")
+            .unwrap();
+        let mut drv = BlockDriver::with_piece_and_faults(
+            &mut conn,
+            1,
+            RunnerFaults {
+                send_report_before_persisting_in_flight: true,
+                ..RunnerFaults::none()
+            },
+        );
+        let _ = drv
+            .send_saved_report("run-fault", "b1", "t2", |_| ReportTransportReply::Accepted)
+            .unwrap();
+        assert_eq!(
+            observer::audit_transcript(drv.observed_events(), &[]),
+            vec![ObserverViolation::ReportSentBeforePersistingInFlight {
+                run_id: "run-fault".into()
+            }]
+        );
+    }
+}
+
+#[test]
+fn stop_button_vs_late_no_stop_it_and_unreadable_refusals_card_through_driver() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Case A: Stop button -> ONLY `SendEnd` from every entry point (one_move, restart_recovery, driver).
+    let db_stop = tmp.path().join("stop_btn.sqlite");
+    {
+        let mut conn = Connection::open(&db_stop).unwrap();
+        init_tables(&conn);
+        restart_recovery::upsert_local_run(&mut conn, "run-btn", LocalRunState::Open, "t0")
+            .unwrap();
+        one_move::save_pending_report(&mut conn, "run-btn", r#"{"result":"ready"}"#, "t1").unwrap();
+        one_move::record_person_stop(&mut conn, "run-btn", "t2").unwrap();
+    }
+    {
+        let mut conn = Connection::open(&db_stop).unwrap();
+        let st = one_move::load_state(&conn, "run-btn").unwrap();
+        assert_eq!(one_move::next_outbound_action(&st), OutboundAction::SendEnd);
+        assert_eq!(
+            restart_recovery::decide_after_restart(
+                &mut conn,
+                "run-btn",
+                ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+            )
+            .unwrap(),
+            RestartDecision::SendEnd
+        );
+    }
+
+    // Case B: Late-no "Stop it" -> `SendStoppedReport` from every entry point (one_move, restart_recovery).
+    let db_late = tmp.path().join("late_stop.sqlite");
+    {
+        let mut conn = Connection::open(&db_late).unwrap();
+        init_tables(&conn);
+        restart_recovery::upsert_local_run(&mut conn, "run-late", LocalRunState::Open, "t0")
+            .unwrap();
+        one_move::save_pending_report(&mut conn, "run-late", r#"{"result":"ready"}"#, "t1")
+            .unwrap();
+        one_move::mark_report_in_flight(&mut conn, "run-late", "b1", "t1b").unwrap();
+        one_move::apply_late_no(&mut conn, "run-late", Some("q1"), "t2").unwrap();
+        one_move::record_late_no_stop_it(&mut conn, "run-late", "t3").unwrap();
+    }
+    {
+        let mut conn = Connection::open(&db_late).unwrap();
+        let st = one_move::load_state(&conn, "run-late").unwrap();
+        assert_eq!(
+            one_move::next_outbound_action(&st),
+            OutboundAction::SendStoppedReport
+        );
+        assert_eq!(
+            restart_recovery::decide_after_restart(
+                &mut conn,
+                "run-late",
+                ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+            )
+            .unwrap(),
+            RestartDecision::SendStoppedReport
+        );
+    }
+
+    // Case C: Unreadable `blocks_v1_refusals` -> driver returns StartCard("Try again", "End the run"), NOT Err!
+    let mut conn = Connection::open_in_memory().unwrap();
+    init_tables(&conn);
+    restart_recovery::upsert_local_run(&mut conn, "run-unref", LocalRunState::Open, "t0").unwrap();
+    conn.execute_batch("DROP TABLE blocks_v1_refusals;")
+        .unwrap();
+    let block = ServerBlock {
+        run_id: "run-unref".into(),
+        computer: "comp-1".into(),
+        flow: "demo".into(),
+        version: "1.0.0".into(),
+        number: 1,
+        definition: json!({
+            "stage_id": "b1",
+            "options": ["done"],
+            "routes": { "done": { "end": "completed" } },
+            "state": {},
+            "inside": {
+                "stages": [{
+                    "stage_id": "s_ai",
+                    "kind": "task",
+                    "brief": "Write summary",
+                    "allowed_tools": [],
+                    "options": ["done", "not_allowed"],
+                    "routes": { "done": { "end": "done" }, "not_allowed": { "end": "done" } }
+                }]
+            }
+        }),
+        parts: Map::new(),
+        settings: Map::new(),
+        texts: Map::new(),
+        ends_as_done: vec!["done".into()],
+        inputs: Map::new(),
+        initial_state: Map::new(),
+    };
+    let mut port = HappyMockPort;
+    let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+    let out = drv
+        .drive_block_to_report(
+            &block,
+            &mut port,
+            &[],
+            ServerCapabilitiesState::KnownWithBlocksV1,
+            true,
+            true,
+            16,
+            "t1",
+        )
+        .unwrap();
+    match out {
+        DriverOutcome::PreStartBlocked(PreStartDecision::ShowStartCard(card)) => {
+            assert_eq!(
+                card.buttons,
+                vec![StartCardButton::TryAgain, StartCardButton::EndTheRun]
+            );
+        }
+        other => panic!("expected TryAgain/EndTheRun card, got {other:?}"),
+    }
+}
+
+#[test]
+fn driver_plays_piece1_messages_fixtures_and_valid_state_multi_block_roundtrip() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blocks_v1_r18");
+
+    // 1. Play `valid/state.json` (the reference flow used by `messages.json`, `repeated-start.json`,
+    //    `repeated-report.json`, `late-report.json`, and `wrong-messages.json`) across ALL of its
+    //    blocks through `BlockDriver::drive_block_to_report` + `send_saved_report`.
+    let state_flow: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("valid/state.json")).unwrap())
+            .unwrap();
+    let num_blocks = state_flow["stages"].as_array().unwrap().len();
+    assert!(
+        num_blocks >= 2,
+        "valid/state.json must have multiple blocks"
+    );
+
+    let mut conn = Connection::open_in_memory().unwrap();
+    init_tables(&conn);
+    restart_recovery::upsert_local_run(&mut conn, "run-state", LocalRunState::Open, "t0").unwrap();
+    restart_recovery::record_start_sent(&mut conn, "work-state", "state", "run-state", "t0")
+        .unwrap();
+
+    let mut port = HappyMockPort;
+    let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+    for idx in 0..num_blocks {
+        let block = block_from_flow("run-state", &state_flow, idx).unwrap();
+        let block_id = block.definition["stage_id"].as_str().unwrap().to_owned();
+        let out = drv
+            .drive_block_to_report(
+                &block,
+                &mut port,
+                &[],
+                ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+                32,
+                "t1",
+            )
+            .unwrap();
+        let DriverOutcome::BlockReportReady { report_json, .. } = out else {
+            panic!("block {idx} of valid/state.json did not finish: {out:?}");
+        };
+        let parsed: Value = serde_json::from_str(&report_json).unwrap();
+        assert_eq!(parsed["run_id"], "run-state");
+        assert_eq!(parsed["block"], block_id);
+        assert_eq!(parsed["number"], (idx as u64) + 1);
+        assert!(parsed["state"].is_object());
+
+        let sent = drv
+            .send_saved_report("run-state", &block_id, "t2", |_| {
+                ReportTransportReply::Accepted
+            })
+            .unwrap();
+        assert_eq!(sent, ReportSendOutcome::Accepted);
+    }
+    assert!(observer::audit_transcript(drv.observed_events(), &[]).is_empty());
+
+    // 2. Verify all 30 Piece-1 `messages/*.json` fixtures load with valid cases/tables.
+    let piece1_message_files = [
+        "a-no-holds.json",
+        "after-a-restart.json",
+        "answers-after-a-restart.json",
+        "before-an-ai-starts.json",
+        "choice-with-words.json",
+        "late-report.json",
+        "level-after-a-no.json",
+        "locked-levels.json",
+        "messages.json",
+        "no-in-later-runs.json",
+        "old-or-unknown.json",
+        "one-move.json",
+        "open-points.json",
+        "open-runs.json",
+        "open-wish.json",
+        "order-of-messages.json",
+        "repeated-report.json",
+        "repeated-start.json",
+        "safety-floor.json",
+        "state-values.json",
+        "step-broke-off.json",
+        "taken-as-it-is.json",
+        "taken-back.json",
+        "two-at-once.json",
+        "what-a-step-gets.json",
+        "what-the-orchestrator-gets.json",
+        "who-checks.json",
+        "wrong-messages.json",
+        "yes-after-restart.json",
+        "yes-to-what-was-shown.json",
+    ];
+    let mut total_cases = 0usize;
+    for name in piece1_message_files {
+        let doc: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("messages").join(name)).unwrap(),
+        )
+        .unwrap();
+        let n = doc
+            .get("cases")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .or_else(|| doc.get("app_cases").and_then(Value::as_array).map(Vec::len))
+            .or_else(|| doc.get("table").and_then(Value::as_array).map(Vec::len))
+            .unwrap_or_else(|| {
+                usize::from(doc.get("start").is_some() || doc.get("with_reviewer").is_some())
+            });
+        assert!(n > 0, "piece-1 message fixture {name} must define cases");
+        total_cases += n;
+    }
+    assert!(
+        total_cases >= 700,
+        "expected >= 700 piece-1 message cases loaded, got {total_cases}"
+    );
+}
