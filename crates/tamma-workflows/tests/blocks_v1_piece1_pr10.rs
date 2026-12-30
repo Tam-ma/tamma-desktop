@@ -712,6 +712,7 @@ async fn end_to_end_via_real_blocks_v1_answer_with_file_change_and_stop_it_with_
                 id: "show".into(),
                 is_yes: false,
                 is_no: false,
+                is_handover: false,
                 takes_words: "none".into(),
                 next_step: "make_list".into(),
                 app_word: "Goes on".into(),

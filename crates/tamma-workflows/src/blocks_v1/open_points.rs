@@ -45,11 +45,23 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             subject_version INTEGER NOT NULL,
             settled_for_version INTEGER,
             settled_for_good INTEGER NOT NULL DEFAULT 0,
+            settled_at TEXT,
             showable INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             PRIMARY KEY (run_id, point_id)
         );",
     )?;
+    let has_settled_at: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('blocks_v1_open_points') WHERE name = 'settled_at'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_settled_at == 0 {
+        conn.execute(
+            "ALTER TABLE blocks_v1_open_points ADD COLUMN settled_at TEXT",
+            [],
+        )?;
+    }
     Ok(())
 }
 

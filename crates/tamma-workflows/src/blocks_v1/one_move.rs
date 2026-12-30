@@ -100,6 +100,12 @@ pub struct RunMoveState {
     /// True when the person pressed "Stop it" while a report was in flight; keeps its meaning
     /// across restarts and even if the server later refuses the report (`stopped` goes out).
     pub late_no_stop_pressed: bool,
+    /// Block number for which a report may have gone out (never cleared by an AI start in a later
+    /// block, S1).
+    pub report_may_be_out_block: Option<u64>,
+    /// True once any send attempt of the current report had no clear answer (timeout/network);
+    /// only when `false` can a clear refusal treat the report as surely never sent (S3).
+    pub report_had_uncertain_send: bool,
     /// Pending message that arrived while a report was in flight (waits for server answer ->
     /// open in next block, or kept as a draft if the run ended).
     pub pending_message: Option<String>,
@@ -146,11 +152,33 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             begun_target TEXT,
             late_no_hold INTEGER NOT NULL DEFAULT 0,
             late_no_stop_pressed INTEGER NOT NULL DEFAULT 0,
+            report_may_be_out_block INTEGER,
+            report_had_uncertain_send INTEGER NOT NULL DEFAULT 0,
             pending_message TEXT,
             draft_message TEXT,
             updated_at TEXT NOT NULL
         );",
     )?;
+    let mut cols = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(blocks_v1_run_state)")?;
+        let iter = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for c in iter {
+            cols.insert(c?);
+        }
+    }
+    if !cols.contains("report_may_be_out_block") {
+        conn.execute(
+            "ALTER TABLE blocks_v1_run_state ADD COLUMN report_may_be_out_block INTEGER",
+            [],
+        )?;
+    }
+    if !cols.contains("report_had_uncertain_send") {
+        conn.execute(
+            "ALTER TABLE blocks_v1_run_state ADD COLUMN report_had_uncertain_send INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -160,6 +188,7 @@ pub fn load_state(conn: &Connection, run_id: &str) -> Result<RunMoveState> {
         .query_row(
             "SELECT stopped_by_person, needs_where_recheck, pending_report, report_in_flight,
                     begun_kind, begun_target, late_no_hold, late_no_stop_pressed,
+                    report_may_be_out_block, report_had_uncertain_send,
                     pending_message, draft_message
              FROM blocks_v1_run_state WHERE run_id = ?1",
             [run_id],
@@ -176,6 +205,7 @@ pub fn load_state(conn: &Connection, run_id: &str) -> Result<RunMoveState> {
                     "run_already_finished" => BegunState::RunAlreadyFinished,
                     _ => BegunState::NotBegun,
                 };
+                let rmbo: Option<i64> = r.get(8)?;
                 Ok(RunMoveState {
                     run_id: run_id.to_owned(),
                     stopped_by_person: r.get::<_, i64>(0)? != 0,
@@ -185,8 +215,10 @@ pub fn load_state(conn: &Connection, run_id: &str) -> Result<RunMoveState> {
                     begun,
                     late_no_hold: r.get::<_, i64>(6)? != 0,
                     late_no_stop_pressed: r.get::<_, i64>(7)? != 0,
-                    pending_message: r.get(8)?,
-                    draft_message: r.get(9)?,
+                    report_may_be_out_block: rmbo.and_then(|n| u64::try_from(n).ok()),
+                    report_had_uncertain_send: r.get::<_, i64>(9)? != 0,
+                    pending_message: r.get(10)?,
+                    draft_message: r.get(11)?,
                 })
             },
         )
@@ -200,6 +232,8 @@ pub fn load_state(conn: &Connection, run_id: &str) -> Result<RunMoveState> {
         begun: BegunState::NotBegun,
         late_no_hold: false,
         late_no_stop_pressed: false,
+        report_may_be_out_block: None,
+        report_had_uncertain_send: false,
         pending_message: None,
         draft_message: None,
     }))
@@ -215,12 +249,16 @@ pub fn save_state(conn: &Connection, st: &RunMoveState, now: &str) -> Result<()>
         }
         BegunState::RunAlreadyFinished => ("run_already_finished", None),
     };
+    let rmbo = st
+        .report_may_be_out_block
+        .and_then(|n| i64::try_from(n).ok());
     conn.execute(
         "INSERT INTO blocks_v1_run_state (
             run_id, stopped_by_person, needs_where_recheck, pending_report, report_in_flight,
             begun_kind, begun_target, late_no_hold, late_no_stop_pressed,
+            report_may_be_out_block, report_had_uncertain_send,
             pending_message, draft_message, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
         ON CONFLICT(run_id) DO UPDATE SET
             stopped_by_person = excluded.stopped_by_person,
             needs_where_recheck = excluded.needs_where_recheck,
@@ -230,6 +268,8 @@ pub fn save_state(conn: &Connection, st: &RunMoveState, now: &str) -> Result<()>
             begun_target = excluded.begun_target,
             late_no_hold = excluded.late_no_hold,
             late_no_stop_pressed = excluded.late_no_stop_pressed,
+            report_may_be_out_block = excluded.report_may_be_out_block,
+            report_had_uncertain_send = excluded.report_had_uncertain_send,
             pending_message = excluded.pending_message,
             draft_message = excluded.draft_message,
             updated_at = excluded.updated_at",
@@ -243,6 +283,8 @@ pub fn save_state(conn: &Connection, st: &RunMoveState, now: &str) -> Result<()>
             begun_target,
             i64::from(st.late_no_hold),
             i64::from(st.late_no_stop_pressed),
+            rmbo,
+            i64::from(st.report_had_uncertain_send),
             st.pending_message,
             st.draft_message,
             now,
@@ -266,6 +308,7 @@ pub fn save_pending_report(
         }
         st.pending_report = Some(report_json.to_owned());
         st.report_in_flight = false;
+        st.report_had_uncertain_send = false;
         save_state(tx, &st, now)?;
         Ok(st)
     })
@@ -343,11 +386,18 @@ pub fn apply_late_no(
     })
 }
 
-/// Handles a clear server refusal of a block report (e.g. subscription ended while the block is
-/// still open): resets `report_in_flight` and, if `late_no_stop_pressed` was recorded, preserves
-/// the serialized `stopped` report in `pending_report` rather than re-sending the refused report.
-/// If only `late_no_hold` was set (not "Stop it"), takes back the refused report and clears
-/// `late_no_hold` so the run returns cleanly to the question without remaining stuck.
+/// Handles a clear server refusal of a block report (e.g. subscription ended or 426 while the
+/// block is still open):
+/// - Resets `report_in_flight = false`.
+/// - S2: NEVER clears `late_no_hold` (only answering the open `late_no` card or ending the run
+///   clears `late_no_hold`).
+/// - S3: When every send attempt of this report had a clear refusal (`!report_had_uncertain_send`),
+///   resets `begun = BegunState::NotBegun` and `report_may_be_out_block = None` so a later no can
+///   still return to the question (if an earlier attempt had no answer, `begun` stays
+///   `ReportMayHaveGoneOut`).
+/// - If `late_no_stop_pressed` was recorded, rewrites `pending_report` to `result: "stopped"` and
+///   `state: {}`. If only `late_no_hold` was set (and not `late_no_stop_pressed`), takes back the
+///   refused report so it is not resent while the person decides on the card.
 pub fn on_report_clearly_refused(
     conn: &mut Connection,
     run_id: &str,
@@ -356,6 +406,10 @@ pub fn on_report_clearly_refused(
     with_immediate_tx(conn, run_id, |tx| {
         let mut st = load_state(tx, run_id)?;
         st.report_in_flight = false;
+        if !st.report_had_uncertain_send {
+            st.begun = BegunState::NotBegun;
+            st.report_may_be_out_block = None;
+        }
         if st.late_no_stop_pressed {
             // Ensure the pending report never retains the old non-`stopped` result or state
             // after refusal (`stopped` reports always carry `"state": {}`).
@@ -373,9 +427,22 @@ pub fn on_report_clearly_refused(
             }
         } else if st.late_no_hold {
             st.pending_report = None;
-            st.begun = BegunState::NotBegun;
-            st.late_no_hold = false;
         }
+        save_state(tx, &st, now)?;
+        Ok(st)
+    })
+}
+
+/// Records that a report send attempt ended without a clear answer (network drop / 502 / timeout)
+/// so a subsequent clear refusal knows the report may still have reached the server (S3).
+pub fn mark_report_uncertain_send(
+    conn: &mut Connection,
+    run_id: &str,
+    now: &str,
+) -> Result<RunMoveState> {
+    with_immediate_tx(conn, run_id, |tx| {
+        let mut st = load_state(tx, run_id)?;
+        st.report_had_uncertain_send = true;
         save_state(tx, &st, now)?;
         Ok(st)
     })
@@ -469,10 +536,22 @@ pub fn mark_report_in_flight(
         let mut st = load_state(tx, run_id)?;
         match next_outbound_action(&st) {
             OutboundAction::SendSavedReport(report_json) => {
+                let blk_num = serde_json::from_str::<serde_json::Value>(&report_json)
+                    .ok()
+                    .and_then(|v| v.get("number").and_then(|n| n.as_u64()));
+                // S3: if a previous send was ALREADY in flight (e.g. crashed before receiving a
+                // reply), mark `report_had_uncertain_send = true` so a subsequent refusal can
+                // never treat the report as surely never sent.
+                if st.report_in_flight {
+                    st.report_had_uncertain_send = true;
+                }
                 st.report_in_flight = true;
                 st.begun = BegunState::ReportMayHaveGoneOut {
                     block_id: block_id.to_owned(),
                 };
+                if blk_num.is_some() {
+                    st.report_may_be_out_block = blk_num;
+                }
                 save_state(tx, &st, now)?;
                 Ok(Some(report_json))
             }
@@ -480,10 +559,19 @@ pub fn mark_report_in_flight(
                 let Some(payload) = st.pending_report.clone() else {
                     return Ok(None);
                 };
+                let blk_num = serde_json::from_str::<serde_json::Value>(&payload)
+                    .ok()
+                    .and_then(|v| v.get("number").and_then(|n| n.as_u64()));
+                if st.report_in_flight {
+                    st.report_had_uncertain_send = true;
+                }
                 st.report_in_flight = true;
                 st.begun = BegunState::ReportMayHaveGoneOut {
                     block_id: block_id.to_owned(),
                 };
+                if blk_num.is_some() {
+                    st.report_may_be_out_block = blk_num;
+                }
                 save_state(tx, &st, now)?;
                 Ok(Some(payload))
             }
@@ -514,10 +602,13 @@ pub fn clear_accepted_report(
             .is_some_and(|r| r == "stopped");
         st.pending_report = None;
         st.report_in_flight = false;
+        st.report_had_uncertain_send = false;
         if accepted_was_stopped {
             st.late_no_stop_pressed = false;
+            st.late_no_hold = false;
         }
-        st.late_no_hold = false;
+        // S2: when the accepted report was NOT a `stopped` report, NEVER clear `late_no_hold`
+        // while the person's late-no card is still open!
         save_state(tx, &st, now)?;
         Ok(st)
     })

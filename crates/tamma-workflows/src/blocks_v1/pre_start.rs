@@ -337,10 +337,18 @@ pub fn check_and_record_ai_start(
                 now,
             ],
         )?;
-        move_state.begun = BegunState::AiStartWritten {
-            step_id: input.step_id.clone(),
-        };
-        one_move::save_state(&tx, &move_state, now)?;
+        // S1: never overwrite `ReportMayHaveGoneOut` or `RunAlreadyFinished` with `AiStartWritten`
+        // when a later block's AI starts; otherwise a late-No against the earlier block could
+        // wrongly think no report went out.
+        if !matches!(
+            move_state.begun,
+            BegunState::ReportMayHaveGoneOut { .. } | BegunState::RunAlreadyFinished
+        ) {
+            move_state.begun = BegunState::AiStartWritten {
+                step_id: input.step_id.clone(),
+            };
+            one_move::save_state(&tx, &move_state, now)?;
+        }
         tx.commit()?;
 
         Ok(PreStartDecision::StartRecorded {
