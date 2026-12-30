@@ -677,43 +677,49 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
     // Build a block with an `ask` step whose `retry` route increments loop counter `tries`
     // (limit 2 -> else end:limit_hit), sets state field `checked: true`, and whose `yes` ends the
     // block with `done` and whose `no` ends with `rejected`.
-    let make_counter_block = |run_id: &str| ServerBlock {
-        run_id: run_id.to_owned(),
-        computer: "comp-9c".into(),
-        flow: "counter-flow".into(),
-        version: "1.0.0".into(),
-        number: 1,
-        definition: json!({
-            "kind": "map",
-            "stage_id": "b_main",
-            "inside": {
-                "stages": [
-                    {
-                        "stage_id": "q_gate",
-                        "kind": "ask",
-                        "question": "q_gate",
-                        "title": "Approve work?",
-                        "options": ["yes", "retry", "no"],
-                        "yes": "yes",
-                        "no": "no",
-                        "routes": {
-                            "yes": { "set": { "checked": true }, "end": "done" },
-                            "retry": { "loop": "tries", "goto": "q_gate", "else": { "end": "limit_hit" } },
-                            "no": { "end": "rejected" }
+    let make_counter_block = |run_id: &str| {
+        let mut settings = Map::new();
+        settings.insert(
+            "max_tries".into(),
+            json!({ "type": "number", "default": 2 }),
+        );
+        ServerBlock {
+            run_id: run_id.to_owned(),
+            computer: "comp-9c".into(),
+            flow: "counter-flow".into(),
+            version: "1.0.0".into(),
+            number: 1,
+            definition: json!({
+                "kind": "map",
+                "stage_id": "b_main",
+                "inside": {
+                    "stages": [
+                        {
+                            "stage_id": "q_gate",
+                            "kind": "ask",
+                            "who": "person",
+                            "question": "q_gate",
+                            "options": ["yes", "retry", "no"],
+                            "no": "no",
+                            "routes": {
+                                "yes": { "set": { "checked": true }, "end": "done" },
+                                "retry": { "loop": "tries", "goto": "q_gate", "else": { "end": "limit_hit" } },
+                                "no": { "end": "rejected" }
+                            }
                         }
+                    ],
+                    "loops": {
+                        "tries": { "max": "max_tries" }
                     }
-                ],
-                "loops": {
-                    "tries": { "max": 2 }
                 }
-            }
-        }),
-        parts: Map::new(),
-        settings: Map::new(),
-        texts: Map::new(),
-        ends_as_done: vec!["done".into()],
-        inputs: Map::new(),
-        initial_state: Map::new(),
+            }),
+            parts: Map::new(),
+            settings,
+            texts: Map::new(),
+            ends_as_done: vec!["done".into()],
+            inputs: Map::new(),
+            initial_state: Map::new(),
+        }
     };
 
     // 1. Concurrent runs of the SAME flow answering the SAME `question_id` never overwrite each
@@ -724,7 +730,7 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
         restart_recovery::upsert_local_run(&mut conn, rid, LocalRunState::Open, "t0").unwrap();
         let blk = make_counter_block(rid);
         let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
-        let _ = drv.init_or_resume_block(&blk, "t0").unwrap();
+        let _ = drv.init_or_resume_block(&blk, "t0").unwrap().unwrap();
     }
     let blk1 = make_counter_block("run-conc-1");
     let blk2 = make_counter_block("run-conc-2");
