@@ -17,8 +17,8 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use tamma_brain_client::blocks_v1::{
-    BlocksV1Client, RunsCallOutcome, RunsReportRequest, RunsStartOutcome, RunsStartRequest,
-    RunsWhereRequest, ServerBlocksSupport,
+    BlocksV1Client, RunsCallOutcome, RunsEndRequest, RunsReportRequest, RunsStartOutcome,
+    RunsStartRequest, RunsWhereRequest, ServerBlocksSupport,
 };
 use tamma_brain_client::protocol::ActiveRunsRequest;
 use tamma_workflows::blocks_v1::approvals::{self, CardAnswer, LiveWorkSnapshot, ShownCard};
@@ -87,18 +87,27 @@ fn spawn_reference_http_server(flow_rel: &str) -> (ChildGuard, String) {
             .spawn()
         {
             Ok(mut child) => {
-                let stdout = child.stdout.take().expect("wrapper stdout must be piped");
+                let Some(stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    last_err = format!("{py}: stdout was not piped");
+                    continue;
+                };
                 let mut reader = BufReader::new(stdout);
                 let mut line = String::new();
-                reader
-                    .read_line(&mut line)
-                    .expect("failed to read READY line from http_wrapper.py");
+                if let Err(e) = reader.read_line(&mut line) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    last_err = format!("{py}: read_line failed: {e}");
+                    continue;
+                }
                 let trimmed = line.trim();
-                let url = trimmed
-                    .strip_prefix("READY ")
-                    .unwrap_or_else(|| panic!("unexpected wrapper startup line: `{trimmed}`"))
-                    .to_owned();
-                return (ChildGuard(child), url);
+                if let Some(url) = trimmed.strip_prefix("READY ") {
+                    return (ChildGuard(child), url.to_owned());
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                last_err = format!("{py}: unexpected startup line `{trimmed}`");
             }
             Err(e) => last_err = format!("{py}: {e}"),
         }
@@ -253,8 +262,8 @@ impl DriverPort for FakeEndToEndPort {
 #[test]
 fn vendored_reference_server_files_match_sha256_manifest() {
     assert_eq!(SUPPORTED_BLOCKS_V1_PIECE, 0);
-    let server_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/blocks_v1_r18/server");
+    let server_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blocks_v1_r18/server");
     let manifest_raw = std::fs::read_to_string(server_dir.join("SERVER-HASH.txt")).unwrap();
     let mut expected: Vec<(String, String)> = Vec::new();
     for line in manifest_raw.lines().filter(|l| !l.trim().is_empty()) {
@@ -263,7 +272,24 @@ fn vendored_reference_server_files_match_sha256_manifest() {
         let name = parts.next().unwrap().to_owned();
         expected.push((name, digest));
     }
-    assert_eq!(expected.len(), 8, "expected exactly 8 vendored server files");
+    assert_eq!(
+        expected.len(),
+        8,
+        "expected exactly 8 vendored server files"
+    );
+    let expected_names: std::collections::BTreeSet<String> =
+        expected.iter().map(|(n, _)| n.clone()).collect();
+    for entry in std::fs::read_dir(&server_dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "SERVER-HASH.txt" || name == "__pycache__" {
+            continue;
+        }
+        assert!(
+            expected_names.contains(&name),
+            "unexpected file in vendored server dir: `{name}`"
+        );
+    }
     for (name, want_sha) in &expected {
         let bytes = std::fs::read(server_dir.join(name))
             .unwrap_or_else(|e| panic!("missing vendored server file `{name}`: {e}"));
@@ -275,7 +301,7 @@ fn vendored_reference_server_files_match_sha256_manifest() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn end_to_end_multi_block_flow_against_reference_server_over_http() {
     assert_eq!(SUPPORTED_BLOCKS_V1_PIECE, 0);
     let (_guard, base_url) = spawn_reference_http_server("valid/two-steps-of-one-name.json");
@@ -372,25 +398,30 @@ async fn end_to_end_multi_block_flow_against_reference_server_over_http() {
         };
         assert!(observer::audit_transcript(&observed, &[]).is_empty());
 
-        // Persist `report_in_flight` before sending, then transmit via real `BlocksV1Client`.
-        let req: RunsReportRequest = serde_json::from_str(&report_json).unwrap();
+        // Persist `report_in_flight` BEFORE the HTTP request leaves, then transmit via real
+        // `BlocksV1Client` inside `send_saved_report`'s transport callback.
         let mut server_reply_json: Option<Value> = None;
-        let report_resp = client.report_block(&req).await;
-        let transport_reply = match report_resp {
-            RunsCallOutcome::Ok(v) => {
-                server_reply_json = Some(v);
-                ReportTransportReply::Accepted
-            }
-            other => panic!("expected RunsCallOutcome::Ok from report, got {other:?}"),
-        };
         {
             let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
             let sent = drv
-                .send_saved_report(&run_id, &block_id, "t9", |_| transport_reply)
+                .send_saved_report(&run_id, &block_id, "t9", |payload| {
+                    let req: RunsReportRequest = serde_json::from_str(payload).unwrap();
+                    let resp = tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(client.report_block(&req))
+                    });
+                    match resp {
+                        RunsCallOutcome::Ok(v) => {
+                            server_reply_json = Some(v);
+                            ReportTransportReply::Accepted
+                        }
+                        other => panic!("expected RunsCallOutcome::Ok from report, got {other:?}"),
+                    }
+                })
                 .unwrap();
             assert_eq!(sent, ReportSendOutcome::Accepted);
             assert!(observer::audit_transcript(drv.observed_events(), &[]).is_empty());
         }
+        let _ = report_json;
         blocks_completed += 1;
 
         let next_wire = server_reply_json.unwrap();
@@ -402,6 +433,7 @@ async fn end_to_end_multi_block_flow_against_reference_server_over_http() {
     }
 
     assert_eq!(blocks_completed, 3, "two-lists has 3 blocks");
+    assert_eq!(port.make_list_calls, 2);
     assert_eq!(final_ended.as_deref(), Some("completed"));
     assert!(port.saw_second_plan_in_write);
     assert!(port.saw_changed_files_in_check);
@@ -437,4 +469,45 @@ async fn end_to_end_multi_block_flow_against_reference_server_over_http() {
         .unwrap();
     let remaining = active_after.blocks_v1_runs.unwrap_or_default();
     assert!(!remaining.iter().any(|r| r["run_id"] == run_id));
+
+    // 3. Start a second run and cancel it through `/v1/runs/end`; repeated `start` then returns
+    //    `RunsStartOutcome::Ended` with `ended: "cancelled"`.
+    let cancel_run_id = Uuid::new_v4().to_string();
+    let started2 = client
+        .start_run(
+            &RunsStartRequest {
+                run_id: cancel_run_id.clone(),
+                computer: computer_id.clone(),
+                flow: "two-lists".into(),
+                inputs: json!({}),
+            },
+            false,
+        )
+        .await;
+    assert!(matches!(started2, RunsStartOutcome::Block(_)));
+    let ended2 = client
+        .end_run(&RunsEndRequest {
+            run_id: cancel_run_id.clone(),
+            computer: computer_id.clone(),
+        })
+        .await;
+    match ended2 {
+        RunsCallOutcome::Ok(v) => assert_eq!(v["ended"], "cancelled"),
+        other => panic!("expected cancelled end reply, got {other:?}"),
+    }
+    let repeated_cancel = client
+        .start_run(
+            &RunsStartRequest {
+                run_id: cancel_run_id,
+                computer: computer_id,
+                flow: "two-lists".into(),
+                inputs: json!({}),
+            },
+            true,
+        )
+        .await;
+    match repeated_cancel {
+        RunsStartOutcome::Ended(v) => assert_eq!(v["ended"], "cancelled"),
+        other => panic!("expected RunsStartOutcome::Ended after cancel, got {other:?}"),
+    }
 }
