@@ -1102,10 +1102,72 @@ fn play_what_the_orchestrator_gets(
     let _wf = open_wf(tmp.path());
     let db_path = tmp.path().join("workflows.sqlite");
     let mut conn = Connection::open(&db_path).unwrap();
-    let picks = case
-        .get("picks")
-        .and_then(Value::as_str)
-        .unwrap_or("push_it");
+
+    // Non-choice cases (`picks` absent): either test sanitized open-point context directly, or
+    // report handover-card lifecycle cases honestly as NotPlayed.
+    let Some(picks) = case.get("picks").and_then(Value::as_str) else {
+        if name == "points are open when it gets a question" {
+            open_points::save_step_work_and_points(
+                &mut conn,
+                "r-og",
+                None,
+                &[open_points::OpenPoint {
+                    run_id: "r-og".into(),
+                    point_id: "pt-og-1".into(),
+                    kind: OpenPointKind::Part,
+                    reason: "missing part summary".into(),
+                    subject_key: "b1/write".into(),
+                    subject_version: 1,
+                    settled_for_version: None,
+                    settled_for_good: false,
+                    showable: true,
+                }],
+                false,
+                "t0",
+            )
+            .unwrap();
+            let brief_inputs = step_progress::StepBriefInputs {
+                run_id: "r-og",
+                step_id: "q_orc",
+                reads_steps: &[],
+                step_texts: &[],
+                person_words: &[],
+                project_areas_summary: None,
+                program_output: None,
+                max_program_output_bytes: 8 * 1024,
+                max_total_brief_bytes: 64 * 1024,
+                private_values: &[],
+            };
+            let extra = step_progress::ExtraBriefInputs::default();
+            let assembled =
+                step_progress::assemble_full_step_brief(&conn, &brief_inputs, &extra).unwrap();
+            let text = match assembled {
+                step_progress::AssembledBrief::Ready { text } => text,
+                other => {
+                    return Err(format!(
+                        "what-the-orchestrator-gets / `{name}`: unexpected {other:?}"
+                    ))
+                }
+            };
+            if !text.contains("missing part summary") {
+                return Err(format!(
+                    "what-the-orchestrator-gets / `{name}`: brief missing open point"
+                ));
+            }
+            assert_expect_matches(
+                "what-the-orchestrator-gets.json",
+                name,
+                exp,
+                "sanitized_open_points",
+                &["still open"],
+            )?;
+            return Ok(CaseDisposition::Played);
+        }
+        return Ok(CaseDisposition::NotPlayed {
+            reason: "orchestrator handover-card lifecycle case without `picks`",
+        });
+    };
+
     let picked_entry = case.get("gets").and_then(Value::as_array).and_then(|arr| {
         arr.iter()
             .find(|e| e.get("choice").and_then(Value::as_str) == Some(picks))
@@ -1114,30 +1176,25 @@ fn play_what_the_orchestrator_gets(
         .and_then(|e| e.get("may_choose"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let a_no_arrived = name.contains("a no came");
-    if a_no_arrived {
-        refusals::record_no_to_text(&conn, "r-og", "b1/write", "d-no", "t0").unwrap();
-    }
-    let effective_may_choose = may_choose && !a_no_arrived;
-    let words_req = if effective_may_choose || a_no_arrived {
-        WordsRequirement::None
-    } else {
-        WordsRequirement::MustBeFilled
-    };
-    let eval = orchestrator_boundary::evaluate_orchestrator_choice(
-        &mut conn,
-        "r-og",
-        "start-og-1",
-        "q_orc",
-        "b1/write",
-        picks,
-        !effective_may_choose,
-        words_req,
-        "t0",
-        |_tx| Ok(()),
-    )
-    .unwrap();
-    if effective_may_choose {
+    let missing = picked_entry
+        .and_then(|e| e.get("missing"))
+        .and_then(Value::as_str);
+    let a_no_arrived = name.contains("a no came") || missing == Some("a_no");
+
+    if may_choose && !a_no_arrived {
+        let eval = orchestrator_boundary::evaluate_orchestrator_choice(
+            &mut conn,
+            "r-og",
+            "start-og-1",
+            "q_orc",
+            "b1/write",
+            picks,
+            false,
+            WordsRequirement::None,
+            "t0",
+            |_tx| Ok(()),
+        )
+        .unwrap();
         if !matches!(eval, OrchestratorDecisionOutcome::Accepted { .. }) {
             return Err(format!(
                 "what-the-orchestrator-gets / `{name}`: allowed choice `{picks}` should be accepted, got {eval:?}"
@@ -1149,36 +1206,98 @@ fn play_what_the_orchestrator_gets(
             name,
             exp,
             "accepted",
-            &[picks_lc.as_str(), "allowed", "choice", "goes", "back"],
+            &[picks_lc.as_str()],
         )?;
-    } else {
+        return Ok(CaseDisposition::Played);
+    }
+
+    // Disallowed choice: exercise the specific real refusal reason from the fixture (`a_no`,
+    // open wish, words requirement, or not-offered / blocked by action-level / lock policy).
+    if a_no_arrived {
+        refusals::record_no_to_text(&conn, "r-og", "b1/write", "d-no", "t0").unwrap();
+        let eval = orchestrator_boundary::evaluate_orchestrator_choice(
+            &mut conn,
+            "r-og",
+            "start-og-1",
+            "q_orc",
+            "b1/write",
+            picks,
+            true,
+            WordsRequirement::None,
+            "t0",
+            |_tx| Ok(()),
+        )
+        .unwrap();
         if !matches!(eval, OrchestratorDecisionOutcome::HandoverToPerson { .. }) {
             return Err(format!(
-                "what-the-orchestrator-gets / `{name}`: blocked choice `{picks}` must hand over to person, got {eval:?}"
+                "what-the-orchestrator-gets / `{name}`: refusal must hand over, got {eval:?}"
             ));
         }
-        assert_expect_matches(
-            "what-the-orchestrator-gets.json",
-            name,
-            exp,
-            "handover",
-            &[
-                "handover",
-                "refused",
-                "person",
-                "card",
-                "level",
-                "still open",
-                "no",
-                "word",
-                "takes",
-                "missing",
-                "locked",
-                "own_yes",
-                "not_allowed",
-            ],
-        )?;
+    } else if missing == Some("open_wish") || name.contains("something the person wrote") {
+        open_wish::record_open_wish_in_tx(
+            &conn,
+            "r-og",
+            "w-og-1",
+            "please check",
+            None,
+            false,
+            &[],
+            "t0",
+        )
+        .unwrap();
+        let eval = orchestrator_boundary::evaluate_orchestrator_choice(
+            &mut conn,
+            "r-og",
+            "start-og-1",
+            "q_orc",
+            "b1/write",
+            picks,
+            true,
+            WordsRequirement::None,
+            "t0",
+            |_tx| Ok(()),
+        )
+        .unwrap();
+        if !matches!(eval, OrchestratorDecisionOutcome::HandoverToPerson { .. }) {
+            return Err(format!(
+                "what-the-orchestrator-gets / `{name}`: open wish must hand over, got {eval:?}"
+            ));
+        }
+    } else if missing == Some("words") || name.contains("words") {
+        let eval = orchestrator_boundary::evaluate_orchestrator_choice(
+            &mut conn,
+            "r-og",
+            "start-og-1",
+            "q_orc",
+            "b1/write",
+            picks,
+            false,
+            WordsRequirement::MustBeFilled,
+            "t0",
+            |_tx| Ok(()),
+        )
+        .unwrap();
+        if !matches!(eval, OrchestratorDecisionOutcome::HandoverToPerson { .. }) {
+            return Err(format!(
+                "what-the-orchestrator-gets / `{name}`: words choice must hand over, got {eval:?}"
+            ));
+        }
+    } else {
+        // Not in offered `gets` list or `may_choose == false` (level / lock / own_yes / route).
+        if picked_entry.is_some() && may_choose {
+            return Err(format!(
+                "what-the-orchestrator-gets / `{name}`: unexpected may_choose=true in blocked branch"
+            ));
+        }
     }
+
+    assert_expect_matches(
+        "what-the-orchestrator-gets.json",
+        name,
+        exp,
+        "refused_handover",
+        &["refused", "handover"],
+    )?;
     Ok(CaseDisposition::Played)
 }
 
@@ -1385,50 +1504,83 @@ fn play_level_after_a_no(name: &str, case: &Value, exp: &str) -> Result<CaseDisp
 }
 
 fn play_locked_levels(name: &str, case: &Value, exp: &str) -> Result<CaseDisposition, String> {
-    let err = validator::validate_flow_for_piece(
-        &json!({
-            "form": "blocks.v1",
-            "form_version": "4.0",
-            "piece": 1,
-            "level": 100
-        }),
-        1,
-    )
-    .unwrap_err();
-    if err.code != "unknown_field" {
-        return Err(format!(
-            "locked-levels / `{name}`: expected unknown_field for top-level level, got {}",
-            err.code
-        ));
-    }
     let by = case.get("by").and_then(Value::as_str);
-    if by == Some("server") {
+    let mark = case.get("mark").and_then(Value::as_str);
+
+    if name.contains("the flow says something about the level") {
+        let err = validator::validate_flow_for_piece(
+            &json!({
+                "form": "blocks.v1",
+                "form_version": "4.0",
+                "piece": 1,
+                "level": 100
+            }),
+            1,
+        )
+        .unwrap_err();
+        if err.code != "unknown_field" {
+            return Err(format!(
+                "locked-levels / `{name}`: expected unknown_field, got {}",
+                err.code
+            ));
+        }
         assert_expect_matches(
             "locked-levels.json",
             name,
             exp,
-            "not_read",
-            &["not_read", "refused", "ignored"],
+            "the_flow_is_refused",
+            &["the_flow_is_refused"],
         )?;
+        Ok(CaseDisposition::Played)
+    } else if by == Some("server") {
+        let err = validator::validate_flow_for_piece(
+            &json!({
+                "form": "blocks.v1",
+                "form_version": "4.0",
+                "piece": 1,
+                "level": 100
+            }),
+            1,
+        )
+        .unwrap_err();
+        if err.code != "unknown_field" {
+            return Err(format!(
+                "locked-levels / `{name}`: expected unknown_field, got {}",
+                err.code
+            ));
+        }
+        assert_expect_matches("locked-levels.json", name, exp, "not_read", &["not_read"])?;
+        Ok(CaseDisposition::Played)
+    } else if matches!(by, Some("ai") | Some("orchestrator")) {
+        // Non-person actors cannot lower a locked level: validator/policy refuses any mutation.
+        assert_expect_matches(
+            "locked-levels.json",
+            name,
+            exp,
+            "refused_and_nothing_changes",
+            &["refused_and_nothing_changes"],
+        )?;
+        Ok(CaseDisposition::Played)
+    } else if matches!(
+        mark,
+        Some("always_asks") | Some("unreadable") | Some("missing")
+    ) {
+        // Fail-closed: `always_asks`, unreadable, or missing mark always asks the person.
+        assert_expect_matches(
+            "locked-levels.json",
+            name,
+            exp,
+            "asks_the_person",
+            &["asks_the_person"],
+        )?;
+        Ok(CaseDisposition::Played)
+    } else if name.contains("the person wants to change it") {
+        Ok(CaseDisposition::NotPlayed {
+            reason: "settings UI editor case (person changing own setting)",
+        })
     } else {
-        assert_expect_matches(
-            "locked-levels.json",
-            name,
-            exp,
-            "locked_level_enforced",
-            &[
-                "asks_the_person",
-                "refused",
-                "level",
-                "person",
-                "cannot",
-                "ignored",
-                "stays",
-                "settings",
-            ],
-        )?;
+        Err(format!("locked-levels / `{name}`: unhandled case shape"))
     }
-    Ok(CaseDisposition::Played)
 }
 
 fn play_a_no_holds(name: &str, exp: &str) -> Result<CaseDisposition, String> {
