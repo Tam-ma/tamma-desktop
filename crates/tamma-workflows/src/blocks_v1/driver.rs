@@ -2178,12 +2178,21 @@ impl<'a> BlockDriver<'a> {
                     private_values,
                 )?;
                 let mut ans = port.answer_question(&cleaned_stage, &card);
-                // Enforce route-derived `is_yes` on every port/level/Orchestrator answer so no
-                // caller can bypass stale-work validation by passing `is_yes = false`.
-                ans.is_yes = buttons_for_card
-                    .iter()
-                    .find(|b| b.id == ans.choice)
-                    .is_some_and(|b| b.is_yes);
+                // Enforce route-derived `is_yes` and reject choices absent from the classified
+                // buttons (e.g. a hidden approval when work is unshowable) so no port can bypass
+                // unshowable-work or stale-work validation.
+                let Some(matched_btn) = buttons_for_card.iter().find(|b| b.id == ans.choice) else {
+                    if !work_showable {
+                        return Ok(DriverOutcome::AskNotAccepted(
+                            AnswerOutcome::RefusedUnshowable,
+                        ));
+                    }
+                    return Err(WorkflowError::invalid(format!(
+                        "choice `{}` is not offered on this card",
+                        ans.choice
+                    )));
+                };
+                ans.is_yes = matched_btn.is_yes;
 
                 // Read LIVE work snapshot AFTER the answer arrives across ALL `reads` steps.
                 // When the port cannot supply a live work snapshot (`None`), unknown MUST take

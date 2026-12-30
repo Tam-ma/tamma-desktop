@@ -1796,6 +1796,11 @@ impl Workflows {
                                     "message": "Give a direction is not offered in a block with several results or state fields.",
                                 }));
                             }
+                            if driver::load_driver_state(&tx, &saved_card.run_id)?.is_none() {
+                                return Err(WorkflowError::invalid(
+                                    "cannot apply Give a direction without saved driver state",
+                                ));
+                            }
                             let raw_w = raw_words_opt.unwrap_or_default();
                             let wid =
                                 format!("dir:{}:{}", saved_card.step_id, uuid::Uuid::new_v4());

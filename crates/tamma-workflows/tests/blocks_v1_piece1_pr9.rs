@@ -1158,7 +1158,8 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
 
 #[test]
 fn piece1_pr9d_all_items_behavioral_proof() {
-    let (tmp, wf) = open_wf();
+    let tmp = tempfile::tempdir().unwrap();
+    let wf = open_wf(tmp.path());
     let db_path = tmp.path().join("workflows.sqlite");
 
     let make_rich_block = |run_id: &str| ServerBlock {
