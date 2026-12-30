@@ -142,6 +142,7 @@ pub fn audit_transcript(
 ) -> Vec<ObserverViolation> {
     let mut violations = Vec::new();
     let mut pending_shown_questions: HashSet<&str> = HashSet::new();
+    let mut pending_shown_by_card: HashMap<&str, &str> = HashMap::new();
     let mut latest_shown_points_by_card: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut card_meta: HashMap<&str, (ObservedCardKind, HashSet<&str>)> = HashMap::new();
     let mut fresh_refusal_checks: HashSet<&str> = HashSet::new();
@@ -156,6 +157,7 @@ pub fn audit_transcript(
             } => {
                 if let Some(qid) = question_id.as_deref() {
                     pending_shown_questions.insert(qid);
+                    pending_shown_by_card.insert(card_id.as_str(), qid);
                 }
                 let mut set = HashSet::with_capacity(shown_open_point_ids.len());
                 for pid in shown_open_point_ids {
@@ -172,6 +174,7 @@ pub fn audit_transcript(
             } => {
                 if let Some(qid) = question_id.as_deref() {
                     pending_shown_questions.insert(qid);
+                    pending_shown_by_card.insert(card_id.as_str(), qid);
                 }
                 let mut pts = HashSet::with_capacity(shown_open_point_ids.len());
                 for pid in shown_open_point_ids {
@@ -219,8 +222,15 @@ pub fn audit_transcript(
                 question_was_locked,
                 card_required,
             } => {
-                let was_shown = pending_shown_questions.remove(question_id.as_str());
-                if *card_required && !was_shown {
+                // Verify card_id matches the shown question so a mismatched card_id cannot evade
+                // refusal derivation or card-presence verification.
+                let matched_card = pending_shown_by_card
+                    .remove(card_id.as_str())
+                    .is_some_and(|qid| qid == question_id.as_str());
+                if matched_card {
+                    pending_shown_questions.remove(question_id.as_str());
+                }
+                if *card_required && !matched_card {
                     violations.push(ObserverViolation::QuestionAnsweredWithoutCard {
                         question_id: question_id.clone(),
                     });

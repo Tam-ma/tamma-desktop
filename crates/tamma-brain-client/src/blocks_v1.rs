@@ -4,9 +4,12 @@
 //! Rules enforced here:
 //! - Server capabilities are queried fresh per connection (never cached forever) because the
 //!   server can be rolled back to an older version while a run is open.
-//! - `POST /v1/workflows/active` sends `"blocks_v1": true` and `"computer"` ONLY when the server
+//! - `POST /v1/workflows/active` via [`BlocksV1Client::active_runs_fresh`] probes capabilities
+//!   fresh on every call and includes `"blocks_v1": true` and `"computer"` ONLY when the server
 //!   currently advertises `blocks_v1`; otherwise sends ONLY `device_id`, `thread_id`, `project_id`
 //!   so older servers that reject unknown fields with HTTP 400 continue working normally.
+//! - Supports optional seat bearer (`Authorization`) and device-bound `DPoP` headers matching
+//!   existing Brain gateway authentication.
 //! - `POST /v1/runs/start`:
 //!   - `no_block_version` -> [`RunsStartOutcome::FallBackToOldWay`].
 //!   - HTTP 404 without an error code -> [`RunsStartOutcome::FallBackToOldWay`] ONLY when
@@ -20,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{BrainClientError, BrainResult};
-use crate::protocol::{ActiveRunsRequest, CLIENT_CAPABILITIES_HEADER};
+use crate::protocol::{ActiveRunsRequest, CLIENT_CAPABILITIES_HEADER, DPOP_HEADER};
 
 /// Wire paths for `blocks.v1` runs.
 pub mod runs_paths {
@@ -38,6 +41,13 @@ pub enum ServerBlocksSupport {
     Supported,
     NotSupported,
     Unreadable,
+}
+
+/// Optional bearer + device-bound DPoP credentials attached to Brain gateway requests.
+#[derive(Debug, Clone, Default)]
+pub struct RequestAuth {
+    pub bearer_token: Option<String>,
+    pub dpop_proof: Option<String>,
 }
 
 /// Request body for `POST /v1/runs/start`.
@@ -115,6 +125,7 @@ pub struct BlocksV1Client {
     base_url: String,
     http: reqwest::Client,
     client_capabilities_header: Option<String>,
+    auth: RequestAuth,
 }
 
 impl BlocksV1Client {
@@ -124,15 +135,28 @@ impl BlocksV1Client {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             http: reqwest::Client::new(),
             client_capabilities_header,
+            auth: RequestAuth::default(),
         }
     }
 
-    fn apply_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    /// Attaches seat bearer token and device-bound DPoP proof headers for gateway authentication.
+    #[must_use]
+    pub fn with_auth(mut self, auth: RequestAuth) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    fn apply_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(caps) = &self.client_capabilities_header {
-            req.header(CLIENT_CAPABILITIES_HEADER, caps)
-        } else {
-            req
+            req = req.header(CLIENT_CAPABILITIES_HEADER, caps);
         }
+        if let Some(bearer) = &self.auth.bearer_token {
+            req = req.header("authorization", format!("DPoP {bearer}"));
+        }
+        if let Some(dpop) = &self.auth.dpop_proof {
+            req = req.header(DPOP_HEADER, dpop);
+        }
+        req
     }
 
     /// Probes the server's capabilities fresh on this connection (never cached).
@@ -162,6 +186,19 @@ impl BlocksV1Client {
         } else {
             ServerBlocksSupport::NotSupported
         }
+    }
+
+    /// Probes capabilities fresh on this connection and then calls `POST /v1/workflows/active`,
+    /// guaranteeing stale cached capabilities can never leak `blocks_v1`/`computer` after a
+    /// server rollback.
+    pub async fn active_runs_fresh(
+        &self,
+        base: &ActiveRunsRequest,
+        computer_id: &str,
+    ) -> BrainResult<(ServerBlocksSupport, Value)> {
+        let support = self.probe_server_capabilities().await;
+        let body = self.active_runs_gated(base, support, computer_id).await?;
+        Ok((support, body))
     }
 
     /// Calls `POST /v1/workflows/active`, including `"blocks_v1": true` and `"computer"` ONLY when
@@ -196,7 +233,7 @@ impl BlocksV1Client {
         if !status.is_success() {
             return Err(BrainClientError::Api {
                 status: status.as_u16(),
-                code: "active_runs_failed".into(),
+                code: None,
                 message: resp.text().await.unwrap_or_default(),
                 retry_after_ms: None,
             });

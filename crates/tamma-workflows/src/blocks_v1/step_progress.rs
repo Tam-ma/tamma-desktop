@@ -22,6 +22,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             orc_help_count INTEGER NOT NULL DEFAULT 0,
             last_orc_help_digest TEXT,
             last_blocked_text TEXT,
+            awaiting_missing_document INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL,
             PRIMARY KEY (run_id, step_id)
         );
@@ -35,6 +36,17 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             PRIMARY KEY (run_id, seq)
         );",
     )?;
+    let has_col: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('blocks_v1_step_tries') WHERE name = 'awaiting_missing_document'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_col == 0 {
+        conn.execute(
+            "ALTER TABLE blocks_v1_step_tries ADD COLUMN awaiting_missing_document INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -46,6 +58,7 @@ pub struct StepTryState {
     pub orc_help_count: u32,
     pub last_orc_help_digest: Option<String>,
     pub last_blocked_text: Option<String>,
+    pub awaiting_missing_document: bool,
 }
 
 /// Reads the durable try state for `(run_id, step_id)`.
@@ -53,7 +66,7 @@ pub fn get_step_try_state(conn: &Connection, run_id: &str, step_id: &str) -> Res
     let row: Option<StepTryState> = conn
         .query_row(
             "SELECT try_count, last_content_digest, orc_help_count, last_orc_help_digest,
-                    last_blocked_text
+                    last_blocked_text, awaiting_missing_document
              FROM blocks_v1_step_tries
              WHERE run_id = ?1 AND step_id = ?2",
             params![run_id, step_id],
@@ -66,6 +79,7 @@ pub fn get_step_try_state(conn: &Connection, run_id: &str, step_id: &str) -> Res
                     orc_help_count: u32::try_from(ohc).unwrap_or(u32::MAX),
                     last_orc_help_digest: r.get(3)?,
                     last_blocked_text: r.get(4)?,
+                    awaiting_missing_document: r.get::<_, i64>(5)? != 0,
                 })
             },
         )
@@ -76,7 +90,46 @@ pub fn get_step_try_state(conn: &Connection, run_id: &str, step_id: &str) -> Res
         orc_help_count: 0,
         last_orc_help_digest: None,
         last_blocked_text: None,
+        awaiting_missing_document: false,
     }))
+}
+
+/// Durably sets or clears `awaiting_missing_document` for `(run_id, step_id)` so the
+/// `done_when: document` retry safeguard (`077-failure-back`) survives restarts and is isolated per
+/// run.
+pub fn set_awaiting_missing_document(
+    conn: &mut Connection,
+    run_id: &str,
+    step_id: &str,
+    awaiting: bool,
+    now: &str,
+) -> Result<()> {
+    global_run_locks().with_lock(run_id, || -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prev = get_step_try_state(&tx, run_id, step_id)?;
+        tx.execute(
+            "INSERT INTO blocks_v1_step_tries (
+                run_id, step_id, try_count, last_content_digest, orc_help_count,
+                last_orc_help_digest, last_blocked_text, awaiting_missing_document, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(run_id, step_id) DO UPDATE SET
+                awaiting_missing_document = excluded.awaiting_missing_document,
+                updated_at = excluded.updated_at",
+            params![
+                run_id,
+                step_id,
+                i64::from(prev.try_count),
+                prev.last_content_digest,
+                i64::from(prev.orc_help_count),
+                prev.last_orc_help_digest,
+                prev.last_blocked_text,
+                i64::from(awaiting),
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
 }
 
 /// Outcome of recording a step attempt (including unusable check tries).
