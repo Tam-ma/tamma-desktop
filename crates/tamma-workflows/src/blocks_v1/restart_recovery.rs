@@ -23,7 +23,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
-use crate::error::Result;
+use crate::error::{Result, WorkflowError};
 
 use super::one_move::{self, global_run_locks};
 use super::SUPPORTED_BLOCKS_V1_PIECE;
@@ -39,34 +39,120 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             updated_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS blocks_v1_sent_starts (
-            run_id TEXT PRIMARY KEY,
+            work_key TEXT NOT NULL,
             flow TEXT NOT NULL,
-            sent_at TEXT NOT NULL
+            run_id TEXT NOT NULL,
+            cleared INTEGER NOT NULL DEFAULT 0,
+            sent_at TEXT NOT NULL,
+            PRIMARY KEY (work_key, flow)
         );",
     )?;
+    // Migrate earlier installations whose `blocks_v1_sent_starts` lacked `work_key` / `cleared`
+    // (safe while `SUPPORTED_BLOCKS_V1_PIECE == 0` with no production rows).
+    let mut has_work_key = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(blocks_v1_sent_starts)")?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in cols {
+            if col? == "work_key" {
+                has_work_key = true;
+                break;
+            }
+        }
+    }
+    if !has_work_key {
+        conn.execute_batch(
+            "DROP TABLE blocks_v1_sent_starts;
+            CREATE TABLE blocks_v1_sent_starts (
+                work_key TEXT NOT NULL,
+                flow TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                cleared INTEGER NOT NULL DEFAULT 0,
+                sent_at TEXT NOT NULL,
+                PRIMARY KEY (work_key, flow)
+            );",
+        )?;
+    }
     Ok(())
 }
 
-/// Durably records BEFORE `POST /v1/runs/start` goes out that `run_id` has been sent once.
-/// Survives restarts so an already-sent start never falls back to the old way.
-pub fn record_start_sent(conn: &mut Connection, run_id: &str, flow: &str, now: &str) -> Result<()> {
-    global_run_locks().with_lock(run_id, || -> Result<()> {
+/// Durably records BEFORE `POST /v1/runs/start` goes out that a start for `(work_key, flow)` with
+/// `run_id` has been sent once. Survives restarts so an already-sent start never falls back to the
+/// old way — even under a new `run_id` — until the person ends it or the server clearly refuses it.
+///
+/// Refuses to overwrite a different unresolved (`cleared = 0`) `run_id` for the same `(work_key, flow)`.
+pub fn record_start_sent(
+    conn: &mut Connection,
+    work_key: &str,
+    flow: &str,
+    run_id: &str,
+    now: &str,
+) -> Result<()> {
+    let lock_key = format!("work:{work_key}:{flow}");
+    global_run_locks().with_lock(&lock_key, || -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT run_id, cleared FROM blocks_v1_sent_starts
+                 WHERE work_key = ?1 AND flow = ?2",
+                params![work_key, flow],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((prev_run_id, cleared)) = existing {
+            if cleared == 0 {
+                if prev_run_id == run_id {
+                    return Ok(());
+                }
+                return Err(WorkflowError::invalid(format!(
+                    "unresolved sent start `{prev_run_id}` already exists for ({work_key}, {flow})"
+                )));
+            }
+        }
         tx.execute(
-            "INSERT OR IGNORE INTO blocks_v1_sent_starts (run_id, flow, sent_at)
-             VALUES (?1, ?2, ?3)",
-            params![run_id, flow, now],
+            "INSERT INTO blocks_v1_sent_starts (work_key, flow, run_id, cleared, sent_at)
+             VALUES (?1, ?2, ?3, 0, ?4)
+             ON CONFLICT(work_key, flow) DO UPDATE SET
+                 run_id = excluded.run_id,
+                 cleared = 0,
+                 sent_at = excluded.sent_at
+             WHERE blocks_v1_sent_starts.cleared = 1",
+            params![work_key, flow, run_id, now],
         )?;
         tx.commit()?;
         Ok(())
     })
 }
 
-/// Returns `true` if `run_id` was ever sent via `POST /v1/runs/start` (persisted on disk).
+/// Marks an unresolved sent start for `(work_key, flow, run_id)` as cleared after the person
+/// explicitly ends it or the server gives a clear refusal. Scoped to `run_id` so a stale clearance
+/// can never clear a newer start.
+pub fn clear_sent_start(
+    conn: &mut Connection,
+    work_key: &str,
+    flow: &str,
+    run_id: &str,
+    now: &str,
+) -> Result<()> {
+    let lock_key = format!("work:{work_key}:{flow}");
+    global_run_locks().with_lock(&lock_key, || -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE blocks_v1_sent_starts
+             SET cleared = 1, sent_at = ?4
+             WHERE work_key = ?1 AND flow = ?2 AND run_id = ?3",
+            params![work_key, flow, run_id, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Returns `true` if `run_id` has an unresolved sent start persisted on disk.
 pub fn was_start_ever_sent(conn: &Connection, run_id: &str) -> Result<bool> {
     let row: Option<String> = conn
         .query_row(
-            "SELECT run_id FROM blocks_v1_sent_starts WHERE run_id = ?1",
+            "SELECT run_id FROM blocks_v1_sent_starts WHERE run_id = ?1 AND cleared = 0",
             params![run_id],
             |r| r.get(0),
         )
@@ -74,19 +160,34 @@ pub fn was_start_ever_sent(conn: &Connection, run_id: &str) -> Result<bool> {
     Ok(row.is_some())
 }
 
-/// Returns `true` ONLY when `run_id` may start the old way:
-/// - NEVER if `was_start_ever_sent(conn, run_id)` is `true` (not after switch-off, not when
-///   `blocks_v1` disappears from capabilities, not after a restart).
+/// Returns `true` if `(work_key, flow)` has an unresolved sent start persisted on disk.
+pub fn has_unresolved_sent_start(conn: &Connection, work_key: &str, flow: &str) -> Result<bool> {
+    let row: Option<String> = conn
+        .query_row(
+            "SELECT run_id FROM blocks_v1_sent_starts
+             WHERE work_key = ?1 AND flow = ?2 AND cleared = 0",
+            params![work_key, flow],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(row.is_some())
+}
+
+/// Returns `true` ONLY when `(work_key, flow)` may start the old way:
+/// - NEVER if `has_unresolved_sent_start(conn, work_key, flow)` is `true` (not after switch-off,
+///   not when `blocks_v1` disappears from capabilities, not after a restart, and not under a
+///   fresh `run_id` for the same work).
 /// - NEVER if the flow's catalog entry has a `form_version`.
 pub fn may_start_old_way(
     conn: &Connection,
-    run_id: &str,
+    work_key: &str,
+    flow: &str,
     catalog_entry_has_form_version: bool,
 ) -> Result<bool> {
     if catalog_entry_has_form_version {
         return Ok(false);
     }
-    Ok(!was_start_ever_sent(conn, run_id)?)
+    Ok(!has_unresolved_sent_start(conn, work_key, flow)?)
 }
 
 /// Server's current `blocks_v1` capability state, read fresh per connection.
@@ -278,7 +379,9 @@ pub enum RestartDecision {
     WaitForOldAiCard { buttons: Vec<OldAiCardButton> },
     /// A late-no card is open: wait before sending any report or starting work (test 32).
     WaitForLateNoCard,
-    /// Persisted stop button: send `stopped` report (never start work).
+    /// Persisted Stop button press: ONLY `end` goes out (never start work, never send a report).
+    SendEnd,
+    /// Persisted "Stop it" on the late-no card: report `stopped` for the open block (CONTRACT line 98).
     SendStoppedReport,
     /// A kept report (e.g. after HTTP 426) is ready to be sent (test 26).
     SendKeptReport { report_json: String },
@@ -319,15 +422,20 @@ pub fn decide_after_restart(
             return Ok(RestartDecision::AskWhereFirst);
         }
 
-        // Persisted stop takes precedence over everything else.
+        // Single source of truth for stop / late-no / pending-report routing (`one_move::next_outbound_action`).
         let move_state = one_move::load_state(&tx, run_id)?;
-        if move_state.stopped_by_person || move_state.late_no_stop_pressed {
-            return Ok(RestartDecision::SendStoppedReport);
-        }
-
-        // Late-no hold blocks sending any report until resolved.
-        if move_state.late_no_hold {
-            return Ok(RestartDecision::WaitForLateNoCard);
+        match one_move::next_outbound_action(&move_state) {
+            one_move::OutboundAction::SendEnd => return Ok(RestartDecision::SendEnd),
+            one_move::OutboundAction::SendStoppedReport => {
+                return Ok(RestartDecision::SendStoppedReport);
+            }
+            one_move::OutboundAction::HoldForLateNoCard => {
+                return Ok(RestartDecision::WaitForLateNoCard);
+            }
+            one_move::OutboundAction::SendSavedReport(report_json) => {
+                return Ok(RestartDecision::SendKeptReport { report_json });
+            }
+            one_move::OutboundAction::None => {}
         }
 
         // Check for a kept report (e.g. from HTTP 426) that has not yet been confirmed sent.

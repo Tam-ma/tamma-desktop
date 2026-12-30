@@ -42,6 +42,7 @@ pub struct RunnerFaults {
     pub skip_card_before_answer: bool,
     pub omit_open_points_from_card: bool,
     pub leak_private_text_on_wire: bool,
+    pub send_report_before_persisting_in_flight: bool,
 }
 
 impl RunnerFaults {
@@ -52,6 +53,7 @@ impl RunnerFaults {
             skip_card_before_answer: false,
             omit_open_points_from_card: false,
             leak_private_text_on_wire: false,
+            send_report_before_persisting_in_flight: false,
         }
     }
 }
@@ -183,15 +185,34 @@ impl<'a> BlockRunner<'a> {
         }
     }
 
-    /// THE SINGLE PRE-STEP GATE: every step of every kind MUST pass through here first.
+    /// THE SINGLE PRE-STEP GATE: every step of every kind (`task`, `check`, `ask`, `look`,
+    /// `record`, and sub-`part`) MUST pass through here first.
     ///
-    /// Priority order:
-    /// 1. Persisted stop (`stopped_by_person` / `late_no_stop_pressed`) -> `SendStoppedReport`.
-    /// 2. Persisted late-no hold (`late_no_hold`) -> `WaitForLateNoCard`.
-    /// 3. Unresolved saved or in-flight report (`pending_report` / `report_in_flight`) ->
+    /// Priority order (delegating to `one_move::next_outbound_action`):
+    /// 1. Persisted Stop button (`stopped_by_person`) -> `SendEnd`.
+    /// 2. Persisted late-no "Stop it" (`late_no_stop_pressed`) -> `SendStoppedReport`.
+    /// 3. Persisted late-no hold (`late_no_hold`) -> `WaitForLateNoCard`.
+    /// 4. Unresolved saved or in-flight report (`pending_report` / `report_in_flight`) ->
     ///    `SendKeptReport` (new work NEVER begins while a report is unresolved).
-    /// 4. Restart recovery (`decide_after_restart`: server capabilities, unfinished AI, `where`).
-    /// 5. Piece-2 private-places hook (`check_private_places_hook`).
+    /// 5. Restart recovery (`decide_after_restart`: server capabilities, unfinished AI, `where`).
+    /// 6. Piece-2 private-places hook (`check_private_places_hook`).
+    pub fn check_pre_step_gate(
+        &mut self,
+        run_id: &str,
+        step_id: &str,
+        server_caps: ServerCapabilitiesState,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+    ) -> Result<Option<RunnerStepOutcome>> {
+        self.pre_step_gate(
+            run_id,
+            step_id,
+            server_caps,
+            where_checked_this_session,
+            old_ai_confirmed_gone,
+        )
+    }
+
     fn pre_step_gate(
         &mut self,
         run_id: &str,
@@ -201,20 +222,35 @@ impl<'a> BlockRunner<'a> {
         old_ai_confirmed_gone: bool,
     ) -> Result<Option<RunnerStepOutcome>> {
         let move_state = one_move::load_state(self.conn, run_id)?;
-        let saved_report_may_be_out =
-            move_state.pending_report.is_some() || move_state.report_in_flight;
-
-        if move_state.stopped_by_person || move_state.late_no_stop_pressed {
-            return Ok(Some(RunnerStepOutcome::BlockedByGate(
-                RestartDecision::SendStoppedReport,
-            )));
+        match one_move::next_outbound_action(&move_state) {
+            one_move::OutboundAction::SendEnd => {
+                return Ok(Some(RunnerStepOutcome::BlockedByGate(
+                    RestartDecision::SendEnd,
+                )));
+            }
+            one_move::OutboundAction::SendStoppedReport => {
+                return Ok(Some(RunnerStepOutcome::BlockedByGate(
+                    RestartDecision::SendStoppedReport,
+                )));
+            }
+            one_move::OutboundAction::HoldForLateNoCard => {
+                return Ok(Some(RunnerStepOutcome::BlockedByGate(
+                    RestartDecision::WaitForLateNoCard,
+                )));
+            }
+            one_move::OutboundAction::SendSavedReport(report_json) => {
+                self.observed.push(ObservedEvent::RestartObserved {
+                    saved_report_may_be_out: true,
+                    where_asked_before_work: where_checked_this_session,
+                    new_work_started: false,
+                });
+                return Ok(Some(RunnerStepOutcome::BlockedByGate(
+                    RestartDecision::SendKeptReport { report_json },
+                )));
+            }
+            one_move::OutboundAction::None => {}
         }
-        if move_state.late_no_hold {
-            return Ok(Some(RunnerStepOutcome::BlockedByGate(
-                RestartDecision::WaitForLateNoCard,
-            )));
-        }
-        if saved_report_may_be_out {
+        if move_state.report_in_flight {
             self.observed.push(ObservedEvent::RestartObserved {
                 saved_report_may_be_out: true,
                 where_asked_before_work: where_checked_this_session,
@@ -222,7 +258,7 @@ impl<'a> BlockRunner<'a> {
             });
             return Ok(Some(RunnerStepOutcome::BlockedByGate(
                 RestartDecision::SendKeptReport {
-                    report_json: move_state.pending_report.unwrap_or_default(),
+                    report_json: String::new(),
                 },
             )));
         }
@@ -600,31 +636,10 @@ impl<'a> BlockRunner<'a> {
         Ok(RunnerStepOutcome::AskEvaluated(outcome))
     }
 
-    /// Recursively scrubs string values inside a JSON `Value` without mutating object keys or
-    /// structural JSON syntax.
+    /// Delegates to the single outbound cleaning entrypoint [`safety::clean_json_value_everywhere`]
+    /// so both object keys and string values are cleaned everywhere.
     fn scrub_json_values(val: &Value, private_values: &[String]) -> Result<Value> {
-        match val {
-            Value::String(s) => Ok(Value::String(
-                safety::scan_and_clean(s, private_values)
-                    .map_err(|e| WorkflowError::invalid(e.reason))?
-                    .text,
-            )),
-            Value::Array(arr) => {
-                let mut out = Vec::with_capacity(arr.len());
-                for item in arr {
-                    out.push(Self::scrub_json_values(item, private_values)?);
-                }
-                Ok(Value::Array(out))
-            }
-            Value::Object(map) => {
-                let mut out = serde_json::Map::with_capacity(map.len());
-                for (k, v) in map {
-                    out.insert(k.clone(), Self::scrub_json_values(v, private_values)?);
-                }
-                Ok(Value::Object(out))
-            }
-            other => Ok(other.clone()),
-        }
+        safety::clean_json_value_everywhere(val, private_values)
     }
 
     /// Evaluates block completion and saves the full `RunsReportRequest`-shaped payload durably
@@ -722,13 +737,26 @@ impl<'a> BlockRunner<'a> {
         };
 
         let saved_state = one_move::save_pending_report(self.conn, run_id, &wire_body, now)?;
-        if saved_state.stopped_by_person
-            || saved_state.late_no_stop_pressed
-            || saved_state.pending_report.is_none()
-        {
-            return Ok(RunnerStepOutcome::BlockedByGate(
-                RestartDecision::SendStoppedReport,
-            ));
+        match one_move::next_outbound_action(&saved_state) {
+            one_move::OutboundAction::SendEnd => {
+                return Ok(RunnerStepOutcome::BlockedByGate(RestartDecision::SendEnd));
+            }
+            one_move::OutboundAction::SendStoppedReport => {
+                return Ok(RunnerStepOutcome::BlockedByGate(
+                    RestartDecision::SendStoppedReport,
+                ));
+            }
+            one_move::OutboundAction::HoldForLateNoCard => {
+                return Ok(RunnerStepOutcome::BlockedByGate(
+                    RestartDecision::WaitForLateNoCard,
+                ));
+            }
+            one_move::OutboundAction::None => {
+                return Ok(RunnerStepOutcome::BlockedByGate(
+                    RestartDecision::SendStoppedReport,
+                ));
+            }
+            one_move::OutboundAction::SendSavedReport(_) => {}
         }
 
         self.observed.push(ObservedEvent::WirePayloadSent {

@@ -25,7 +25,9 @@ use tamma_workflows::blocks_v1::one_move::{self, BegunState, LateNoOutcome, Outb
 use tamma_workflows::blocks_v1::open_points;
 use tamma_workflows::blocks_v1::open_wish;
 use tamma_workflows::blocks_v1::orchestrator_boundary;
-use tamma_workflows::blocks_v1::pre_start::{self, PreStartInput, ProgramVerification};
+use tamma_workflows::blocks_v1::pre_start::{
+    self, PreStartDecision, PreStartInput, ProgramVerification, StartCardButton,
+};
 use tamma_workflows::blocks_v1::refusals;
 use tamma_workflows::blocks_v1::restart_recovery::{
     self, LocalRunState, RestartDecision, ServerCapabilitiesState,
@@ -86,20 +88,43 @@ fn sent_start_persists_across_restart_and_never_starts_old_way() {
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("sent_start_restart.sqlite");
 
-    // Session 1: before sending `POST /v1/runs/start`, record on disk; answer is lost and app closes.
+    // Session 1: before sending `POST /v1/runs/start`, record on disk keyed by `(work_key, flow)`;
+    // answer is lost and app closes.
     {
         let mut conn = Connection::open(&db_path).unwrap();
         init_tables(&conn);
-        assert!(restart_recovery::may_start_old_way(&conn, "run-s1", false).unwrap());
-        restart_recovery::record_start_sent(&mut conn, "run-s1", "demo", "t1").unwrap();
+        assert!(restart_recovery::may_start_old_way(&conn, "thread-1", "demo", false).unwrap());
+        restart_recovery::record_start_sent(&mut conn, "thread-1", "demo", "run-s1", "t1").unwrap();
     }
 
     // Session 2 (after restart): server capabilities no longer name `blocks_v1` (and returns 503).
-    // `was_start_ever_sent` is still true -> `may_start_old_way` is false -> NO old run begins!
-    let conn = Connection::open(&db_path).unwrap();
-    assert!(restart_recovery::was_start_ever_sent(&conn, "run-s1").unwrap());
-    assert!(!restart_recovery::may_start_old_way(&conn, "run-s1", false).unwrap());
-    assert!(!restart_recovery::may_start_old_way(&conn, "run-s1", true).unwrap());
+    // Even if the app tries to begin the SAME work with a brand-new `run_id`, `may_start_old_way`
+    // is false -> NO old run begins until the first start is explicitly ended or clearly refused.
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        assert!(restart_recovery::was_start_ever_sent(&conn, "run-s1").unwrap());
+        assert!(restart_recovery::has_unresolved_sent_start(&conn, "thread-1", "demo").unwrap());
+        assert!(!restart_recovery::may_start_old_way(&conn, "thread-1", "demo", false).unwrap());
+        assert!(!restart_recovery::may_start_old_way(&conn, "thread-1", "demo", true).unwrap());
+
+        // Duplicate unresolved start for the same work with a DIFFERENT run_id is refused.
+        assert!(restart_recovery::record_start_sent(
+            &mut conn, "thread-1", "demo", "run-s2", "t1b"
+        )
+        .is_err());
+
+        // Different work may still start the old way.
+        assert!(restart_recovery::may_start_old_way(&conn, "thread-2", "demo", false).unwrap());
+
+        // Stale clearance for a non-matching run_id does NOT clear `run-s1`.
+        restart_recovery::clear_sent_start(&mut conn, "thread-1", "demo", "run-stale", "t1c")
+            .unwrap();
+        assert!(!restart_recovery::may_start_old_way(&conn, "thread-1", "demo", false).unwrap());
+
+        // Once the person ends the unresolved start (or server clearly refuses it), old way is allowed.
+        restart_recovery::clear_sent_start(&mut conn, "thread-1", "demo", "run-s1", "t2").unwrap();
+        assert!(restart_recovery::may_start_old_way(&conn, "thread-1", "demo", false).unwrap());
+    }
 }
 
 #[test]
@@ -127,16 +152,26 @@ fn four_observer_and_restart_persistence_regressions() {
         let late = one_move::apply_late_no(&mut conn, "run-r1", Some("q-1"), "t2").unwrap();
         assert!(matches!(late, LateNoOutcome::HeldForPersonDecision { .. }));
 
-        // Person presses "Stop it" -> persisted stop; then server answers 403 clear refusal.
-        one_move::record_person_stop(&mut conn, "run-r1", "t2b").unwrap();
+        // Person presses "Stop it" on the late-no card -> reports `stopped` for the open block;
+        // then server answers 403 clear refusal.
+        one_move::record_late_no_stop_it(
+            &mut conn,
+            "run-r1",
+            r#"{"run_id":"run-r1","block":"b1","number":1,"result":"stopped","state":{}}"#,
+            "t2b",
+        )
+        .unwrap();
         let after_refusal = one_move::on_report_clearly_refused(&mut conn, "run-r1", "t3").unwrap();
         assert!(!after_refusal.report_in_flight);
-        assert!(after_refusal.stopped_by_person);
+        assert!(after_refusal.late_no_stop_pressed);
     }
     {
         let mut conn = Connection::open(&db1).unwrap();
         let st = one_move::load_state(&conn, "run-r1").unwrap();
-        assert_eq!(one_move::next_outbound_action(&st), OutboundAction::SendEnd);
+        assert_eq!(
+            one_move::next_outbound_action(&st),
+            OutboundAction::SendStoppedReport
+        );
         assert_eq!(
             restart_recovery::decide_after_restart(
                 &mut conn,
@@ -188,23 +223,35 @@ fn four_observer_and_restart_persistence_regressions() {
         let mut conn = Connection::open(&db2).unwrap();
         let pre = valid_pre_start("run-r2", "step_1");
         let mut runner = BlockRunner::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
-        let res = runner.run_ai_task_step(
-            "run-r2",
-            "s-unreadable",
-            &pre,
-            &[],
-            false,
-            2,
-            &[],
-            None,
-            &[],
-            ServerCapabilitiesState::KnownWithBlocksV1,
-            true,
-            true,
-            "t1",
-            |_| unreachable!("AI must never start when refusals table cannot be read"),
-        );
-        assert!(res.is_err(), "unreadable refusals table must fail closed");
+        let out = runner
+            .run_ai_task_step(
+                "run-r2",
+                "s-unreadable",
+                &pre,
+                &[],
+                false,
+                2,
+                &[],
+                None,
+                &[],
+                ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+                "t1",
+                |_| unreachable!("AI must never start when refusals table cannot be read"),
+            )
+            .unwrap();
+        match out {
+            RunnerStepOutcome::PreStartBlocked(PreStartDecision::ShowStartCard(card)) => {
+                assert_eq!(
+                    card.buttons,
+                    vec![StartCardButton::TryAgain, StartCardButton::EndTheRun]
+                );
+            }
+            other => {
+                panic!("expected TryAgain/EndTheRun card on unreadable refusals, got {other:?}")
+            }
+        }
     }
 
     // 3 & 4. `report_in_flight` + pending report persisted on disk BEFORE leaving, and stop
@@ -272,7 +319,7 @@ fn four_observer_and_restart_persistence_regressions() {
             .unwrap();
         assert_eq!(
             out,
-            RunnerStepOutcome::BlockedByGate(RestartDecision::SendStoppedReport)
+            RunnerStepOutcome::BlockedByGate(RestartDecision::SendEnd)
         );
     }
 }
@@ -302,115 +349,142 @@ fn observer_catches_json_escaped_private_values_in_decoded_record() {
 
 #[test]
 fn r18_messages_corpus_is_present_valid_json_and_explicitly_tracked() {
+    use sha2::{Digest, Sha256};
+
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blocks_v1_r18");
-    let hash = std::fs::read_to_string(root.join("MESSAGES-HASH.txt")).unwrap();
+    let expected_hash = std::fs::read_to_string(root.join("MESSAGES-HASH.txt"))
+        .unwrap()
+        .trim()
+        .to_owned();
     assert_eq!(
-        hash.trim().len(),
+        expected_hash.len(),
         64,
         "MESSAGES-HASH.txt must be a SHA-256 hex digest"
     );
 
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(root.join("messages"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    entries.sort();
+
+    let mut hasher = Sha256::new();
     let mut on_disk = BTreeSet::new();
-    for entry in std::fs::read_dir(root.join("messages")).unwrap() {
-        let path = entry.unwrap().path();
+    for path in &entries {
         assert_eq!(
             path.extension().and_then(|e| e.to_str()),
             Some("json"),
             "unexpected non-json file in messages/: {}",
             path.display()
         );
-        let raw = std::fs::read_to_string(&path).unwrap();
-        let parsed: Value = serde_json::from_str(&raw)
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let raw_bytes = std::fs::read(path).unwrap();
+        hasher.update(format!("messages/{name}\n").as_bytes());
+        hasher.update(&raw_bytes);
+
+        let parsed: Value = serde_json::from_slice(&raw_bytes)
             .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", path.display()));
         assert!(
             parsed.is_object(),
             "{} must be a JSON object",
             path.display()
         );
-        on_disk.insert(path.file_name().unwrap().to_string_lossy().into_owned());
+        on_disk.insert(name);
     }
+    let computed_hash = format!("{:x}", hasher.finalize());
+    assert_eq!(
+        computed_hash, expected_hash,
+        "MESSAGES-HASH.txt mismatch against on-disk messages/*.json"
+    );
     assert_eq!(on_disk.len(), 54, "expected all 54 r18 messages/ files");
 
-    // Piece-1 rule/client fixtures already exercised by PRs 1-7 tests (full driver playback
-    // against server.py follows in PR 8).
-    let covered_rules_and_client: BTreeSet<String> = [
+    // Piece 1 (30 fixtures): played/verified in PRs 1-8.
+    let piece1_fixtures: BTreeSet<String> = [
         "a-no-holds.json",
         "after-a-restart.json",
+        "answers-after-a-restart.json",
         "before-an-ai-starts.json",
         "choice-with-words.json",
+        "late-report.json",
+        "level-after-a-no.json",
+        "locked-levels.json",
+        "messages.json",
+        "no-in-later-runs.json",
         "old-or-unknown.json",
         "one-move.json",
         "open-points.json",
         "open-runs.json",
         "open-wish.json",
+        "order-of-messages.json",
+        "repeated-report.json",
+        "repeated-start.json",
         "safety-floor.json",
+        "state-values.json",
         "step-broke-off.json",
+        "taken-as-it-is.json",
         "taken-back.json",
+        "two-at-once.json",
         "what-a-step-gets.json",
         "what-the-orchestrator-gets.json",
         "who-checks.json",
         "wrong-messages.json",
+        "yes-after-restart.json",
         "yes-to-what-was-shown.json",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect();
 
-    // Explicitly tracked fixtures awaiting the full PR 8 block driver (or pieces 2/3), never
-    // silently omitted.
-    let deferred_to_pr8_or_later: BTreeSet<String> = [
+    // Piece 2 (10 fixtures): actions, do, waits_for, on_message, ended_by, needs, word settings, several keys.
+    let piece2_fixtures: BTreeSet<String> = [
         "actions-in-steps.json",
-        "answer-to-the-right-question.json",
-        "answers-after-a-restart.json",
-        "card-with-lines.json",
-        "copy-of-a-step.json",
-        "go-on-with-the-others.json",
-        "late-report.json",
-        "level-after-a-no.json",
-        "list-after-a-no.json",
-        "list-made-again.json",
-        "locked-levels.json",
         "look-that-waits.json",
         "message-in-place.json",
-        "messages.json",
-        "new-since-the-no.json",
-        "no-in-later-runs.json",
-        "order-of-messages.json",
         "own-yes.json",
-        "part-counter.json",
-        "pointless-question.json",
-        "points-of-a-check.json",
-        "reads-public.json",
-        "repeated-report.json",
-        "repeated-start.json",
-        "round-with-progress.json",
         "runs-started.json",
         "saved-check.json",
         "set-aside.json",
         "settings-that-are-words.json",
-        "state-values.json",
-        "step-alone-and-a-message.json",
-        "step-alone.json",
-        "taken-as-it-is.json",
-        "two-at-once.json",
         "what-goes-on-by-itself.json",
         "which-keys-apply.json",
-        "yes-after-restart.json",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect();
 
-    assert!(
-        covered_rules_and_client.is_disjoint(&deferred_to_pr8_or_later),
-        "covered and deferred lists must be disjoint"
-    );
-    let union: BTreeSet<String> = covered_rules_and_client
-        .union(&deferred_to_pr8_or_later)
+    // Piece 3 (14 fixtures): parts counters, lists/for_each, one block alone, progress/main_moved, lines, public reads.
+    let piece3_fixtures: BTreeSet<String> = [
+        "answer-to-the-right-question.json",
+        "card-with-lines.json",
+        "copy-of-a-step.json",
+        "go-on-with-the-others.json",
+        "list-after-a-no.json",
+        "list-made-again.json",
+        "new-since-the-no.json",
+        "part-counter.json",
+        "pointless-question.json",
+        "points-of-a-check.json",
+        "reads-public.json",
+        "round-with-progress.json",
+        "step-alone-and-a-message.json",
+        "step-alone.json",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    assert!(piece1_fixtures.is_disjoint(&piece2_fixtures));
+    assert!(piece1_fixtures.is_disjoint(&piece3_fixtures));
+    assert!(piece2_fixtures.is_disjoint(&piece3_fixtures));
+    let union: BTreeSet<String> = piece1_fixtures
+        .union(&piece2_fixtures)
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .union(&piece3_fixtures)
         .cloned()
         .collect();
     assert_eq!(
         union, on_disk,
-        "every messages/ fixture must be explicitly accounted for"
+        "every messages/ fixture must be explicitly assigned to piece 1, 2, or 3"
     );
 }

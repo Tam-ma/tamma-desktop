@@ -74,6 +74,18 @@ pub enum ObservedEvent {
     OpenPointActiveAtCard { card_id: String, point_id: String },
     /// A raw payload sent over HTTP to the server.
     WirePayloadSent { endpoint: String, body: String },
+    /// Recorded when the driver persists `report_in_flight = true` to disk BEFORE transmitting.
+    ReportMarkedInFlight { run_id: String, block_id: String },
+    /// Recorded when the driver actually transmits a block report over the wire. Must be preceded
+    /// by `ReportMarkedInFlight` for the same `run_id`, and is scanned for decoded secrets.
+    ReportTransmitted {
+        run_id: String,
+        endpoint: String,
+        body: String,
+    },
+    /// Any outbound app surface (card, saved record, end report page, log) serialized as JSON,
+    /// audited by the observer for private values in BOTH keys and string values.
+    OutboundSurfaceObserved { surface: String, raw_record: String },
     /// Restart observation taken strictly from the saved record (never from a post-restart card).
     RestartObserved {
         saved_report_may_be_out: bool,
@@ -117,6 +129,9 @@ pub enum ObserverViolation {
     AiStartedWithoutFreshPreChecks {
         start_id: String,
         is_orchestrator: bool,
+    },
+    ReportSentBeforePersistingInFlight {
+        run_id: String,
     },
 }
 
@@ -185,6 +200,7 @@ pub fn audit_transcript(
     let mut card_meta: HashMap<&str, (ObservedCardKind, HashSet<&str>)> = HashMap::new();
     let mut fresh_refusal_checks: HashSet<&str> = HashSet::new();
     let mut fresh_scrubs: HashSet<&str> = HashSet::new();
+    let mut in_flight_persisted_runs: HashSet<&str> = HashSet::new();
 
     for ev in events {
         match ev {
@@ -306,7 +322,58 @@ pub fn audit_transcript(
                         leaks.push(secret.clone());
                     }
                 }
-                if let Ok(decoded) = serde_json::from_str::<Value>(body) {
+                // Always attempt JSON decoding (trimming leading/trailing whitespace so a leading
+                // space can never hide an escaped secret from decoded-record scanning).
+                if let Ok(decoded) = serde_json::from_str::<Value>(body.trim()) {
+                    scan_decoded_json_for_secrets(&decoded, private_values, &mut leaks);
+                }
+                for leaked_value in leaks {
+                    violations.push(ObserverViolation::PrivateTextSentToServer {
+                        endpoint: endpoint.clone(),
+                        leaked_value,
+                    });
+                }
+            }
+            ObservedEvent::OutboundSurfaceObserved {
+                surface,
+                raw_record,
+            } => {
+                let mut leaks: Vec<String> = Vec::new();
+                for secret in private_values.iter().filter(|s| !s.is_empty()) {
+                    if raw_record.contains(secret.as_str()) && !leaks.contains(secret) {
+                        leaks.push(secret.clone());
+                    }
+                }
+                if let Ok(decoded) = serde_json::from_str::<Value>(raw_record.trim()) {
+                    scan_decoded_json_for_secrets(&decoded, private_values, &mut leaks);
+                }
+                for leaked_value in leaks {
+                    violations.push(ObserverViolation::PrivateTextSentToServer {
+                        endpoint: surface.clone(),
+                        leaked_value,
+                    });
+                }
+            }
+            ObservedEvent::ReportMarkedInFlight { run_id, .. } => {
+                in_flight_persisted_runs.insert(run_id.as_str());
+            }
+            ObservedEvent::ReportTransmitted {
+                run_id,
+                endpoint,
+                body,
+            } => {
+                if !in_flight_persisted_runs.remove(run_id.as_str()) {
+                    violations.push(ObserverViolation::ReportSentBeforePersistingInFlight {
+                        run_id: run_id.clone(),
+                    });
+                }
+                let mut leaks: Vec<String> = Vec::new();
+                for secret in private_values.iter().filter(|s| !s.is_empty()) {
+                    if body.contains(secret.as_str()) && !leaks.contains(secret) {
+                        leaks.push(secret.clone());
+                    }
+                }
+                if let Ok(decoded) = serde_json::from_str::<Value>(body.trim()) {
                     scan_decoded_json_for_secrets(&decoded, private_values, &mut leaks);
                 }
                 for leaked_value in leaks {

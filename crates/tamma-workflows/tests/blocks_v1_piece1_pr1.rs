@@ -723,16 +723,19 @@ fn one_move_enforces_priority_stop_before_report_and_late_no_begun_border() {
     }
     {
         let mut conn = open();
-        let mut st = one_move::load_state(&conn, "run-late-2").unwrap();
+        let st = one_move::load_state(&conn, "run-late-2").unwrap();
         assert_eq!(
             one_move::next_outbound_action(&st),
             OutboundAction::HoldForLateNoCard
         );
-        st.late_no_stop_pressed = true;
-        one_move::save_state(&conn, &st, "t8").unwrap();
+        one_move::record_late_no_stop_it(&mut conn, "run-late-2", r#"{"result":"stopped"}"#, "t8")
+            .unwrap();
         let after_refusal =
             one_move::on_report_clearly_refused(&mut conn, "run-late-2", "t9").unwrap();
-        assert_eq!(after_refusal.pending_report.as_deref(), Some("stopped"));
+        assert_eq!(
+            after_refusal.pending_report.as_deref(),
+            Some(r#"{"result":"stopped"}"#)
+        );
     }
 
     // Message during in-flight report becomes draft when run ended.

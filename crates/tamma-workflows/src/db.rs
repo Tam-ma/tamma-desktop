@@ -977,6 +977,7 @@ pub fn open(path: &Path, now: &str) -> Result<Connection> {
     crate::blocks_v1::orchestrator_boundary::ensure_tables(&conn)?;
     crate::blocks_v1::step_progress::ensure_tables(&conn)?;
     crate::blocks_v1::restart_recovery::ensure_tables(&conn)?;
+    crate::blocks_v1::driver::ensure_tables(&conn)?;
     Ok(conn)
 }
 

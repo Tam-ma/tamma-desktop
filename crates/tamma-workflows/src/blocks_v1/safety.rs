@@ -317,3 +317,94 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     }
     out
 }
+
+/// THE SINGLE OUTBOUND CLEANING ENTRYPOINT for every surface (card, saved record, end report page,
+/// wire message, log): recursively cleans BOTH object keys and string values using
+/// [`scan_and_clean`].
+///
+/// If cleaning two distinct object keys produces the same cleaned key, disambiguates subsequent
+/// keys (`"{clean} #2"`, `"{clean} #3"`, ...) so distinct entries never silently swallow one
+/// another.
+pub fn clean_json_value_everywhere(
+    val: &serde_json::Value,
+    private_values: &[String],
+) -> Result<serde_json::Value> {
+    match val {
+        serde_json::Value::String(s) => Ok(serde_json::Value::String(
+            scan_and_clean(s, private_values)
+                .map_err(|e| WorkflowError::invalid(e.reason))?
+                .text,
+        )),
+        serde_json::Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(clean_json_value_everywhere(item, private_values)?);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let clean_k = scan_and_clean(k, private_values)
+                    .map_err(|e| WorkflowError::invalid(e.reason))?
+                    .text;
+                let final_k = if !out.contains_key(&clean_k) {
+                    clean_k
+                } else {
+                    let mut chosen: Option<String> = None;
+                    'outer: for sep in [" #", " ", "_", "-"] {
+                        for suffix in 2usize..=1024 {
+                            let candidate = format!("{clean_k}{sep}{suffix}");
+                            let safe = scan_and_clean(&candidate, private_values)
+                                .is_ok_and(|c| c.redacted_count == 0);
+                            if safe && !out.contains_key(&candidate) {
+                                chosen = Some(candidate);
+                                break 'outer;
+                            }
+                        }
+                    }
+                    chosen.ok_or_else(|| {
+                        WorkflowError::invalid(
+                            "cannot disambiguate colliding cleaned key without reintroducing a private value",
+                        )
+                    })?
+                };
+                out.insert(final_k, clean_json_value_everywhere(v, private_values)?);
+            }
+            Ok(serde_json::Value::Object(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+/// Looks up requested `sections` by their ORIGINAL (uncleaned) heading in `headings_in_work`,
+/// then cleans BOTH the heading and the matched body for display/storage.
+///
+/// Returns a `Vec` preserving every requested section in order so two distinct headings that
+/// become equal after cleaning never swallow one another.
+pub fn lookup_and_clean_sections(
+    sections_requested: &[&str],
+    headings_in_work: &[(String, String)],
+    private_values: &[String],
+) -> Result<Vec<(String, Option<String>)>> {
+    let mut out = Vec::with_capacity(sections_requested.len());
+    for &orig_heading in sections_requested {
+        let matched_body = headings_in_work
+            .iter()
+            .find(|(h, _)| h == orig_heading)
+            .map(|(_, body)| body.as_str());
+        let clean_heading = scan_and_clean(orig_heading, private_values)
+            .map_err(|e| WorkflowError::invalid(e.reason))?
+            .text;
+        let clean_body = match matched_body {
+            Some(body) => Some(
+                scan_and_clean(body, private_values)
+                    .map_err(|e| WorkflowError::invalid(e.reason))?
+                    .text,
+            ),
+            None => None,
+        };
+        out.push((clean_heading, clean_body));
+    }
+    Ok(out)
+}
