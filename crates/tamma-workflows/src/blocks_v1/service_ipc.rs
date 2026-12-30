@@ -735,15 +735,16 @@ pub fn persist_open_card_on_conn(
                 version: pt.subject_version,
             })
             .collect();
-    let live_snap = compute_live_work_from_store_and_disk(
+    let live_snap = compute_live_work_and_changed_files_snapshot(
         conn,
         &spec.run_id,
         &spec.reads,
         &spec.tracked_files,
+        &[],
     )?;
-    let (shown_version, shown_digest, effective_showable) = match live_snap {
-        Some((v, d)) => (v, d, spec.work_showable),
-        None => (0, String::new(), false),
+    let (shown_version, shown_digest, effective_showable, snap_changed_files) = match live_snap {
+        Some((v, d, cf)) => (v, d, spec.work_showable, cf),
+        None => (0, String::new(), false, Vec::new()),
     };
     let prev_drv_opt = driver::load_driver_state(conn, &spec.run_id)?;
     let card_block_number = prev_drv_opt.as_ref().map(|s| s.block_number).unwrap_or(0);
@@ -772,7 +773,29 @@ pub fn persist_open_card_on_conn(
     };
     let buttons_json = serde_json::to_string(&effective_buttons)
         .map_err(|e| WorkflowError::invalid(format!("serialize buttons: {e}")))?;
-    let display_json = spec.card_display_json.unwrap_or_else(|| "{}".to_owned());
+    let display_json = {
+        let mut disp_val = spec
+            .card_display_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or_else(|| json!({}));
+        if let Some(obj) = disp_val.as_object_mut() {
+            if !spec.tracked_files.is_empty() {
+                // R7: overwrite `changed_files` from the EXACT same single disk read that
+                // produced `shown_digest` so the window can never display different bytes than
+                // the digest authorizes.
+                obj.insert(
+                    "changed_files".into(),
+                    Value::Array(if effective_showable {
+                        snap_changed_files
+                    } else {
+                        Vec::new()
+                    }),
+                );
+            }
+        }
+        disp_val.to_string()
+    };
 
     global_run_locks().with_lock(&spec.run_id, || -> Result<String> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

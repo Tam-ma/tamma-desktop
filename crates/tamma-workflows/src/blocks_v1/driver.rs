@@ -2447,28 +2447,6 @@ impl<'a> BlockDriver<'a> {
                 };
                 ans.is_yes = matched_btn.is_yes;
 
-                // R8: when the Orchestrator answers a question while any open point exists, it
-                // may ONLY take a choice that goes back (`app_word == "Work on it again"`, not
-                // `is_yes`, no words). Any other choice (including `"Goes on"`, `"Yes"`, or
-                // ending the run) is refused so the caller takes `handover` to the person's own
-                // question (never a person card with the Orchestrator's choices).
-                let stage_who = stage.get("who").and_then(Value::as_str).unwrap_or("person");
-                if (stage_who == "orchestrator" || ans.answered_by == Answerer::Orchestrator)
-                    && !card.open_points.is_empty()
-                {
-                    let goes_back_cleanly = matched_btn.app_word == "Work on it again"
-                        && !matched_btn.is_yes
-                        && !matched_btn.is_handover
-                        && matched_btn.takes_words == "none";
-                    if !goes_back_cleanly {
-                        return Ok(DriverOutcome::AskNotAccepted(
-                            AnswerOutcome::RefusedNeedsPerson {
-                                reason: "orchestrator_open_point_requires_handover",
-                            },
-                        ));
-                    }
-                }
-
                 // Read LIVE work snapshot AFTER the answer arrives across ALL `reads` steps.
                 // When the port cannot supply a live work snapshot (`None`), unknown MUST take
                 // `yes` away (never trust SQLite alone, which cannot see outside file changes).
@@ -2515,6 +2493,28 @@ impl<'a> BlockDriver<'a> {
                         open_points: live_open_points,
                     }
                 };
+
+                // R8: when the Orchestrator answers a question while ANY open point exists (either
+                // shown or newly opened in `live.open_points`), it may ONLY take a choice that
+                // goes back (`app_word == "Work on it again"`, not `is_yes`, no words). Any other
+                // choice (including `"Goes on"`, `"Yes"`, or ending the run) is refused so the
+                // caller takes `handover` to the person's own question.
+                let stage_who = stage.get("who").and_then(Value::as_str).unwrap_or("person");
+                if (stage_who == "orchestrator" || ans.answered_by == Answerer::Orchestrator)
+                    && (!card.open_points.is_empty() || !live.open_points.is_empty())
+                {
+                    let goes_back_cleanly = matched_btn.app_word == "Work on it again"
+                        && !matched_btn.is_yes
+                        && !matched_btn.is_handover
+                        && matched_btn.takes_words == "none";
+                    if !goes_back_cleanly {
+                        return Ok(DriverOutcome::AskNotAccepted(
+                            AnswerOutcome::RefusedNeedsPerson {
+                                reason: "orchestrator_open_point_requires_handover",
+                            },
+                        ));
+                    }
+                }
                 let (next_st, real_next_step, target) = Self::compute_transition(
                     block,
                     st,

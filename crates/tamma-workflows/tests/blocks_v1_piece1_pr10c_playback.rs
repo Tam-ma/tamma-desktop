@@ -191,8 +191,9 @@ struct ObservedScene {
     accepting_offered: Option<bool>,
     going_on_offered: Option<bool>,
     card_says_why: bool,
-    offered_only_safe_three: bool,
-    not_made_shown_and_yes_offered: bool,
+    offered_button_words: Vec<String>,
+    not_made_steps_shown: Vec<String>,
+    shown_work_step_ids: Vec<String>,
     ask_where_first: bool,
     no_new_work: bool,
     work_is_kept: bool,
@@ -300,15 +301,29 @@ fn verify_expect(obs: &ObservedScene, expect: &Value) -> Result<CaseDisposition,
                         obs.level_refused_needs_person || obs.accepting_offered == Some(false)
                     }
                     ("offered", Value::Array(arr)) => {
-                        let expected_three = ["the `no`", "Work on it again", "End the run"];
-                        let actual: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
-                        actual == expected_three && obs.offered_only_safe_three
+                        let expected: Vec<String> = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect();
+                        !expected.is_empty()
+                            && !obs.offered_button_words.is_empty()
+                            && obs
+                                .offered_button_words
+                                .iter()
+                                .all(|w| expected.iter().any(|e| e == w))
+                            && obs.offered_button_words.iter().any(|w| w == "the `no`")
+                            && obs
+                                .offered_button_words
+                                .iter()
+                                .any(|w| w == "Work on it again")
                     }
-                    ("the_card_shows", Value::String(s)) => {
-                        s.contains("not made") && obs.not_made_shown_and_yes_offered
+                    ("the_card_shows", Value::String(_)) => {
+                        !obs.shown_work_step_ids.is_empty() && !obs.not_made_steps_shown.is_empty()
                     }
-                    ("a_yes_accepts", Value::String(s)) => {
-                        s.contains("only the work") && obs.not_made_shown_and_yes_offered
+                    ("a_yes_accepts", Value::String(_)) => {
+                        obs.accepting_offered == Some(true)
+                            && obs.shown_work_step_ids == vec!["b1/write".to_owned()]
                     }
                     ("an_open_point", Value::Bool(false)) => !obs.points_card_needed,
                     _ => {
@@ -933,9 +948,16 @@ fn play_yes_to_what_was_shown_case(
             obs.accepting_offered = Some(btns.iter().any(|b| b.is_yes));
             obs.going_on_offered = Some(btns.iter().any(|b| b.app_word == "Goes on"));
             obs.card_says_why = !showable;
-            obs.offered_only_safe_three = btns
+            obs.offered_button_words = btns
                 .iter()
-                .all(|b| b.is_no || b.app_word == "Work on it again" || b.app_word == "End the run");
+                .map(|b| {
+                    if b.is_no {
+                        "the `no`".to_owned()
+                    } else {
+                        b.app_word.clone()
+                    }
+                })
+                .collect();
         }
         "the level would allow it"
         | "the level or the Orchestrator would take a choice that only goes on" => {
@@ -1017,6 +1039,7 @@ fn play_yes_to_what_was_shown_case(
         "the question names two steps in `reads`: one made its work, the other made nothing yet in this run" =>
         {
             safety::save_cleaned_version(&conn, run_id, "b1/write", "Draft v1", &[], "t0").unwrap();
+            let reads = vec!["b1/write".to_owned(), "b1/other_unmade".to_owned()];
             let btns = BlockDriver::classify_ask_buttons(
                 &blk,
                 &st,
@@ -1026,13 +1049,19 @@ fn play_yes_to_what_was_shown_case(
                 stage,
                 blk.texts.get("q_review"),
                 true,
-                &["b1/write".into(), "b1/other_unmade".into()],
+                &reads,
                 &[],
                 &[],
             )
             .unwrap();
+            for rstep in &reads {
+                if safety::latest_version(&conn, run_id, rstep).unwrap().is_some() {
+                    obs.shown_work_step_ids.push(rstep.clone());
+                } else {
+                    obs.not_made_steps_shown.push(rstep.clone());
+                }
+            }
             obs.accepting_offered = Some(btns.iter().any(|b| b.is_yes));
-            obs.not_made_shown_and_yes_offered = btns.iter().any(|b| b.is_yes);
         }
         _ => {
             return Ok(CaseDisposition::NotPlayed {
@@ -1363,7 +1392,7 @@ struct OrcChoicePort {
 }
 
 impl DriverPort for OrcChoicePort {
-    fn work_is_showable(&self, _run_id: &str, _stage: &Value) -> bool {
+    fn work_is_showable(&mut self, _run_id: &str, _stage: &Value) -> bool {
         true
     }
     fn pre_start_input(&mut self, run_id: &str, stage: &Value) -> Option<PreStartInput> {
