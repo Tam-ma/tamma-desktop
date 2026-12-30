@@ -1015,7 +1015,7 @@ fn play_open_wish(name: &str, case: &Value, exp: &str) -> Result<CaseDisposition
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
     let db_path = tmp.path().join("workflows.sqlite");
-    let conn = Connection::open(&db_path).unwrap();
+    let mut conn = Connection::open(&db_path).unwrap();
     if wish_val == Some("open") {
         let _ = wf
             .blocks_v1_message(json!({ "run_id": "r-ow", "text": "Please keep it short" }))
@@ -1024,23 +1024,71 @@ fn play_open_wish(name: &str, case: &Value, exp: &str) -> Result<CaseDisposition
         if wishes.is_empty() {
             return Err(format!("open-wish / `{name}`: expected open wish recorded"));
         }
+        if name.contains("only goes on to the next block") || name.contains("stopped") {
+            if !open_points::can_report_finished(&conn, "r-ow", false) {
+                return Err(format!(
+                    "open-wish / `{name}`: non-done/stopped result must still be reportable"
+                ));
+            }
+            assert_expect_matches("open-wish.json", name, exp, "reported", &["reported"])?;
+        } else {
+            if open_points::can_report_finished(&conn, "r-ow", true) {
+                return Err(format!(
+                    "open-wish / `{name}`: open wish must block finished report"
+                ));
+            }
+            assert_expect_matches(
+                "open-wish.json",
+                name,
+                exp,
+                "open_wish_blocks_auto",
+                &[
+                    "person",
+                    "card",
+                    "back",
+                    "handover",
+                    "wish",
+                    "open",
+                    "no",
+                    "wait",
+                    "block",
+                    "stays",
+                    "may_choose",
+                ],
+            )?;
+        }
+    } else if wish_val == Some("unreadable") {
+        open_points::save_step_work_and_points(
+            &mut conn,
+            "r-ow",
+            None,
+            &[OpenPoint {
+                run_id: "r-ow".into(),
+                point_id: "pt-unread".into(),
+                kind: OpenPointKind::UnreadableMessage,
+                reason: "Unreadable message".into(),
+                subject_key: "msg-unread".into(),
+                subject_version: 1,
+                settled_for_version: None,
+                settled_for_good: false,
+                showable: true,
+            }],
+            false,
+            "t0",
+        )
+        .unwrap();
+        if open_points::can_report_finished(&conn, "r-ow", true) {
+            return Err(format!(
+                "open-wish / `{name}`: unreadable message must block finished report"
+            ));
+        }
         assert_expect_matches(
             "open-wish.json",
             name,
             exp,
-            "open_wish_blocks_auto",
+            "unreadable_wish",
             &[
-                "person",
-                "card",
-                "back",
-                "handover",
-                "wish",
-                "open",
-                "no",
-                "wait",
-                "block",
-                "stays",
-                "may_choose",
+                "person", "card", "wish", "open", "settled", "report", "message",
             ],
         )?;
     } else {
