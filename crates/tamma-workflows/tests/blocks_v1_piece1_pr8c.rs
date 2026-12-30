@@ -898,7 +898,7 @@ fn late_added_private_value_is_cleaned_on_brief_card_and_report_and_where_blocks
             "stage_id": "b1",
             "options": ["done"],
             "routes": { "done": { "end": "completed" } },
-            "state": { "memo": "late-token-88" },
+            "state": {},
             "inside": {
                 "stages": [
                     {
