@@ -876,11 +876,9 @@ impl<'a> BlockDriver<'a> {
                 };
 
                 match step_out {
-                    RunnerStepOutcome::BlockedByGate(dec) => {
-                        return Ok(DriverOutcome::BlockedByGate(dec));
-                    }
+                    RunnerStepOutcome::BlockedByGate(dec) => Ok(DriverOutcome::BlockedByGate(dec)),
                     RunnerStepOutcome::PreStartBlocked(dec) => {
-                        return Ok(DriverOutcome::PreStartBlocked(dec));
+                        Ok(DriverOutcome::PreStartBlocked(dec))
                     }
                     RunnerStepOutcome::StepSaved { .. }
                     | RunnerStepOutcome::StepBlocked { .. }
