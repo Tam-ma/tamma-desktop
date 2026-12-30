@@ -539,6 +539,12 @@ pub fn mark_report_in_flight(
                 let blk_num = serde_json::from_str::<serde_json::Value>(&report_json)
                     .ok()
                     .and_then(|v| v.get("number").and_then(|n| n.as_u64()));
+                // S3: if a previous send was ALREADY in flight (e.g. crashed before receiving a
+                // reply), mark `report_had_uncertain_send = true` so a subsequent refusal can
+                // never treat the report as surely never sent.
+                if st.report_in_flight {
+                    st.report_had_uncertain_send = true;
+                }
                 st.report_in_flight = true;
                 st.begun = BegunState::ReportMayHaveGoneOut {
                     block_id: block_id.to_owned(),
@@ -556,6 +562,9 @@ pub fn mark_report_in_flight(
                 let blk_num = serde_json::from_str::<serde_json::Value>(&payload)
                     .ok()
                     .and_then(|v| v.get("number").and_then(|n| n.as_u64()));
+                if st.report_in_flight {
+                    st.report_had_uncertain_send = true;
+                }
                 st.report_in_flight = true;
                 st.begun = BegunState::ReportMayHaveGoneOut {
                     block_id: block_id.to_owned(),

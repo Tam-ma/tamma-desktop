@@ -1463,16 +1463,63 @@ impl BlocksV1Client {
                     computer: req.computer.clone(),
                     run_id: req.run_id.clone(),
                 };
-                match self.where_is_run_checked(&where_req, local).await {
-                    CheckedServerOutcome::Accepted {
-                        answer,
-                        raw_fingerprint,
-                    } => CheckedServerOutcome::RecoveredFromWhere {
-                        code,
-                        answer,
-                        raw_fingerprint,
-                    },
-                    other => other,
+                match self.where_is_run(&where_req).await {
+                    RunsCallOutcome::Ok(raw_val) => {
+                        let raw_fingerprint = raw_server_fingerprint(&raw_val);
+                        let Ok(parsed) =
+                            parse_blocks_v1_200_answer(Runs200Endpoint::Where, &raw_val)
+                        else {
+                            return CheckedServerOutcome::Call(RunsCallOutcome::UnknownAnswerShape);
+                        };
+                        // If `where` advanced past `req.number` (or ended the run), validate it
+                        // against the submitted report context (`check_local`) and apply possible
+                        // counter resets from the reported result so 409 recovery never bypasses
+                        // route validation or loses counter resets.
+                        let advanced_past_reported = match &parsed {
+                            Runs200Answer::Ended(_) => true,
+                            Runs200Answer::Block(b) => b
+                                .get("number")
+                                .and_then(Value::as_u64)
+                                .is_some_and(|n| n > req.number),
+                            _ => false,
+                        };
+                        let mut where_local = check_local.clone();
+                        if !advanced_past_reported {
+                            where_local.reported_result = None;
+                        }
+                        match check_server_answer_against_local_record(&parsed, &where_local) {
+                            AnswerConsistencyOutcome::ContradictionShowMismatchCard { reason } => {
+                                CheckedServerOutcome::MismatchCard {
+                                    reason,
+                                    raw_fingerprint,
+                                }
+                            }
+                            AnswerConsistencyOutcome::Consistent => {
+                                let new_block = match &parsed {
+                                    Runs200Answer::Block(b) => Some(b),
+                                    _ => None,
+                                };
+                                let routes_snapshot = check_local.reported_block_routes.clone();
+                                if advanced_past_reported {
+                                    local.reported_state = check_local.reported_state;
+                                    update_exhausted_outer_counters(
+                                        local,
+                                        Some(&req.result),
+                                        routes_snapshot.as_ref(),
+                                        new_block,
+                                    );
+                                } else {
+                                    update_exhausted_outer_counters(local, None, None, new_block);
+                                }
+                                CheckedServerOutcome::RecoveredFromWhere {
+                                    code,
+                                    answer: parsed,
+                                    raw_fingerprint,
+                                }
+                            }
+                        }
+                    }
+                    other => CheckedServerOutcome::Call(other),
                 }
             }
             other => CheckedServerOutcome::Call(other),

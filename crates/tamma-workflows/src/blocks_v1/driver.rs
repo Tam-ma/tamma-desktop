@@ -802,7 +802,7 @@ impl<'a> BlockDriver<'a> {
                 .get("state")
                 .and_then(Value::as_object)
                 .is_some_and(|s| !s.is_empty());
-        non_stopped_results <= 1 && !has_state_fields
+        non_stopped_results == 1 && !has_state_fields
     }
 
     /// Walks reachable non-failure paths from `route` in `map` as they stand right now (using
@@ -1367,9 +1367,18 @@ impl<'a> BlockDriver<'a> {
             .map(|(h, b)| serde_json::json!({ "heading": h, "body": b }))
             .collect();
 
-        // M3: look up step title from the block definition (falling back to step_id only if none).
+        // M3: look up step title ONLY when `canonical_id` belongs to the current block/map
+        // (never matching a bare stage name from another block).
         let stage_title_for = |canonical_id: &str| -> String {
             let bare = canonical_id.rsplit('/').next().unwrap_or(canonical_id);
+            let expected_canon = if top_frame.map_name == "inside" {
+                format!("{}/{bare}", st.block_id)
+            } else {
+                format!("{}/{}/{bare}", st.block_id, top_frame.map_name)
+            };
+            if canonical_id != expected_canon {
+                return canonical_id.to_owned();
+            }
             map.get("stages")
                 .and_then(Value::as_array)
                 .and_then(|arr| {
@@ -2061,7 +2070,10 @@ impl<'a> BlockDriver<'a> {
                                 opt,
                             )?;
                             if default_route_key == "a_part" {
-                                next_st.last_partial_option = Some(opt.to_owned());
+                                next_st.last_partial_option =
+                                    Some(format!("{canonical_step}::{opt}"));
+                            } else {
+                                next_st.last_partial_option = None;
                             }
                             if !split_fault {
                                 save_driver_state_in_tx(tx, &next_st, now)?;
@@ -2229,35 +2241,22 @@ impl<'a> BlockDriver<'a> {
                     &canonical_step,
                 )?;
                 let mut headings_in_work: Vec<(String, String)> = Vec::new();
-                let (mut shown_version, mut shown_digest) = Self::compute_reads_snapshot(
+                let _ = Self::compute_reads_snapshot(
                     self.conn,
                     &block.run_id,
                     &reads_owned,
                     Some(&mut headings_in_work),
                 )?;
-                let mut files_readable = true;
-                if !tracked_files.is_empty() {
-                    let mut extra = format!("{shown_digest}\n");
-                    for fp in tracked_files {
-                        if let Ok(bytes) = std::fs::read(std::path::Path::new(fp)) {
-                            shown_version = shown_version.saturating_add(1);
-                            extra.push_str("file:");
-                            extra.push_str(fp);
-                            extra.push(':');
-                            extra.push_str(&super::safety::sha256_hex(&bytes));
-                            extra.push('\n');
-                        } else {
-                            files_readable = false;
-                            break;
-                        }
-                    }
-                    if files_readable {
-                        shown_digest = super::safety::sha256_hex(extra.as_bytes());
-                    } else {
-                        shown_version = 0;
-                        shown_digest = String::new();
-                    }
-                }
+                let (shown_version, shown_digest, files_readable) =
+                    match super::service_ipc::compute_live_work_from_store_and_disk(
+                        self.conn,
+                        &block.run_id,
+                        &reads_owned,
+                        tracked_files,
+                    )? {
+                        Some((v, d)) => (v, d, true),
+                        None => (0, String::new(), false),
+                    };
 
                 let mut cleaned_stage =
                     super::safety::clean_json_value_everywhere(stage, private_values)?;

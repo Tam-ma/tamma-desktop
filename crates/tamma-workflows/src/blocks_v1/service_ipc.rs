@@ -536,7 +536,7 @@ fn load_last_answered_flow_card(
 /// A step in `reads` that made nothing yet in this run is hashed as `step:<step>:not_made\n`
 /// (CONTRACT line 171: `"not made"` alone does NOT block answers, and a later first version
 /// changes the digest).
-fn compute_live_work_from_store_and_disk(
+pub(crate) fn compute_live_work_from_store_and_disk(
     conn: &Connection,
     run_id: &str,
     reads: &[String],
@@ -1741,8 +1741,8 @@ impl Workflows {
                                     .filter(|pt| pt.is_open())
                                     .map(|pt| pt.reason)
                                     .collect();
-                            for r in refusals::list_refusals_for_run(&tx, &saved_card.run_id)? {
-                                reasons.push(format!("Refused ({}): {}", r.target, r.reason));
+                            for r in refusals::list_run_refusals(&tx, &saved_card.run_id)? {
+                                reasons.push(format!("Refused: {r}"));
                             }
                             if !reasons.is_empty() {
                                 let joined = format!(
@@ -1925,13 +1925,20 @@ impl Workflows {
                                 serde_json::from_str::<Value>(&saved_card.card_display_json)
                                     .unwrap_or_else(|_| json!({}));
                             // S9: NEVER guess `partial_option` from `partly[0]` or `"a_part"`.
-                            // Require the exact partial option recorded by the step on the card
-                            // display or `drv_st.last_partial_option`.
+                            // Require the exact partial option recorded for THIS step on the card
+                            // display or `drv_st.last_partial_option` (`"{step_id}::{opt}"`).
+                            let expected_prefix = format!("{}::", saved_card.step_id);
                             let Some(partial_opt) = display_val
                                 .get("partial_option")
                                 .and_then(Value::as_str)
                                 .map(str::to_owned)
-                                .or_else(|| drv_st.last_partial_option.clone())
+                                .or_else(|| {
+                                    drv_st
+                                        .last_partial_option
+                                        .as_deref()
+                                        .and_then(|s| s.strip_prefix(&expected_prefix))
+                                        .map(str::to_owned)
+                                })
                             else {
                                 return Ok(json!({
                                     "run_id": saved_card.run_id,

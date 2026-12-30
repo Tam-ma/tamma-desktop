@@ -723,6 +723,7 @@ fn semantic_200_checks_return_contradiction_card_and_raw_fingerprint_is_canonica
         run_input_names: BTreeSet::from(["topic".to_owned()]),
         exhausted_outer_counters: BTreeSet::from(["outer_tries".to_owned()]),
         known_outer_counters_in_block: BTreeSet::new(),
+        ..Default::default()
     };
     assert!(matches!(
         check_server_answer_against_local_record(
@@ -1026,51 +1027,30 @@ async fn checked_send_loop_wires_semantic_200_ask_where_counter_reset_and_exact_
     //      `MismatchCard` (never auto-ends).
     let report_calls = Arc::new(AtomicUsize::new(0));
     let where_calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
     let rc = report_calls.clone();
     let wc = where_calls.clone();
-    let app = Router::new()
-        .route(
-            "/v1/runs/report",
-            post(move || {
-                let rc = rc.clone();
-                async move {
-                    let n = rc.fetch_add(1, Ordering::SeqCst);
-                    if n == 0 {
-                        (
-                            StatusCode::CONFLICT,
-                            Json(json!({ "code": "not_this_step", "message": "already moved" })),
-                        )
-                    } else {
-                        (
-                            StatusCode::OK,
-                            Json(json!({
-                                "run_id": "r-loop",
-                                "flow": "demo",
-                                "version": "1.0.0",
-                                "number": 2,
-                                "block": "b2",
-                                "definition": { "stage_id": "b2", "routes": { "done": { "end": "completed" } }, "inside": { "stages": [] } },
-                                "parts": {},
-                                "settings": {},
-                                "texts": {},
-                                "ends_as_done": ["done"],
-                                "state": { "topic": "collides_with_input" },
-                                "at_limit": []
-                            })),
-                        )
-                    }
-                }
-            }),
-        )
-        .route(
-            "/v1/runs/where",
-            post(move || {
-                let wc = wc.clone();
-                async move {
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let rc = rc.clone();
+            let wc = wc.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_text.lines().next().unwrap_or("");
+                let (status_line, body) = if first_line.contains("/v1/runs/where") {
                     wc.fetch_add(1, Ordering::SeqCst);
                     (
-                        StatusCode::OK,
-                        Json(json!({
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "form_version": "4.0",
+                            "piece": 1,
+                            "app_parts": [],
                             "run_id": "r-loop",
                             "flow": "demo",
                             "version": "1.0.0",
@@ -1083,12 +1063,50 @@ async fn checked_send_loop_wires_semantic_200_ask_where_counter_reset_and_exact_
                             "ends_as_done": ["done"],
                             "state": {},
                             "at_limit": []
-                        })),
+                        })
+                        .to_string(),
                     )
-                }
-            }),
-        );
-    let base = spawn(app).await;
+                } else {
+                    let call_idx = rc.fetch_add(1, Ordering::SeqCst);
+                    if call_idx == 0 {
+                        (
+                            "HTTP/1.1 409 Conflict",
+                            json!({ "code": "not_this_step", "message": "already moved" })
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "form_version": "4.0",
+                                "piece": 1,
+                                "app_parts": [],
+                                "run_id": "r-loop",
+                                "flow": "demo",
+                                "version": "1.0.0",
+                                "number": 2,
+                                "block": "b2",
+                                "definition": { "stage_id": "b2", "routes": { "done": { "end": "completed" } }, "inside": { "stages": [] } },
+                                "parts": {},
+                                "settings": {},
+                                "texts": {},
+                                "ends_as_done": ["done"],
+                                "state": { "topic": "collides_with_input" },
+                                "at_limit": []
+                            })
+                            .to_string(),
+                        )
+                    }
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let base = format!("http://{addr}");
     let client = BlocksV1Client::new(base, None, 1).unwrap();
     let mut routes_ok = serde_json::Map::new();
     routes_ok.insert("done".into(), json!({ "goto": "b2" }));
