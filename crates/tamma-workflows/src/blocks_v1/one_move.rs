@@ -325,7 +325,7 @@ pub fn apply_late_no(
                     )?;
                     if has_answers > 0 {
                         tx.execute(
-                            "DELETE FROM blocks_v1_answers WHERE run_id = ?1 AND question_id = ?2 AND is_yes = 1",
+                            "DELETE FROM blocks_v1_answers WHERE run_id = ?1 AND question_id = ?2",
                             params![run_id, qid],
                         )?;
                     }
@@ -429,6 +429,21 @@ pub fn record_late_no_stop_it(
         if !st.stopped_by_person {
             st.pending_report = Some(stopped_report_json.to_owned());
         }
+        save_state(tx, &st, now)?;
+        Ok(st)
+    })
+}
+
+/// Records "Let it finish" on the late-no card: clears `late_no_hold` atomically so the in-flight
+/// work or report can complete without starting a stop.
+pub fn record_late_no_let_it_finish(
+    conn: &mut Connection,
+    run_id: &str,
+    now: &str,
+) -> Result<RunMoveState> {
+    with_immediate_tx(conn, run_id, |tx| {
+        let mut st = load_state(tx, run_id)?;
+        st.late_no_hold = false;
         save_state(tx, &st, now)?;
         Ok(st)
     })

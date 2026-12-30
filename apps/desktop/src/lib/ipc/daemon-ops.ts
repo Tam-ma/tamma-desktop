@@ -132,22 +132,13 @@ export type DaemonOp =
   | { op: "workflow_cancel"; workflow_id: string }
   | {
       op: "blocks_v1_answer";
-      run_id: string;
-      question_id: string;
-      step_id: string;
-      choice: string;
-      is_yes?: boolean;
+      card_id: string;
+      button_id: string;
       tick_checked?: boolean;
       words?: string;
-      work_showable?: boolean;
-      shown_version?: number;
-      shown_digest?: string;
-      shown_open_points?: { point_id: string; kind: string; version: number }[];
-      live_version?: number;
-      live_digest?: string;
     }
   | { op: "blocks_v1_stop"; run_id: string }
-  | { op: "blocks_v1_late_no"; run_id: string; last_question_id?: string }
+  | { op: "blocks_v1_late_no"; run_id: string }
   | { op: "blocks_v1_check_text"; run_id: string; step_id: string; version: number }
   | { op: "thread_send"; thread_id: string; text: string }
   | { op: "orc_steer_mirror"; project_id: string; sub_thread_id: string; text: string; source_message_id?: string }

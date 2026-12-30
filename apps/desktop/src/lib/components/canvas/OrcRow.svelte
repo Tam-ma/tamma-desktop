@@ -81,48 +81,79 @@
   }
   let actionText = $state("");
   let openedCheckText = $state<string | null>(null);
+  let blocksV1Submitting = $state(false);
+  let blocksV1Feedback = $state<string | null>(null);
+  let blocksV1LateNoCard = $state<import("../../workflows/blocks-v1").BlocksV1CardModel | null>(null);
   async function handleBlocksV1Choose(
-    runId: string,
     card: import("../../workflows/blocks-v1").BlocksV1CardModel,
     optionId: string,
     payload: { tickChecked: boolean; words?: string },
   ) {
-    if (optionId === "end_the_run") {
-      await daemon.call({ op: "blocks_v1_stop", run_id: runId });
-      return;
+    if (blocksV1Submitting) return;
+    blocksV1Submitting = true;
+    blocksV1Feedback = null;
+    try {
+      const res = (await daemon.call({
+        op: "blocks_v1_answer",
+        card_id: card.cardId,
+        button_id: optionId,
+        tick_checked: payload.tickChecked,
+        ...(payload.words !== undefined ? { words: payload.words } : {}),
+      })) as { status?: string; message?: string };
+      if (card.kind === "late_no" && res?.status === "action_applied") {
+        blocksV1LateNoCard = null;
+      }
+      if (typeof res?.message === "string" && res.message.length > 0) {
+        blocksV1Feedback = res.message;
+      } else if (typeof res?.status === "string" && res.status !== "accepted") {
+        blocksV1Feedback = res.status;
+      }
+    } catch (cause) {
+      blocksV1Feedback = startFailureMessage(cause, "Could not send answer. Try again.");
+    } finally {
+      blocksV1Submitting = false;
     }
-    const opt = card.options.find((o) => o.id === optionId);
-    await daemon.call({
-      op: "blocks_v1_answer",
-      run_id: runId,
-      question_id: card.cardId,
-      step_id: card.workItems?.[0]?.stepId ?? card.cardId,
-      choice: optionId,
-      is_yes: opt?.isYes ?? false,
-      tick_checked: payload.tickChecked,
-      ...(payload.words !== undefined ? { words: payload.words } : {}),
-      work_showable: card.workShowable,
-      ...(card.shownVersion !== undefined ? { shown_version: card.shownVersion } : {}),
-      ...(card.shownDigest !== undefined ? { shown_digest: card.shownDigest } : {}),
-      ...(card.shownOpenPoints !== undefined ? { shown_open_points: card.shownOpenPoints } : {}),
-      ...(card.liveVersion !== undefined ? { live_version: card.liveVersion } : {}),
-      ...(card.liveDigest !== undefined ? { live_digest: card.liveDigest } : {}),
-    });
   }
-  async function handleBlocksV1LastAnswer(
-    runId: string,
-    cardId: string,
-    action: "end_the_run" | "no_not_this",
-  ) {
-    if (action === "end_the_run") {
-      await daemon.call({ op: "blocks_v1_stop", run_id: runId });
-      return;
+  async function handleBlocksV1LastAnswer(runId: string) {
+    if (blocksV1Submitting) return;
+    blocksV1Submitting = true;
+    blocksV1Feedback = null;
+    try {
+      const res = (await daemon.call({
+        op: "blocks_v1_late_no",
+        run_id: runId,
+      })) as { outcome?: string; card_id?: string; report_may_be_out?: boolean };
+      if (res?.outcome === "held_for_person_decision" && typeof res.card_id === "string") {
+        blocksV1LateNoCard = {
+          cardId: res.card_id,
+          kind: "late_no",
+          question: res.report_may_be_out
+            ? "The report may already have gone out. What do you want to do?"
+            : "Work has already begun. What do you want to do?",
+          statusLine: res.report_may_be_out
+            ? "The report may already be with the server."
+            : "Nothing new will start until you choose.",
+          sections: [],
+          openPointsUnreadable: false,
+          workShowable: true,
+          openPoints: [],
+          partialSteps: [],
+          offersTick: false,
+          options: [
+            { id: "stop_it", label: "Stop it", isYes: false, takesWords: "none" },
+            { id: "let_it_finish", label: "Let it finish", isYes: false, takesWords: "none" },
+          ],
+        };
+      } else if (res?.outcome === "reverted_to_question_with_no") {
+        blocksV1Feedback = "Last answer taken back.";
+      } else if (typeof res?.outcome === "string") {
+        blocksV1Feedback = res.outcome;
+      }
+    } catch (cause) {
+      blocksV1Feedback = startFailureMessage(cause, "Could not take back last answer. Try again.");
+    } finally {
+      blocksV1Submitting = false;
     }
-    await daemon.call({
-      op: "blocks_v1_late_no",
-      run_id: runId,
-      last_question_id: cardId,
-    });
   }
   async function handleBlocksV1OpenCheckText(
     runId: string,
@@ -313,16 +344,18 @@
 {:else if item.kind === "blocks_v1_card"}
   <div class="thread-col py-1.5" data-testid="orc-row-blocks-v1-card">
     <BlocksV1Card
-      card={item.card}
-      {...(item.lastAnswerState ? { lastAnswerState: item.lastAnswerState } : {})}
+      card={blocksV1LateNoCard ?? item.card}
+      {...(!blocksV1LateNoCard && item.lastAnswerState ? { lastAnswerState: item.lastAnswerState } : {})}
+      submitting={blocksV1Submitting}
+      feedbackMessage={blocksV1Feedback}
       onChoose={(optionId, payload) => {
         if (item.kind === "blocks_v1_card") {
-          void handleBlocksV1Choose(item.runId, item.card, optionId, payload);
+          void handleBlocksV1Choose(blocksV1LateNoCard ?? item.card, optionId, payload);
         }
       }}
-      onLastAnswerAction={(action) => {
+      onLastAnswerAction={() => {
         if (item.kind === "blocks_v1_card") {
-          void handleBlocksV1LastAnswer(item.runId, item.card.cardId, action);
+          void handleBlocksV1LastAnswer(item.runId);
         }
       }}
     />

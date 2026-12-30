@@ -1,6 +1,8 @@
-import { render, screen, fireEvent } from '@testing-library/svelte';
+import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
 
+import OrcRow from '../components/canvas/OrcRow.svelte';
+import { daemon } from '../stores/daemon.svelte';
 import BlocksV1Card from './BlocksV1Card.svelte';
 import BlocksV1EndReport from './BlocksV1EndReport.svelte';
 import {
@@ -351,6 +353,9 @@ describe('blocks.v1 screens (PR 6)', () => {
     );
     expect(mismatch.options.map((o) => o.label)).toEqual(['Look again', 'End the run']);
 
+    const privateCard = buildAppCardModel('private_value_found', 'c-pv', 'Check failed');
+    expect(privateCard.options.map((o) => o.label)).toEqual(['Try again', 'End the run']);
+
     for (const kind of [
       'run_damaged',
       'unreadable_store',
@@ -364,6 +369,82 @@ describe('blocks.v1 screens (PR 6)', () => {
       const model = buildAppCardModel(kind, `c-${kind}`, 'detail');
       expect(model.options.length).toBeGreaterThan(0);
       expect(model.options.some((o) => o.id === 'end_the_run')).toBe(true);
+    }
+  });
+
+  it('OrcRow sends only card_id/button_id/tick_checked/words, shows daemon feedback, and routes last-answer end_the_run through blocks_v1_late_no', async () => {
+    const callSpy = vi.spyOn(daemon, 'call').mockResolvedValueOnce({
+      status: 'void_reask',
+      message: 'The work or open points changed while this card was open; please review again.',
+    });
+    try {
+      render(OrcRow, {
+        props: {
+          item: {
+            kind: 'blocks_v1_card',
+            id: 'row-1',
+            runId: 'run-orc-1',
+            at: Date.now(),
+            card: sampleQuestionCard({ cardId: 'card-daemon-1', offersTick: true }),
+            lastAnswerState: {
+              hasLastAnswer: true,
+              runEnded: false,
+              endedFromAnotherComputer: false,
+              stopPressedWhileReportMayBeOut: true,
+              serverAnsweredEnd: false,
+            },
+          },
+        },
+      });
+
+      await fireEvent.click(screen.getByTestId('blocks-v1-option-yes'));
+      await waitFor(() => {
+        expect(screen.getByTestId('blocks-v1-action-feedback').textContent).toContain(
+          'changed while this card was open',
+        );
+      });
+      // Window sends ONLY `{ op, card_id, button_id, tick_checked }` — NEVER `is_yes`,
+      // `work_showable`, `shown_*`, `live_*`, or `private_values`!
+      expect(callSpy).toHaveBeenCalledWith({
+        op: 'blocks_v1_answer',
+        card_id: 'card-daemon-1',
+        button_id: 'yes',
+        tick_checked: false,
+      });
+
+      // Clicking "No, not this: end the run" routes to `blocks_v1_late_no` and renders the real
+      // `late_no` card with "Stop it" and "Let it finish" buttons bound to the returned `card_id`!
+      callSpy.mockResolvedValueOnce({
+        outcome: 'held_for_person_decision',
+        card_id: 'late-card-99',
+        report_may_be_out: true,
+      });
+      await fireEvent.click(screen.getByTestId('blocks-v1-last-answer-button'));
+      await waitFor(() => {
+        expect(screen.getByTestId('blocks-v1-option-stop_it')).toBeTruthy();
+        expect(screen.getByTestId('blocks-v1-option-let_it_finish')).toBeTruthy();
+      });
+      expect(callSpy).toHaveBeenLastCalledWith({
+        op: 'blocks_v1_late_no',
+        run_id: 'run-orc-1',
+      });
+
+      callSpy.mockResolvedValueOnce({
+        status: 'action_applied',
+        action: 'stop_it',
+        message: 'Action `stop_it` recorded.',
+      });
+      await fireEvent.click(screen.getByTestId('blocks-v1-option-stop_it'));
+      await waitFor(() => {
+        expect(callSpy).toHaveBeenLastCalledWith({
+          op: 'blocks_v1_answer',
+          card_id: 'late-card-99',
+          button_id: 'stop_it',
+          tick_checked: false,
+        });
+      });
+    } finally {
+      callSpy.mockRestore();
     }
   });
 });
