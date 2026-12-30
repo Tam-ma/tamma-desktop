@@ -1,0 +1,200 @@
+{
+ "about": "Made up. A no to changed files is turned round by a tick at another question. Then files change again: the tick was for the earlier version only, so the person is asked again.",
+ "expect": [],
+ "held_by": [
+  "open-points"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {
+   "ask_a": {
+    "text": "Is this right?",
+    "options": {
+     "yes": "Right",
+     "no": "Not right"
+    }
+   },
+   "ask_b": {
+    "text": "Is this right?",
+    "options": {
+     "yes": "Right",
+     "no": "Not right"
+    }
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "edit_a",
+       "kind": "task",
+       "work": "change_files",
+       "allowed_tools": [
+        "edit"
+       ],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "partly": [],
+       "routes": {
+        "done": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "edit_a_denied"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_a",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_a",
+       "reads": [
+        "edit_a"
+       ],
+       "no": "no",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "goto": "write_b"
+        },
+        "no": "next"
+       }
+      },
+      {
+       "stage_id": "note_it",
+       "kind": "record",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": "next"
+       }
+      },
+      {
+       "stage_id": "write_b",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "partly": [],
+       "routes": {
+        "done": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_b_denied"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_b",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_b",
+       "reads": [
+        "write_b"
+       ],
+       "no": "no",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": "next",
+        "no": {
+         "end": "stopped",
+         "because": "no_to_b"
+        }
+       }
+      },
+      {
+       "stage_id": "edit_more",
+       "kind": "task",
+       "work": "change_files",
+       "allowed_tools": [
+        "edit"
+       ],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "partly": [],
+       "routes": {
+        "done": {
+         "end": "ready"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "edit_more_denied"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "keep",
+    "options": [
+     "kept",
+     "stopped"
+    ],
+    "routes": {
+     "kept": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "note",
+       "kind": "record",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "kept"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

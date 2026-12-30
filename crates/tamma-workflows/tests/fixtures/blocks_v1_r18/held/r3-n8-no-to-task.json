@@ -1,0 +1,151 @@
+{
+ "about": "Made up. A no to AI work leads to AI work.",
+ "expect": [],
+ "held_by": [
+  "before-an-ai-starts"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "adv-no-to-task",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {
+   "q": {
+    "text": "Allow editing?",
+    "options": {
+     "yes": "Yes",
+     "no": "No"
+    }
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "b1",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "ask_edit",
+       "kind": "ask",
+       "who": "by_level",
+       "action_key": "ai.work",
+       "question": "q",
+       "no": "no",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "goto": "edit_a"
+        },
+        "no": {
+         "goto": "edit_b"
+        }
+       }
+      },
+      {
+       "stage_id": "edit_a",
+       "kind": "task",
+       "work": "change_files",
+       "allowed_tools": [
+        "edit",
+        "write"
+       ],
+       "partly": [],
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done",
+         "because": "a"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "r_1"
+        }
+       }
+      },
+      {
+       "stage_id": "edit_b",
+       "kind": "task",
+       "work": "change_files",
+       "allowed_tools": [
+        "edit",
+        "write"
+       ],
+       "partly": [],
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done",
+         "because": "b"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "r_2"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "b2",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "fin",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done",
+         "because": "r_3"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

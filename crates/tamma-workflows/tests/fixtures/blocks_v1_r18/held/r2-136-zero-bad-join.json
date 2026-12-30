@@ -1,0 +1,245 @@
+{
+ "about": "Made up. Case 136 of the second review: one bad check among several.",
+ "expect": [],
+ "held_by": [
+  "open-points"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "about": "Made up. A shared part, three at once, and a record step. The rounds, their counter and the question for the person are in one box.",
+  "settings": {
+   "fix_rounds": {
+    "default": 2
+   }
+  },
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "parts": {
+   "one_review": {
+    "stages": [
+     {
+      "stage_id": "verify",
+      "kind": "look",
+      "options": [
+       "ok",
+       "bad"
+      ],
+      "routes": {
+       "ok": {
+        "end": "good"
+       },
+       "bad": {
+        "goto": "describe"
+       }
+      },
+      "check": {
+       "good": "ok",
+       "not_good": "bad"
+      }
+     },
+     {
+      "stage_id": "describe",
+      "kind": "task",
+      "options": [
+       "ready",
+       "not_allowed"
+      ],
+      "routes": {
+       "ready": {
+        "end": "changes",
+        "because": "listed"
+       },
+       "not_allowed": {
+        "goto": "retry"
+       }
+      },
+      "work": "write_text",
+      "allowed_tools": [],
+      "partly": [],
+      "brief": "Describe the outstanding findings."
+     },
+     {
+      "stage_id": "retry",
+      "kind": "ask",
+      "options": [
+       "yes",
+       "no"
+      ],
+      "routes": {
+       "yes": {
+        "goto": "describe"
+       },
+       "no": {
+        "goto": "shorten"
+       }
+      },
+      "question": "retry",
+      "no": "no",
+      "who": "person"
+     },
+     {
+      "stage_id": "shorten",
+      "kind": "task",
+      "options": [
+       "ready",
+       "not_allowed"
+      ],
+      "routes": {
+       "ready": {
+        "end": "changes",
+        "because": "summary"
+       },
+       "not_allowed": {
+        "goto": "retry"
+       }
+      },
+      "work": "write_text",
+      "allowed_tools": [],
+      "partly": [],
+      "brief": "Summarize the outstanding findings."
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "good",
+     "stopped"
+    ],
+    "routes": {
+     "good": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "loops": {
+      "fix_rounds": {
+       "max": {
+        "setting": "fix_rounds"
+       }
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "brief": "(made up)",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": []
+      },
+      {
+       "stage_id": "reviewers",
+       "part": "one_review",
+       "for_each": {
+        "result": "write"
+       },
+       "join": [
+        "good",
+        "changes"
+       ],
+       "options": [
+        "good",
+        "changes",
+        "nobody_there"
+       ],
+       "routes": {
+        "good": "next",
+        "changes": {
+         "goto": "write",
+         "loop": "fix_rounds",
+         "else": {
+          "goto": "ask_person"
+         }
+        },
+        "nobody_there": {
+         "goto": "ask_person"
+        }
+       },
+       "empty": "nobody_there"
+      },
+      {
+       "stage_id": "note",
+       "kind": "record",
+       "options": [
+        "done"
+       ],
+       "routes": {
+        "done": {
+         "end": "good",
+         "because": "all_reviewers_agree"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "rounds_used_up",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write",
+         "reset": [
+          "fix_rounds"
+         ]
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_by_person"
+        }
+       },
+       "no": "stop"
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "rounds_used_up": {
+    "text": "(rounds used up?)",
+    "options": {
+     "again": "Again",
+     "stop": "Stop"
+    }
+   },
+   "retry": {
+    "text": "Try the full report?",
+    "options": {
+     "yes": "Try again",
+     "no": "Write a summary instead"
+    }
+   }
+  },
+  "form_version": "4.0",
+  "workflow_id": "review-loop"
+ }
+}

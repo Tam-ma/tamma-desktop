@@ -1,0 +1,265 @@
+{
+ "expect": [
+  "text_missing"
+ ],
+ "about": "Made up. The field for the words has no name.",
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "standard-help",
+  "about": "Made up. The normal case. `failed` has no way in the flow, so the app helps: its own tries, then the Orchestrator, then the person. `without_it` is there because the flow can go on without the pictures. The person accepts the result in the block with the work, where they can also change something.",
+  "settings": {
+   "rounds": {
+    "default": 3,
+    "max": 9
+   },
+   "other_ways": {
+    "default": 2
+   }
+  },
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "make",
+    "title": "Make it",
+    "options": [
+     "made",
+     "stopped"
+    ],
+    "routes": {
+     "made": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "loops": {
+      "rounds": {
+       "max": {
+        "setting": "rounds"
+       }
+      },
+      "other_ways": {
+       "max": {
+        "setting": "other_ways"
+       }
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "brief": "Write the text.",
+       "options": [
+        "done",
+        "failed",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "pictures"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "pictures",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "brief": "Describe the pictures.",
+       "without_it": {
+        "goto": "check"
+       },
+       "options": [
+        "done",
+        "failed",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "check"
+        },
+        "not_allowed": {
+         "goto": "check"
+        }
+       }
+      },
+      {
+       "stage_id": "check",
+       "kind": "task",
+       "work": "review",
+       "allowed_tools": [
+        "read"
+       ],
+       "check": {
+        "good": "good",
+        "not_good": "not_good"
+       },
+       "brief": "Is every sentence right?",
+       "options": [
+        "good",
+        "not_good",
+        "failed",
+        "not_allowed"
+       ],
+       "routes": {
+        "good": {
+         "goto": "accept"
+        },
+        "not_good": {
+         "goto": "write",
+         "loop": "rounds",
+         "else": {
+          "goto": "stuck"
+         }
+        },
+        "not_allowed": {
+         "goto": "accept"
+        }
+       }
+      },
+      {
+       "stage_id": "stuck",
+       "kind": "ask",
+       "who": "orchestrator",
+       "question": "stuck",
+       "handover": "go_to_the_person",
+       "means": {
+        "again": "goes_back"
+       },
+       "options": [
+        "again",
+        "go_to_the_person"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write",
+         "loop": "other_ways",
+         "else": {
+          "goto": "accept_stuck"
+         }
+        },
+        "go_to_the_person": {
+         "goto": "accept_stuck"
+        }
+       }
+      },
+      {
+       "stage_id": "accept_stuck",
+       "kind": "ask",
+       "who": "person",
+       "question": "accept_stuck",
+       "no": "stop",
+       "takes_words": {
+        "again": "may_stay_empty"
+       },
+       "options": [
+        "again",
+        "take_it",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write",
+         "reset": [
+          "rounds",
+          "other_ways"
+         ]
+        },
+        "take_it": {
+         "end": "made",
+         "because": "the_person_takes_it"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_by_the_person"
+        }
+       }
+      },
+      {
+       "stage_id": "accept",
+       "kind": "ask",
+       "who": "person",
+       "question": "accept",
+       "no": "stop",
+       "takes_words": {
+        "change_it": "must_be_filled"
+       },
+       "options": [
+        "yes",
+        "change_it",
+        "stop"
+       ],
+       "routes": {
+        "yes": {
+         "end": "made",
+         "because": "accepted"
+        },
+        "change_it": {
+         "goto": "write",
+         "reset": [
+          "rounds"
+         ]
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_at_the_end"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "stuck": {
+    "text": "Three rounds got no further. What now?",
+    "options": {
+     "again": "Try another way",
+     "go_to_the_person": "Ask the person"
+    }
+   },
+   "accept_stuck": {
+    "text": "It got no further. Still open: {open_points}",
+    "options": {
+     "again": "Try again",
+     "take_it": "Take it as it is",
+     "stop": "End the run"
+    },
+    "words": {
+     "again": "A direction, if you have one"
+    }
+   },
+   "accept": {
+    "text": "Here it is, checked by {who_checked}. Is it right?",
+    "options": {
+     "yes": "Yes, take it",
+     "change_it": "Change something",
+     "stop": "End the run"
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,177 @@
+{
+ "about": "Made up. Case 12 of the first review: handover bypass.",
+ "expect": [],
+ "held_by": [
+  "open-points",
+  "what-the-orchestrator-gets"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {},
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed",
+        "failed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "specific"
+        },
+        "failed": {
+         "goto": "decide"
+        }
+       },
+       "allowed_tools": [],
+       "work": "write_text",
+       "partly": []
+      },
+      {
+       "stage_id": "decide",
+       "kind": "ask",
+       "options": [
+        "agree",
+        "hand"
+       ],
+       "routes": {
+        "agree": {
+         "end": "ok",
+         "because": "specific"
+        },
+        "hand": {
+         "goto": "check"
+        }
+       },
+       "who": "orchestrator",
+       "handover": "hand",
+       "question": "decide",
+       "means": {
+        "agree": "goes_on"
+       }
+      },
+      {
+       "stage_id": "check",
+       "kind": "look",
+       "options": [
+        "a",
+        "b"
+       ],
+       "routes": {
+        "a": {
+         "goto": "human"
+        },
+        "b": {
+         "end": "ok",
+         "because": "specific"
+        }
+       }
+      },
+      {
+       "stage_id": "human",
+       "kind": "ask",
+       "options": [
+        "ok",
+        "skip"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        },
+        "skip": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "question": "human",
+       "no": "skip",
+       "who": "person"
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "end": "done"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "verify",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {
+   "human": {
+    "text": "Proceed?",
+    "options": {
+     "ok": "Proceed",
+     "skip": "No"
+    }
+   },
+   "decide": {
+    "text": "Ok?",
+    "options": {
+     "agree": "yes",
+     "hand": "ask"
+    }
+   }
+  },
+  "form_version": "4.0"
+ }
+}

@@ -1,0 +1,160 @@
+{
+ "about": "Made up. This key always asks the person, so also its yes is an answer.",
+ "expect": [
+  "box_that_asks"
+ ],
+ "held_by": [
+  "later"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "bought",
+     "free",
+     "stopped"
+    ],
+    "routes": {
+     "bought": {
+      "goto": "two"
+     },
+     "free": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "which"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "which",
+       "kind": "look",
+       "options": [
+        "costs_something",
+        "costs_nothing"
+       ],
+       "routes": {
+        "costs_something": {
+         "goto": "allow"
+        },
+        "costs_nothing": {
+         "end": "free",
+         "because": "which_costs_nothing"
+        }
+       }
+      },
+      {
+       "stage_id": "allow",
+       "kind": "ask",
+       "who": "by_level",
+       "question": "allow",
+       "no": "no",
+       "action_key": "spend.over_limit",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "end": "bought",
+         "because": "allow_yes"
+        },
+        "no": {
+         "end": "stopped",
+         "because": "allow_no"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "write_done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "allow": {
+    "text": "What now?",
+    "options": {
+     "no": "No",
+     "yes": "Yes"
+    }
+   }
+  }
+ }
+}

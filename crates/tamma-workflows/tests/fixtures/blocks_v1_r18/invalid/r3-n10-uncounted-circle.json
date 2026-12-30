@@ -1,0 +1,98 @@
+{
+ "about": "Made up. Two looks in a circle. Without the checker the app shows its card about the circle.",
+ "expect": [
+  "circle_without_count",
+  "never_reached",
+  "option_never_given"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "adv-uncounted-circle",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "spin",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "a",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "b"
+        }
+       }
+      },
+      {
+       "stage_id": "b",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "a"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "fin",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "f",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

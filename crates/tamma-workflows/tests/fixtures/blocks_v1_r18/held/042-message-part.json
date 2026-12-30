@@ -1,0 +1,171 @@
+{
+ "about": "Made up. Case 42 of the first review: message part.",
+ "expect": [],
+ "held_by": [
+  "open-wish"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {},
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "reader",
+  "parts": {
+   "reader": {
+    "stages": [
+     {
+      "stage_id": "load",
+      "part": "sub",
+      "options": [
+       "more",
+       "none"
+      ],
+      "routes": {
+       "more": {
+        "end": "go_on",
+        "because": "specific"
+       },
+       "none": {
+        "goto": "sense"
+       }
+      }
+     },
+     {
+      "stage_id": "sense",
+      "kind": "look",
+      "options": [
+       "a",
+       "b",
+       "c"
+      ],
+      "routes": {
+       "a": {
+        "end": "go_on",
+        "because": "specific"
+       },
+       "b": {
+        "end": "it_changes_the_work",
+        "because": "specific"
+       },
+       "c": {
+        "end": "stop",
+        "because": "specific"
+       }
+      }
+     }
+    ]
+   },
+   "sub": {
+    "stages": [
+     {
+      "stage_id": "pick",
+      "kind": "next",
+      "options": [
+       "one",
+       "none"
+      ],
+      "routes": {
+       "one": {
+        "end": "more",
+        "because": "specific"
+       },
+       "none": {
+        "end": "none",
+        "because": "specific"
+       }
+      },
+      "list": "message_parts"
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "allowed_tools": [],
+       "work": "write_text",
+       "partly": []
+      }
+     ],
+     "on_message": {
+      "it_changes_the_work": "ok"
+     }
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "end": "done"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "verify",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        }
+       }
+      }
+     ],
+     "on_message": {
+      "it_changes_the_work": "ok"
+     }
+    },
+    "state": {}
+   }
+  ],
+  "texts": {},
+  "form_version": "4.0"
+ }
+}

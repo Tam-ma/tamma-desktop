@@ -1,0 +1,129 @@
+{
+ "about": "Made up. Case 185 of the second review: a result that ends the run or goes on.",
+ "expect": [],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "toy",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": {
+      "if": {
+       "field": "flag",
+       "is": true
+      },
+      "then": {
+       "end": "completed"
+      },
+      "else": "next"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "before",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "review"
+        }
+       }
+      },
+      {
+       "stage_id": "review",
+       "kind": "task",
+       "options": [
+        "pass",
+        "bad",
+        "not_allowed"
+       ],
+       "routes": {
+        "pass": {
+         "end": "ready"
+        },
+        "bad": {
+         "end": "stopped",
+         "because": "bad"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "no"
+        }
+       },
+       "work": "review",
+       "allowed_tools": [],
+       "check": {
+        "good": "pass",
+        "not_good": "bad"
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "end_it",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {},
+  "inputs": {
+   "flag": {
+    "type": "bool",
+    "used_by": [
+     "first"
+    ],
+    "why": "test"
+   }
+  }
+ }
+}

@@ -1,0 +1,124 @@
+{
+ "about": "Made up. Case 117 of the first review: moved server.",
+ "expect": [
+  "same_way_twice"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {},
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "ok",
+     "main",
+     "stopped"
+    ],
+    "routes": {
+     "ok": "next",
+     "main": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "check"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "allowed_tools": [],
+       "work": "write_text",
+       "partly": []
+      },
+      {
+       "stage_id": "check",
+       "kind": "look",
+       "options": [
+        "moved",
+        "changes",
+        "usual"
+       ],
+       "routes": {
+        "moved": {
+         "end": "main",
+         "because": "specific"
+        },
+        "changes": {
+         "end": "ok",
+         "because": "specific"
+        },
+        "usual": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "progress": "changes",
+       "main_moved": "moved",
+       "reads": [
+        "write"
+       ]
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "end": "done"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "verify",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {},
+  "form_version": "4.0"
+ }
+}

@@ -1,0 +1,249 @@
+{
+ "expect": [
+  "unknown_field"
+ ],
+ "about": "Made up. `when` is gone.",
+ "flow": {
+  "form": "blocks.v1",
+  "about": "Made up. A flow with ways of its own for a step that says it did not work: the Orchestrator first, then the person. Without them the app's standard help does the same.",
+  "settings": {
+   "draft_tries": {
+    "default": 2
+   }
+  },
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "loops": {},
+  "stages": [
+   {
+    "stage_id": "draft",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "loops": {
+      "draft_tries": {
+       "max": {
+        "setting": "draft_tries"
+       }
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "work",
+       "kind": "task",
+       "brief": "(made up)",
+       "allowed_tools": [
+        "read",
+        "grep",
+        "glob"
+       ],
+       "done_when": "document",
+       "options": [
+        "done",
+        "failed",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "drafted"
+        },
+        "failed": {
+         "goto": "ask_orchestrator"
+        },
+        "not_allowed": {
+         "goto": "ask_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "partly": []
+      },
+      {
+       "stage_id": "ask_orchestrator",
+       "kind": "ask",
+       "who": "orchestrator",
+       "question": "step_failed",
+       "options": [
+        "retry",
+        "ask_person"
+       ],
+       "routes": {
+        "retry": {
+         "goto": "work",
+         "loop": "draft_tries",
+         "else": {
+          "goto": "ask_person"
+         }
+        },
+        "ask_person": {
+         "goto": "ask_person"
+        }
+       },
+       "handover": "ask_person",
+       "means": {
+        "retry": "goes_back"
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "step_failed",
+       "options": [
+        "retry",
+        "report",
+        "abort"
+       ],
+       "routes": {
+        "retry": {
+         "goto": "work",
+         "reset": [
+          "draft_tries"
+         ]
+        },
+        "report": {
+         "goto": "write_report"
+        },
+        "abort": {
+         "end": "stopped",
+         "because": "stopped_by_person"
+        }
+       },
+       "no": "abort"
+      },
+      {
+       "stage_id": "ask_not_allowed",
+       "kind": "ask",
+       "who": "person",
+       "question": "action_not_allowed",
+       "options": [
+        "retry",
+        "report",
+        "abort"
+       ],
+       "routes": {
+        "retry": {
+         "goto": "work"
+        },
+        "report": {
+         "goto": "write_report"
+        },
+        "abort": {
+         "end": "stopped",
+         "because": "stopped_by_person"
+        }
+       },
+       "no": "abort"
+      },
+      {
+       "stage_id": "write_report",
+       "kind": "task",
+       "work": "write_text",
+       "brief": "Writes down what was tried and what is missing.",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "failed",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "reported"
+        },
+        "failed": {
+         "goto": "ask_person"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "report_not_allowed"
+        }
+       }
+      }
+     ]
+    },
+    "state": {},
+    "when": "skip"
+   },
+   {
+    "stage_id": "tell",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "work",
+       "kind": "task",
+       "brief": "(made up)",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "work_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {
+   "step_failed": {
+    "text": "(step failed?)",
+    "options": {
+     "retry": "Retry",
+     "ask_person": "Ask person",
+     "report": "Report",
+     "abort": "Abort"
+    }
+   },
+   "action_not_allowed": {
+    "text": "(action denied?)",
+    "options": {
+     "retry": "Retry",
+     "report": "Report",
+     "abort": "Abort"
+    }
+   }
+  },
+  "form_version": "4.0",
+  "workflow_id": "step-failed"
+ }
+}

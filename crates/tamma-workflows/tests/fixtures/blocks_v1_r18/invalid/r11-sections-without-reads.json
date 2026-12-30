@@ -1,0 +1,199 @@
+{
+ "expect": [
+  "bad_sections"
+ ],
+ "about": "Made up. `sections` without `reads`: nobody knows of which text.",
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "handover-to-a-level",
+  "about": "Made up. The Orchestrator hands its question over to one that a level may answer otherwise. After the handover only the person answers it.",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "settings": {},
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "brief": "Writes the text.",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "check"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "check",
+       "kind": "task",
+       "work": "review",
+       "allowed_tools": [
+        "read"
+       ],
+       "brief": "Is the text right?",
+       "check": {
+        "good": "good",
+        "not_good": "not_good"
+       },
+       "reads": [
+        "write"
+       ],
+       "options": [
+        "good",
+        "not_good",
+        "not_allowed"
+       ],
+       "routes": {
+        "good": {
+         "goto": "robot"
+        },
+        "not_good": {
+         "goto": "robot"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "check_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "robot",
+       "kind": "ask",
+       "who": "orchestrator",
+       "question": "robot",
+       "handover": "ask_further",
+       "means": {
+        "take_it": "goes_on"
+       },
+       "reads": [
+        "write"
+       ],
+       "options": [
+        "take_it",
+        "ask_further"
+       ],
+       "routes": {
+        "take_it": {
+         "end": "done",
+         "because": "robot_took_it"
+        },
+        "ask_further": {
+         "goto": "by_level"
+        }
+       }
+      },
+      {
+       "stage_id": "by_level",
+       "kind": "ask",
+       "who": "by_level",
+       "question": "by_level",
+       "no": "stop",
+       "action_key": "ai.work",
+       "options": [
+        "take",
+        "stop"
+       ],
+       "routes": {
+        "take": {
+         "end": "done",
+         "because": "taken"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "person_stops"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "tell",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "robot": {
+    "text": "Is the text good enough?",
+    "options": {
+     "take_it": "Take it",
+     "ask_further": "Ask further"
+    }
+   },
+   "by_level": {
+    "text": "Take the text?",
+    "options": {
+     "take": "Take it",
+     "stop": "End the run"
+    },
+    "more": "The text goes into the project as it is. You can change it later.",
+    "sections": [
+     "Chosen by Tamma",
+     "Still for you to decide"
+    ]
+   }
+  }
+ }
+}

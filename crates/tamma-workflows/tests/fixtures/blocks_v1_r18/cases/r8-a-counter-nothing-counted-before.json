@@ -1,0 +1,107 @@
+{
+ "about": "Made up. Two results that lead to different places only if the counter is used up, and here nothing can have counted it before. The checker doesn't look whether a run can really come to such a state; the review does.",
+ "expect": [],
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "small",
+     "large",
+     "stopped"
+    ],
+    "routes": {
+     "small": "next",
+     "large": {
+      "goto": "finish",
+      "loop": "tries",
+      "else": {
+       "end": "completed"
+      }
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "measure",
+       "kind": "look",
+       "options": [
+        "short",
+        "long"
+       ],
+       "routes": {
+        "short": {
+         "end": "small"
+        },
+        "long": {
+         "end": "large"
+        }
+       },
+       "brief": "Is the local draft longer than one page?"
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "finish",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "loops": {
+   "tries": {
+    "max": {
+     "setting": "limit"
+    }
+   }
+  },
+  "settings": {
+   "limit": {
+    "default": 1,
+    "max": 1
+   }
+  }
+ }
+}

@@ -1,0 +1,272 @@
+{
+ "expect": [
+  "unclear_step"
+ ],
+ "about": "Made up. Two blocks before have a step with this name, and `reads` does not say which one.",
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "look-before-the-yes",
+  "about": "Made up. A list is written in one block and a text in the next. The first question about both only leads to the second one, so the yes belongs to the second. `reads` names a step of the block before.",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "settings": {},
+  "stages": [
+   {
+    "stage_id": "plan",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "make_list",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "brief": "Writes a list.",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "listed"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "make_list_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "second_plan",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "make_list",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "brief": "Writes a list.",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "listed"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "make_list_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "make",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "brief": "Writes the text for the list.",
+       "reads": [
+        "make_list"
+       ],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "check"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "check",
+       "kind": "task",
+       "work": "review",
+       "allowed_tools": [
+        "read"
+       ],
+       "brief": "Does the text fit the list?",
+       "check": {
+        "good": "good",
+        "not_good": "not_good"
+       },
+       "reads": [
+        "write"
+       ],
+       "options": [
+        "good",
+        "not_good",
+        "not_allowed"
+       ],
+       "routes": {
+        "good": {
+         "goto": "ask_first"
+        },
+        "not_good": {
+         "goto": "ask_first"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "check_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_first",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_first",
+       "no": "stop",
+       "reads": [
+        "write",
+        "make_list"
+       ],
+       "options": [
+        "show",
+        "change",
+        "stop"
+       ],
+       "routes": {
+        "show": {
+         "goto": "ask_accept"
+        },
+        "change": {
+         "goto": "write"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "person_stops"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_accept",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_accept",
+       "no": "stop",
+       "reads": [
+        "write",
+        "make_list"
+       ],
+       "options": [
+        "take",
+        "change",
+        "stop"
+       ],
+       "routes": {
+        "take": {
+         "goto": "save"
+        },
+        "change": {
+         "goto": "write"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "person_stops"
+        }
+       }
+      },
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "ask_first": {
+    "text": "The text is ready. What now?",
+    "options": {
+     "show": "Show me what is there",
+     "change": "Change something",
+     "stop": "End the run"
+    }
+   },
+   "ask_accept": {
+    "text": "Is it good like this?",
+    "options": {
+     "take": "Take it",
+     "change": "Change something",
+     "stop": "End the run"
+    }
+   }
+  }
+ }
+}

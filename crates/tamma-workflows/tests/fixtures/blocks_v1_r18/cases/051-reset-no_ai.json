@@ -1,0 +1,107 @@
+{
+ "about": "Made up. Case 51 of the first review: reset no ai. Nothing is wrong with it now.",
+ "expect": [],
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {
+   "rounds": {
+    "default": 2
+   }
+  },
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "allowed_tools": [],
+       "work": "write_text",
+       "partly": []
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "end": "done",
+      "reset": [
+       "no_ai"
+      ]
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "verify",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {},
+  "loops": {
+   "no_ai": {
+    "max": {
+     "setting": "rounds"
+    }
+   }
+  },
+  "form_version": "4.0"
+ }
+}

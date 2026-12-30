@@ -1,0 +1,111 @@
+{
+ "about": "Made up. Each text is looked at on its own.",
+ "expect": [],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "none",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": "next"
+       }
+      },
+      {
+       "stage_id": "choose",
+       "kind": "ask",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "end": "ready",
+         "because": "r1"
+        },
+        "no": {
+         "end": "stopped",
+         "because": "r2"
+        }
+       },
+       "who": "person",
+       "question": "q",
+       "no": "no"
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "finish",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "r3"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "texts": {
+   "q": {
+    "text": "One bracket { here",
+    "options": {
+     "yes": "and one } there",
+     "no": "No"
+    }
+   }
+  }
+ }
+}

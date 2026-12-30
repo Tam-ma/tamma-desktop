@@ -1,0 +1,129 @@
+{
+ "about": "Made up. Case 46 of the first review: words dead.",
+ "expect": [
+  "bad_words"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {},
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "confirm",
+       "kind": "ask",
+       "options": [
+        "ok",
+        "skip"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "write"
+        },
+        "skip": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "question": "confirm",
+       "no": "skip",
+       "who": "person",
+       "takes_words": {
+        "skip": "may_stay_empty"
+       }
+      },
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "allowed_tools": [],
+       "work": "write_text",
+       "partly": []
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "end": "done"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "verify",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {
+   "confirm": {
+    "text": "Proceed?",
+    "options": {
+     "ok": "Proceed",
+     "skip": "No"
+    },
+    "words": {
+     "skip": "why"
+    }
+   }
+  },
+  "form_version": "4.0"
+ }
+}

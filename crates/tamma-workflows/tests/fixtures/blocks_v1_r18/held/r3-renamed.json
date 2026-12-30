@@ -1,0 +1,101 @@
+{
+ "about": "Made up. A word of its own says that nothing was made.",
+ "expect": [],
+ "held_by": [
+  "open-points"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "renamed",
+  "on_message": "beside",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "stages": [
+   {
+    "stage_id": "prepare",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "init",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "opened"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "draft",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "done",
+        "empty",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "written"
+        },
+        "empty": {
+         "end": "done",
+         "because": "no_draft"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_denied"
+        }
+       },
+       "brief": "Write a draft. If you cannot write any of it return empty.",
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      }
+     ]
+    },
+    "state": {}
+   }
+  ]
+ }
+}

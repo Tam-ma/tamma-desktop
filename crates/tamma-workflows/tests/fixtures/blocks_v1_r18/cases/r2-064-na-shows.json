@@ -1,0 +1,106 @@
+{
+ "about": "Made up. Case 64 of the second review: `not_allowed` with a result of its own.",
+ "expect": [
+  "box_that_asks",
+  "same_way_twice"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "toy",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "cannot_start",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "cannot_start": {
+      "goto": "last"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "ready",
+         "because": "ok"
+        },
+        "not_allowed": {
+         "end": "cannot_start"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "finish",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "no"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {}
+ }
+}

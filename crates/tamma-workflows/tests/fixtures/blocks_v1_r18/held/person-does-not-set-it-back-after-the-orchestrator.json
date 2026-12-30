@@ -1,0 +1,166 @@
+{
+ "about": "Made up. The used-up limit came to the person over the Orchestrator, and \"again\" doesn't start the count again.",
+ "expect": [],
+ "held_by": [
+  "open-points"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "settings": {
+   "tries": {
+    "default": 2,
+    "max": 9
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "loops": {
+      "tries": {
+       "max": {
+        "setting": "tries"
+       }
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "failed",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "write_done"
+        },
+        "failed": {
+         "goto": "write",
+         "loop": "tries",
+         "else": {
+          "goto": "ask_orchestrator"
+         }
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_orchestrator",
+       "kind": "ask",
+       "who": "orchestrator",
+       "question": "ask_orchestrator",
+       "handover": "ask_the_person",
+       "means": {
+        "another_way": "goes_on"
+       },
+       "options": [
+        "another_way",
+        "ask_the_person"
+       ],
+       "routes": {
+        "another_way": {
+         "goto": "other"
+        },
+        "ask_the_person": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "other",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "other_done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "other_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_person",
+       "no": "stop",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "ask_person_stop"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "ask_orchestrator": {
+    "text": "What now?",
+    "options": {
+     "another_way": "Another way",
+     "ask_the_person": "Ask the person"
+    }
+   },
+   "ask_person": {
+    "text": "What now?",
+    "options": {
+     "again": "Again",
+     "stop": "Stop"
+    }
+   }
+  }
+ }
+}

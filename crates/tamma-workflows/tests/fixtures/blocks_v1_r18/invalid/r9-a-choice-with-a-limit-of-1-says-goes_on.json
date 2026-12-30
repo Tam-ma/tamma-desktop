@@ -1,0 +1,183 @@
+{
+ "about": "Made up. The choice says `goes_on`, and its way back to the writer has a counter with a limit of 1. The control: there is a try left, so the choice goes back.",
+ "expect": [
+  "bad_meaning"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "mine",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "brief": "x",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_na"
+        }
+       },
+       "partly": []
+      },
+      {
+       "stage_id": "robot",
+       "kind": "ask",
+       "who": "orchestrator",
+       "question": "robot",
+       "options": [
+        "go",
+        "hand"
+       ],
+       "routes": {
+        "go": {
+         "goto": "write",
+         "loop": "n",
+         "else": "next"
+        },
+        "hand": {
+         "goto": "q"
+        }
+       },
+       "handover": "hand",
+       "means": {
+        "go": "goes_on"
+       },
+       "reads": [
+        "write"
+       ]
+      },
+      {
+       "stage_id": "n1",
+       "kind": "record",
+       "options": [
+        "x"
+       ],
+       "routes": {
+        "x": {
+         "end": "done",
+         "because": "r1"
+        }
+       }
+      },
+      {
+       "stage_id": "q",
+       "kind": "ask",
+       "who": "person",
+       "question": "q",
+       "options": [
+        "yes",
+        "stop"
+       ],
+       "routes": {
+        "yes": {
+         "end": "done",
+         "because": "r2"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "r3"
+        }
+       },
+       "no": "stop"
+      }
+     ],
+     "loops": {
+      "n": {
+       "max": {
+        "setting": "s"
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "r4"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "settings": {
+   "s": {
+    "default": 1
+   }
+  },
+  "texts": {
+   "robot": {
+    "text": "?",
+    "options": {
+     "go": "go",
+     "hand": "hand"
+    }
+   },
+   "q": {
+    "text": "?",
+    "options": {
+     "yes": "yes",
+     "stop": "stop"
+    }
+   }
+  }
+ }
+}

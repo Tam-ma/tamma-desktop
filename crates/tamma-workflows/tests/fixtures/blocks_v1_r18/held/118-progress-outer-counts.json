@@ -1,0 +1,132 @@
+{
+ "about": "Made up. Case 118 of the first review: progress outer counts.",
+ "expect": [],
+ "held_by": [
+  "open-points"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {
+   "rounds": {
+    "default": 2
+   }
+  },
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "goto": "one",
+      "loop": "rounds",
+      "else": "next"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "check"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "allowed_tools": [],
+       "work": "write_text",
+       "partly": []
+      },
+      {
+       "stage_id": "check",
+       "kind": "look",
+       "options": [
+        "progress",
+        "same"
+       ],
+       "routes": {
+        "progress": {
+         "end": "ok",
+         "because": "specific"
+        },
+        "same": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "progress": "progress",
+       "reads": [
+        "write"
+       ]
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "end": "done"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "verify",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {},
+  "loops": {
+   "rounds": {
+    "max": {
+     "setting": "rounds"
+    }
+   }
+  },
+  "form_version": "4.0"
+ }
+}

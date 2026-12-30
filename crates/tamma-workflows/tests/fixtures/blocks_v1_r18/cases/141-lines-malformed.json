@@ -1,0 +1,132 @@
+{
+ "about": "Made up. Case 141 of the first review: lines malformed.",
+ "expect": [
+  "unknown_field",
+  "wrong_type"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {},
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "confirm",
+       "kind": "ask",
+       "options": [
+        "ok",
+        "skip"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "write"
+        },
+        "skip": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "question": "confirm",
+       "no": "skip",
+       "who": "person",
+       "lines": {
+        "list": [],
+        "words": [
+         "a",
+         "b"
+        ],
+        "untouched": "a"
+       }
+      },
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "allowed_tools": [],
+       "work": "write_text",
+       "partly": []
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "end": "done"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "verify",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {
+   "confirm": {
+    "text": "Proceed?",
+    "options": {
+     "ok": "Proceed",
+     "skip": "No"
+    }
+   }
+  },
+  "form_version": "4.0"
+ }
+}

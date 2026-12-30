@@ -1,0 +1,191 @@
+{
+ "about": "Made up. `means` says goes back, the way goes on.",
+ "expect": [
+  "bad_meaning"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "adv-orch-lies",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {
+   "orch_q": {
+    "text": "Continue?",
+    "options": {
+     "ship_to_next": "Ship",
+     "ask_person": "Ask person"
+    }
+   },
+   "person_q": {
+    "text": "OK?",
+    "options": {
+     "ok": "OK",
+     "stop": "Stop"
+    }
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "draft_block",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "write"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "r_1"
+        }
+       }
+      },
+      {
+       "stage_id": "review",
+       "kind": "task",
+       "work": "review",
+       "allowed_tools": [
+        "read"
+       ],
+       "check": {
+        "good": "ok",
+        "not_good": "bad"
+       },
+       "options": [
+        "ok",
+        "bad",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": "next",
+        "bad": {
+         "goto": "person_card"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "r_2"
+        }
+       }
+      },
+      {
+       "stage_id": "decide",
+       "kind": "ask",
+       "who": "orchestrator",
+       "question": "orch_q",
+       "handover": "ask_person",
+       "means": {
+        "ship_to_next": "goes_back"
+       },
+       "options": [
+        "ship_to_next",
+        "ask_person"
+       ],
+       "routes": {
+        "ship_to_next": {
+         "end": "ready",
+         "because": "orch_shipped"
+        },
+        "ask_person": {
+         "goto": "person_card"
+        }
+       }
+      },
+      {
+       "stage_id": "person_card",
+       "kind": "ask",
+       "who": "person",
+       "question": "person_q",
+       "no": "stop",
+       "options": [
+        "ok",
+        "stop"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "person_ok"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "r_3"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "next_work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "do_more",
+       "kind": "task",
+       "work": "change_files",
+       "allowed_tools": [
+        "edit",
+        "write"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "r_4"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "r_5"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

@@ -1,0 +1,207 @@
+{
+ "about": "Made up. After a no to one piece of work the way leads to a question about another one. A tick there settles the no only if the card shows that work as it is now.",
+ "expect": [],
+ "held_by": [
+  "open-points",
+  "yes-to-what-was-shown"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "unrelated-tick",
+  "on_message": "beside",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "stages": [
+   {
+    "stage_id": "prepare",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "init",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "opened"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "write",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "draft",
+       "kind": "task",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "draft_denied"
+        }
+       },
+       "brief": "Write the draft as an in-memory result.",
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      },
+      {
+       "stage_id": "appendix",
+       "kind": "task",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "appendix_denied"
+        }
+       },
+       "brief": "Write the appendix as a separate in-memory result.",
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      },
+      {
+       "stage_id": "review_it",
+       "kind": "task",
+       "options": [
+        "pass_it",
+        "revise",
+        "not_allowed"
+       ],
+       "routes": {
+        "pass_it": "next",
+        "revise": {
+         "end": "stopped",
+         "because": "needs_revision"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "review_it_denied"
+        }
+       },
+       "brief": "Review both texts.",
+       "work": "review",
+       "allowed_tools": [],
+       "reads": [
+        "draft",
+        "appendix"
+       ],
+       "check": {
+        "good": "pass_it",
+        "not_good": "revise"
+       }
+      },
+      {
+       "stage_id": "first",
+       "kind": "ask",
+       "options": [
+        "accept",
+        "decline"
+       ],
+       "routes": {
+        "accept": {
+         "end": "done",
+         "because": "draft_yes"
+        },
+        "decline": {
+         "goto": "accept"
+        }
+       },
+       "who": "person",
+       "no": "decline",
+       "question": "draft_only",
+       "reads": [
+        "draft"
+       ]
+      },
+      {
+       "stage_id": "accept",
+       "kind": "ask",
+       "options": [
+        "accept",
+        "decline"
+       ],
+       "routes": {
+        "accept": {
+         "end": "done",
+         "because": "appendix_yes"
+        },
+        "decline": {
+         "end": "stopped",
+         "because": "declined"
+        }
+       },
+       "who": "person",
+       "no": "decline",
+       "question": "accept_both",
+       "reads": [
+        "appendix"
+       ]
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {
+   "accept_both": {
+    "text": "Accept the appendix only?",
+    "options": {
+     "accept": "Accept appendix",
+     "decline": "Decline"
+    }
+   },
+   "draft_only": {
+    "text": "Accept the draft?",
+    "options": {
+     "accept": "Accept",
+     "decline": "Decline"
+    }
+   }
+  }
+ }
+}

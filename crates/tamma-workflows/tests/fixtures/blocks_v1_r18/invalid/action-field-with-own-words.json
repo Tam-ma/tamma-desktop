@@ -1,0 +1,439 @@
+{
+ "expect": [
+  "bad_action_field",
+  "never_set"
+ ],
+ "about": "Made up. The app has three fixed words.",
+ "flow": {
+  "form": "blocks.v1",
+  "about": "Made up. Small actions belong to the step. The work, its check and every repeat are one block, so the server never sees whether somebody was asked.",
+  "settings": {
+   "fix_rounds": {
+    "default": 3,
+    "max": 9
+   }
+  },
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "your_message",
+  "parts": {
+   "your_message": {
+    "about": "Reads what the person wrote. Never does anything itself.",
+    "loops": {},
+    "stages": [
+     {
+      "stage_id": "read_it",
+      "kind": "task",
+      "brief": "What does the person want? A question is answered.",
+      "allowed_tools": [
+       "read"
+      ],
+      "options": [
+       "nothing_changes",
+       "something_changes",
+       "stop_the_run",
+       "not_allowed"
+      ],
+      "routes": {
+       "nothing_changes": {
+        "end": "go_on",
+        "because": "read_it_said_so"
+       },
+       "something_changes": {
+        "end": "it_changes_the_work",
+        "because": "read_it_said_so"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "read_it_said_so"
+       },
+       "not_allowed": {
+        "goto": "not_read"
+       }
+      },
+      "work": "read_message"
+     },
+     {
+      "stage_id": "not_read",
+      "kind": "ask",
+      "who": "person",
+      "question": "not_read",
+      "no": "stop_the_run",
+      "options": [
+       "try_again",
+       "it_changes_nothing",
+       "it_changes_the_work",
+       "stop_the_run"
+      ],
+      "routes": {
+       "try_again": {
+        "goto": "read_it"
+       },
+       "it_changes_nothing": {
+        "end": "go_on",
+        "because": "the_person_said_so"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "the_person_said_so"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "the_person_said_so"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "write",
+    "options": [
+     "written",
+     "stopped"
+    ],
+    "routes": {
+     "written": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "committed": {
+      "type": "word",
+      "values": [
+       "not_done",
+       "done",
+       "unknown"
+      ],
+      "default": "not_done",
+      "action": "commit",
+      "used_by": [
+       "hand_over"
+      ],
+      "why": "without a commit there is nothing to push"
+     }
+    },
+    "inside": {
+     "on_message": {
+      "it_changes_the_work": {
+       "goto": "write_change",
+       "reset": [
+        "rounds"
+       ]
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "write_change",
+       "kind": "task",
+       "brief": "Write the change and save it in small steps.",
+       "allowed_tools": [
+        "read",
+        "edit"
+       ],
+       "actions": [
+        "commit"
+       ],
+       "options": [
+        "ready",
+        "cannot",
+        "unknown",
+        "not_allowed"
+       ],
+       "routes": {
+        "ready": {
+         "goto": "review"
+        },
+        "cannot": {
+         "goto": "ask_stuck"
+        },
+        "unknown": {
+         "goto": "look"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_change_not_allowed"
+        }
+       },
+       "work": "change_files",
+       "partly": []
+      },
+      {
+       "stage_id": "review",
+       "kind": "task",
+       "brief": "Review the change.",
+       "allowed_tools": [
+        "read"
+       ],
+       "options": [
+        "good",
+        "not_good",
+        "not_allowed"
+       ],
+       "routes": {
+        "good": {
+         "end": "written",
+         "because": "the_check_is_good"
+        },
+        "not_good": {
+         "goto": "write_change",
+         "loop": "rounds",
+         "else": {
+          "goto": "ask_stuck"
+         }
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "review_not_allowed"
+        }
+       },
+       "work": "review",
+       "check": {
+        "good": "good",
+        "not_good": "not_good"
+       }
+      },
+      {
+       "stage_id": "look",
+       "kind": "look",
+       "options": [
+        "settled",
+        "cannot_tell"
+       ],
+       "routes": {
+        "settled": {
+         "goto": "review"
+        },
+        "cannot_tell": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "not_confirmed",
+       "no": "stop",
+       "options": [
+        "look_again",
+        "stop"
+       ],
+       "routes": {
+        "look_again": {
+         "goto": "look"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "not_confirmed"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_stuck",
+       "kind": "ask",
+       "who": "person",
+       "question": "work_not_possible",
+       "no": "stop",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write_change",
+         "reset": [
+          "rounds"
+         ]
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_by_person"
+        }
+       }
+      }
+     ],
+     "loops": {
+      "rounds": {
+       "max": {
+        "setting": "fix_rounds"
+       }
+      }
+     }
+    }
+   },
+   {
+    "stage_id": "hand_over",
+    "options": [
+     "handed_over",
+     "stopped"
+    ],
+    "routes": {
+     "handed_over": {
+      "if": {
+       "field": "pushed",
+       "is": "done"
+      },
+      "then": {
+       "end": "completed"
+      },
+      "else": {
+       "end": "stopped"
+      }
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "pushed": {
+      "type": "word",
+      "values": [
+       "not_done",
+       "done",
+       "refused"
+      ],
+      "default": "not_done",
+      "action": "push",
+      "used_by": [
+       "hand_over"
+      ],
+      "why": "only pushed work is handed over"
+     }
+    },
+    "inside": {
+     "on_message": {
+      "it_changes_the_work": "stopped"
+     },
+     "stages": [
+      {
+       "stage_id": "begin",
+       "kind": "look",
+       "reads_state": [
+        "committed"
+       ],
+       "brief": "Is there a commit to push?",
+       "options": [
+        "something",
+        "nothing"
+       ],
+       "routes": {
+        "something": {
+         "goto": "send"
+        },
+        "nothing": {
+         "end": "handed_over",
+         "because": "there_was_no_commit"
+        }
+       }
+      },
+      {
+       "stage_id": "send",
+       "kind": "task",
+       "brief": "Push the work, open a pull request and tell the issue.",
+       "allowed_tools": [
+        "read"
+       ],
+       "actions": [
+        "push",
+        "open_pull_request",
+        "comment_on_issue"
+       ],
+       "options": [
+        "ready",
+        "unknown",
+        "not_allowed"
+       ],
+       "routes": {
+        "ready": {
+         "end": "handed_over",
+         "because": "work_ready"
+        },
+        "unknown": {
+         "goto": "look"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "send_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "partly": []
+      },
+      {
+       "stage_id": "look",
+       "kind": "look",
+       "options": [
+        "settled",
+        "cannot_tell"
+       ],
+       "routes": {
+        "settled": {
+         "end": "handed_over",
+         "because": "looked_after_the_action"
+        },
+        "cannot_tell": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "not_confirmed",
+       "no": "stop",
+       "options": [
+        "look_again",
+        "stop"
+       ],
+       "routes": {
+        "look_again": {
+         "goto": "look"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "not_confirmed"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "not_confirmed": {
+    "text": "(can't tell whether it happened)",
+    "options": {
+     "look_again": "Take another look",
+     "stop": "Stop"
+    }
+   },
+   "not_read": {
+    "text": "No AI may read what you wrote. What does it mean for this work?",
+    "options": {
+     "try_again": "Let an AI read it after all",
+     "it_changes_nothing": "It changes nothing",
+     "it_changes_the_work": "It changes the work",
+     "stop_the_run": "End the run"
+    }
+   },
+   "work_not_possible": {
+    "text": "(this can not be done as it is asked)",
+    "options": {
+     "again": "Try again",
+     "stop": "Stop"
+    }
+   }
+  },
+  "form_version": "4.0",
+  "workflow_id": "actions-in-steps"
+ }
+}

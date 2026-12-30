@@ -1,0 +1,190 @@
+{
+ "expect": [],
+ "about": "Made up. A step inside the block tests a number that the block itself has set.",
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "goto": "two"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "parts": {
+      "type": "number",
+      "default": 0,
+      "min": 0,
+      "max": 5,
+      "used_by": [
+       "work"
+      ],
+      "why": "a later step needs it"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "plan",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "one_part",
+        "more_parts",
+        "not_allowed"
+       ],
+       "routes": {
+        "one_part": {
+         "goto": "how_many",
+         "set": {
+          "parts": 1
+         }
+        },
+        "more_parts": {
+         "goto": "how_many",
+         "set": {
+          "parts": 2
+         }
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "plan_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "how_many",
+       "kind": "look",
+       "options": [
+        "counted"
+       ],
+       "routes": {
+        "counted": {
+         "if": {
+          "field": "parts",
+          "at_least": 2
+         },
+         "then": {
+          "goto": "split"
+         },
+         "else": {
+          "goto": "write"
+         }
+        }
+       }
+      },
+      {
+       "stage_id": "split",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "write"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "split_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "write_done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "write_done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

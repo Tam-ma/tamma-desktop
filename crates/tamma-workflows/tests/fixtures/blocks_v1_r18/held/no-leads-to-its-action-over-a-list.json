@@ -1,0 +1,286 @@
+{
+ "about": "Made up. After a no the next thing is taken, but the push isn't about this thing.",
+ "expect": [],
+ "held_by": [
+  "a-no-holds"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "your_message",
+  "parts": {
+   "your_message": {
+    "about": "Reads what the person wrote. Never does anything itself.",
+    "loops": {},
+    "stages": [
+     {
+      "stage_id": "read_it",
+      "kind": "task",
+      "brief": "What does the person want? A question is answered.",
+      "allowed_tools": [
+       "read"
+      ],
+      "options": [
+       "nothing_changes",
+       "something_changes",
+       "stop_the_run",
+       "not_allowed"
+      ],
+      "routes": {
+       "nothing_changes": {
+        "end": "go_on",
+        "because": "read_it_said_so"
+       },
+       "something_changes": {
+        "end": "it_changes_the_work",
+        "because": "read_it_said_so"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "read_it_said_so"
+       },
+       "not_allowed": {
+        "goto": "not_read"
+       }
+      },
+      "work": "read_message"
+     },
+     {
+      "stage_id": "not_read",
+      "kind": "ask",
+      "who": "person",
+      "question": "not_read",
+      "no": "stop_the_run",
+      "options": [
+       "try_again",
+       "it_changes_nothing",
+       "it_changes_the_work",
+       "stop_the_run"
+      ],
+      "routes": {
+       "try_again": {
+        "goto": "read_it"
+       },
+       "it_changes_nothing": {
+        "end": "go_on",
+        "because": "the_person_said_so"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "the_person_said_so"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "the_person_said_so"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "loops": {
+      "things": {
+       "max": {
+        "list": "comments"
+       }
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "allow"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "allow",
+       "kind": "ask",
+       "who": "person",
+       "question": "allow",
+       "no": "leave",
+       "action_key": "git.push",
+       "options": [
+        "go_on",
+        "leave"
+       ],
+       "routes": {
+        "go_on": {
+         "goto": "next_one"
+        },
+        "leave": {
+         "goto": "note"
+        }
+       }
+      },
+      {
+       "stage_id": "note",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "goto": "next_one"
+        }
+       }
+      },
+      {
+       "stage_id": "next_one",
+       "kind": "next",
+       "list": "comments",
+       "options": [
+        "one",
+        "none"
+       ],
+       "routes": {
+        "one": {
+         "goto": "send",
+         "loop": "things",
+         "else": {
+          "goto": "ask_person"
+         }
+        },
+        "none": {
+         "end": "done",
+         "because": "next_one_none"
+        }
+       }
+      },
+      {
+       "stage_id": "send",
+       "kind": "do",
+       "actions": [
+        "push"
+       ],
+       "options": [
+        "done",
+        "refused",
+        "check_failed",
+        "changed",
+        "unknown"
+       ],
+       "routes": {
+        "done": {
+         "goto": "next_one"
+        },
+        "refused": {
+         "end": "stopped",
+         "because": "send_refused"
+        },
+        "check_failed": {
+         "goto": "ask_person"
+        },
+        "changed": {
+         "goto": "ask_person"
+        },
+        "unknown": {
+         "goto": "look_after"
+        }
+       }
+      },
+      {
+       "stage_id": "look_after",
+       "kind": "look",
+       "options": [
+        "settled"
+       ],
+       "routes": {
+        "settled": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_person",
+       "no": "stop",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "next_one"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "ask_person_stop"
+        }
+       }
+      }
+     ],
+     "on_message": {
+      "it_changes_the_work": "stopped"
+     }
+    }
+   }
+  ],
+  "texts": {
+   "not_read": {
+    "text": "No AI may read what you wrote. What does it mean for this work?",
+    "options": {
+     "it_changes_nothing": "It changes nothing",
+     "it_changes_the_work": "It changes the work",
+     "stop_the_run": "End the run",
+     "try_again": "Let an AI read it after all"
+    }
+   },
+   "allow": {
+    "text": "What now?",
+    "options": {
+     "go_on": "Go on",
+     "leave": "Leave"
+    }
+   },
+   "ask_person": {
+    "text": "What now?",
+    "options": {
+     "again": "Again",
+     "stop": "Stop"
+    }
+   }
+  }
+ }
+}

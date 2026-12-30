@@ -1,0 +1,103 @@
+{
+ "about": "Made up. A question with no work. That the run goes on shows only that nobody ended it.",
+ "expect": [],
+ "held_by": [
+  "yes-to-what-was-shown"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "choice",
+  "on_message": "beside",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "stages": [
+   {
+    "stage_id": "prepare",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "init",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "opened"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "preference",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "choose",
+       "kind": "ask",
+       "options": [
+        "include",
+        "omit"
+       ],
+       "routes": {
+        "include": {
+         "end": "done"
+        },
+        "omit": {
+         "end": "stopped",
+         "because": "no_appendix"
+        }
+       },
+       "who": "person",
+       "question": "appendix",
+       "no": "omit"
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {
+   "appendix": {
+    "text": "Include the appendix?",
+    "options": {
+     "include": "Include it",
+     "omit": "Leave it out"
+    }
+   }
+  }
+ }
+}

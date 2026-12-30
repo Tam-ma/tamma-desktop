@@ -1,0 +1,182 @@
+{
+ "expect": [
+  "never_reached"
+ ],
+ "about": "Made up. The flow names a repair part, but every step says that it isn't repaired by one.",
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "on_failed": "mend",
+  "settings": {
+   "tries": {
+    "default": 2,
+    "max": 9
+   }
+  },
+  "parts": {
+   "mend": {
+    "loops": {
+     "tries": {
+      "max": {
+       "setting": "tries"
+      }
+     }
+    },
+    "stages": [
+     {
+      "stage_id": "what",
+      "kind": "look",
+      "options": [
+       "again",
+       "lasting"
+      ],
+      "routes": {
+       "again": {
+        "end": "again",
+        "because": "what_again",
+        "loop": "tries",
+        "else": {
+         "goto": "ask_repair"
+        }
+       },
+       "lasting": {
+        "goto": "ask_repair"
+       }
+      }
+     },
+     {
+      "stage_id": "ask_repair",
+      "kind": "ask",
+      "who": "person",
+      "question": "ask_repair",
+      "no": "stop",
+      "options": [
+       "again",
+       "stop"
+      ],
+      "routes": {
+       "again": {
+        "end": "again",
+        "because": "ask_repair_again",
+        "reset": [
+         "tries"
+        ]
+       },
+       "stop": {
+        "end": "stop",
+        "because": "ask_repair_stop"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "goto": "two"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "on_failed": "none",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "write_done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "on_failed": "none",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "write_done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "ask_repair": {
+    "text": "What now?",
+    "options": {
+     "again": "Again",
+     "stop": "Stop"
+    }
+   }
+  }
+ }
+}

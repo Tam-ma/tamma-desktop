@@ -1,0 +1,116 @@
+{
+ "about": "Made up. Case 65 of the second review: a failure, then not allowed, then the end.",
+ "expect": [],
+ "piece": 1,
+ "held_by": [
+  "open-points",
+  "step-broke-off"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "toy",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "done",
+        "failed",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "ready",
+         "because": "ok"
+        },
+        "failed": {
+         "goto": "second"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "no"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      },
+      {
+       "stage_id": "second",
+       "kind": "task",
+       "options": [
+        "not_allowed"
+       ],
+       "routes": {
+        "not_allowed": {
+         "end": "stopped",
+         "because": "na"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "end_it",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {}
+ }
+}

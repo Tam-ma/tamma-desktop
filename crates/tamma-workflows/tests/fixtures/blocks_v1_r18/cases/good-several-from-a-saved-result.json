@@ -1,0 +1,155 @@
+{
+ "expect": [],
+ "about": "Made up. The list of what is checked at the same time is the saved result of a step before.",
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "parts": {
+   "one": {
+    "stages": [
+     {
+      "stage_id": "read",
+      "kind": "task",
+      "work": "review",
+      "allowed_tools": [
+       "read"
+      ],
+      "check": {
+       "good": "good",
+       "not_good": "changes"
+      },
+      "options": [
+       "good",
+       "changes",
+       "not_allowed"
+      ],
+      "routes": {
+       "good": {
+        "end": "good",
+        "because": "read_good"
+       },
+       "changes": {
+        "end": "changes",
+        "because": "read_changes"
+       },
+       "not_allowed": {
+        "end": "changes",
+        "because": "read_not_allowed"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "all"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "all",
+       "part": "one",
+       "for_each": {
+        "result": "write"
+       },
+       "join": [
+        "changes",
+        "good"
+       ],
+       "empty": "nobody_there",
+       "options": [
+        "changes",
+        "good",
+        "nobody_there"
+       ],
+       "routes": {
+        "changes": {
+         "goto": "ask_person"
+        },
+        "good": {
+         "end": "done",
+         "because": "all_good"
+        },
+        "nobody_there": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_person",
+       "no": "stop",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "ask_person_stop"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "ask_person": {
+    "text": "What now?",
+    "options": {
+     "again": "Again",
+     "stop": "Stop"
+    }
+   }
+  }
+ }
+}

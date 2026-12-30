@@ -353,6 +353,55 @@ pub fn validate_flow_for_piece(spec: &Value, supported_piece: u32) -> Result<(),
         }
     }
 
+    if let Some(wf_id) = obj.get("workflow_id") {
+        if !wf_id.as_str().is_some_and(|s| !s.is_empty()) {
+            return Err(ValidationError::new(
+                "wrong_type",
+                "flow.workflow_id",
+                "workflow_id must be a non-empty string",
+            ));
+        }
+    }
+
+    if let Some(texts) = obj.get("texts") {
+        let Some(tm) = texts.as_object() else {
+            return Err(ValidationError::new(
+                "wrong_type",
+                "flow.texts",
+                "texts must be an object",
+            ));
+        };
+        for (tname, tdef) in tm {
+            let Some(tdm) = tdef.as_object() else {
+                return Err(ValidationError::new(
+                    "wrong_type",
+                    format!("flow.texts.{tname}"),
+                    "text entry must be an object",
+                ));
+            };
+            if let Some(sections) = tdm.get("sections") {
+                let Some(arr) = sections.as_array() else {
+                    return Err(ValidationError::new(
+                        "wrong_type",
+                        format!("flow.texts.{tname}.sections"),
+                        "sections must be a list",
+                    ));
+                };
+                if arr.is_empty()
+                    || !arr
+                        .iter()
+                        .all(|s| s.as_str().is_some_and(|x| !x.trim().is_empty()))
+                {
+                    return Err(ValidationError::new(
+                        "wrong_type",
+                        format!("flow.texts.{tname}.sections"),
+                        "sections must be a non-empty list of non-empty strings",
+                    ));
+                }
+            }
+        }
+    }
+
     // `settings`: piece 1 forbids word settings (`type == "word"` or `from_project`) and enforces
     // strict allowlists on every setting definition.
     if let Some(settings) = obj.get("settings") {
@@ -391,6 +440,38 @@ pub fn validate_flow_for_piece(spec: &Value, supported_piece: u32) -> Result<(),
                         format!("{s_at}.{k}"),
                         format!("unknown setting field `{k}`"),
                     ));
+                }
+            }
+            if !is_list {
+                let Some(def_n) = dm.get("default").and_then(Value::as_i64) else {
+                    return Err(ValidationError::new(
+                        "bad_setting",
+                        &s_at,
+                        "numeric setting default must be a non-negative integer",
+                    ));
+                };
+                if def_n < 0 {
+                    return Err(ValidationError::new(
+                        "bad_setting",
+                        &s_at,
+                        "numeric setting default must be >= 0",
+                    ));
+                }
+                if let Some(max_val) = dm.get("max") {
+                    let Some(max_n) = max_val.as_i64() else {
+                        return Err(ValidationError::new(
+                            "bad_setting",
+                            format!("{s_at}.max"),
+                            "numeric setting max must be an integer",
+                        ));
+                    };
+                    if max_n < def_n {
+                        return Err(ValidationError::new(
+                            "bad_setting",
+                            format!("{s_at}.max"),
+                            "numeric setting max must be >= default",
+                        ));
+                    }
                 }
             }
         }
@@ -456,6 +537,39 @@ pub fn validate_block_for_piece(
                 format!("unknown block field `{k}`"),
             ));
         }
+    }
+
+    if !obj
+        .get("stage_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(ValidationError::new(
+            "wrong_type",
+            format!("{at}.stage_id"),
+            "block stage_id must be a non-empty string",
+        ));
+    }
+    let block_opts = obj
+        .get("options")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ValidationError::new(
+                "wrong_type",
+                format!("{at}.options"),
+                "block options must be a non-empty list",
+            )
+        })?;
+    if block_opts.is_empty()
+        || !block_opts
+            .iter()
+            .all(|o| o.as_str().is_some_and(|s| !s.is_empty()))
+    {
+        return Err(ValidationError::new(
+            "wrong_type",
+            format!("{at}.options"),
+            "block options must be a non-empty list of strings",
+        ));
     }
 
     // `state`: piece 1 forbids `action`-filled fields and `id` fields, and enforces strict
@@ -556,8 +670,28 @@ pub fn validate_block_for_piece(
         ));
     }
 
+    let mut step_ids = HashSet::new();
     for (idx, step) in inner_stages.iter().enumerate() {
-        validate_step_for_piece(step, &format!("{at}.inside.stages[{idx}]"))?;
+        let s_at = format!("{at}.inside.stages[{idx}]");
+        validate_step_for_piece(step, &s_at)?;
+        let sid = step
+            .get("stage_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ValidationError::new(
+                    "wrong_type",
+                    format!("{s_at}.stage_id"),
+                    "step stage_id must be a non-empty string",
+                )
+            })?;
+        if !step_ids.insert(sid.to_owned()) {
+            return Err(ValidationError::new(
+                "name_twice",
+                s_at,
+                format!("duplicate step stage_id `{sid}`"),
+            ));
+        }
     }
 
     Ok(())
@@ -726,8 +860,50 @@ fn validate_step_for_piece(step: &Value, at: &str) -> Result<(), ValidationError
         }
     }
 
-    if obj.get("work").and_then(Value::as_str) == Some("read_message") {
-        return Err(ValidationError::not_built_yet(format!("{at}.work")));
+    if let Some(work) = obj.get("work") {
+        let Some(w) = work.as_str().filter(|s| !s.is_empty()) else {
+            return Err(ValidationError::new(
+                "wrong_type",
+                format!("{at}.work"),
+                "step work must be a non-empty string",
+            ));
+        };
+        if w == "read_message" {
+            return Err(ValidationError::not_built_yet(format!("{at}.work")));
+        }
+    }
+
+    if let Some(partly) = obj.get("partly") {
+        let Some(arr) = partly.as_array() else {
+            return Err(ValidationError::new(
+                "wrong_type",
+                format!("{at}.partly"),
+                "partly must be a list",
+            ));
+        };
+        if !arr
+            .iter()
+            .all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+        {
+            return Err(ValidationError::new(
+                "wrong_type",
+                format!("{at}.partly"),
+                "partly entries must be non-empty strings",
+            ));
+        }
+    }
+
+    if let Some(ak) = obj.get("action_key") {
+        if !ak
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.chars().count() <= 64)
+        {
+            return Err(ValidationError::new(
+                "wrong_type",
+                format!("{at}.action_key"),
+                "action_key must be a 1..=64 character string",
+            ));
+        }
     }
 
     if let Some(done_when) = obj.get("done_when") {
@@ -770,10 +946,29 @@ fn validate_step_for_piece(step: &Value, at: &str) -> Result<(), ValidationError
         }
     }
 
-    if let Some(opts) = obj.get("options").and_then(Value::as_array) {
-        if opts.iter().any(|o| o.as_str() == Some("change_wanted")) {
-            return Err(ValidationError::not_built_yet(format!("{at}.options")));
-        }
+    let opts = obj
+        .get("options")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ValidationError::new(
+                "wrong_type",
+                format!("{at}.options"),
+                "step options must be a non-empty list",
+            )
+        })?;
+    if opts.is_empty()
+        || !opts
+            .iter()
+            .all(|o| o.as_str().is_some_and(|s| !s.is_empty()))
+    {
+        return Err(ValidationError::new(
+            "wrong_type",
+            format!("{at}.options"),
+            "step options must be a non-empty list of strings",
+        ));
+    }
+    if opts.iter().any(|o| o.as_str() == Some("change_wanted")) {
+        return Err(ValidationError::not_built_yet(format!("{at}.options")));
     }
 
     if let Some(routes) = obj.get("routes").and_then(Value::as_object) {
@@ -942,6 +1137,20 @@ fn validate_way_for_piece(
 
     if has_end && obj.contains_key("loop") {
         return Err(ValidationError::not_built_yet(at));
+    }
+    if obj.contains_key("loop") && !obj.contains_key("else") {
+        return Err(ValidationError::new(
+            "loop_without_else",
+            at,
+            "loop route must include `else`",
+        ));
+    }
+    if obj.contains_key("else") && !obj.contains_key("loop") {
+        return Err(ValidationError::new(
+            "bad_way",
+            at,
+            "`else` requires a `loop` limit or an `if` test",
+        ));
     }
 
     for str_key in ["goto", "end", "loop", "because"] {

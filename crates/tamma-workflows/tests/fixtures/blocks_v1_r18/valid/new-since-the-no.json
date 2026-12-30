@@ -1,0 +1,263 @@
+{
+ "form": "blocks.v1",
+ "about": "Made up. The app pushes finished work. After a no it waits for a new review from outside, and offers the push again only if the app says that something is new.",
+ "settings": {
+  "rounds": {
+   "default": 5,
+   "max": 20
+  }
+ },
+ "outcomes": [
+  "completed",
+  "stopped"
+ ],
+ "says_done": [
+  "completed"
+ ],
+ "on_message": "your_message",
+ "loops": {},
+ "parts": {
+  "your_message": {
+   "about": "Reads what the person wrote. Never does anything itself.",
+   "loops": {},
+   "stages": [
+    {
+     "stage_id": "read_it",
+     "kind": "task",
+     "brief": "What does the person want? A question is answered.",
+     "allowed_tools": [
+      "read"
+     ],
+     "options": [
+      "nothing_changes",
+      "something_changes",
+      "stop_the_run",
+      "not_allowed"
+     ],
+     "routes": {
+      "nothing_changes": {
+       "end": "go_on",
+       "because": "read_it_said_so"
+      },
+      "something_changes": {
+       "end": "it_changes_the_work",
+       "because": "read_it_said_so"
+      },
+      "stop_the_run": {
+       "end": "stop",
+       "because": "read_it_said_so"
+      },
+      "not_allowed": {
+       "goto": "not_read"
+      }
+     },
+     "work": "read_message"
+    },
+    {
+     "stage_id": "not_read",
+     "kind": "ask",
+     "who": "person",
+     "question": "not_read",
+     "no": "stop_the_run",
+     "options": [
+      "try_again",
+      "it_changes_nothing",
+      "it_changes_the_work",
+      "stop_the_run"
+     ],
+     "routes": {
+      "try_again": {
+       "goto": "read_it"
+      },
+      "it_changes_nothing": {
+       "end": "go_on",
+       "because": "the_person_said_so"
+      },
+      "it_changes_the_work": {
+       "end": "it_changes_the_work",
+       "because": "the_person_said_so"
+      },
+      "stop_the_run": {
+       "end": "stop",
+       "because": "the_person_said_so"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "stages": [
+  {
+   "stage_id": "bring_out",
+   "options": [
+    "out",
+    "stopped"
+   ],
+   "routes": {
+    "out": {
+     "end": "completed"
+    },
+    "stopped": {
+     "end": "stopped"
+    }
+   },
+   "state": {},
+   "inside": {
+    "on_message": {
+     "it_changes_the_work": "stopped"
+    },
+    "loops": {
+     "rounds": {
+      "max": {
+       "setting": "rounds"
+      }
+     }
+    },
+    "stages": [
+     {
+      "stage_id": "look_outside",
+      "kind": "look",
+      "options": [
+       "seen",
+       "cannot_tell"
+      ],
+      "routes": {
+       "seen": {
+        "goto": "anything_new",
+        "loop": "rounds",
+        "else": {
+         "goto": "ask_person"
+        }
+       },
+       "cannot_tell": {
+        "goto": "ask_person"
+       }
+      }
+     },
+     {
+      "stage_id": "anything_new",
+      "kind": "news",
+      "for": [
+       "push"
+      ],
+      "options": [
+       "go_on",
+       "still_no"
+      ],
+      "routes": {
+       "go_on": {
+        "goto": "send"
+       },
+       "still_no": {
+        "end": "stopped",
+        "because": "no_still_stands"
+       }
+      }
+     },
+     {
+      "stage_id": "send",
+      "kind": "do",
+      "actions": [
+       "push"
+      ],
+      "options": [
+       "done",
+       "refused",
+       "check_failed",
+       "changed",
+       "unknown"
+      ],
+      "routes": {
+       "done": {
+        "end": "out"
+       },
+       "refused": {
+        "goto": "improve"
+       },
+       "check_failed": {
+        "goto": "ask_person"
+       },
+       "changed": {
+        "goto": "ask_person"
+       },
+       "unknown": {
+        "goto": "look_outside"
+       }
+      }
+     },
+     {
+      "stage_id": "improve",
+      "kind": "task",
+      "brief": "Take in what others wrote.",
+      "allowed_tools": [
+       "read",
+       "edit"
+      ],
+      "options": [
+       "ready",
+       "cannot",
+       "not_allowed"
+      ],
+      "routes": {
+       "ready": {
+        "goto": "look_outside"
+       },
+       "cannot": {
+        "goto": "ask_person"
+       },
+       "not_allowed": {
+        "end": "stopped",
+        "because": "improve_not_allowed"
+       }
+      },
+      "work": "change_files",
+      "partly": []
+     },
+     {
+      "stage_id": "ask_person",
+      "kind": "ask",
+      "who": "person",
+      "question": "stuck",
+      "no": "stop",
+      "options": [
+       "go_on",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "goto": "look_outside",
+        "reset": [
+         "rounds"
+        ]
+       },
+       "stop": {
+        "end": "stopped",
+        "because": "stopped_by_person"
+       }
+      }
+     }
+    ]
+   }
+  }
+ ],
+ "texts": {
+  "stuck": {
+   "text": "(it doesn't go on by itself)",
+   "options": {
+    "go_on": "Look again",
+    "stop": "Stop"
+   }
+  },
+  "not_read": {
+   "text": "No AI may read what you wrote. What does it mean for this work?",
+   "options": {
+    "try_again": "Let an AI read it after all",
+    "it_changes_nothing": "It changes nothing",
+    "it_changes_the_work": "It changes the work",
+    "stop_the_run": "End the run"
+   }
+  }
+ },
+ "form_version": "4.0",
+ "workflow_id": "new-since-the-no"
+}

@@ -1,0 +1,219 @@
+{
+ "about": "Made up. Work was blocked, and then only a look with `check` says that all is well. A look isn't work, so this result isn't good and doesn't stand last.",
+ "expect": [],
+ "held_by": [
+  "open-points"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "settings": {
+   "rounds": {
+    "default": 2,
+    "max": 9
+   },
+   "reviewers": {
+    "default": [
+     "r1",
+     "r2"
+    ]
+   }
+  },
+  "parts": {
+   "one": {
+    "stages": [
+     {
+      "stage_id": "needed",
+      "kind": "look",
+      "options": [
+       "yes",
+       "no"
+      ],
+      "routes": {
+       "yes": {
+        "goto": "look_it_up"
+       },
+       "no": {
+        "end": "skipped",
+        "because": "needed_no"
+       }
+      }
+     },
+     {
+      "stage_id": "look_it_up",
+      "kind": "task",
+      "work": "read_project",
+      "allowed_tools": [
+       "read"
+      ],
+      "options": [
+       "found",
+       "blocked",
+       "not_allowed"
+      ],
+      "routes": {
+       "found": {
+        "end": "good",
+        "because": "look_it_up_found"
+       },
+       "blocked": {
+        "goto": "see"
+       },
+       "not_allowed": {
+        "end": "not_done",
+        "because": "look_it_up_not_allowed"
+       }
+      }
+     },
+     {
+      "stage_id": "see",
+      "kind": "look",
+      "check": {
+       "good": "here",
+       "not_good": "gone"
+      },
+      "options": [
+       "here",
+       "gone"
+      ],
+      "routes": {
+       "here": {
+        "end": "good",
+        "because": "see_here"
+       },
+       "gone": {
+        "end": "not_done",
+        "because": "see_gone"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "loops": {
+      "rounds": {
+       "max": {
+        "setting": "rounds"
+       }
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "all"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "all",
+       "part": "one",
+       "for_each": {
+        "setting": "reviewers"
+       },
+       "join": [
+        "not_done",
+        "skipped",
+        "good"
+       ],
+       "empty": "nobody_there",
+       "options": [
+        "skipped",
+        "not_done",
+        "good",
+        "nobody_there"
+       ],
+       "routes": {
+        "skipped": {
+         "goto": "ask_person"
+        },
+        "not_done": {
+         "goto": "ask_person"
+        },
+        "good": {
+         "end": "done",
+         "because": "all_good"
+        },
+        "nobody_there": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_person",
+       "no": "stop",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write",
+         "reset": [
+          "rounds"
+         ]
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "ask_person_stop"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "ask_person": {
+    "text": "What now?",
+    "options": {
+     "again": "Again",
+     "stop": "Stop"
+    }
+   }
+  }
+ }
+}

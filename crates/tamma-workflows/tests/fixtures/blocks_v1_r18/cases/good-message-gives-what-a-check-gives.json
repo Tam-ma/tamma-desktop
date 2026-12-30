@@ -1,0 +1,345 @@
+{
+ "expect": [],
+ "about": "Made up. A message leads to the result that also a check gives which isn't good.",
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "your_message",
+  "loops": {
+   "rounds": {
+    "max": {
+     "setting": "rounds"
+    }
+   }
+  },
+  "settings": {
+   "rounds": {
+    "default": 2,
+    "max": 9
+   }
+  },
+  "parts": {
+   "your_message": {
+    "about": "Reads what the person wrote. Never does anything itself.",
+    "loops": {},
+    "stages": [
+     {
+      "stage_id": "read_it",
+      "kind": "task",
+      "brief": "What does the person want? A question is answered.",
+      "allowed_tools": [
+       "read"
+      ],
+      "options": [
+       "nothing_changes",
+       "something_changes",
+       "stop_the_run",
+       "not_allowed"
+      ],
+      "routes": {
+       "nothing_changes": {
+        "end": "go_on",
+        "because": "read_it_said_so"
+       },
+       "something_changes": {
+        "end": "it_changes_the_work",
+        "because": "read_it_said_so"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "read_it_said_so"
+       },
+       "not_allowed": {
+        "goto": "not_read"
+       }
+      },
+      "work": "read_message"
+     },
+     {
+      "stage_id": "not_read",
+      "kind": "ask",
+      "who": "person",
+      "question": "not_read",
+      "no": "stop_the_run",
+      "options": [
+       "try_again",
+       "it_changes_nothing",
+       "it_changes_the_work",
+       "stop_the_run"
+      ],
+      "routes": {
+       "try_again": {
+        "goto": "read_it"
+       },
+       "it_changes_nothing": {
+        "end": "go_on",
+        "because": "the_person_said_so"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "the_person_said_so"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "the_person_said_so"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "good",
+     "changes",
+     "stopped"
+    ],
+    "routes": {
+     "good": {
+      "goto": "two"
+     },
+     "changes": {
+      "goto": "one",
+      "loop": "rounds",
+      "else": {
+       "goto": "help"
+      }
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "on_message": {
+      "it_changes_the_work": "changes"
+     },
+     "stages": [
+      {
+       "stage_id": "check",
+       "kind": "task",
+       "work": "review",
+       "allowed_tools": [
+        "read"
+       ],
+       "check": {
+        "good": "good",
+        "not_good": "changes"
+       },
+       "options": [
+        "good",
+        "changes",
+        "blocked",
+        "not_allowed"
+       ],
+       "routes": {
+        "good": {
+         "end": "good",
+         "because": "check_good"
+        },
+        "changes": {
+         "end": "changes",
+         "because": "check_changes"
+        },
+        "blocked": {
+         "goto": "note"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "check_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "note",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_person",
+       "no": "stop",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "check"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "ask_person_stop"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "write_done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      }
+     ],
+     "on_message": {
+      "it_changes_the_work": "stopped"
+     }
+    }
+   },
+   {
+    "stage_id": "help",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "look",
+       "kind": "look",
+       "options": [
+        "clear",
+        "stuck"
+       ],
+       "routes": {
+        "clear": {
+         "goto": "write"
+        },
+        "stuck": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_person",
+       "no": "stop",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "ask_person_stop"
+        }
+       }
+      },
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "write_done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      }
+     ],
+     "on_message": {
+      "it_changes_the_work": "stopped"
+     }
+    }
+   }
+  ],
+  "texts": {
+   "not_read": {
+    "text": "No AI may read what you wrote. What does it mean for this work?",
+    "options": {
+     "it_changes_nothing": "It changes nothing",
+     "it_changes_the_work": "It changes the work",
+     "stop_the_run": "End the run",
+     "try_again": "Let an AI read it after all"
+    }
+   },
+   "ask_person": {
+    "text": "What now?",
+    "options": {
+     "again": "Again",
+     "stop": "Stop"
+    }
+   }
+  }
+ }
+}

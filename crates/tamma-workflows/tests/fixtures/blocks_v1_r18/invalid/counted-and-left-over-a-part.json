@@ -1,0 +1,254 @@
+{
+ "expect": [
+  "count_never_used"
+ ],
+ "about": "Made up. The counter of a part is counted where the block is left. It begins at zero when the block is opened again.",
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "loops": {
+   "o": {
+    "max": {
+     "setting": "o"
+    }
+   }
+  },
+  "settings": {
+   "pauses": {
+    "default": 2,
+    "max": 9
+   },
+   "o": {
+    "default": 2,
+    "max": 9
+   }
+  },
+  "parts": {
+   "rec": {
+    "loops": {
+     "pauses": {
+      "max": {
+       "setting": "pauses"
+      }
+     }
+    },
+    "stages": [
+     {
+      "stage_id": "what",
+      "kind": "look",
+      "options": [
+       "temporary",
+       "lasting"
+      ],
+      "routes": {
+       "temporary": {
+        "end": "later",
+        "because": "what_temporary"
+       },
+       "lasting": {
+        "goto": "q"
+       }
+      }
+     },
+     {
+      "stage_id": "q",
+      "kind": "ask",
+      "who": "person",
+      "question": "q",
+      "no": "stop",
+      "options": [
+       "again",
+       "stop"
+      ],
+      "routes": {
+       "again": {
+        "end": "again",
+        "because": "q_again",
+        "reset": [
+         "pauses"
+        ]
+       },
+       "stop": {
+        "end": "stopped",
+        "because": "q_stop"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "later",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "goto": "two"
+     },
+     "later": {
+      "goto": "work",
+      "loop": "o",
+      "else": {
+       "goto": "two"
+      }
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "failed",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "write_done"
+        },
+        "failed": {
+         "goto": "recover"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "recover",
+       "part": "rec",
+       "options": [
+        "again",
+        "later",
+        "stopped"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write"
+        },
+        "later": {
+         "end": "later",
+         "because": "recover_later",
+         "loop": "recover.pauses",
+         "else": {
+          "goto": "ask_person"
+         }
+        },
+        "stopped": {
+         "end": "stopped",
+         "because": "recover_stopped"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "ask_person",
+       "no": "stop",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write",
+         "reset": [
+          "recover.pauses"
+         ]
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "ask_person_stop"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "write_done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "ask_person": {
+    "text": "What now?",
+    "options": {
+     "again": "Again",
+     "stop": "Stop"
+    }
+   },
+   "q": {
+    "text": "What now?",
+    "options": {
+     "again": "Again",
+     "stop": "Stop"
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,347 @@
+//! Guarantee 7 (`before-an-ai-starts`): mandatory pre-start look before EVERY AI start —
+//! including the Orchestrator — and durable write of the start record BEFORE anything is sent.
+//!
+//! Rules enforced here:
+//! - Checked for BOTH step AIs and the Orchestrator (`is_orchestrator: true`). When anything is
+//!   missing for the Orchestrator, its `handover` is taken and it is never started.
+//! - A program with an unseen way out of the computer (cannot enforce tools, or non-web step where
+//!   built-in web tools cannot be switched off, or unseen shell) is refused and nobody can allow it.
+//! - Unseen local reads require the person's explicit yes for `(project_id, program, version)`.
+//! - A yes after a person's no to an AI start counts for ONE start only and is consumed inside the
+//!   same transaction that writes the start record.
+//! - The card before a start ALWAYS includes `"End the run"` (and offers another AI when the brief
+//!   is too long for the selected AI).
+
+use rusqlite::{params, Connection, TransactionBehavior};
+
+use crate::error::Result;
+
+use super::one_move::{self, global_run_locks, BegunState};
+use super::refusals;
+
+/// Ensures `blocks_v1_ai_starts` and `blocks_v1_local_read_grants` tables exist.
+pub fn ensure_tables(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS blocks_v1_ai_starts (
+            start_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            step_id TEXT NOT NULL,
+            is_orchestrator INTEGER NOT NULL DEFAULT 0,
+            program TEXT NOT NULL,
+            program_version TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            work_kind TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_local_read_grants (
+            project_id TEXT NOT NULL,
+            program TEXT NOT NULL,
+            program_version TEXT NOT NULL,
+            granted_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, program, program_version)
+        );",
+    )?;
+    Ok(())
+}
+
+/// Verified capabilities of the AI program version selected for a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramVerification {
+    pub program: String,
+    pub version: String,
+    /// Whether this exact `(program, version)` was tried (with nothing of the project).
+    pub version_tried: bool,
+    /// Whether Tamma can keep this program to the step's `allowed_tools`.
+    pub enforces_tools: bool,
+    /// Whether this program disables built-in web tools on non-web steps.
+    pub disables_builtin_web_tools: bool,
+    /// True if the program has a shell or network channel Tamma cannot see or switch off.
+    pub has_unseen_egress: bool,
+    /// True if the program can read local files without Tamma seeing each read.
+    pub has_unseen_local_reads: bool,
+}
+
+/// Inputs inspected under the per-run lock right before an AI (or the Orchestrator) starts.
+#[derive(Debug, Clone)]
+pub struct PreStartInput {
+    pub run_id: String,
+    pub project_id: String,
+    pub step_id: String,
+    pub work_kind: String,
+    pub is_orchestrator: bool,
+    pub step_allows_web: bool,
+    pub account_id: Option<String>,
+    pub permission_revoked: bool,
+    pub over_spending_limit: bool,
+    pub message_waiting: bool,
+    pub brief_too_long_for_ai: bool,
+    pub has_other_ai_with_larger_window: bool,
+    pub program: Option<ProgramVerification>,
+}
+
+/// Buttons that may appear on the card before an AI start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartCardButton {
+    AllowOnce,
+    AllowLocalReadsForProject,
+    ChooseAnotherAi,
+    TryAgain,
+    EndTheRun,
+}
+
+/// Card shown when a step's AI cannot start automatically. Always includes `EndTheRun`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartCard {
+    pub reason: String,
+    pub buttons: Vec<StartCardButton>,
+    /// True when no button may override this refusal (e.g. unseen way out of the computer).
+    pub cannot_be_allowed: bool,
+}
+
+/// Result of [`check_and_record_ai_start`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreStartDecision {
+    /// Start record was written to `blocks_v1_ai_starts` and `BegunState::AiStartWritten` was
+    /// persisted BEFORE anything is sent to the AI.
+    StartRecorded { start_id: String },
+    /// The Orchestrator was blocked by the pre-start look: take its `handover` and never start it.
+    UseOrchestratorHandover { reason: String },
+    /// Show the start card to the person (always includes `"End the run"`).
+    ShowStartCard(StartCard),
+    /// A message or stop arrived in the last look: handle it before starting any AI.
+    DeferredToEvent { reason: &'static str },
+}
+
+/// Records the person's explicit yes for unseen local reads on `(project_id, program, version)`.
+pub fn grant_local_reads(
+    conn: &Connection,
+    project_id: &str,
+    program: &str,
+    program_version: &str,
+    now: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO blocks_v1_local_read_grants (
+            project_id, program, program_version, granted_at
+        ) VALUES (?1, ?2, ?3, ?4)",
+        params![project_id, program, program_version, now],
+    )?;
+    Ok(())
+}
+
+/// Returns whether `(project_id, program, version)` already has the person's yes for unseen local reads.
+pub fn has_local_read_grant(
+    conn: &Connection,
+    project_id: &str,
+    program: &str,
+    program_version: &str,
+) -> Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM blocks_v1_local_read_grants
+         WHERE project_id = ?1 AND program = ?2 AND program_version = ?3",
+        params![project_id, program, program_version],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// Runs the mandatory pre-start look for BOTH step AIs and the Orchestrator under the per-run lock
+/// inside an immediate SQLite transaction.
+///
+/// When allowed, consumes any single-start yes grant, inserts the durable `blocks_v1_ai_starts`
+/// row, and updates `one_move` state to `BegunState::AiStartWritten` atomically before returning
+/// [`PreStartDecision::StartRecorded`].
+pub fn check_and_record_ai_start(
+    conn: &mut Connection,
+    input: &PreStartInput,
+    start_id: &str,
+    now: &str,
+) -> Result<PreStartDecision> {
+    global_run_locks().with_lock(&input.run_id, || {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // 1. Check stop / late-no hold / waiting message first (highest priority).
+        let mut move_state = one_move::load_state(&tx, &input.run_id)?;
+        if move_state.stopped_by_person {
+            return Ok(PreStartDecision::DeferredToEvent {
+                reason: "stopped_by_person",
+            });
+        }
+        if move_state.late_no_hold {
+            return Ok(PreStartDecision::DeferredToEvent {
+                reason: "late_no_hold",
+            });
+        }
+        if matches!(move_state.begun, BegunState::RunAlreadyFinished) {
+            return Ok(PreStartDecision::DeferredToEvent {
+                reason: "run_already_finished",
+            });
+        }
+        if input.message_waiting || move_state.pending_message.is_some() {
+            if input.is_orchestrator {
+                return Ok(PreStartDecision::UseOrchestratorHandover {
+                    reason: "a message is waiting before the Orchestrator starts".to_owned(),
+                });
+            }
+            return Ok(PreStartDecision::DeferredToEvent {
+                reason: "message_waiting",
+            });
+        }
+
+        // Helper: for Orchestrator, any unmet prerequisite takes its `handover`.
+        let block = |reason: String, buttons: Vec<StartCardButton>, cannot_be_allowed: bool| {
+            if input.is_orchestrator {
+                PreStartDecision::UseOrchestratorHandover { reason }
+            } else {
+                PreStartDecision::ShowStartCard(StartCard {
+                    reason,
+                    buttons,
+                    cannot_be_allowed,
+                })
+            }
+        };
+
+        // 2. Permission, account, and spending limit.
+        if input.permission_revoked {
+            return Ok(block(
+                "permission for this AI was taken back".to_owned(),
+                vec![StartCardButton::TryAgain, StartCardButton::EndTheRun],
+                false,
+            ));
+        }
+        let Some(account_id) = input.account_id.as_deref().filter(|s| !s.is_empty()) else {
+            return Ok(block(
+                "no connected AI account is available".to_owned(),
+                vec![StartCardButton::ChooseAnotherAi, StartCardButton::EndTheRun],
+                false,
+            ));
+        };
+        if input.over_spending_limit {
+            return Ok(block(
+                "spending limit reached".to_owned(),
+                vec![StartCardButton::AllowOnce, StartCardButton::EndTheRun],
+                false,
+            ));
+        }
+
+        // 3. Program verification: unseen way out of the computer CANNOT be allowed by anyone.
+        let Some(prog) = input.program.as_ref() else {
+            return Ok(block(
+                "no verified AI program is available".to_owned(),
+                vec![StartCardButton::ChooseAnotherAi, StartCardButton::EndTheRun],
+                true,
+            ));
+        };
+        if !prog.version_tried || !prog.enforces_tools || prog.has_unseen_egress {
+            return Ok(block(
+                format!(
+                    "{} {} cannot be kept to this step's tools or has an unseen way out of the computer",
+                    prog.program, prog.version
+                ),
+                vec![StartCardButton::ChooseAnotherAi, StartCardButton::EndTheRun],
+                true,
+            ));
+        }
+        if !input.step_allows_web && !prog.disables_builtin_web_tools {
+            return Ok(block(
+                format!(
+                    "{} {} cannot switch off its built-in web tools for a non-web step",
+                    prog.program, prog.version
+                ),
+                vec![StartCardButton::ChooseAnotherAi, StartCardButton::EndTheRun],
+                true,
+            ));
+        }
+
+        // 4. Context too long for the selected AI.
+        if input.brief_too_long_for_ai {
+            let mut buttons = Vec::new();
+            if input.has_other_ai_with_larger_window {
+                buttons.push(StartCardButton::ChooseAnotherAi);
+            }
+            buttons.push(StartCardButton::EndTheRun);
+            return Ok(block(
+                "the text for this step is too long for the selected AI".to_owned(),
+                buttons,
+                false,
+            ));
+        }
+
+        // 5. Unseen local reads require explicit yes for (project, program, version).
+        if prog.has_unseen_local_reads
+            && !has_local_read_grant(&tx, &input.project_id, &prog.program, &prog.version)?
+        {
+            return Ok(block(
+                format!(
+                    "{} {} can read project files without Tamma seeing each read",
+                    prog.program, prog.version
+                ),
+                vec![
+                    StartCardButton::AllowLocalReadsForProject,
+                    StartCardButton::ChooseAnotherAi,
+                    StartCardButton::EndTheRun,
+                ],
+                false,
+            ));
+        }
+
+        // 6. Prior person `no` to this work kind requires a fresh single-start yes.
+        if refusals::ai_start_requires_person(&tx, &input.run_id, &input.work_kind)? {
+            let consumed =
+                refusals::consume_single_start_yes(&tx, &input.run_id, &input.work_kind)?;
+            if !consumed {
+                return Ok(block(
+                    format!(
+                        "you previously said no to {} work in this run",
+                        input.work_kind
+                    ),
+                    vec![StartCardButton::AllowOnce, StartCardButton::EndTheRun],
+                    false,
+                ));
+            }
+        } else {
+            // Even without a prior `no`, a single-start yes is consumed on this ONE start so it
+            // can never carry over to a later visit of the block.
+            let _ = refusals::consume_single_start_yes(&tx, &input.run_id, &input.work_kind)?;
+        }
+
+        // 7. Write the durable start record and mark `BegunState::AiStartWritten` atomically
+        // BEFORE anything is sent to the AI.
+        tx.execute(
+            "INSERT INTO blocks_v1_ai_starts (
+                start_id, run_id, step_id, is_orchestrator, program, program_version,
+                account_id, work_kind, started_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                start_id,
+                input.run_id,
+                input.step_id,
+                i64::from(input.is_orchestrator),
+                prog.program,
+                prog.version,
+                account_id,
+                input.work_kind,
+                now,
+            ],
+        )?;
+        move_state.begun = BegunState::AiStartWritten {
+            step_id: input.step_id.clone(),
+        };
+        one_move::save_state(&tx, &move_state, now)?;
+        tx.commit()?;
+
+        Ok(PreStartDecision::StartRecorded {
+            start_id: start_id.to_owned(),
+        })
+    })
+}
+
+/// Marks a recorded AI start as finished.
+pub fn mark_ai_start_finished(conn: &Connection, start_id: &str, now: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE blocks_v1_ai_starts SET finished_at = ?2 WHERE start_id = ?1",
+        params![start_id, now],
+    )?;
+    Ok(())
+}

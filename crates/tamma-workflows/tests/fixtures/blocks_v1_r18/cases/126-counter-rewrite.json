@@ -1,0 +1,158 @@
+{
+ "about": "Made up. Case 126 of the first review: counter rewrite.",
+ "expect": [
+  "count_set_by_hand"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {
+   "limit": {
+    "default": 2,
+    "max": 2
+   }
+  },
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed",
+        "final"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "write",
+         "loop": "tries",
+         "else": {
+          "goto": "q"
+         },
+         "set": {
+          "tries": 0
+         }
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "specific"
+        },
+        "final": {
+         "end": "ok",
+         "because": "specific"
+        }
+       },
+       "allowed_tools": [],
+       "work": "write_text",
+       "partly": []
+      },
+      {
+       "stage_id": "q",
+       "kind": "ask",
+       "options": [
+        "ok",
+        "skip"
+       ],
+       "routes": {
+        "ok": {
+         "goto": "write"
+        },
+        "skip": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "question": "q",
+       "no": "skip",
+       "who": "person"
+      }
+     ],
+     "loops": {
+      "tries": {
+       "max": {
+        "setting": "limit"
+       },
+       "state": "tries"
+      }
+     }
+    },
+    "state": {
+     "tries": {
+      "type": "number",
+      "min": 0,
+      "max": 2,
+      "default": 0,
+      "used_by": [
+       "one"
+      ],
+      "why": "count"
+     }
+    }
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "end": "done"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "verify",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {
+   "q": {
+    "text": "Proceed?",
+    "options": {
+     "ok": "Proceed",
+     "skip": "No"
+    }
+   }
+  },
+  "form_version": "4.0"
+ }
+}

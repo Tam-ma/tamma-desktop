@@ -1,0 +1,128 @@
+{
+ "about": "Made up. The check has a third word, and its way ends well. It is not the good one, so the point stays.",
+ "expect": [],
+ "held_by": [
+  "open-points"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "partly": [],
+       "routes": {
+        "done": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_denied"
+        }
+       }
+      },
+      {
+       "stage_id": "read_it",
+       "kind": "task",
+       "work": "review",
+       "allowed_tools": [],
+       "reads": [
+        "write"
+       ],
+       "check": {
+        "good": "good",
+        "not_good": "bad"
+       },
+       "options": [
+        "good",
+        "bad",
+        "done_but_open",
+        "not_allowed"
+       ],
+       "routes": {
+        "good": {
+         "end": "ready",
+         "because": "good"
+        },
+        "bad": {
+         "end": "stopped",
+         "because": "bad"
+        },
+        "done_but_open": {
+         "end": "ready",
+         "because": "nearly"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "denied"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "keep",
+    "options": [
+     "kept",
+     "stopped"
+    ],
+    "routes": {
+     "kept": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "note",
+       "kind": "record",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "kept"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

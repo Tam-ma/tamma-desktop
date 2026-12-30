@@ -1,0 +1,112 @@
+{
+ "about": "Made up. Nobody checks, then a level could take it.",
+ "expect": [],
+ "held_by": [
+  "open-points",
+  "who-checks"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "adv-no-check",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {
+   "accept_q": {
+    "text": "Accept?",
+    "options": {
+     "yes": "Yes",
+     "no": "No"
+    }
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "write_block",
+    "options": [
+     "written",
+     "stopped"
+    ],
+    "routes": {
+     "written": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "write"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "written"
+        },
+        "not_allowed": {
+         "end": "stopped"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "accept_block",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "accept",
+       "kind": "ask",
+       "who": "by_level",
+       "action_key": "ai.work",
+       "question": "accept_q",
+       "no": "no",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "end": "done"
+        },
+        "no": {
+         "end": "stopped"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

@@ -1,0 +1,125 @@
+{
+ "about": "Made up. The same with one entry of a result.",
+ "expect": [
+  "not_built_yet"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "none",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "brief": "x",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "none_na"
+        }
+       },
+       "partly": []
+      },
+      {
+       "stage_id": "q",
+       "kind": "ask",
+       "who": "person",
+       "question": "q",
+       "options": [
+        "yes",
+        "stop"
+       ],
+       "routes": {
+        "yes": {
+         "end": "done",
+         "because": "r1"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "r2"
+        }
+       },
+       "no": "stop",
+       "entry_of": "none"
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "r3"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "q": {
+    "text": "?",
+    "options": {
+     "yes": "yes",
+     "stop": "stop"
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,432 @@
+{
+ "expect": [
+  "no_stopped"
+ ],
+ "about": "Made up. A block without `stopped`: the app's own card couldn't end the run.",
+ "flow": {
+  "form": "blocks.v1",
+  "about": "Made up. A question that every run has may be a block of its own. It has one result beside `stopped`; what changes the work is asked in the block with the work.",
+  "settings": {
+   "rounds": {
+    "default": 3,
+    "max": 20
+   }
+  },
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "your_message",
+  "parts": {
+   "your_message": {
+    "stages": [
+     {
+      "stage_id": "read",
+      "title": "Read your message",
+      "kind": "task",
+      "brief": "Read the message of the person.",
+      "options": [
+       "nothing_changes",
+       "it_changes_the_work",
+       "stop",
+       "not_allowed"
+      ],
+      "routes": {
+       "nothing_changes": {
+        "end": "go_on",
+        "because": "read_said_so"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "read_said_so"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "read_said_so"
+       },
+       "not_allowed": {
+        "goto": "not_read"
+       }
+      },
+      "work": "read_message",
+      "allowed_tools": [
+       "read"
+      ]
+     },
+     {
+      "stage_id": "not_read",
+      "kind": "ask",
+      "who": "person",
+      "question": "not_read",
+      "no": "stop_the_run",
+      "options": [
+       "try_again",
+       "it_changes_nothing",
+       "it_changes_the_work",
+       "stop_the_run"
+      ],
+      "routes": {
+       "try_again": {
+        "goto": "read"
+       },
+       "it_changes_nothing": {
+        "end": "go_on",
+        "because": "the_person_said_so"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "the_person_said_so"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "the_person_said_so"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "begin",
+    "title": "What is asked for?",
+    "options": [
+     "ready"
+    ],
+    "routes": {
+     "ready": "next"
+    },
+    "state": {},
+    "inside": {
+     "on_message": {
+      "it_changes_the_work": "ready"
+     },
+     "stages": [
+      {
+       "stage_id": "read_request",
+       "kind": "look",
+       "brief": "Shows what the plan is about.",
+       "options": [
+        "seen"
+       ],
+       "routes": {
+        "seen": {
+         "end": "ready"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "plan",
+    "title": "Plan",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "on_message": {
+      "it_changes_the_work": {
+       "goto": "write"
+      }
+     },
+     "loops": {
+      "rounds": {
+       "max": {
+        "setting": "rounds"
+       }
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "write",
+       "title": "Write the plan",
+       "kind": "task",
+       "brief": "Write the plan, or a new version that answers every open point.",
+       "reads": [
+        "check"
+       ],
+       "options": [
+        "ready",
+        "cannot",
+        "not_allowed"
+       ],
+       "routes": {
+        "ready": {
+         "goto": "check"
+        },
+        "cannot": {
+         "goto": "ask_writing"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": []
+      },
+      {
+       "stage_id": "ask_writing",
+       "title": "You decide",
+       "kind": "ask",
+       "who": "person",
+       "question": "stuck",
+       "no": "stop",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_by_person"
+        }
+       }
+      },
+      {
+       "stage_id": "check",
+       "title": "A second AI checks it",
+       "kind": "task",
+       "brief": "Say for each open point by its number whether it is settled. Then name new ones.",
+       "reads": [
+        "write"
+       ],
+       "options": [
+        "nothing_open",
+        "points_open",
+        "cannot",
+        "not_allowed"
+       ],
+       "routes": {
+        "nothing_open": {
+         "end": "ready",
+         "because": "nothing_open"
+        },
+        "points_open": {
+         "goto": "closer"
+        },
+        "cannot": {
+         "goto": "ask_person"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "check_not_allowed"
+        }
+       },
+       "work": "review",
+       "allowed_tools": [
+        "read"
+       ],
+       "check": {
+        "good": "nothing_open",
+        "not_good": "points_open"
+       }
+      },
+      {
+       "stage_id": "closer",
+       "title": "Did this round get further?",
+       "kind": "look",
+       "progress": "yes",
+       "reads": [
+        "check"
+       ],
+       "brief": "The app compares the open points of this round with those of the round before.",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "goto": "write",
+         "reset": [
+          "rounds"
+         ]
+        },
+        "no": {
+         "goto": "ask_orchestrator"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_orchestrator",
+       "title": "Stuck: the Orchestrator decides first",
+       "kind": "ask",
+       "who": "orchestrator",
+       "question": "stuck_round",
+       "handover": "ask_person",
+       "options": [
+        "other_way",
+        "ask_person"
+       ],
+       "routes": {
+        "other_way": {
+         "goto": "write",
+         "loop": "rounds",
+         "else": {
+          "goto": "ask_many"
+         }
+        },
+        "ask_person": {
+         "goto": "ask_person"
+        }
+       },
+       "means": {
+        "other_way": "goes_back"
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "title": "You decide",
+       "kind": "ask",
+       "who": "person",
+       "question": "stuck_round",
+       "no": "stop",
+       "options": [
+        "other_way",
+        "stop"
+       ],
+       "routes": {
+        "other_way": {
+         "goto": "write",
+         "reset": [
+          "rounds"
+         ]
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_by_person"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_many",
+       "title": "Still stuck: you decide",
+       "kind": "ask",
+       "who": "person",
+       "question": "many_rounds",
+       "no": "stop",
+       "options": [
+        "another_round",
+        "stop"
+       ],
+       "routes": {
+        "another_round": {
+         "goto": "write",
+         "reset": [
+          "rounds"
+         ]
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_by_person"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "accept",
+    "title": "Accept the plan?",
+    "options": [
+     "complete",
+     "stopped"
+    ],
+    "routes": {
+     "complete": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "on_message": "beside",
+     "stages": [
+      {
+       "stage_id": "accept",
+       "kind": "ask",
+       "who": "person",
+       "question": "accept_the_plan",
+       "no": "no",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "end": "complete"
+        },
+        "no": {
+         "end": "stopped",
+         "because": "accept_no"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "stuck": {
+    "text": "The plan could not be written.",
+    "options": {
+     "again": "Try again",
+     "stop": "End the run"
+    }
+   },
+   "stuck_round": {
+    "text": "This round settled nothing.",
+    "options": {
+     "other_way": "Try another way",
+     "ask_person": "Ask the person",
+     "stop": "End the run"
+    }
+   },
+   "many_rounds": {
+    "text": "The set number of rounds got no further. This limit is the safety net.",
+    "options": {
+     "another_round": "Go on",
+     "stop": "End the run"
+    }
+   },
+   "not_read": {
+    "text": "No AI may read what you wrote. What does it mean for this work?",
+    "options": {
+     "try_again": "Let an AI read it after all",
+     "it_changes_nothing": "It changes nothing",
+     "it_changes_the_work": "It changes the work",
+     "stop_the_run": "End the run"
+    }
+   },
+   "accept_the_plan": {
+    "text": "(accept this plan?)",
+    "options": {
+     "yes": "Accept it",
+     "no": "No"
+    }
+   }
+  },
+  "form_version": "4.0",
+  "workflow_id": "question-for-every-run"
+ }
+}

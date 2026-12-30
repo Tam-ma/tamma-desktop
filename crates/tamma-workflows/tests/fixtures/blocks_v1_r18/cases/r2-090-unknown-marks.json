@@ -1,0 +1,134 @@
+{
+ "about": "Made up. Case 90 of the second review: a key without a readable mark and two results.",
+ "expect": [
+  "box_that_asks",
+  "same_way_twice"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "toy",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "extra",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "extra": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "begin",
+       "kind": "look",
+       "options": [
+        "one",
+        "two"
+       ],
+       "routes": {
+        "one": {
+         "goto": "read"
+        },
+        "two": {
+         "goto": "gate"
+        }
+       }
+      },
+      {
+       "stage_id": "gate",
+       "kind": "ask",
+       "options": [
+        "yes",
+        "no"
+       ],
+       "routes": {
+        "yes": {
+         "end": "extra"
+        },
+        "no": {
+         "end": "stopped",
+         "because": "no"
+        }
+       },
+       "who": "by_level",
+       "action_key": "typo.key",
+       "no": "no",
+       "question": "gate"
+      },
+      {
+       "stage_id": "read",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "ok"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "end_it",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {
+   "gate": {
+    "text": "Decide?",
+    "options": {
+     "yes": "yes",
+     "no": "no"
+    }
+   }
+  }
+ }
+}

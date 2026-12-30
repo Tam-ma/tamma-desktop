@@ -1,0 +1,462 @@
+{
+ "about": "Made up. Case 101 of the first review: unbound list.",
+ "expect": [
+  "no_such_list"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "about": "Made up. A flow that uses the shared step twice.",
+  "settings": {
+   "read_code_fix_rounds": {
+    "default": 2
+   },
+   "read_docs_fix_rounds": {
+    "default": 2
+   }
+  },
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "loops": {},
+  "parts": {
+   "read_code_one_review": {
+    "stages": [
+     {
+      "stage_id": "read",
+      "kind": "task",
+      "brief": "(made up)",
+      "options": [
+       "good",
+       "changes",
+       "stopped",
+       "not_allowed"
+      ],
+      "routes": {
+       "good": {
+        "end": "good"
+       },
+       "changes": {
+        "end": "changes",
+        "because": "findings"
+       },
+       "stopped": {
+        "end": "stopped",
+        "because": "review_failed"
+       },
+       "not_allowed": {
+        "end": "not_allowed",
+        "because": "read_not_allowed"
+       }
+      },
+      "work": "review",
+      "allowed_tools": [
+       "read"
+      ],
+      "check": {
+       "good": "good",
+       "not_good": "changes"
+      }
+     }
+    ]
+   },
+   "read_docs_one_review": {
+    "stages": [
+     {
+      "stage_id": "read",
+      "kind": "task",
+      "brief": "(made up)",
+      "options": [
+       "good",
+       "changes",
+       "stopped",
+       "not_allowed"
+      ],
+      "routes": {
+       "good": {
+        "end": "good"
+       },
+       "changes": {
+        "end": "changes",
+        "because": "findings"
+       },
+       "stopped": {
+        "end": "stopped",
+        "because": "review_failed"
+       },
+       "not_allowed": {
+        "end": "not_allowed",
+        "because": "read_not_allowed"
+       }
+      },
+      "work": "review",
+      "allowed_tools": [
+       "read"
+      ],
+      "check": {
+       "good": "good",
+       "not_good": "changes"
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "read_code",
+    "title": "Read the code",
+    "options": [
+     "good",
+     "stopped"
+    ],
+    "routes": {
+     "good": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "loops": {
+      "fix_rounds": {
+       "max": {
+        "setting": "read_code_fix_rounds"
+       }
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "brief": "(made up)",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": []
+      },
+      {
+       "stage_id": "reviewers",
+       "part": "read_code_one_review",
+       "for_each": {
+        "result": "reviewers"
+       },
+       "join": [
+        "not_allowed",
+        "stopped",
+        "changes",
+        "good"
+       ],
+       "options": [
+        "good",
+        "changes",
+        "stopped",
+        "not_allowed",
+        "nobody_there"
+       ],
+       "routes": {
+        "good": "next",
+        "changes": {
+         "goto": "write",
+         "loop": "fix_rounds",
+         "else": {
+          "goto": "ask_person"
+         }
+        },
+        "stopped": {
+         "end": "stopped",
+         "because": "reviewers_stopped"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "reviewers_not_allowed"
+        },
+        "nobody_there": {
+         "goto": "ask_person"
+        }
+       },
+       "empty": "nobody_there"
+      },
+      {
+       "stage_id": "note",
+       "kind": "record",
+       "options": [
+        "done"
+       ],
+       "routes": {
+        "done": {
+         "end": "good",
+         "because": "all_reviewers_agree"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "read_code_rounds_used_up",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write",
+         "reset": [
+          "fix_rounds"
+         ]
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_by_person"
+        }
+       },
+       "no": "stop"
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "design",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "work",
+       "kind": "task",
+       "brief": "Write the plan.",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "work_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": []
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "read_docs",
+    "title": "Read the documents",
+    "options": [
+     "good",
+     "stopped"
+    ],
+    "routes": {
+     "good": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "loops": {
+      "fix_rounds": {
+       "max": {
+        "setting": "read_docs_fix_rounds"
+       }
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "brief": "(made up)",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": []
+      },
+      {
+       "stage_id": "reviewers",
+       "part": "read_docs_one_review",
+       "for_each": {
+        "result": "reviewers"
+       },
+       "join": [
+        "not_allowed",
+        "stopped",
+        "changes",
+        "good"
+       ],
+       "options": [
+        "good",
+        "changes",
+        "stopped",
+        "not_allowed",
+        "nobody_there"
+       ],
+       "routes": {
+        "good": "next",
+        "changes": {
+         "goto": "write",
+         "loop": "fix_rounds",
+         "else": {
+          "goto": "ask_person"
+         }
+        },
+        "stopped": {
+         "end": "stopped",
+         "because": "reviewers_stopped"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "reviewers_not_allowed"
+        },
+        "nobody_there": {
+         "goto": "ask_person"
+        }
+       },
+       "empty": "nobody_there"
+      },
+      {
+       "stage_id": "note",
+       "kind": "record",
+       "options": [
+        "done"
+       ],
+       "routes": {
+        "done": {
+         "end": "good",
+         "because": "all_reviewers_agree"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "read_docs_rounds_used_up",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write",
+         "reset": [
+          "fix_rounds"
+         ]
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "stopped_by_person"
+        }
+       },
+       "no": "stop"
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "finish",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "work",
+       "kind": "task",
+       "brief": "Finish the plan.",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "work_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": []
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "read_code_rounds_used_up": {
+    "text": "(rounds used up?)",
+    "options": {
+     "again": "Again",
+     "stop": "Stop"
+    }
+   },
+   "read_docs_rounds_used_up": {
+    "text": "(rounds used up?)",
+    "options": {
+     "again": "Again",
+     "stop": "Stop"
+    }
+   }
+  },
+  "form_version": "4.0"
+ }
+}

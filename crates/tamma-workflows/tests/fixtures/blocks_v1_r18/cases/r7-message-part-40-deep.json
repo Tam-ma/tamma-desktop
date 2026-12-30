@@ -1,0 +1,1312 @@
+{
+ "about": "Made up. The part that reads messages calls other parts, 40 deep, the block counted as the first.",
+ "expect": [],
+ "piece": 3,
+ "flow": {
+  "form": "blocks.v1",
+  "about": "Made up. A message is read in place, and after a stop it is only shown beside the run.",
+  "settings": {},
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "your_message",
+  "parts": {
+   "p1": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p2",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r1"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r1"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r1"
+       }
+      }
+     }
+    ]
+   },
+   "p2": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p3",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r2"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r2"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r2"
+       }
+      }
+     }
+    ]
+   },
+   "p3": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p4",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r3"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r3"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r3"
+       }
+      }
+     }
+    ]
+   },
+   "p4": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p5",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r4"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r4"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r4"
+       }
+      }
+     }
+    ]
+   },
+   "p5": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p6",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r5"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r5"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r5"
+       }
+      }
+     }
+    ]
+   },
+   "p6": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p7",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r6"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r6"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r6"
+       }
+      }
+     }
+    ]
+   },
+   "p7": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p8",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r7"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r7"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r7"
+       }
+      }
+     }
+    ]
+   },
+   "p8": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p9",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r8"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r8"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r8"
+       }
+      }
+     }
+    ]
+   },
+   "p9": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p10",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r9"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r9"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r9"
+       }
+      }
+     }
+    ]
+   },
+   "p10": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p11",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r10"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r10"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r10"
+       }
+      }
+     }
+    ]
+   },
+   "p11": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p12",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r11"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r11"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r11"
+       }
+      }
+     }
+    ]
+   },
+   "p12": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p13",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r12"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r12"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r12"
+       }
+      }
+     }
+    ]
+   },
+   "p13": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p14",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r13"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r13"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r13"
+       }
+      }
+     }
+    ]
+   },
+   "p14": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p15",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r14"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r14"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r14"
+       }
+      }
+     }
+    ]
+   },
+   "p15": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p16",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r15"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r15"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r15"
+       }
+      }
+     }
+    ]
+   },
+   "p16": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p17",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r16"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r16"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r16"
+       }
+      }
+     }
+    ]
+   },
+   "p17": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p18",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r17"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r17"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r17"
+       }
+      }
+     }
+    ]
+   },
+   "p18": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p19",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r18"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r18"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r18"
+       }
+      }
+     }
+    ]
+   },
+   "p19": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p20",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r19"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r19"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r19"
+       }
+      }
+     }
+    ]
+   },
+   "p20": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p21",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r20"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r20"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r20"
+       }
+      }
+     }
+    ]
+   },
+   "p21": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p22",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r21"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r21"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r21"
+       }
+      }
+     }
+    ]
+   },
+   "p22": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p23",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r22"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r22"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r22"
+       }
+      }
+     }
+    ]
+   },
+   "p23": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p24",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r23"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r23"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r23"
+       }
+      }
+     }
+    ]
+   },
+   "p24": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p25",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r24"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r24"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r24"
+       }
+      }
+     }
+    ]
+   },
+   "p25": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p26",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r25"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r25"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r25"
+       }
+      }
+     }
+    ]
+   },
+   "p26": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p27",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r26"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r26"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r26"
+       }
+      }
+     }
+    ]
+   },
+   "p27": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p28",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r27"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r27"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r27"
+       }
+      }
+     }
+    ]
+   },
+   "p28": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p29",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r28"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r28"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r28"
+       }
+      }
+     }
+    ]
+   },
+   "p29": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p30",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r29"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r29"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r29"
+       }
+      }
+     }
+    ]
+   },
+   "p30": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p31",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r30"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r30"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r30"
+       }
+      }
+     }
+    ]
+   },
+   "p31": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p32",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r31"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r31"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r31"
+       }
+      }
+     }
+    ]
+   },
+   "p32": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p33",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r32"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r32"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r32"
+       }
+      }
+     }
+    ]
+   },
+   "p33": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p34",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r33"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r33"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r33"
+       }
+      }
+     }
+    ]
+   },
+   "p34": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p35",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r34"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r34"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r34"
+       }
+      }
+     }
+    ]
+   },
+   "p35": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p36",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r35"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r35"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r35"
+       }
+      }
+     }
+    ]
+   },
+   "p36": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p37",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r36"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r36"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r36"
+       }
+      }
+     }
+    ]
+   },
+   "p37": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p38",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r37"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r37"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r37"
+       }
+      }
+     }
+    ]
+   },
+   "p38": {
+    "about": "Reads what the person wrote. Never does anything itself.",
+    "loops": {},
+    "stages": [
+     {
+      "stage_id": "read_it",
+      "kind": "task",
+      "brief": "What does the person want? A question is answered.",
+      "allowed_tools": [
+       "read"
+      ],
+      "options": [
+       "nothing_changes",
+       "something_changes",
+       "stop_the_run",
+       "not_allowed"
+      ],
+      "routes": {
+       "nothing_changes": {
+        "end": "go_on",
+        "because": "read_it_said_so"
+       },
+       "something_changes": {
+        "end": "it_changes_the_work",
+        "because": "read_it_said_so"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "read_it_said_so"
+       },
+       "not_allowed": {
+        "goto": "not_read"
+       }
+      },
+      "work": "read_message"
+     },
+     {
+      "stage_id": "not_read",
+      "kind": "ask",
+      "who": "person",
+      "question": "not_read",
+      "no": "stop_the_run",
+      "options": [
+       "try_again",
+       "it_changes_nothing",
+       "it_changes_the_work",
+       "stop_the_run"
+      ],
+      "routes": {
+       "try_again": {
+        "goto": "read_it"
+       },
+       "it_changes_nothing": {
+        "end": "go_on",
+        "because": "the_person_said_so"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "the_person_said_so"
+       },
+       "stop_the_run": {
+        "end": "stop",
+        "because": "the_person_said_so"
+       }
+      }
+     }
+    ]
+   },
+   "your_message": {
+    "stages": [
+     {
+      "stage_id": "use",
+      "part": "p1",
+      "options": [
+       "go_on",
+       "it_changes_the_work",
+       "stop"
+      ],
+      "routes": {
+       "go_on": {
+        "end": "go_on",
+        "because": "r0"
+       },
+       "it_changes_the_work": {
+        "end": "it_changes_the_work",
+        "because": "r0"
+       },
+       "stop": {
+        "end": "stop",
+        "because": "r0"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "work",
+    "title": "Plan and write",
+    "options": [
+     "written",
+     "stopped"
+    ],
+    "routes": {
+     "written": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "on_message": {
+      "it_changes_the_work": {
+       "goto": "write_plan"
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "write_plan",
+       "kind": "task",
+       "brief": "Write the plan.",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "look"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_plan_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "look",
+       "kind": "look",
+       "brief": "Is it done already?",
+       "options": [
+        "not_there",
+        "is_there",
+        "cannot_tell"
+       ],
+       "routes": {
+        "not_there": "next",
+        "is_there": {
+         "end": "written",
+         "because": "was_there"
+        },
+        "cannot_tell": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "change_files",
+       "kind": "task",
+       "brief": "Change the files.",
+       "actions": [
+        "commit"
+       ],
+       "options": [
+        "ready",
+        "cannot",
+        "unknown",
+        "not_allowed"
+       ],
+       "routes": {
+        "ready": {
+         "end": "written",
+         "because": "now_done"
+        },
+        "cannot": {
+         "goto": "ask_person"
+        },
+        "unknown": {
+         "goto": "look_after"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "not_allowed_here"
+        }
+       },
+       "work": "change_files",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": []
+      },
+      {
+       "stage_id": "look_after",
+       "kind": "look",
+       "brief": "Is it there?",
+       "options": [
+        "seen",
+        "cannot_tell"
+       ],
+       "routes": {
+        "seen": {
+         "end": "written",
+         "because": "seen"
+        },
+        "cannot_tell": {
+         "goto": "ask_person"
+        }
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "stuck",
+       "no": "end_it",
+       "options": [
+        "go_on",
+        "end_it"
+       ],
+       "routes": {
+        "go_on": {
+         "goto": "look"
+        },
+        "end_it": {
+         "end": "stopped",
+         "because": "end_it_here"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "tell",
+    "title": "Tell what was made",
+    "options": [
+     "shown",
+     "stopped"
+    ],
+    "routes": {
+     "shown": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "on_message": "beside",
+     "stages": [
+      {
+       "stage_id": "show",
+       "kind": "record",
+       "brief": "Writes down what was made.",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "shown"
+        }
+       },
+       "on_failed": "none"
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "stuck": {
+    "text": "(it doesn't go on by itself)",
+    "options": {
+     "go_on": "Go on",
+     "end_it": "End the run"
+    }
+   },
+   "not_read": {
+    "text": "No AI may read what you wrote. What does it mean for this work?",
+    "options": {
+     "try_again": "Let an AI read it after all",
+     "it_changes_nothing": "It changes nothing",
+     "it_changes_the_work": "It changes the work",
+     "stop_the_run": "End the run"
+    }
+   }
+  },
+  "form_version": "4.0",
+  "workflow_id": "message-read-in-place"
+ }
+}

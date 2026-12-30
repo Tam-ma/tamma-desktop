@@ -1,0 +1,137 @@
+{
+ "about": "Made up. Case 97 of the first review: future review.",
+ "expect": [],
+ "held_by": [
+  "open-points"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {},
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "first",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": [],
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": "next",
+        "not_allowed": {
+         "end": "stopped",
+         "because": "first"
+        }
+       }
+      },
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed",
+        "nobody_free",
+        "nobody_left",
+        "bad"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "write_ok"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "specific"
+        },
+        "nobody_free": {
+         "end": "stopped",
+         "because": "free"
+        },
+        "nobody_left": {
+         "end": "stopped",
+         "because": "none"
+        },
+        "bad": {
+         "end": "stopped",
+         "because": "bad"
+        }
+       },
+       "allowed_tools": [],
+       "work": "review",
+       "reviewer": {
+        "not_the_author_of": [
+         "first"
+        ]
+       },
+       "check": {
+        "good": "ok",
+        "not_good": "bad"
+       }
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "two",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "end": "done"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "verify",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {},
+  "form_version": "4.0"
+ }
+}

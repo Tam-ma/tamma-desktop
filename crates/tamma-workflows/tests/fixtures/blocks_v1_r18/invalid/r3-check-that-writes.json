@@ -1,0 +1,158 @@
+{
+ "about": "Made up. The check writes the text itself.",
+ "expect": [
+  "check_that_writes"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "check-that-writes",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "settings": {},
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "goto": "tell"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write_a",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "brief": "(made up)",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "rewrite"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_a_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "rewrite",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "brief": "Check the text, write it again better, and say whether it is good.",
+       "check": {
+        "good": "good",
+        "not_good": "not_good"
+       },
+       "options": [
+        "good",
+        "not_good",
+        "not_allowed"
+       ],
+       "routes": {
+        "good": {
+         "end": "done",
+         "because": "checked"
+        },
+        "not_good": {
+         "goto": "stuck"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "rewrite_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "stuck",
+       "kind": "ask",
+       "who": "person",
+       "question": "stuck",
+       "no": "stop",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write_a"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "person_stops"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "tell",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "stuck": {
+    "text": "The check found something. Again?",
+    "options": {
+     "again": "Again",
+     "stop": "End the run"
+    }
+   }
+  }
+ }
+}

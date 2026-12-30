@@ -1,0 +1,197 @@
+{
+ "about": "Made up. A block that asks uses an outer counter in its own way.",
+ "expect": [
+  "box_that_asks"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "early",
+    "options": [
+     "a",
+     "b",
+     "stopped"
+    ],
+    "routes": {
+     "a": "next",
+     "b": {
+      "goto": "early",
+      "loop": "n",
+      "else": "next"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "l",
+       "kind": "look",
+       "allowed_tools": [
+        "read"
+       ],
+       "options": [
+        "x",
+        "y"
+       ],
+       "routes": {
+        "x": {
+         "end": "a",
+         "because": "r1"
+        },
+        "y": {
+         "end": "b",
+         "because": "r2"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "q0",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "goto": "last",
+      "loop": "n",
+      "else": {
+       "goto": "other"
+      }
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "q",
+       "kind": "ask",
+       "who": "person",
+       "question": "q",
+       "options": [
+        "a",
+        "stop"
+       ],
+       "routes": {
+        "a": {
+         "end": "done",
+         "because": "r3"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "r4"
+        }
+       },
+       "no": "stop"
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "other",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "o",
+       "kind": "record",
+       "options": [
+        "s"
+       ],
+       "routes": {
+        "s": {
+         "end": "done",
+         "because": "r5"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "r6"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "loops": {
+   "n": {
+    "max": {
+     "setting": "n"
+    }
+   }
+  },
+  "settings": {
+   "n": {
+    "default": 2
+   }
+  },
+  "texts": {
+   "q": {
+    "text": "?",
+    "options": {
+     "a": "a",
+     "stop": "stop"
+    }
+   }
+  }
+ }
+}

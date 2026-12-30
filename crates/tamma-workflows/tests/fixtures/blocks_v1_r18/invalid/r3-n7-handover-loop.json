@@ -1,0 +1,139 @@
+{
+ "about": "Made up. A question goes from Orchestrator to Orchestrator. Without the checker the app shows its card after the handover.",
+ "expect": [
+  "circle_without_count",
+  "no_way_to_the_person"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "adv-handover-loop",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {
+   "q1": {
+    "text": "Q1",
+    "options": {
+     "go": "Go",
+     "h": "Handover"
+    }
+   },
+   "q2": {
+    "text": "Q2",
+    "options": {
+     "go": "Go",
+     "h": "Handover"
+    }
+   }
+  },
+  "stages": [
+   {
+    "stage_id": "loop_block",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "orch1",
+       "kind": "ask",
+       "who": "orchestrator",
+       "question": "q1",
+       "handover": "h",
+       "means": {
+        "go": {
+         "action_key": "vendor.first_use"
+        }
+       },
+       "options": [
+        "go",
+        "h"
+       ],
+       "routes": {
+        "go": {
+         "end": "done",
+         "because": "a"
+        },
+        "h": {
+         "goto": "orch2"
+        }
+       }
+      },
+      {
+       "stage_id": "orch2",
+       "kind": "ask",
+       "who": "orchestrator",
+       "question": "q2",
+       "handover": "h",
+       "means": {
+        "go": {
+         "action_key": "vendor.first_use"
+        }
+       },
+       "options": [
+        "go",
+        "h"
+       ],
+       "routes": {
+        "go": {
+         "end": "done",
+         "because": "b"
+        },
+        "h": {
+         "goto": "orch1"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "end_block",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "fin",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

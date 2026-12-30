@@ -1,0 +1,390 @@
+{
+ "about": "Made up. Case 86 of the first review: refusal to wait.",
+ "expect": [
+  "unknown_field"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "about": "Made up. A helper tries first, counted; then the person, without a limit. The report is written in the same box, so no result says that a person decided about a failure.",
+  "settings": {
+   "draft_tries": {
+    "default": 2
+   }
+  },
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "loops": {},
+  "stages": [
+   {
+    "stage_id": "draft",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "loops": {
+      "draft_tries": {
+       "max": {
+        "setting": "draft_tries"
+       }
+      }
+     },
+     "stages": [
+      {
+       "stage_id": "work",
+       "kind": "task",
+       "brief": "(made up)",
+       "allowed_tools": [
+        "read",
+        "grep",
+        "glob"
+       ],
+       "done_when": "document",
+       "options": [
+        "done",
+        "failed",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "drafted"
+        },
+        "failed": {
+         "goto": "ask_orchestrator"
+        },
+        "not_allowed": {
+         "goto": "ask_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "partly": []
+      },
+      {
+       "stage_id": "ask_orchestrator",
+       "kind": "ask",
+       "who": "orchestrator",
+       "question": "step_failed",
+       "options": [
+        "retry",
+        "ask_person"
+       ],
+       "routes": {
+        "retry": {
+         "goto": "work",
+         "loop": "draft_tries",
+         "else": {
+          "goto": "ask_person"
+         }
+        },
+        "ask_person": {
+         "goto": "ask_person"
+        }
+       },
+       "handover": "ask_person",
+       "means": {
+        "retry": "goes_back"
+       }
+      },
+      {
+       "stage_id": "ask_person",
+       "kind": "ask",
+       "who": "person",
+       "question": "step_failed",
+       "options": [
+        "retry",
+        "report",
+        "abort"
+       ],
+       "routes": {
+        "retry": {
+         "goto": "work",
+         "reset": [
+          "draft_tries"
+         ]
+        },
+        "report": {
+         "goto": "write_report"
+        },
+        "abort": {
+         "end": "stopped",
+         "because": "stopped_by_person"
+        }
+       },
+       "no": "abort"
+      },
+      {
+       "stage_id": "ask_not_allowed",
+       "kind": "ask",
+       "who": "person",
+       "question": "action_not_allowed",
+       "options": [
+        "retry",
+        "report",
+        "abort"
+       ],
+       "routes": {
+        "retry": {
+         "goto": "work"
+        },
+        "report": {
+         "goto": "write_report"
+        },
+        "abort": {
+         "end": "stopped",
+         "because": "stopped_by_person"
+        }
+       },
+       "no": "abort"
+      },
+      {
+       "stage_id": "write_report",
+       "kind": "task",
+       "work": "write_text",
+       "brief": "Writes down what was tried and what is missing.",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "failed",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done",
+         "because": "reported"
+        },
+        "failed": {
+         "goto": "ask_person"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "report_not_allowed"
+        }
+       }
+      }
+     ]
+    },
+    "state": {}
+   },
+   {
+    "stage_id": "tell",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "work",
+       "kind": "task",
+       "brief": "(made up)",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "done"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "work_not_allowed"
+        }
+       },
+       "work": "write_text",
+       "allowed_tools": [],
+       "partly": []
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {
+   "step_failed": {
+    "text": "(step failed?)",
+    "options": {
+     "retry": "Retry",
+     "ask_person": "Ask person",
+     "report": "Report",
+     "abort": "Abort"
+    }
+   },
+   "action_not_allowed": {
+    "text": "(action denied?)",
+    "options": {
+     "retry": "Retry",
+     "report": "Report",
+     "abort": "Abort"
+    }
+   },
+   "may_it_work": {
+    "text": "May an AI do this work?",
+    "options": {
+     "yes": "Yes, this work",
+     "no": "No"
+    }
+   },
+   "new_provider": {
+    "text": "Your words would go to {provider} for the first time. All right?",
+    "options": {
+     "yes": "Yes",
+     "no": "No"
+    }
+   },
+   "over_limit": {
+    "text": "This would go over your limit of {limit}. Go on?",
+    "options": {
+     "yes": "Yes, this once",
+     "no": "No"
+    }
+   }
+  },
+  "form_version": "4.0",
+  "before_ai": "may_an_ai_start",
+  "parts": {
+   "may_an_ai_start": {
+    "about": "Opened by the app when its own look finds that an AI may not start yet. After \"allowed\" the app looks again.",
+    "stages": [
+     {
+      "stage_id": "what_is_missing",
+      "kind": "look",
+      "brief": "Reads from the app's own record what is missing.",
+      "options": [
+       "this_kind_of_work",
+       "the_provider_is_new",
+       "more_than_the_limit",
+       "nobody_is_free",
+       "refused_before_or_nobody_left"
+      ],
+      "routes": {
+       "this_kind_of_work": {
+        "goto": "may_it_work"
+       },
+       "the_provider_is_new": {
+        "goto": "new_provider"
+       },
+       "more_than_the_limit": {
+        "goto": "over_limit"
+       },
+       "nobody_is_free": {
+        "goto": "wait"
+       },
+       "refused_before_or_nobody_left": {
+        "end": "not_allowed",
+        "because": "nothing_is_left"
+       }
+      }
+     },
+     {
+      "stage_id": "may_it_work",
+      "kind": "ask",
+      "who": "by_level",
+      "action_key": "ai.work",
+      "question": "may_it_work",
+      "no": "no",
+      "options": [
+       "yes",
+       "no"
+      ],
+      "routes": {
+       "yes": {
+        "end": "allowed",
+        "because": "may_it_work"
+       },
+       "no": {
+        "end": "not_allowed",
+        "because": "no_to_may_it_work"
+       }
+      }
+     },
+     {
+      "stage_id": "new_provider",
+      "kind": "ask",
+      "who": "by_level",
+      "action_key": "vendor.first_use",
+      "question": "new_provider",
+      "no": "no",
+      "options": [
+       "yes",
+       "no"
+      ],
+      "routes": {
+       "yes": {
+        "end": "allowed",
+        "because": "new_provider"
+       },
+       "no": {
+        "goto": "wait"
+       }
+      }
+     },
+     {
+      "stage_id": "over_limit",
+      "kind": "ask",
+      "who": "by_level",
+      "action_key": "spend.over_limit",
+      "question": "over_limit",
+      "no": "no",
+      "options": [
+       "yes",
+       "no"
+      ],
+      "routes": {
+       "yes": {
+        "end": "allowed",
+        "because": "over_limit"
+       },
+       "no": {
+        "end": "not_allowed",
+        "because": "no_to_over_limit"
+       }
+      }
+     },
+     {
+      "stage_id": "wait",
+      "kind": "look",
+      "brief": "The app waits until an account is free. A button goes on without this work.",
+      "options": [
+       "one_is_free",
+       "the_person_goes_on_without"
+      ],
+      "routes": {
+       "one_is_free": {
+        "end": "allowed",
+        "because": "one_is_free"
+       },
+       "the_person_goes_on_without": {
+        "end": "not_allowed",
+        "because": "went_on_without"
+       }
+      }
+     }
+    ]
+   }
+  }
+ }
+}

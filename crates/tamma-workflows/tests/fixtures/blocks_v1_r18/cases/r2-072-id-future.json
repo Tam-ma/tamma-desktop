@@ -1,0 +1,121 @@
+{
+ "about": "Made up. Case 72 of the second review: a run id nobody gave out as a default.",
+ "expect": [
+  "bad_default"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "toy",
+  "stages": [
+   {
+    "stage_id": "first",
+    "options": [
+     "ready",
+     "stopped"
+    ],
+    "routes": {
+     "ready": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {
+     "ticket": {
+      "type": "id",
+      "of": "run",
+      "default": "12345678-1234-1234-1234-123456789abc",
+      "used_by": [
+       "last"
+      ],
+      "why": "read it"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "read",
+       "kind": "look",
+       "options": [
+        "ok",
+        "other"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "set": {
+          "ticket": {
+           "run": "future"
+          }
+         },
+         "because": "first"
+        },
+        "other": {
+         "goto": "future"
+        }
+       }
+      },
+      {
+       "stage_id": "future",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ready",
+         "because": "ok"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "end_it",
+       "kind": "look",
+       "options": [
+        "ok"
+       ],
+       "routes": {
+        "ok": {
+         "end": "done"
+        }
+       },
+       "reads_state": [
+        "ticket"
+       ]
+      }
+     ]
+    }
+   }
+  ],
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "texts": {}
+ }
+}

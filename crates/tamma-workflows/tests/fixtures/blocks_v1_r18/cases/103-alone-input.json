@@ -1,0 +1,76 @@
+{
+ "about": "Made up. Case 103 of the first review: alone input.",
+ "expect": [
+  "one_block_has_no_state"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "workflow_id": "sample-flow",
+  "settings": {},
+  "says_done": [
+   "done"
+  ],
+  "outcomes": [
+   "done",
+   "stopped"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "one",
+    "options": [
+     "ok",
+     "stopped"
+    ],
+    "routes": {
+     "ok": {
+      "end": "done"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "options": [
+        "ok",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "ok",
+         "because": "specific"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "specific"
+        }
+       },
+       "allowed_tools": [],
+       "work": "write_text",
+       "partly": [],
+       "reads_state": [
+        "x"
+       ]
+      }
+     ]
+    },
+    "state": {}
+   }
+  ],
+  "texts": {},
+  "inputs": {
+   "x": {
+    "type": "bool",
+    "used_by": [
+     "one"
+    ],
+    "why": "test"
+   }
+  },
+  "form_version": "4.0"
+ }
+}

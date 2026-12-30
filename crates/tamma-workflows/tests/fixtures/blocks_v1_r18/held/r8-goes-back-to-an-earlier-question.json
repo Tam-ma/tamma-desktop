@@ -1,0 +1,158 @@
+{
+ "about": "Made up. The choice says that it goes back, but its way comes to a question that stands earlier in the file. A question makes no work again, so the app takes the handover.",
+ "expect": [],
+ "held_by": [
+  "what-the-orchestrator-gets"
+ ],
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "a-flow",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "brief": "x",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "robot"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_na"
+        }
+       },
+       "partly": []
+      },
+      {
+       "stage_id": "q",
+       "kind": "ask",
+       "who": "person",
+       "question": "q",
+       "options": [
+        "yes",
+        "stop"
+       ],
+       "routes": {
+        "yes": {
+         "end": "done",
+         "because": "r2"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "r3"
+        }
+       },
+       "no": "stop"
+      },
+      {
+       "stage_id": "robot",
+       "kind": "ask",
+       "who": "orchestrator",
+       "question": "robot",
+       "options": [
+        "go",
+        "hand"
+       ],
+       "routes": {
+        "go": {
+         "goto": "q"
+        },
+        "hand": {
+         "goto": "q"
+        }
+       },
+       "handover": "hand",
+       "means": {
+        "go": "goes_back"
+       },
+       "reads": [
+        "write"
+       ]
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "last",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done",
+         "because": "r4"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "robot": {
+    "text": "?",
+    "options": {
+     "go": "go",
+     "hand": "hand"
+    }
+   },
+   "q": {
+    "text": "?",
+    "options": {
+     "yes": "yes",
+     "stop": "stop"
+    }
+   }
+  }
+ }
+}

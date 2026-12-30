@@ -1,0 +1,184 @@
+{
+ "about": "Made up. A look tests, no AI checks, then a level could take it.",
+ "expect": [],
+ "held_by": [
+  "who-checks"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "look-as-check-then-level",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "settings": {},
+  "stages": [
+   {
+    "stage_id": "work",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "goto": "tell"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write_a",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "partly": [],
+       "brief": "(made up)",
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "goto": "check"
+        },
+        "not_allowed": {
+         "end": "stopped",
+         "because": "write_a_not_allowed"
+        }
+       }
+      },
+      {
+       "stage_id": "check",
+       "kind": "look",
+       "allowed_tools": [
+        "read"
+       ],
+       "brief": "Is every sentence right?",
+       "check": {
+        "good": "good",
+        "not_good": "not_good"
+       },
+       "options": [
+        "good",
+        "not_good"
+       ],
+       "routes": {
+        "good": {
+         "goto": "level"
+        },
+        "not_good": {
+         "goto": "stuck"
+        }
+       }
+      },
+      {
+       "stage_id": "level",
+       "kind": "ask",
+       "who": "by_level",
+       "action_key": "ai.work",
+       "question": "last",
+       "no": "stop",
+       "reads": [
+        "write_a"
+       ],
+       "options": [
+        "take",
+        "stop"
+       ],
+       "routes": {
+        "take": {
+         "end": "done",
+         "because": "level_took_it"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "person_stops"
+        }
+       }
+      },
+      {
+       "stage_id": "stuck",
+       "kind": "ask",
+       "who": "person",
+       "question": "stuck",
+       "no": "stop",
+       "options": [
+        "again",
+        "stop"
+       ],
+       "routes": {
+        "again": {
+         "goto": "write_a"
+        },
+        "stop": {
+         "end": "stopped",
+         "because": "person_stops"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "tell",
+    "options": [
+     "done",
+     "stopped"
+    ],
+    "routes": {
+     "done": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "save",
+       "kind": "record",
+       "options": [
+        "saved"
+       ],
+       "routes": {
+        "saved": {
+         "end": "done"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "texts": {
+   "stuck": {
+    "text": "The check found something. Again?",
+    "options": {
+     "again": "Again",
+     "stop": "End the run"
+    }
+   },
+   "last": {
+    "text": "What now?",
+    "options": {
+     "take": "Take it",
+     "stop": "End the run"
+    }
+   }
+  }
+ }
+}

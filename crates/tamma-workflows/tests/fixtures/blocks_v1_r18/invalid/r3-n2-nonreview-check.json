@@ -1,0 +1,111 @@
+{
+ "about": "Made up. A check with a kind of work that writes.",
+ "expect": [
+  "check_that_writes"
+ ],
+ "piece": 1,
+ "flow": {
+  "form": "blocks.v1",
+  "form_version": "4.0",
+  "workflow_id": "adv-nonreview-check",
+  "outcomes": [
+   "completed",
+   "stopped"
+  ],
+  "says_done": [
+   "completed"
+  ],
+  "on_message": "beside",
+  "stages": [
+   {
+    "stage_id": "write_block",
+    "options": [
+     "written",
+     "stopped"
+    ],
+    "routes": {
+     "written": "next",
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "write",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "write"
+       ],
+       "partly": [],
+       "options": [
+        "done",
+        "not_allowed"
+       ],
+       "routes": {
+        "done": {
+         "end": "written"
+        },
+        "not_allowed": {
+         "end": "stopped"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "stage_id": "check_block",
+    "options": [
+     "checked",
+     "stopped"
+    ],
+    "routes": {
+     "checked": {
+      "end": "completed"
+     },
+     "stopped": {
+      "end": "stopped"
+     }
+    },
+    "state": {},
+    "inside": {
+     "stages": [
+      {
+       "stage_id": "fake_check",
+       "kind": "task",
+       "work": "write_text",
+       "allowed_tools": [
+        "read"
+       ],
+       "check": {
+        "good": "ok",
+        "not_good": "bad"
+       },
+       "options": [
+        "ok",
+        "bad",
+        "not_allowed"
+       ],
+       "routes": {
+        "ok": {
+         "end": "checked",
+         "because": "ok"
+        },
+        "bad": {
+         "end": "checked",
+         "because": "bad"
+        },
+        "not_allowed": {
+         "end": "stopped"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}
