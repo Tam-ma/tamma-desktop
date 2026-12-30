@@ -230,20 +230,16 @@ impl<'a> BlockDriver<'a> {
         block: &ServerBlock,
         now: &str,
     ) -> Result<std::result::Result<PersistedDriverState, DriverOutcome>> {
-        // Validate the block definition inside a minimal piece-1 wrapper before starting anything.
-        let wrapper = serde_json::json!({
-            "form": "blocks.v1",
-            "form_version": "4.0",
-            "piece": self.supported_piece,
-            "outcomes": ["stopped"],
-            "says_done": [],
-            "on_message": "beside",
-            "stages": [block.definition],
-            "parts": block.parts,
-            "settings": block.settings,
-            "texts": block.texts,
-        });
-        if let Err(err) = validator::validate_flow_for_piece(&wrapper, self.supported_piece) {
+        // Validate the block definition directly against `self.supported_piece` before starting.
+        if !block.parts.is_empty() && self.supported_piece < 3 {
+            return Ok(Err(DriverOutcome::ValidationRejected {
+                code: "not_built_yet",
+                message: super::UNSUPPORTED_MESSAGE.to_owned(),
+            }));
+        }
+        if let Err(err) =
+            validator::validate_block_for_piece(&block.definition, "block", self.supported_piece)
+        {
             if err.code == "not_built_yet" || err.code == "other_form_version" {
                 return Ok(Err(DriverOutcome::ValidationRejected {
                     code: err.code,

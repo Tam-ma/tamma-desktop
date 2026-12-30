@@ -357,7 +357,15 @@ pub fn on_report_clearly_refused(
         let mut st = load_state(tx, run_id)?;
         st.report_in_flight = false;
         if st.late_no_stop_pressed {
-            // Preserve the serialized `stopped` report payload stored by `record_late_no_stop_it`.
+            // Ensure the pending report never retains the old non-`stopped` result after refusal.
+            if let Some(raw) = st.pending_report.as_deref() {
+                if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+                    if let Some(obj) = parsed.as_object_mut() {
+                        obj.insert("result".into(), serde_json::Value::String("stopped".into()));
+                        st.pending_report = Some(parsed.to_string());
+                    }
+                }
+            }
         } else if st.late_no_hold {
             st.pending_report = None;
             st.begun = BegunState::NotBegun;
