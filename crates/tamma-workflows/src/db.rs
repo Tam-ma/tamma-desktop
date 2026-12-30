@@ -970,6 +970,10 @@ pub fn open(path: &Path, now: &str) -> Result<Connection> {
     crate::blocks_v1::refusals::ensure_tables(&conn)?;
     crate::blocks_v1::open_points::ensure_tables(&conn)?;
     crate::blocks_v1::pre_start::ensure_tables(&conn)?;
+    crate::blocks_v1::taken_back::ensure_tables(&conn)?;
+    crate::blocks_v1::who_checks::ensure_tables(&conn)?;
+    crate::blocks_v1::open_wish::ensure_tables(&conn)?;
+    crate::blocks_v1::choice_with_words::ensure_tables(&conn)?;
     Ok(conn)
 }
 

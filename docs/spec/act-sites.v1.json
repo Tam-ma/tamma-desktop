@@ -6799,6 +6799,30 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/choice_with_words.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 3,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/choice_with_words.rs",
+      "function": "handle_choice_with_words",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/choice_with_words.rs",
+      "function": "mark_words_delivered_to_ai",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/one_move.rs",
       "function": "apply_late_no",
       "kind": "durable_state",
@@ -6841,6 +6865,38 @@
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/open_points.rs",
       "function": "settle_points",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/open_wish.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/open_wish.rs",
+      "function": "mark_wish_info_only",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/open_wish.rs",
+      "function": "record_open_wish",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/open_wish.rs",
+      "function": "settle_wish_task",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -6963,6 +7019,54 @@
       "function": "save_cleaned_version",
       "kind": "durable_state",
       "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/taken_back.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/taken_back.rs",
+      "function": "record_withdrawal_during_run",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/taken_back.rs",
+      "function": "try_accept_ai_result",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/who_checks.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/who_checks.rs",
+      "function": "record_check_result",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/who_checks.rs",
+      "function": "record_work_author",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 1,

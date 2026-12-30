@@ -4,13 +4,17 @@
 //! `blocks.v1` flow can start while it is `0`.
 
 pub mod approvals;
+pub mod choice_with_words;
 pub mod one_move;
 pub mod open_points;
+pub mod open_wish;
 pub mod pre_start;
 pub mod project_areas;
 pub mod refusals;
 pub mod safety;
+pub mod taken_back;
 pub mod validator;
+pub mod who_checks;
 
 /// Wire form name for the block-based workflow format.
 pub const FORM_NAME: &str = "blocks.v1";
