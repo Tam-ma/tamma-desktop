@@ -568,8 +568,13 @@ fn strict_200_answer_parser_rejects_every_missing_null_wrong_type_extra_and_mixe
     )
     .is_err());
 
-    // 4. Cross-endpoint shape mismatches MUST fail!
-    assert!(parse_blocks_v1_200_answer(Runs200Endpoint::Start, &valid_ended).is_err());
+    // 4. Repeated `start` accepts an `Ended` run (`repeated-start.json`), while cross-endpoint
+    //    mismatches MUST fail!
+    assert!(matches!(
+        parse_blocks_v1_200_answer(Runs200Endpoint::Start, &valid_ended),
+        Ok(Runs200Answer::Ended(_))
+    ));
+    assert!(parse_blocks_v1_200_answer(Runs200Endpoint::Start, &valid_end_ack).is_err());
     assert!(parse_blocks_v1_200_answer(Runs200Endpoint::Report, &valid_end_ack).is_err());
     assert!(parse_blocks_v1_200_answer(Runs200Endpoint::Where, &valid_end_ack).is_err());
     assert!(parse_blocks_v1_200_answer(Runs200Endpoint::End, &valid_block).is_err());

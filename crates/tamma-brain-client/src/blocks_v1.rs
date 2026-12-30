@@ -125,8 +125,11 @@ pub struct ActiveRunsListed {
 /// Outcome of `POST /v1/runs/start`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunsStartOutcome {
-    /// Server handed out the first block (or returned the existing run on repeated start).
+    /// Server handed out the first block (or returned the existing open block on repeated start).
     Block(Value),
+    /// Repeated start found that this run has already ended (e.g. `ended: "cancelled"` per
+    /// `repeated-start.json`).
+    Ended(Value),
     /// Server answered HTTP 200 with a JSON body that does not match the exact contract field set
     /// (missing field, `null`, wrong type, extra field, or mixed kinds) -> "something the app
     /// doesn't know".
@@ -290,14 +293,7 @@ pub fn parse_blocks_v1_200_answer(
         return Err("unknown_answer_shape");
     };
     match endpoint {
-        Runs200Endpoint::Start => {
-            if is_valid_block_200(obj) {
-                Ok(Runs200Answer::Block(raw.clone()))
-            } else {
-                Err("unknown_answer_shape")
-            }
-        }
-        Runs200Endpoint::Report | Runs200Endpoint::Where => {
+        Runs200Endpoint::Start | Runs200Endpoint::Report | Runs200Endpoint::Where => {
             if is_valid_block_200(obj) {
                 Ok(Runs200Answer::Block(raw.clone()))
             } else if is_valid_ended_200(obj) {
@@ -577,13 +573,46 @@ impl BlocksV1Client {
             .json()
             .await
             .map_err(|e| BrainClientError::Protocol(e.to_string()))?;
-        let runs = raw.get("runs").and_then(Value::as_array).cloned();
-        let blocks_v1_runs = if raw.get("blocks_v1_runs").is_some() || raw.get("more").is_some() {
+        let Some(raw_obj) = raw.as_object() else {
+            return Err(BrainClientError::Protocol(
+                "unknown_answer_shape in active runs response".to_owned(),
+            ));
+        };
+        let has_blocks_fields =
+            raw_obj.contains_key("blocks_v1_runs") || raw_obj.contains_key("more");
+        let runs = match raw_obj.get("runs") {
+            Some(v) => match v.as_array() {
+                Some(arr) => Some(arr.clone()),
+                None => {
+                    return Err(BrainClientError::Protocol(
+                        "unknown_answer_shape: `runs` must be an array".to_owned(),
+                    ));
+                }
+            },
+            None => None,
+        };
+        let blocks_v1_runs = if has_blocks_fields {
+            // Reject any unknown top-level key (e.g. `ended: null`) while preserving recognized
+            // legacy `ActiveRunsResponse` fields (`protocol_version`, `runs`).
+            let has_unknown_key = raw_obj.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "protocol_version" | "runs" | "blocks_v1_runs" | "more"
+                )
+            });
+            let bad_proto_ver = raw_obj
+                .get("protocol_version")
+                .is_some_and(|v| !is_non_empty_str(v));
+            if has_unknown_key || bad_proto_ver {
+                return Err(BrainClientError::Protocol(
+                    "unknown_answer_shape in blocks_v1 open runs list".to_owned(),
+                ));
+            }
             let mut list_only = serde_json::Map::new();
-            if let Some(v) = raw.get("blocks_v1_runs") {
+            if let Some(v) = raw_obj.get("blocks_v1_runs") {
                 list_only.insert("blocks_v1_runs".into(), v.clone());
             }
-            if let Some(v) = raw.get("more") {
+            if let Some(v) = raw_obj.get("more") {
                 list_only.insert("more".into(), v.clone());
             }
             match parse_blocks_v1_200_answer(
@@ -633,6 +662,7 @@ impl BlocksV1Client {
             return match resp.json::<Value>().await {
                 Ok(v) => match parse_blocks_v1_200_answer(Runs200Endpoint::Start, &v) {
                     Ok(Runs200Answer::Block(b)) => RunsStartOutcome::Block(b),
+                    Ok(Runs200Answer::Ended(e)) => RunsStartOutcome::Ended(e),
                     _ => RunsStartOutcome::UnknownAnswerShape,
                 },
                 Err(_) => RunsStartOutcome::RetryAskAgain {
