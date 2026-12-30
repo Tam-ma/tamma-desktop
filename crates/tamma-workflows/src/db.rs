@@ -974,6 +974,9 @@ pub fn open(path: &Path, now: &str) -> Result<Connection> {
     crate::blocks_v1::who_checks::ensure_tables(&conn)?;
     crate::blocks_v1::open_wish::ensure_tables(&conn)?;
     crate::blocks_v1::choice_with_words::ensure_tables(&conn)?;
+    crate::blocks_v1::orchestrator_boundary::ensure_tables(&conn)?;
+    crate::blocks_v1::step_progress::ensure_tables(&conn)?;
+    crate::blocks_v1::restart_recovery::ensure_tables(&conn)?;
     Ok(conn)
 }
 

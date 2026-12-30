@@ -5,13 +5,17 @@
 
 pub mod approvals;
 pub mod choice_with_words;
+pub mod observer;
 pub mod one_move;
 pub mod open_points;
 pub mod open_wish;
+pub mod orchestrator_boundary;
 pub mod pre_start;
 pub mod project_areas;
 pub mod refusals;
+pub mod restart_recovery;
 pub mod safety;
+pub mod step_progress;
 pub mod taken_back;
 pub mod validator;
 pub mod who_checks;

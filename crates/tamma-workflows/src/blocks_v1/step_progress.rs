@@ -1,0 +1,460 @@
+//! Guarantee 13 (`step-broke-off` and `what-a-step-gets`): durable step-try accounting,
+//! progress-only retry reset across restarts, unusable check-try counting, Orchestrator help
+//! limits with scoped person-words reset, `blocked` text handling, and full step-context assembly
+//! with no silent truncation except capped program output.
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+use crate::error::{Result, WorkflowError};
+
+use super::one_move::global_run_locks;
+use super::open_wish::{self, Wish};
+use super::safety;
+
+/// Ensures `blocks_v1_step_tries` and `blocks_v1_record_notes` tables exist.
+pub fn ensure_tables(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS blocks_v1_step_tries (
+            run_id TEXT NOT NULL,
+            step_id TEXT NOT NULL,
+            try_count INTEGER NOT NULL DEFAULT 0,
+            last_content_digest TEXT,
+            orc_help_count INTEGER NOT NULL DEFAULT 0,
+            last_orc_help_digest TEXT,
+            last_blocked_text TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (run_id, step_id)
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_record_notes (
+            run_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            step_id TEXT NOT NULL,
+            note TEXT NOT NULL,
+            withdrawn_by_late_no INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (run_id, seq)
+        );",
+    )?;
+    Ok(())
+}
+
+/// Current durable try & Orchestrator-help state for `(run_id, step_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepTryState {
+    pub try_count: u32,
+    pub last_content_digest: Option<String>,
+    pub orc_help_count: u32,
+    pub last_orc_help_digest: Option<String>,
+    pub last_blocked_text: Option<String>,
+}
+
+/// Reads the durable try state for `(run_id, step_id)`.
+pub fn get_step_try_state(conn: &Connection, run_id: &str, step_id: &str) -> Result<StepTryState> {
+    let row: Option<(i64, Option<String>, i64, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT try_count, last_content_digest, orc_help_count, last_orc_help_digest,
+                    last_blocked_text
+             FROM blocks_v1_step_tries
+             WHERE run_id = ?1 AND step_id = ?2",
+            params![run_id, step_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    match row {
+        Some((tc, lcd, ohc, lohd, lbt)) => Ok(StepTryState {
+            try_count: u32::try_from(tc).unwrap_or(u32::MAX),
+            last_content_digest: lcd,
+            orc_help_count: u32::try_from(ohc).unwrap_or(u32::MAX),
+            last_orc_help_digest: lohd,
+            last_blocked_text: lbt,
+        }),
+        None => Ok(StepTryState {
+            try_count: 0,
+            last_content_digest: None,
+            orc_help_count: 0,
+            last_orc_help_digest: None,
+            last_blocked_text: None,
+        }),
+    }
+}
+
+/// Outcome of recording a step attempt (including unusable check tries).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TryAttemptOutcome {
+    /// Attempt produced genuinely new content (progress): `try_count` reset to 1.
+    ProgressRecorded { try_count: u32 },
+    /// Attempt produced no new content (or unusable output): `try_count` incremented.
+    NoProgress { try_count: u32, cap_reached: bool },
+}
+
+/// Records a step try under the per-run lock (tests 10 & 11):
+/// - Only genuinely new content (`new_digest` non-empty and different from `last_content_digest`)
+///   counts as progress and resets `try_count` to 1.
+/// - Identical content, empty output, or unusable check output increments `try_count` (surviving
+///   restarts) and sets `cap_reached = true` once `try_count >= max_tries`.
+pub fn record_step_try(
+    conn: &mut Connection,
+    run_id: &str,
+    step_id: &str,
+    new_digest: Option<&str>,
+    max_tries: u32,
+    now: &str,
+) -> Result<TryAttemptOutcome> {
+    global_run_locks().with_lock(run_id, || -> Result<TryAttemptOutcome> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prev = get_step_try_state(&tx, run_id, step_id)?;
+        let clean_digest = new_digest.map(str::trim).filter(|s| !s.is_empty());
+        let is_progress = match (clean_digest, prev.last_content_digest.as_deref()) {
+            (Some(nd), Some(pd)) => nd != pd,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+
+        let (next_tries, next_digest, outcome) = if is_progress {
+            (
+                1u32,
+                clean_digest.map(str::to_owned),
+                TryAttemptOutcome::ProgressRecorded { try_count: 1 },
+            )
+        } else {
+            let next = prev.try_count.saturating_add(1);
+            (
+                next,
+                prev.last_content_digest,
+                TryAttemptOutcome::NoProgress {
+                    try_count: next,
+                    cap_reached: next >= max_tries,
+                },
+            )
+        };
+
+        tx.execute(
+            "INSERT INTO blocks_v1_step_tries (
+                run_id, step_id, try_count, last_content_digest, orc_help_count,
+                last_orc_help_digest, last_blocked_text, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(run_id, step_id) DO UPDATE SET
+                try_count = excluded.try_count,
+                last_content_digest = excluded.last_content_digest,
+                updated_at = excluded.updated_at",
+            params![
+                run_id,
+                step_id,
+                i64::from(next_tries),
+                next_digest,
+                i64::from(prev.orc_help_count),
+                prev.last_orc_help_digest,
+                prev.last_blocked_text,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(outcome)
+    })
+}
+
+/// Checks whether the Orchestrator may help on `(run_id, step_id)` again and, if allowed,
+/// records the help attempt under the per-run lock (tests 22 & 25):
+/// - Allowed on first help (`orc_help_count == 0`).
+/// - Allowed again ONLY when `orc_help_count < max_orc_helps` AND the previous help brought
+///   progress (`current_digest` is non-empty and differs from `last_orc_help_digest`).
+pub fn try_use_orchestrator_help(
+    conn: &mut Connection,
+    run_id: &str,
+    step_id: &str,
+    current_digest: Option<&str>,
+    max_orc_helps: u32,
+    now: &str,
+) -> Result<bool> {
+    global_run_locks().with_lock(run_id, || -> Result<bool> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prev = get_step_try_state(&tx, run_id, step_id)?;
+        if prev.orc_help_count >= max_orc_helps {
+            return Ok(false);
+        }
+        let clean_cur = current_digest.map(str::trim).filter(|s| !s.is_empty());
+        if prev.orc_help_count > 0 {
+            let made_progress = match (clean_cur, prev.last_orc_help_digest.as_deref()) {
+                (Some(c), Some(p)) => c != p,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if !made_progress {
+                return Ok(false);
+            }
+        }
+        let next_count = prev.orc_help_count.saturating_add(1);
+        tx.execute(
+            "INSERT INTO blocks_v1_step_tries (
+                run_id, step_id, try_count, last_content_digest, orc_help_count,
+                last_orc_help_digest, last_blocked_text, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(run_id, step_id) DO UPDATE SET
+                orc_help_count = excluded.orc_help_count,
+                last_orc_help_digest = excluded.last_orc_help_digest,
+                updated_at = excluded.updated_at",
+            params![
+                run_id,
+                step_id,
+                i64::from(prev.try_count),
+                prev.last_content_digest,
+                i64::from(next_count),
+                clean_cur,
+                prev.last_blocked_text,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    })
+}
+
+/// Resets `orc_help_count` (and `last_orc_help_digest`) for `first_step_id` ONLY, called when
+/// the person answers a flow question with non-empty words (tests 22 & 25).
+pub fn reset_orc_help_for_first_step(
+    conn: &mut Connection,
+    run_id: &str,
+    first_step_id: &str,
+    now: &str,
+) -> Result<()> {
+    global_run_locks().with_lock(run_id, || -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE blocks_v1_step_tries
+             SET orc_help_count = 0, last_orc_help_digest = NULL, updated_at = ?3
+             WHERE run_id = ?1 AND step_id = ?2",
+            params![run_id, first_step_id, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Records a `blocked` answer text for `(run_id, step_id)` after scrubbing private values
+/// (test 21). It is shown on the card that follows and handed to the next try of the step along
+/// with what the person wrote; it is NEVER saved as a step result and NEVER accepted.
+pub fn record_blocked_text(
+    conn: &mut Connection,
+    run_id: &str,
+    step_id: &str,
+    raw_blocked_text: &str,
+    private_values: &[String],
+    now: &str,
+) -> Result<String> {
+    let cleaned = safety::scan_and_clean(raw_blocked_text, private_values)
+        .map_err(|e| WorkflowError::invalid(e.reason))?
+        .text;
+    global_run_locks().with_lock(run_id, || -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prev = get_step_try_state(&tx, run_id, step_id)?;
+        tx.execute(
+            "INSERT INTO blocks_v1_step_tries (
+                run_id, step_id, try_count, last_content_digest, orc_help_count,
+                last_orc_help_digest, last_blocked_text, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(run_id, step_id) DO UPDATE SET
+                last_blocked_text = excluded.last_blocked_text,
+                updated_at = excluded.updated_at",
+            params![
+                run_id,
+                step_id,
+                i64::from(prev.try_count),
+                prev.last_content_digest,
+                i64::from(prev.orc_help_count),
+                prev.last_orc_help_digest,
+                cleaned,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    Ok(cleaned)
+}
+
+/// Appends one `record` step note in chronological order (oldest first when read back).
+pub fn append_record_note(
+    conn: &mut Connection,
+    run_id: &str,
+    step_id: &str,
+    raw_note: &str,
+    private_values: &[String],
+    now: &str,
+) -> Result<i64> {
+    let cleaned = safety::scan_and_clean(raw_note, private_values)
+        .map_err(|e| WorkflowError::invalid(e.reason))?
+        .text;
+    global_run_locks().with_lock(run_id, || -> Result<i64> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM blocks_v1_record_notes WHERE run_id = ?1",
+            params![run_id],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO blocks_v1_record_notes (
+                run_id, seq, step_id, note, withdrawn_by_late_no, created_at
+            ) VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+            params![run_id, next_seq, step_id, cleaned, now],
+        )?;
+        tx.commit()?;
+        Ok(next_seq)
+    })
+}
+
+/// Marks a `record` note as withdrawn by a late `no` (kept in history with an explicit mark).
+pub fn mark_record_note_withdrawn(conn: &mut Connection, run_id: &str, seq: i64) -> Result<()> {
+    global_run_locks().with_lock(run_id, || -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE blocks_v1_record_notes SET withdrawn_by_late_no = 1
+             WHERE run_id = ?1 AND seq = ?2",
+            params![run_id, seq],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Lists ALL `record` notes for `run_id`, oldest first (`ORDER BY seq ASC`).
+pub fn list_record_notes_oldest_first(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Vec<(i64, String, String, bool)>> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, step_id, note, withdrawn_by_late_no
+         FROM blocks_v1_record_notes
+         WHERE run_id = ?1
+         ORDER BY seq ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![run_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Inputs for assembling a step's full brief (`what-a-step-gets`).
+#[derive(Debug, Clone)]
+pub struct StepBriefInputs<'a> {
+    pub run_id: &'a str,
+    pub step_id: &'a str,
+    pub reads_steps: &'a [&'a str],
+    pub step_texts: &'a [(String, String)],
+    pub person_words: &'a [String],
+    pub project_areas_summary: Option<&'a str>,
+    pub program_output: Option<&'a str>,
+    pub max_program_output_bytes: usize,
+    pub max_total_brief_bytes: usize,
+    pub private_values: &'a [String],
+}
+
+/// Outcome of assembling a step's brief.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssembledBrief {
+    Ready {
+        text: String,
+    },
+    /// Non-program-output parts exceeded `max_total_brief_bytes`: never silently truncated.
+    TooLongForAi {
+        total_bytes: usize,
+        max_bytes: usize,
+    },
+}
+
+/// Assembles a step's full context (`what-a-step-gets`, tests 15, 19, 21, 24, 33):
+/// - Every `record` note of this run oldest-first (marking late-no withdrawals).
+/// - Every step named in `reads_steps` (rendering `"not made"` when it has produced nothing yet,
+///   blocking no answer).
+/// - Active wishes & prohibitions from `open_wish::format_wishes_for_step`.
+/// - Previous `blocked` text (if any) alongside person words.
+/// - Project areas summary (if provided).
+/// - Program output capped at `max_program_output_bytes` with an explicit omission notice.
+/// - Every part scrubbed for `private_values`; NO silent truncation of non-output parts.
+pub fn assemble_step_brief(
+    conn: &Connection,
+    inputs: &StepBriefInputs<'_>,
+) -> Result<AssembledBrief> {
+    let mut parts: Vec<String> = Vec::new();
+
+    // 1. Every `record` note of this run, oldest first.
+    let notes = list_record_notes_oldest_first(conn, inputs.run_id)?;
+    for (_seq, step_id, note, withdrawn) in notes {
+        if withdrawn {
+            parts.push(format!("[record {step_id} — withdrawn by late no] {note}"));
+        } else {
+            parts.push(format!("[record {step_id}] {note}"));
+        }
+    }
+
+    // 2. Requested `reads` steps; missing step says "not made" and blocks nothing.
+    for req_step in inputs.reads_steps {
+        match inputs.step_texts.iter().find(|(id, _)| id == req_step) {
+            Some((_, raw)) => {
+                let cleaned = safety::scan_and_clean(raw, inputs.private_values)
+                    .map_err(|e| WorkflowError::invalid(e.reason))?
+                    .text;
+                parts.push(format!("[read {req_step}]\n{cleaned}"));
+            }
+            None => {
+                parts.push(format!("[read {req_step}] not made"));
+            }
+        }
+    }
+
+    // 3. Active wishes and prohibitions.
+    let wishes: Vec<Wish> = open_wish::list_wishes(conn, inputs.run_id)?;
+    for line in open_wish::format_wishes_for_step(&wishes) {
+        parts.push(line);
+    }
+
+    // 4. Previous `blocked` text (if any) and person words.
+    let try_state = get_step_try_state(conn, inputs.run_id, inputs.step_id)?;
+    if let Some(blocked) = try_state.last_blocked_text {
+        parts.push(format!("[previous blocked reply] {blocked}"));
+    }
+    for raw_w in inputs.person_words {
+        let cleaned = safety::scan_and_clean(raw_w, inputs.private_values)
+            .map_err(|e| WorkflowError::invalid(e.reason))?
+            .text;
+        parts.push(format!("[person words] {cleaned}"));
+    }
+
+    // 5. Project areas (already git-derived; scrubbed defensively).
+    if let Some(areas) = inputs.project_areas_summary {
+        let cleaned = safety::scan_and_clean(areas, inputs.private_values)
+            .map_err(|e| WorkflowError::invalid(e.reason))?
+            .text;
+        parts.push(format!("[project areas]\n{cleaned}"));
+    }
+
+    // 6. Program output: the ONLY part allowed to be capped, with an explicit notice.
+    if let Some(raw_out) = inputs.program_output {
+        let cleaned = safety::scan_and_clean(raw_out, inputs.private_values)
+            .map_err(|e| WorkflowError::invalid(e.reason))?
+            .text;
+        if cleaned.len() > inputs.max_program_output_bytes {
+            let mut cut = inputs.max_program_output_bytes;
+            while cut > 0 && !cleaned.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let omitted = cleaned.len().saturating_sub(cut);
+            parts.push(format!(
+                "[program output]\n{}\n[... {omitted} bytes omitted ...]",
+                &cleaned[..cut]
+            ));
+        } else {
+            parts.push(format!("[program output]\n{cleaned}"));
+        }
+    }
+
+    let joined = parts.join("\n\n");
+    if joined.len() > inputs.max_total_brief_bytes {
+        return Ok(AssembledBrief::TooLongForAi {
+            total_bytes: joined.len(),
+            max_bytes: inputs.max_total_brief_bytes,
+        });
+    }
+    Ok(AssembledBrief::Ready { text: joined })
+}
