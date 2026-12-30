@@ -98,9 +98,9 @@ def main() -> None:
 
             ans = srv.do(what, body, who)
             status = int(ans.pop("status", 500))
-            if what == "report" and faults["drop_next_report_reply"]:
+            if what == "report" and faults["drop_next_report_reply"] and status == 200:
                 faults["drop_next_report_reply"] = False
-                # Server already accepted the report; close socket without sending reply.
+                # Server accepted the report (200); close socket without sending HTTP reply.
                 self.close_connection = True
                 return
             if what == "where" and faults["override_next_where_number"] is not None:

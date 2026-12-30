@@ -858,15 +858,16 @@ async fn http_faults_lost_report_reply_restart_between_save_and_send_and_where_m
                     matches!(resp, RunsCallOutcome::RetryAskAgain { .. }),
                     "502 HTML page must map to RetryAskAgain, got {resp:?}"
                 );
-                ReportTransportReply::LostNoAnswer
+                ReportTransportReply::NoAnswerOrRetry
             })
             .unwrap();
-        assert_eq!(out, ReportSendOutcome::KeptInFlight);
+        assert_eq!(out, ReportSendOutcome::LeftInFlight);
     }
 
     // 3. Inject a LOST REPORT REPLY (server.py accepts block 1 report, then wrapper drops the
-    //    socket before writing HTTP response) -> `RetryAskAgain` -> app keeps `report_in_flight`
-    //    across restart -> resending the EXACT same report returns block 2 idempotently!
+    //    socket before writing HTTP response) -> `RetryAskAgain` -> verify server ALREADY
+    //    advanced to block 2 via `where` -> app keeps `report_in_flight` across restart ->
+    //    resending the EXACT same report returns block 2 idempotently!
     post_wrapper_fault(&base_url, &json!({ "drop_next_report_reply": true }));
     {
         let mut conn = Connection::open(&db_path).unwrap();
@@ -881,10 +882,24 @@ async fn http_faults_lost_report_reply_restart_between_save_and_send_and_where_m
                     matches!(resp, RunsCallOutcome::RetryAskAgain { .. }),
                     "dropped socket must map to RetryAskAgain, got {resp:?}"
                 );
-                ReportTransportReply::LostNoAnswer
+                ReportTransportReply::NoAnswerOrRetry
             })
             .unwrap();
-        assert_eq!(out, ReportSendOutcome::KeptInFlight);
+        assert_eq!(out, ReportSendOutcome::LeftInFlight);
+    }
+    // Independently verify `server.py` ALREADY accepted block 1 and advanced to block 2 before
+    // the reply was dropped!
+    match client
+        .where_is_run(&RunsWhereRequest {
+            run_id: run_id.clone(),
+        })
+        .await
+    {
+        RunsCallOutcome::Ok(w) => assert_eq!(
+            w["number"], 2,
+            "server must have already advanced to block 2 before dropping the HTTP reply"
+        ),
+        other => panic!("expected Ok where after dropped report reply, got {other:?}"),
     }
 
     // Reopen SQLite (second restart) and resend the exact same saved report -> server returns
@@ -932,9 +947,7 @@ async fn http_faults_lost_report_reply_restart_between_save_and_send_and_where_m
         let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
         // Initialize block 2 locally first, then hand the mismatched `where` block (number 99).
         let _ = drv.init_or_resume_block(&blk2, "t5").unwrap().unwrap();
-        let where_res = drv
-            .init_or_resume_where_block(&mismatched_blk, "t6")
-            .unwrap();
+        let where_res = drv.init_or_resume_block(&mismatched_blk, "t6").unwrap();
         assert!(
             matches!(
                 where_res,

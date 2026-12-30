@@ -428,7 +428,12 @@ struct RouteReach {
     resets: BTreeSet<String>,
 }
 
-fn collect_route_reach(val: &Value, out: &mut RouteReach, depth: u8) {
+fn collect_route_reach(
+    val: &Value,
+    exhausted_counters: &BTreeSet<String>,
+    out: &mut RouteReach,
+    depth: u8,
+) {
     if depth > 16 {
         return;
     }
@@ -440,6 +445,23 @@ fn collect_route_reach(val: &Value, out: &mut RouteReach, depth: u8) {
             out.goto_blocks.insert(s.clone());
         }
         Value::Object(obj) => {
+            if let Some(then_v) = obj.get("then") {
+                collect_route_reach(then_v, exhausted_counters, out, depth + 1);
+                if let Some(else_v) = obj.get("else") {
+                    collect_route_reach(else_v, exhausted_counters, out, depth + 1);
+                }
+                return;
+            }
+            if let Some(loop_name) = obj.get("loop").and_then(Value::as_str) {
+                if exhausted_counters.contains(loop_name) {
+                    // Counter is already at limit: ONLY `else` is reachable; `reset`/`goto`/`end`
+                    // on this exhausted loop node are unreachable.
+                    if let Some(else_v) = obj.get("else") {
+                        collect_route_reach(else_v, exhausted_counters, out, depth + 1);
+                    }
+                    return;
+                }
+            }
             if let Some(resets) = obj.get("reset").and_then(Value::as_array) {
                 for r in resets.iter().filter_map(Value::as_str) {
                     out.resets.insert(r.to_owned());
@@ -451,11 +473,8 @@ fn collect_route_reach(val: &Value, out: &mut RouteReach, depth: u8) {
             if let Some(end) = obj.get("end").and_then(Value::as_str) {
                 out.end_words.insert(end.to_owned());
             }
-            if let Some(then_v) = obj.get("then") {
-                collect_route_reach(then_v, out, depth + 1);
-            }
             if let Some(else_v) = obj.get("else") {
-                collect_route_reach(else_v, out, depth + 1);
+                collect_route_reach(else_v, exhausted_counters, out, depth + 1);
             }
         }
         _ => {}
@@ -491,28 +510,42 @@ fn map_missing_partly(map: &Value) -> Option<String> {
     None
 }
 
+fn route_mentions_loop(val: &Value, counter: &str, depth: u8) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj.get("loop").and_then(Value::as_str) == Some(counter) {
+        return true;
+    }
+    obj.get("then")
+        .is_some_and(|v| route_mentions_loop(v, counter, depth + 1))
+        || obj
+            .get("else")
+            .is_some_and(|v| route_mentions_loop(v, counter, depth + 1))
+}
+
+/// Mirrors `server.py:at_limit`: outer counters of a block are the `loop` names appearing inside
+/// `definition["routes"]`.
 fn block_mentions_counter(block: &Value, counter: &str) -> bool {
-    let in_loops = block
-        .pointer("/definition/inside/loops")
+    block
+        .pointer("/definition/routes")
         .and_then(Value::as_object)
-        .is_some_and(|m| m.contains_key(counter));
-    let in_settings = block
-        .get("settings")
-        .and_then(Value::as_object)
-        .is_some_and(|m| m.contains_key(counter));
-    in_loops || in_settings
+        .is_some_and(|routes| routes.values().any(|w| route_mentions_loop(w, counter, 0)))
 }
 
 /// Checks a strictly parsed HTTP 200 answer against what this computer already knows about the
 /// run (the 4 semantic checks beside `parse_blocks_v1_200_answer`):
 /// 1. After a report, the answer must follow a reachable route of the reported result (`stopped`
-///    only allows `Ended`; `goto` names restrict the next block; `next` leaves the name open;
-///    `ended: "cancelled"` is always allowed).
+///    only allows `Ended` with `"stopped"` or `"cancelled"`; `goto` restricts the next block;
+///    `next` leaves the block name open; `Ended` requires `"cancelled"` or a reachable `end`).
 /// 2. No key in `state` is an input of the run.
 /// 3. Every `task` stage that may write (`write_text` or `change_files`, non-check) declares
 ///    `partly` as an array.
 /// 4. Every used-up outer counter stays in `at_limit` unless a reachable route named it in `reset`
-///    or the block does not have that counter.
+///    or the block's own `definition.routes` does not reference that counter.
 pub fn check_server_answer_against_local_record(
     answer: &Runs200Answer,
     local: &LocalRunExpectation,
@@ -520,23 +553,27 @@ pub fn check_server_answer_against_local_record(
     let mut reach = RouteReach::default();
     if let Some(ref res_word) = local.reported_result {
         if res_word == "stopped" {
-            if !matches!(answer, Runs200Answer::Ended(_)) {
-                return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
-                    reason: "after reporting `stopped`, server returned a non-ended answer"
-                        .to_owned(),
-                };
+            match answer {
+                Runs200Answer::Ended(v)
+                    if matches!(
+                        v.get("ended").and_then(Value::as_str),
+                        Some("stopped" | "cancelled")
+                    ) => {}
+                _ => {
+                    return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
+                        reason:
+                            "after reporting `stopped`, server must end as `stopped` or `cancelled`"
+                                .to_owned(),
+                    };
+                }
             }
         } else if let Some(ref routes) = local.reported_block_routes {
             if let Some(route_val) = routes.get(res_word) {
-                collect_route_reach(route_val, &mut reach, 0);
+                collect_route_reach(route_val, &local.exhausted_outer_counters, &mut reach, 0);
                 match answer {
                     Runs200Answer::Ended(v) => {
                         let ended_word = v.get("ended").and_then(Value::as_str).unwrap_or("");
-                        if ended_word != "cancelled"
-                            && !reach.allows_any_next_block
-                            && !reach.end_words.contains(ended_word)
-                            && reach.goto_blocks.is_empty()
-                        {
+                        if ended_word != "cancelled" && !reach.end_words.contains(ended_word) {
                             return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
                                 reason: format!(
                                     "reported `{res_word}` cannot end with `{ended_word}`"

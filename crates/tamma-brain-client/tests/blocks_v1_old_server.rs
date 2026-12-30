@@ -653,9 +653,15 @@ fn semantic_200_checks_return_contradiction_card_and_raw_fingerprint_is_canonica
             "piece": 1,
             "definition": {
                 "stage_id": block_name,
+                "routes": {
+                    "done": {
+                        "loop": "outer_tries",
+                        "goto": block_name,
+                        "else": { "end": "stopped" }
+                    }
+                },
                 "inside": {
-                    "stages": [stage],
-                    "loops": { "outer_tries": { "max": { "setting": "max_t" } } }
+                    "stages": [stage]
                 }
             },
             "app_parts": {},
@@ -697,9 +703,20 @@ fn semantic_200_checks_return_contradiction_card_and_raw_fingerprint_is_canonica
         ),
         AnswerConsistencyOutcome::Consistent
     );
+    // `stopped` cannot end with `"completed"`!
+    assert!(matches!(
+        check_server_answer_against_local_record(
+            &Runs200Answer::Ended(json!({
+                "run_id": "r1", "flow": "demo", "version": "1.0.0",
+                "number": 1, "ended": "completed", "state": {}
+            })),
+            &exp_stopped
+        ),
+        AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+    ));
 
-    // 1b. After `done` -> `goto: "review"`, jumping to `"other"` contradicts; `"review"` or
-    //     `ended: "cancelled"` is consistent.
+    // 1b. After `done` -> `goto: "review"`, jumping to `"other"` OR ending with unreachable
+    //     `"completed"` contradicts; `"review"` or `ended: "cancelled"` is consistent.
     let exp_done = LocalRunExpectation {
         reported_result: Some("done".into()),
         reported_block_routes: Some(routes.clone()),
@@ -710,6 +727,16 @@ fn semantic_200_checks_return_contradiction_card_and_raw_fingerprint_is_canonica
     assert!(matches!(
         check_server_answer_against_local_record(
             &base_block("other", json!({}), json!(["outer_tries"]), true),
+            &exp_done
+        ),
+        AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+    ));
+    assert!(matches!(
+        check_server_answer_against_local_record(
+            &Runs200Answer::Ended(json!({
+                "run_id": "r1", "flow": "demo", "version": "1.0.0",
+                "number": 1, "ended": "completed", "state": {}
+            })),
             &exp_done
         ),
         AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
@@ -777,4 +804,28 @@ fn semantic_200_checks_return_contradiction_card_and_raw_fingerprint_is_canonica
         ),
         AnswerConsistencyOutcome::Consistent
     );
+    // Unreachable reset on an already-exhausted loop node MUST NOT excuse missing `at_limit`!
+    let mut exhausted_loop_routes = serde_json::Map::new();
+    exhausted_loop_routes.insert(
+        "loop_again".into(),
+        json!({
+            "loop": "outer_tries",
+            "reset": ["outer_tries"],
+            "goto": "write",
+            "else": { "goto": "review" }
+        }),
+    );
+    let exp_exhausted_loop = LocalRunExpectation {
+        reported_result: Some("loop_again".into()),
+        reported_block_routes: Some(exhausted_loop_routes),
+        exhausted_outer_counters: BTreeSet::from(["outer_tries".to_owned()]),
+        ..Default::default()
+    };
+    assert!(matches!(
+        check_server_answer_against_local_record(
+            &base_block("review", json!({}), json!([]), true),
+            &exp_exhausted_loop
+        ),
+        AnswerConsistencyOutcome::ContradictionShowMismatchCard { .. }
+    ));
 }
