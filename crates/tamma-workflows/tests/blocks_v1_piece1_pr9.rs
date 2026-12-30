@@ -690,8 +690,16 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
             version: "1.0.0".into(),
             number: 1,
             definition: json!({
-                "kind": "map",
                 "stage_id": "b_main",
+                "options": ["done", "rejected", "limit_hit"],
+                "state": {
+                    "checked": { "type": "bool", "default": false }
+                },
+                "routes": {
+                    "done": { "end": "completed" },
+                    "rejected": { "end": "stopped" },
+                    "limit_hit": { "end": "stopped" }
+                },
                 "inside": {
                     "stages": [
                         {
@@ -709,7 +717,7 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
                         }
                     ],
                     "loops": {
-                        "tries": { "max": "max_tries" }
+                        "tries": { "max": { "setting": "max_tries" } }
                     }
                 }
             }),
