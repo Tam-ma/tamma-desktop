@@ -182,6 +182,7 @@ fn default_caps() -> Capabilities {
         enforces_max_turns: true,
         supports_command_sandbox: false,
         asks_before_actions: true,
+        disables_builtin_web_tools: true,
         notes: vec!["deterministic scripted shim".into()],
     }
 }
@@ -310,6 +311,7 @@ impl ScriptedAccount {
         let mut s = self.lock();
         s.capabilities.enforces_tool_allowlist = enforcing;
         s.capabilities.enforces_max_turns = enforcing;
+        s.capabilities.disables_builtin_web_tools = enforcing;
     }
 
     /// Simulates a driver that does or does not ask Tamma before running commands/edits.

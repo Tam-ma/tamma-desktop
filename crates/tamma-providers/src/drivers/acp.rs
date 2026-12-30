@@ -2410,6 +2410,8 @@ impl ProviderDriver for AcpDriver {
             );
         }
         c.notes
+            .push("built-in web tools cannot be disabled via CLI flags on this transport".into());
+        c.notes
             .push("transport: persistent ACP stdio (JSON-RPC 2.0)".into());
         c.notes
             .push("conversation rollback is not supported by ACP agents".into());

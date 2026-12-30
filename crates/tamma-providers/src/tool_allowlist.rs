@@ -112,6 +112,41 @@ pub fn allows_shell(allowed_tools: &[String]) -> bool {
     })
 }
 
+/// Whether `allowed_tools` permits any built-in web search or web fetch tool.
+pub fn allows_web_tools(allowed_tools: &[String]) -> bool {
+    allowed_tools.iter().any(|t| {
+        matches!(
+            t.to_ascii_lowercase().as_str(),
+            "web_search"
+                | "websearch"
+                | "web_fetch"
+                | "webfetch"
+                | "codesearch"
+                | "fetch"
+                | "search_web"
+                | "read_url_content"
+                | "net.request.send"
+        )
+    })
+}
+
+/// Whether a tool name reported by a harness start message is a built-in web search or fetch tool.
+pub fn is_builtin_web_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "websearch"
+            | "web_search"
+            | "webfetch"
+            | "web_fetch"
+            | "codesearch"
+            | "search_web"
+            | "read_url_content"
+            | "google_web_search"
+            | "internet_search"
+    )
+}
+
 /// Whether `allowed_tools` permits any read/search tool (`read`, `grep`, `glob`, `search`, …).
 pub fn allows_read(allowed_tools: &[String]) -> bool {
     allowed_tools.iter().any(|t| {

@@ -679,6 +679,7 @@ fn claude_inventory(v: &Value) -> crate::driver::SessionInventory {
         slash_commands: names("slash_commands"),
         agents: names("agents"),
         tools: v.get("tools").and_then(Value::as_array).map_or(0, Vec::len),
+        tool_names: names("tools"),
         mcp_tools: mcp_tool_counts(v.get("tools")),
     }
 }
@@ -1524,7 +1525,30 @@ pub(crate) fn drive_session(
 
 /// [`drive_session`] with a tool allowlist: approval requests for any tool outside
 /// `allowed_tools` are denied by the driver itself, before the operator's handler is asked.
+#[cfg(test)]
 pub(crate) fn drive_session_restricted(
+    peer: Peer,
+    wire: &dyn Wire,
+    opening: &Opening,
+    exec: &TurnExecutionContext,
+    limits: SessionLimits,
+    allowed_tools: Option<&[String]>,
+    launched_model: Option<&str>,
+) -> Result<TurnOutcome, ProviderError> {
+    drive_session_restricted_with_web_gate(
+        peer,
+        wire,
+        opening,
+        exec,
+        limits,
+        allowed_tools,
+        launched_model,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drive_session_restricted_with_web_gate(
     mut peer: Peer,
     wire: &dyn Wire,
     opening: &Opening,
@@ -1532,6 +1556,7 @@ pub(crate) fn drive_session_restricted(
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
     launched_model: Option<&str>,
+    require_builtin_web_disabled: bool,
 ) -> Result<TurnOutcome, ProviderError> {
     let mut result = drive_inner(
         &mut peer,
@@ -1541,6 +1566,7 @@ pub(crate) fn drive_session_restricted(
         limits,
         allowed_tools,
         launched_model,
+        require_builtin_web_disabled,
     );
     let saw_tools = exec.saw_tool_activity();
     match &mut result {
@@ -1665,6 +1691,7 @@ fn attach_claude_partial(
     err
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drive_inner(
     peer: &mut Peer,
     wire: &dyn Wire,
@@ -1673,6 +1700,7 @@ fn drive_inner(
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
     launched_model: Option<&str>,
+    require_builtin_web_disabled: bool,
 ) -> Result<TurnOutcome, ProviderError> {
     let started = Instant::now();
     for frame in &opening.first {
@@ -1785,6 +1813,30 @@ fn drive_inner(
                 Inbound::Event(e) => {
                     if let Some(r) = LimitRejection::of(&e) {
                         rejection = Some(r);
+                    }
+                    if let TurnEvent::SessionInventory(inv) = &e {
+                        if allowed_tools
+                            .is_some_and(|t| !crate::tool_allowlist::allows_web_tools(t))
+                        {
+                            let leaked = inv.builtin_web_tools();
+                            if !leaked.is_empty() {
+                                if require_builtin_web_disabled {
+                                    peer.process.kill();
+                                    return Err(ProviderError::new(
+                                        ErrorKind::Unsupported,
+                                        format!(
+                                            "session start reported built-in web tools ({}) \
+                                             not allowed by this step",
+                                            leaked.join(", ")
+                                        ),
+                                    ));
+                                }
+                                tracing::warn!(
+                                    tools = ?leaked,
+                                    "session start reported built-in web tools on a non-web restricted step"
+                                );
+                            }
+                        }
                     }
                     exec.sink.on_event(e)
                 }
@@ -2430,11 +2482,22 @@ impl ClaudeDriver {
                 // A person's own `defaultMode` must not skip Tamma's approval, nor refuse for it
                 // (`dontAsk`).
                 args.push("--permission-mode=default".into());
+                let mut disallowed: Vec<&str> = Vec::new();
                 if req.no_native_agents {
                     // An Orchestrator turn's sub-agents run on threads of their own: Claude Code
                     // starts none. Defense in depth alongside `NATIVE_AGENT_REFUSAL` on stdio.
+                    disallowed.extend(["Task", "Agent"]);
+                }
+                if req
+                    .allowed_tools
+                    .as_deref()
+                    .is_some_and(|t| !crate::tool_allowlist::allows_web_tools(t))
+                {
+                    disallowed.extend(["WebSearch", "WebFetch"]);
+                }
+                if !disallowed.is_empty() {
                     args.push("--disallowedTools".into());
-                    args.push("Task,Agent".into());
+                    args.push(disallowed.join(","));
                 }
                 let mcp_file = if servers.is_empty() {
                     None
@@ -2717,6 +2780,7 @@ impl ProviderDriver for ClaudeDriver {
         c.enforces_tool_allowlist = true;
         c.enforces_max_turns = true;
         c.asks_before_actions = true;
+        c.disables_builtin_web_tools = true;
         match ClaudeTransport::from_config(&ctx.instance.config) {
             Ok(ClaudeTransport::StreamJson) => {
                 c.supports_command_sandbox = true;
@@ -2733,6 +2797,7 @@ impl ProviderDriver for ClaudeDriver {
                 c.enforces_max_turns = false;
                 c.supports_command_sandbox = false;
                 c.asks_before_actions = false;
+                c.disables_builtin_web_tools = false;
                 c.notes.push(e.message);
             }
         }
@@ -2994,7 +3059,7 @@ impl ProviderDriver for ClaudeDriver {
             _ => None,
         };
         let launched_model = (!req.model.is_empty()).then_some(req.model.as_str());
-        let result = drive_session_restricted(
+        let result = drive_session_restricted_with_web_gate(
             peer,
             Self::wire(launch.transport),
             &launch.opening,
@@ -3002,6 +3067,7 @@ impl ProviderDriver for ClaudeDriver {
             self.limits,
             req.allowed_tools.as_deref(),
             launched_model,
+            req.require_builtin_web_disabled,
         );
         if let Some(guard) = &launcher_guard {
             guard.terminate_active_pgids();
