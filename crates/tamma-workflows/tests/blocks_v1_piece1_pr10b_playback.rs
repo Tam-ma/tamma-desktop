@@ -1592,7 +1592,13 @@ fn play_who_checks(name: &str, exp: &str) -> Result<CaseDisposition, String> {
     }
 
     if name == "two authors, and one of their conversations goes on" {
-        let cand = CheckerIdentity {
+        let author2 = AuthorRecord {
+            conversation_id: "conv-b".into(),
+            model: "model-b".into(),
+            provider: "prov-a".into(),
+        };
+        who_checks::record_work_author(&mut conn, "r-wc", "b1/write", 2, &author2, "t1").unwrap();
+        let cand_not_fresh = CheckerIdentity {
             conversation_id: "conv-a".into(),
             model: "model-a".into(),
             provider: "prov-a".into(),
@@ -1602,14 +1608,34 @@ fn play_who_checks(name: &str, exp: &str) -> Result<CaseDisposition, String> {
             &conn,
             "r-wc",
             "b1/write",
-            1,
+            2,
             WhoMayCheck::AnyFreshStart,
-            &cand,
+            &cand_not_fresh,
         )
         .unwrap();
         if !matches!(dec, CheckerEligibility::Refused { .. }) {
             return Err(format!(
                 "who-checks / `{name}`: continuing author conversation must be refused, got {dec:?}"
+            ));
+        }
+        let cand_same_conv_fresh = CheckerIdentity {
+            conversation_id: "conv-a".into(),
+            model: "model-a".into(),
+            provider: "prov-a".into(),
+            is_fresh_start: true,
+        };
+        let dec_id = who_checks::evaluate_checker(
+            &conn,
+            "r-wc",
+            "b1/write",
+            2,
+            WhoMayCheck::AnyFreshStart,
+            &cand_same_conv_fresh,
+        )
+        .unwrap();
+        if !matches!(dec_id, CheckerEligibility::Refused { .. }) {
+            return Err(format!(
+                "who-checks / `{name}`: author conversation identity must be refused even with fresh-start flag, got {dec_id:?}"
             ));
         }
         if exp != "{\"counts\":false}" {
