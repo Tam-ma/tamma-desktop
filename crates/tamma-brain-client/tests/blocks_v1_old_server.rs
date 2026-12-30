@@ -18,8 +18,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use tamma_brain_client::blocks_v1::{
-    can_fall_back_to_old_way, BlocksV1Client, RequestAuth, RunsCallOutcome, RunsReportRequest,
-    RunsStartOutcome, RunsStartRequest, RunsWhereRequest, ServerBlocksSupport,
+    can_fall_back_to_old_way, parse_blocks_v1_200_answer, BlocksV1Client, RequestAuth,
+    Runs200Answer, Runs200Endpoint, RunsCallOutcome, RunsReportRequest, RunsStartOutcome,
+    RunsStartRequest, RunsWhereRequest, ServerBlocksSupport,
 };
 use tamma_brain_client::client::HttpSettings;
 use tamma_brain_client::protocol::ActiveRunsRequest;
@@ -136,11 +137,12 @@ async fn spawn_mock_gateway(state: Arc<MockState>) -> String {
                             st.cap_header_failures.fetch_add(1, Ordering::SeqCst);
                         }
                         if mode == 8 {
-                            // Subscription ended: response has `blocks_v1_runs` and NO `runs` field!
+                            // Subscription ended: response has `blocks_v1_runs` + `more` and NO `runs` field!
                             (
                                 200,
                                 "",
-                                json!({"blocks_v1_runs": [{"run_id": "blk-run-1"}]}).to_string(),
+                                json!({"blocks_v1_runs": [{"run_id": "blk-run-1"}], "more": false})
+                                    .to_string(),
                             )
                         } else {
                             let parsed: Value =
@@ -165,7 +167,8 @@ async fn spawn_mock_gateway(state: Arc<MockState>) -> String {
                                     "",
                                     json!({
                                         "runs": [{"run_id": "legacy-run-1"}],
-                                        "blocks_v1_runs": [{"run_id": "blk-run-1"}]
+                                        "blocks_v1_runs": [{"run_id": "blk-run-1"}],
+                                        "more": false
                                     })
                                     .to_string(),
                                 )
@@ -174,11 +177,7 @@ async fn spawn_mock_gateway(state: Arc<MockState>) -> String {
                     }
                     "/v1/runs/start" => match mode {
                         0 => (404, "", "not found".to_owned()),
-                        1 => (
-                            200,
-                            "",
-                            json!({"run_id": "blk-run-1", "number": 1}).to_string(),
-                        ),
+                        1 => (200, "", sample_block_200().to_string()),
                         3 => (503, "", "temporarily unavailable".to_owned()),
                         6 => (
                             429,
@@ -195,11 +194,7 @@ async fn spawn_mock_gateway(state: Arc<MockState>) -> String {
                     "/v1/runs/report" => match mode {
                         1 => {
                             st.report_count.fetch_add(1, Ordering::SeqCst);
-                            (
-                                200,
-                                "",
-                                json!({"run_id": "blk-run-1", "ended": "completed"}).to_string(),
-                            )
+                            (200, "", sample_ended_200().to_string())
                         }
                         6 => (
                             429,
@@ -215,11 +210,7 @@ async fn spawn_mock_gateway(state: Arc<MockState>) -> String {
                     },
                     "/v1/runs/where" => {
                         if mode == 1 {
-                            (
-                                200,
-                                "",
-                                json!({"run_id": "blk-run-1", "number": 1}).to_string(),
-                            )
+                            (200, "", sample_block_200().to_string())
                         } else {
                             (404, "", "not found".to_owned())
                         }
@@ -417,4 +408,206 @@ async fn old_server_compatibility_timeout_redirect_429_403_and_missing_runs() {
     assert!(state.request_count.load(Ordering::SeqCst) >= 12);
     assert_eq!(state.auth_failures.load(Ordering::SeqCst), 0);
     assert_eq!(state.cap_header_failures.load(Ordering::SeqCst), 0);
+}
+
+fn sample_block_200() -> Value {
+    json!({
+        "run_id": "blk-run-1",
+        "flow": "sample-flow",
+        "version": "1.0.0",
+        "number": 1,
+        "block": "plan",
+        "form_version": "4.0",
+        "piece": 1,
+        "definition": { "stage_id": "plan" },
+        "app_parts": {},
+        "ends_as_done": ["done"],
+        "parts": {},
+        "settings": {},
+        "texts": {},
+        "state": {},
+        "at_limit": []
+    })
+}
+
+fn sample_ended_200() -> Value {
+    json!({
+        "run_id": "blk-run-1",
+        "flow": "sample-flow",
+        "version": "1.0.0",
+        "number": 1,
+        "ended": "completed",
+        "state": {}
+    })
+}
+
+fn wrong_type_for(v: &Value) -> Value {
+    match v {
+        Value::String(_) => json!(42),
+        Value::Number(_) => json!("not-a-number"),
+        Value::Bool(_) => json!("not-a-bool"),
+        Value::Array(_) => json!({}),
+        Value::Object(_) => json!([]),
+        Value::Null => json!(1),
+    }
+}
+
+#[test]
+fn strict_200_answer_parser_rejects_every_missing_null_wrong_type_extra_and_mixed_field() {
+    let valid_block = sample_block_200();
+    let valid_ended = sample_ended_200();
+    let valid_end_ack = json!({
+        "run_id": "blk-run-1",
+        "ended": "cancelled"
+    });
+    let valid_list = json!({
+        "blocks_v1_runs": [
+            {
+                "run_id": "blk-run-1",
+                "flow": "sample-flow",
+                "version": "1.0.0",
+                "block": "plan",
+                "on_this_computer": true
+            },
+            {
+                "run_id": "blk-damaged-1"
+            }
+        ],
+        "more": false
+    });
+
+    // 1. Valid answers pass on their matching endpoints.
+    assert!(matches!(
+        parse_blocks_v1_200_answer(Runs200Endpoint::Start, &valid_block),
+        Ok(Runs200Answer::Block(_))
+    ));
+    assert!(matches!(
+        parse_blocks_v1_200_answer(Runs200Endpoint::Report, &valid_block),
+        Ok(Runs200Answer::Block(_))
+    ));
+    assert!(matches!(
+        parse_blocks_v1_200_answer(Runs200Endpoint::Report, &valid_ended),
+        Ok(Runs200Answer::Ended(_))
+    ));
+    assert!(matches!(
+        parse_blocks_v1_200_answer(Runs200Endpoint::Where, &valid_block),
+        Ok(Runs200Answer::Block(_))
+    ));
+    assert!(matches!(
+        parse_blocks_v1_200_answer(Runs200Endpoint::Where, &valid_ended),
+        Ok(Runs200Answer::Ended(_))
+    ));
+    assert!(matches!(
+        parse_blocks_v1_200_answer(Runs200Endpoint::End, &valid_end_ack),
+        Ok(Runs200Answer::EndAck { .. })
+    ));
+    assert!(matches!(
+        parse_blocks_v1_200_answer(Runs200Endpoint::OpenRunsList, &valid_list),
+        Ok(Runs200Answer::OpenRunsList { .. })
+    ));
+
+    // 2. Programmatic mutation of EVERY field on EVERY answer kind:
+    //    (a) left out, (b) replaced with null, (c) replaced with another JSON type,
+    //    (d) one extra field added.
+    let specimens = [
+        ("block/start", Runs200Endpoint::Start, &valid_block),
+        ("block/report", Runs200Endpoint::Report, &valid_block),
+        ("ended/report", Runs200Endpoint::Report, &valid_ended),
+        ("ended/where", Runs200Endpoint::Where, &valid_ended),
+        ("end_ack/end", Runs200Endpoint::End, &valid_end_ack),
+        ("list/open", Runs200Endpoint::OpenRunsList, &valid_list),
+    ];
+
+    for (label, ep, base) in specimens {
+        let obj = base.as_object().unwrap();
+        for (key, orig_val) in obj {
+            // (a) Left out
+            let mut missing = obj.clone();
+            missing.remove(key);
+            assert!(
+                parse_blocks_v1_200_answer(ep, &Value::Object(missing)).is_err(),
+                "{label}: missing `{key}` must be rejected"
+            );
+            // (b) Null
+            let mut nulled = obj.clone();
+            nulled.insert(key.clone(), Value::Null);
+            assert!(
+                parse_blocks_v1_200_answer(ep, &Value::Object(nulled)).is_err(),
+                "{label}: null `{key}` must be rejected"
+            );
+            // (c) Wrong JSON type
+            let mut wrong = obj.clone();
+            wrong.insert(key.clone(), wrong_type_for(orig_val));
+            assert!(
+                parse_blocks_v1_200_answer(ep, &Value::Object(wrong)).is_err(),
+                "{label}: wrong type for `{key}` must be rejected"
+            );
+        }
+        // (d) One extra unknown field
+        let mut extra = obj.clone();
+        extra.insert("unexpected_extra_field".into(), json!(true));
+        assert!(
+            parse_blocks_v1_200_answer(ep, &Value::Object(extra)).is_err(),
+            "{label}: extra field must be rejected"
+        );
+    }
+
+    // 3. Complete block with extra `ended: null` or `ended: "completed"` (mixed kinds) MUST fail!
+    let mut block_with_null_ended = valid_block.as_object().unwrap().clone();
+    block_with_null_ended.insert("ended".into(), Value::Null);
+    assert!(parse_blocks_v1_200_answer(
+        Runs200Endpoint::Report,
+        &Value::Object(block_with_null_ended)
+    )
+    .is_err());
+    let mut block_with_str_ended = valid_block.as_object().unwrap().clone();
+    block_with_str_ended.insert("ended".into(), json!("completed"));
+    assert!(parse_blocks_v1_200_answer(
+        Runs200Endpoint::Report,
+        &Value::Object(block_with_str_ended)
+    )
+    .is_err());
+
+    // 4. Cross-endpoint shape mismatches MUST fail!
+    assert!(parse_blocks_v1_200_answer(Runs200Endpoint::Start, &valid_ended).is_err());
+    assert!(parse_blocks_v1_200_answer(Runs200Endpoint::Report, &valid_end_ack).is_err());
+    assert!(parse_blocks_v1_200_answer(Runs200Endpoint::Where, &valid_end_ack).is_err());
+    assert!(parse_blocks_v1_200_answer(Runs200Endpoint::End, &valid_block).is_err());
+    assert!(parse_blocks_v1_200_answer(Runs200Endpoint::End, &valid_ended).is_err());
+
+    // 5. Mutating every field inside a normal `blocks_v1_runs` item (missing, null, wrong type,
+    //    extra) MUST also fail!
+    let base_item = valid_list["blocks_v1_runs"][0].as_object().unwrap();
+    for (key, orig_val) in base_item {
+        for (mut_kind, mutated_item) in [
+            ("missing", {
+                let mut m = base_item.clone();
+                m.remove(key);
+                Value::Object(m)
+            }),
+            ("null", {
+                let mut m = base_item.clone();
+                m.insert(key.clone(), Value::Null);
+                Value::Object(m)
+            }),
+            ("wrong_type", {
+                let mut m = base_item.clone();
+                m.insert(key.clone(), wrong_type_for(orig_val));
+                Value::Object(m)
+            }),
+        ] {
+            let list_val = json!({ "blocks_v1_runs": [mutated_item], "more": false });
+            assert!(
+                parse_blocks_v1_200_answer(Runs200Endpoint::OpenRunsList, &list_val).is_err(),
+                "list item {mut_kind} `{key}` must be rejected"
+            );
+        }
+    }
+    let mut extra_item = base_item.clone();
+    extra_item.insert("extra".into(), json!(1));
+    assert!(parse_blocks_v1_200_answer(
+        Runs200Endpoint::OpenRunsList,
+        &json!({ "blocks_v1_runs": [Value::Object(extra_item)], "more": false })
+    )
+    .is_err());
 }
