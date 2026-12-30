@@ -174,6 +174,8 @@ impl Workflows {
                 &p.run_id,
                 &p.wish_id,
                 &cleaned,
+                None,
+                false,
                 &p.private_values,
                 &now,
             )?;
