@@ -24,7 +24,8 @@ export type BlocksV1CardKind =
   | 'old_ai_running'
   | 'waiting_for_provider'
   | 'who_checks'
-  | 'unreadable_message';
+  | 'unreadable_message'
+  | 'where_block_mismatch';
 
 export type WordsRequirement = 'none' | 'may_stay_empty' | 'must_be_filled';
 
@@ -159,7 +160,7 @@ export function deriveLastAnswerButton(
   }
 }
 
-/** Builds one of the seven standard app cards with its required buttons and status line. */
+/** Builds one of the standard app cards with its required buttons and status line. */
 export function buildAppCardModel(
   kind:
     | 'run_damaged'
@@ -168,7 +169,8 @@ export function buildAppCardModel(
     | 'old_ai_running'
     | 'waiting_for_provider'
     | 'who_checks'
-    | 'unreadable_message',
+    | 'unreadable_message'
+    | 'where_block_mismatch',
   cardId: string,
   detail: string,
 ): BlocksV1CardModel {
@@ -253,6 +255,17 @@ export function buildAppCardModel(
         statusLine: detail,
         options: [
           { id: 'try_again', label: 'Try again', isYes: false, takesWords: 'none' },
+          { id: 'end_the_run', label: 'End the run', isYes: false, takesWords: 'none' },
+        ],
+      };
+    case 'where_block_mismatch':
+      return {
+        ...base,
+        kind,
+        question: 'The server is at another place in this run than this computer',
+        statusLine: detail,
+        options: [
+          { id: 'look_again', label: 'Look again', isYes: false, takesWords: 'none' },
           { id: 'end_the_run', label: 'End the run', isYes: false, takesWords: 'none' },
         ],
       };

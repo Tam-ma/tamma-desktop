@@ -115,15 +115,90 @@ fn where_returned_blocks_pass_same_validation_gate_and_mismatched_number_replace
         assert!(matches!(res, Err(DriverOutcome::ValidationRejected { .. })));
     }
 
-    // 3. `where` returns a valid newer block number (2 vs saved 1) with no report waiting ->
-    //    driver moves to block 2 and does NOT run anything new on old block 1.
+    // 3. `where` returns a different block number (2 vs unfinished saved block 1) with no report
+    //    waiting -> does NOT auto-end, starts nothing new, keeps saved block 1 intact, and
+    //    returns `WhereBlockNumberMismatch` so the UI shows "Look again" / "End the run".
     {
         let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
         let b2 = valid_block("run-w", 2, "b2");
-        let st = drv.init_or_resume_block(&b2, "t4").unwrap().unwrap();
-        assert_eq!(st.block_number, 2);
-        assert_eq!(st.block_id, "b2");
+        let res = drv.init_or_resume_block(&b2, "t4").unwrap();
+        assert_eq!(
+            res,
+            Err(DriverOutcome::WhereBlockNumberMismatch {
+                saved_number: 1,
+                server_number: 2,
+            })
+        );
+        let persisted = driver::load_driver_state(&conn, "run-w").unwrap().unwrap();
+        assert_eq!(persisted.block_number, 1);
+        assert_eq!(persisted.block_id, "b1");
     }
+}
+
+#[test]
+fn workflows_blocks_v1_ipc_methods_gate_start_and_enforce_fail_closed_answer_and_stop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("wf_ipc.sqlite");
+    let wf = tamma_workflows::Workflows::open(&db_path).unwrap();
+
+    // 1. status reports piece 0 / disabled, and start always refuses while piece == 0.
+    let status = wf.blocks_v1_status().unwrap();
+    assert_eq!(status["supported_piece"], 0);
+    assert_eq!(status["enabled"], false);
+    assert!(wf.blocks_v1_start(json!({})).is_err());
+
+    // 2. answer fails closed by default (`work_showable` defaults to false, and missing live
+    //    snapshot rejects `yes`).
+    let refused = wf
+        .blocks_v1_answer(json!({
+            "run_id": "ipc-run-1",
+            "question_id": "q1",
+            "step_id": "b1/s1",
+            "choice": "yes",
+            "is_yes": true,
+            "shown_version": 1,
+            "shown_digest": "d1"
+        }))
+        .unwrap();
+    assert_eq!(refused["status"], "refused_unshowable");
+
+    let accepted = wf
+        .blocks_v1_answer(json!({
+            "run_id": "ipc-run-1",
+            "question_id": "q1",
+            "step_id": "b1/s1",
+            "choice": "yes",
+            "is_yes": true,
+            "work_showable": true,
+            "shown_version": 1,
+            "shown_digest": "d1",
+            "live_version": 1,
+            "live_digest": "d1",
+            "words": "Keep it concise"
+        }))
+        .unwrap();
+    assert_eq!(accepted["status"], "accepted");
+
+    // 3. message, stop, list, and report all succeed cleanly.
+    let msg = wf
+        .blocks_v1_message(json!({
+            "run_id": "ipc-run-1",
+            "wish_id": "w1",
+            "text": "Also add examples"
+        }))
+        .unwrap();
+    assert_eq!(msg["held_during_report"], false);
+
+    let stop = wf.blocks_v1_stop(json!({ "run_id": "ipc-run-1" })).unwrap();
+    assert_eq!(stop["outbound"], "end");
+
+    let list = wf.blocks_v1_list().unwrap();
+    assert!(list["runs"].is_array());
+
+    let report = wf
+        .blocks_v1_report(json!({ "run_id": "ipc-run-1" }))
+        .unwrap();
+    assert_eq!(report["run_id"], "ipc-run-1");
 }
 
 #[test]

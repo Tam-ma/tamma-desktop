@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import BlocksV1Card from './BlocksV1Card.svelte';
 import BlocksV1EndReport from './BlocksV1EndReport.svelte';
 import {
+  buildAppCardModel,
   deriveBlocksV1RunRow,
   deriveLastAnswerButton,
   type BlocksV1CardModel,
@@ -147,7 +148,7 @@ describe('blocks.v1 screens (PR 6)', () => {
     });
     expect(pendingStop).toEqual({
       action: 'end_the_run',
-      label: 'End the run',
+      label: 'No, not this: end the run',
       endsRun: true,
     });
 
@@ -164,7 +165,7 @@ describe('blocks.v1 screens (PR 6)', () => {
       },
     });
     const btn = screen.getByTestId('blocks-v1-last-answer-button');
-    expect(btn.textContent?.trim()).toBe('End the run');
+    expect(btn.textContent?.trim()).toBe('No, not this: end the run');
     expect(btn.getAttribute('data-ends-run')).toBe('true');
   });
 
@@ -272,5 +273,70 @@ describe('blocks.v1 screens (PR 6)', () => {
     expect(linkBtn.getAttribute('data-check-text-id')).toBe('txt-review-v2');
     await fireEvent.click(linkBtn);
     expect(onOpenCheckText).toHaveBeenCalledWith(report.whoChecked[0]);
+  });
+
+  it('renders workItems on card, exact Take these as they are tick label, all 4 CONTRACT line 94 labels, and all 8 app cards', () => {
+    render(BlocksV1Card, {
+      props: {
+        card: sampleQuestionCard({
+          offersTick: true,
+          workItems: [
+            {
+              stepId: 'plan/draft',
+              title: 'Draft',
+              content: 'Shown work body',
+              version: 2,
+              isOnlyAPart: true,
+            },
+          ],
+        }),
+      },
+    });
+    expect(screen.getByTestId('blocks-v1-work-item-content').textContent).toBe('Shown work body');
+    expect(screen.getByTestId('blocks-v1-work-item-part').textContent).toBe('Only a part');
+    expect(screen.getByTestId('blocks-v1-tick-label').textContent).toContain(
+      'Take these as they are',
+    );
+
+    // All 4 CONTRACT line 94 last-answer labels:
+    const baseState = {
+      hasLastAnswer: true,
+      runEnded: false,
+      endedFromAnotherComputer: false,
+      stopPressedWhileReportMayBeOut: false,
+      serverAnsweredEnd: false,
+    };
+    expect(deriveLastAnswerButton({ ...baseState, effect: 'default' })?.label).toBe('No, not this');
+    expect(deriveLastAnswerButton({ ...baseState, effect: 'end_the_run' })?.label).toBe(
+      'No, not this: end the run',
+    );
+    expect(deriveLastAnswerButton({ ...baseState, effect: 'work_on_it_again' })?.label).toBe(
+      'No, not this: work on it again',
+    );
+    expect(deriveLastAnswerButton({ ...baseState, effect: 'ask_me' })?.label).toBe(
+      'No, not this: ask me',
+    );
+
+    // All 8 app cards including `where_block_mismatch`:
+    const mismatch = buildAppCardModel('where_block_mismatch', 'c-mis', 'Saved 1, server 2');
+    expect(mismatch.question).toBe(
+      'The server is at another place in this run than this computer',
+    );
+    expect(mismatch.options.map((o) => o.label)).toEqual(['Look again', 'End the run']);
+
+    for (const kind of [
+      'run_damaged',
+      'unreadable_store',
+      'private_value_found',
+      'old_ai_running',
+      'waiting_for_provider',
+      'who_checks',
+      'unreadable_message',
+      'where_block_mismatch',
+    ] as const) {
+      const model = buildAppCardModel(kind, `c-${kind}`, 'detail');
+      expect(model.options.length).toBeGreaterThan(0);
+      expect(model.options.some((o) => o.id === 'end_the_run')).toBe(true);
+    }
   });
 });

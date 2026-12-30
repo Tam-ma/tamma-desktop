@@ -1183,7 +1183,10 @@ impl Workflows {
 
     /// Runs `f` with exclusive mutable access to this service's SQLite connection (used by
     /// `blocks_v1::service_ipc` for atomic `IMMEDIATE` transactions).
-    pub(crate) fn with_conn_mut<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    pub(crate) fn with_conn_mut<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
         let mut conn = lock(&self.store.conn);
         f(&mut conn)
     }

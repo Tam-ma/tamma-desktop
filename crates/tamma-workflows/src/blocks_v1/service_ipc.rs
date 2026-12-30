@@ -68,16 +68,16 @@ struct AnswerParams {
     shown_version: u32,
     #[serde(default)]
     shown_digest: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
+    live_version: Option<u32>,
+    #[serde(default)]
+    live_digest: Option<String>,
+    #[serde(default)]
     work_showable: bool,
     #[serde(default)]
     next_step: String,
     #[serde(default)]
     private_values: Vec<String>,
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 impl Workflows {
@@ -146,7 +146,14 @@ impl Workflows {
                     "held_during_report": true,
                 }));
             }
-            open_wish::record_open_wish(conn, &p.run_id, &p.wish_id, &cleaned, &p.private_values, &now)?;
+            open_wish::record_open_wish(
+                conn,
+                &p.run_id,
+                &p.wish_id,
+                &cleaned,
+                &p.private_values,
+                &now,
+            )?;
             Ok(json!({
                 "run_id": p.run_id,
                 "wish_id": p.wish_id,
@@ -182,9 +189,17 @@ impl Workflows {
                 is_points_card: false,
                 tick_default: false,
             };
+            let (live_ver, live_dig) = match (p.live_version, p.live_digest.clone()) {
+                (Some(v), Some(d)) => (v, d),
+                _ if p.is_yes || p.tick_checked => (
+                    p.shown_version.saturating_add(1),
+                    "live-work-snapshot-unavailable".to_owned(),
+                ),
+                _ => (p.shown_version, p.shown_digest.clone()),
+            };
             let live = LiveWorkSnapshot {
-                version: p.shown_version,
-                digest: p.shown_digest.clone(),
+                version: live_ver,
+                digest: live_dig,
                 open_points: live_open_points,
             };
             let ans = CardAnswer {
@@ -201,24 +216,28 @@ impl Workflows {
             } else {
                 p.next_step.as_str()
             };
-            let outcome = approvals::validate_and_record_answer(
-                conn, &card, &ans, &live, next_step, &now,
-            )?;
-            if let Some(words) = p.words.as_deref().filter(|w| !w.trim().is_empty()) {
-                let _ = choice_with_words::handle_choice_with_words(
-                    conn,
-                    &p.run_id,
-                    &format!("w:{}:{}", p.question_id, now),
-                    &p.question_id,
-                    &p.choice,
-                    p.is_yes,
-                    WordsRequirement::MayStayEmpty,
-                    Some(words),
-                    Answerer::Person,
-                    false,
-                    &p.private_values,
-                    &now,
-                )?;
+            let outcome =
+                approvals::validate_and_record_answer(conn, &card, &ans, &live, next_step, &now)?;
+            if matches!(
+                outcome,
+                AnswerOutcome::Accepted { .. } | AnswerOutcome::VoidReask { .. }
+            ) {
+                if let Some(words) = p.words.as_deref().filter(|w| !w.trim().is_empty()) {
+                    let _ = choice_with_words::handle_choice_with_words(
+                        conn,
+                        &p.run_id,
+                        &format!("w:{}:{}", p.question_id, uuid::Uuid::new_v4()),
+                        &p.question_id,
+                        &p.choice,
+                        !p.is_yes,
+                        WordsRequirement::MayStayEmpty,
+                        Some(words),
+                        Answerer::Person,
+                        false,
+                        &p.private_values,
+                        &now,
+                    )?;
+                }
             }
             let status = match &outcome {
                 AnswerOutcome::Accepted { .. } => "accepted",
