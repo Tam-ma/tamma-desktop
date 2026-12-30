@@ -237,6 +237,21 @@ impl<'a> BlockDriver<'a> {
                 message: super::UNSUPPORTED_MESSAGE.to_owned(),
             }));
         }
+        if self.supported_piece < 2 {
+            for sdef in block.settings.values() {
+                if let Some(dm) = sdef.as_object() {
+                    if dm.get("type").and_then(Value::as_str) == Some("word")
+                        || dm.contains_key("values")
+                        || dm.contains_key("from_project")
+                    {
+                        return Ok(Err(DriverOutcome::ValidationRejected {
+                            code: "not_built_yet",
+                            message: super::UNSUPPORTED_MESSAGE.to_owned(),
+                        }));
+                    }
+                }
+            }
+        }
         if let Err(err) =
             validator::validate_block_for_piece(&block.definition, "block", self.supported_piece)
         {
