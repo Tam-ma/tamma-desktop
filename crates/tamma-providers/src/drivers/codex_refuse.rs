@@ -480,7 +480,9 @@ fn check_machine(
     if strict_no_web {
         let user = std::env::var("USER")
             .ok()
-            .filter(|u| !u.is_empty() && !u.contains('/'))
+            .filter(|u| {
+                !u.is_empty() && u != "." && u != ".." && !u.contains('/') && !u.contains('\0')
+            })
             .ok_or_else(|| unreadable(MACHINE, "managed preferences"))?;
         let plist_paths = [
             PathBuf::from("/Library/Managed Preferences/com.openai.codex.plist"),
