@@ -1,0 +1,485 @@
+//! Guarantee 14 (`after-a-restart`) and server-capability compatibility:
+//!
+//! Rules enforced here:
+//! - After a restart, ALWAYS ask `where` before beginning any new work (test 17).
+//! - If a prior AI start has not finished and the old AI process is NOT confirmed gone, NEVER
+//!   start a second AI: show a card with `LookAgain` and `EndTheRun` (test 8).
+//! - After a restart, if files changed while a check ran (`invalidate_stale_checks_after_restart`),
+//!   void the check result and open an `OpenPointKind::Check` point before using it (test 9).
+//! - HTTP 426 on `report`: keep the report durably (`pending`) and retry after update; never send
+//!   while a late-no card is open or after a stop; only mark `sent` after server acceptance so a
+//!   crash or repeated 426 never loses the report, while preventing concurrent double-sends
+//!   (tests 26 & 32).
+//! - `unknown_run` from `where`/`end` NEVER means the run ended: keep it locally as-is (test 20).
+//! - A list response omitting `runs` or `blocks_v1_runs` NEVER means "none open" (test 27).
+//! - Server capabilities are checked per connection (never cached forever):
+//!   - `/v1/workflows/active` sends `"blocks_v1": true` and `computer` ONLY when the server
+//!     currently advertises `blocks_v1`.
+//!   - No `blocks.v1` flow is offered or started when the server does not advertise `blocks_v1`
+//!     or its capabilities cannot be read.
+//!   - If a server rolls back while a run is open, the run stays locally as `"cannot_ask_now"`
+//!     (`"can't be asked at the moment"`), counts neither as ended nor as missing, and resumes
+//!     cleanly when the server advertises `blocks_v1` again (never reporting twice).
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+use crate::error::Result;
+
+use super::one_move::{self, global_run_locks};
+use super::SUPPORTED_BLOCKS_V1_PIECE;
+
+/// Ensures `blocks_v1_run_recovery` table exists.
+pub fn ensure_tables(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS blocks_v1_run_recovery (
+            run_id TEXT PRIMARY KEY,
+            local_state TEXT NOT NULL,
+            pending_report_json TEXT,
+            report_status TEXT NOT NULL DEFAULT 'none',
+            updated_at TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+/// Server's current `blocks_v1` capability state, read fresh per connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerCapabilitiesState {
+    KnownWithBlocksV1,
+    KnownWithoutBlocksV1,
+    Unreadable,
+}
+
+/// Whether the app may offer or start a `blocks.v1` flow for a given `supported_piece` and
+/// server capability state.
+pub const fn can_offer_or_start_blocks_v1_for_piece(
+    supported_piece: u32,
+    server_caps: ServerCapabilitiesState,
+) -> bool {
+    supported_piece >= 1 && matches!(server_caps, ServerCapabilitiesState::KnownWithBlocksV1)
+}
+
+/// Whether the app may offer or start a `blocks.v1` flow given the current server capability
+/// state and `SUPPORTED_BLOCKS_V1_PIECE`.
+pub const fn can_offer_or_start_blocks_v1(server_caps: ServerCapabilitiesState) -> bool {
+    can_offer_or_start_blocks_v1_for_piece(SUPPORTED_BLOCKS_V1_PIECE, server_caps)
+}
+
+/// Builds the JSON payload for `POST /v1/workflows/active`.
+///
+/// Sends `"blocks_v1": true` and `"computer"` ONLY when the server currently advertises
+/// `blocks_v1`; otherwise sends ONLY the three legacy fields (`device_id`, `thread_id`,
+/// `project_id`) so older servers never reject the request with HTTP 400.
+pub fn build_active_runs_body(
+    device_id: Option<&str>,
+    thread_id: Option<&str>,
+    project_id: Option<&str>,
+    server_caps: ServerCapabilitiesState,
+    computer_id: &str,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    if let Some(d) = device_id {
+        map.insert("device_id".into(), serde_json::Value::String(d.to_owned()));
+    }
+    if let Some(t) = thread_id {
+        map.insert("thread_id".into(), serde_json::Value::String(t.to_owned()));
+    }
+    if let Some(p) = project_id {
+        map.insert("project_id".into(), serde_json::Value::String(p.to_owned()));
+    }
+    if server_caps == ServerCapabilitiesState::KnownWithBlocksV1 {
+        map.insert("blocks_v1".into(), serde_json::Value::Bool(true));
+        map.insert(
+            "computer".into(),
+            serde_json::Value::String(computer_id.to_owned()),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Local run state stored in `blocks_v1_run_recovery`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalRunState {
+    Open,
+    ReportKept426,
+    CannotAskNow,
+    Ended,
+}
+
+impl LocalRunState {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::ReportKept426 => "report_kept_426",
+            Self::CannotAskNow => "cannot_ask_now",
+            Self::Ended => "ended",
+        }
+    }
+
+    pub fn from_str_checked(s: &str) -> Self {
+        match s {
+            "report_kept_426" => Self::ReportKept426,
+            "cannot_ask_now" => Self::CannotAskNow,
+            "ended" => Self::Ended,
+            _ => Self::Open,
+        }
+    }
+
+    /// Plain status label for the run list.
+    pub const fn display_status(&self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::ReportKept426 => "waiting to report after update",
+            Self::CannotAskNow => "can't be asked at the moment",
+            Self::Ended => "ended",
+        }
+    }
+}
+
+/// Registers or updates an open local run in `blocks_v1_run_recovery`.
+pub fn upsert_local_run(
+    conn: &mut Connection,
+    run_id: &str,
+    state: LocalRunState,
+    now: &str,
+) -> Result<()> {
+    global_run_locks().with_lock(run_id, || -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO blocks_v1_run_recovery (
+                run_id, local_state, pending_report_json, report_status, updated_at
+            ) VALUES (?1, ?2, NULL, 'none', ?3)
+            ON CONFLICT(run_id) DO UPDATE SET
+                local_state = excluded.local_state,
+                updated_at = excluded.updated_at",
+            params![run_id, state.as_str(), now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Reads the current local recovery state for `run_id`.
+pub fn get_local_run_state(conn: &Connection, run_id: &str) -> Result<Option<LocalRunState>> {
+    let row: Option<String> = conn
+        .query_row(
+            "SELECT local_state FROM blocks_v1_run_recovery WHERE run_id = ?1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(row.map(|s| LocalRunState::from_str_checked(&s)))
+}
+
+/// Updates an open run when the server's capabilities change (e.g. rollback to an older server or
+/// unreadable capabilities) and resumes it cleanly when `KnownWithBlocksV1` returns.
+/// Never concludes the run ended or missing, and never clears `report_status`.
+pub fn handle_server_capability_change(
+    conn: &mut Connection,
+    run_id: &str,
+    server_caps: ServerCapabilitiesState,
+    now: &str,
+) -> Result<Option<LocalRunState>> {
+    global_run_locks().with_lock(run_id, || -> Result<Option<LocalRunState>> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = get_local_run_state(&tx, run_id)?;
+        let Some(cur) = current else {
+            return Ok(None);
+        };
+        if cur == LocalRunState::Ended {
+            return Ok(Some(LocalRunState::Ended));
+        }
+        let next = match server_caps {
+            ServerCapabilitiesState::KnownWithBlocksV1 => {
+                if cur == LocalRunState::CannotAskNow {
+                    LocalRunState::Open
+                } else {
+                    cur
+                }
+            }
+            ServerCapabilitiesState::KnownWithoutBlocksV1 | ServerCapabilitiesState::Unreadable => {
+                LocalRunState::CannotAskNow
+            }
+        };
+        tx.execute(
+            "UPDATE blocks_v1_run_recovery SET local_state = ?2, updated_at = ?3
+             WHERE run_id = ?1",
+            params![run_id, next.as_str(), now],
+        )?;
+        tx.commit()?;
+        Ok(Some(next))
+    })
+}
+
+/// Buttons on the restart card when an earlier AI process cannot be verified gone (test 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OldAiCardButton {
+    LookAgain,
+    EndTheRun,
+}
+
+/// Next action after a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestartDecision {
+    /// Server does not currently support `blocks_v1` or capabilities unreadable: keep run locally
+    /// as `"can't be asked at the moment"`.
+    CannotAskNow,
+    /// Must call `where` before any new work begins (test 17).
+    AskWhereFirst,
+    /// An unfinished AI start exists and the old process is NOT confirmed gone: never start a
+    /// second AI; show card with `LookAgain` and `EndTheRun` (test 8).
+    WaitForOldAiCard { buttons: Vec<OldAiCardButton> },
+    /// A late-no card is open: wait before sending any report or starting work (test 32).
+    WaitForLateNoCard,
+    /// Persisted stop button: send `stopped` report (never start work).
+    SendStoppedReport,
+    /// A kept report (e.g. after HTTP 426) is ready to be sent (test 26).
+    SendKeptReport { report_json: String },
+    /// Safe to continue normal execution after `where` succeeded.
+    ContinueRun,
+}
+
+/// Decides the safe next move for `run_id` after a restart under the per-run lock and a single
+/// consistent transaction snapshot.
+pub fn decide_after_restart(
+    conn: &mut Connection,
+    run_id: &str,
+    server_caps: ServerCapabilitiesState,
+    where_checked_this_session: bool,
+    old_ai_confirmed_gone: bool,
+) -> Result<RestartDecision> {
+    if server_caps != ServerCapabilitiesState::KnownWithBlocksV1 {
+        return Ok(RestartDecision::CannotAskNow);
+    }
+
+    global_run_locks().with_lock(run_id, || -> Result<RestartDecision> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+
+        // Test 8: check for any unfinished AI start before doing anything else.
+        let unfinished_ai: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM blocks_v1_ai_starts WHERE run_id = ?1 AND finished_at IS NULL",
+            params![run_id],
+            |r| r.get(0),
+        )?;
+        if unfinished_ai > 0 && !old_ai_confirmed_gone {
+            return Ok(RestartDecision::WaitForOldAiCard {
+                buttons: vec![OldAiCardButton::LookAgain, OldAiCardButton::EndTheRun],
+            });
+        }
+
+        // Test 17: ALWAYS ask `where` before new work after a restart.
+        if !where_checked_this_session {
+            return Ok(RestartDecision::AskWhereFirst);
+        }
+
+        // Persisted stop takes precedence over everything else.
+        let move_state = one_move::load_state(&tx, run_id)?;
+        if move_state.stopped_by_person || move_state.late_no_stop_pressed {
+            return Ok(RestartDecision::SendStoppedReport);
+        }
+
+        // Late-no hold blocks sending any report until resolved.
+        if move_state.late_no_hold {
+            return Ok(RestartDecision::WaitForLateNoCard);
+        }
+
+        // Check for a kept report (e.g. from HTTP 426) that has not yet been confirmed sent.
+        let kept: Option<(Option<String>, String)> = tx
+            .query_row(
+                "SELECT pending_report_json, report_status FROM blocks_v1_run_recovery
+                 WHERE run_id = ?1",
+                params![run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((Some(report_json), status)) = kept {
+            if status == "pending" || status == "in_flight" {
+                return Ok(RestartDecision::SendKeptReport { report_json });
+            }
+        }
+
+        Ok(RestartDecision::ContinueRun)
+    })
+}
+
+/// Invalidates any recorded `passed` check result for `(run_id, item_key)` whose work item
+/// digest changed while the check ran or across a restart (test 9).
+///
+/// Updates matching check rows to `status = 'not_done'` and opens a durable `OpenPointKind::Check`
+/// point for each voided check in the same `IMMEDIATE` transaction, returning the list of voided
+/// `check_step_id`s.
+pub fn invalidate_stale_checks_after_restart(
+    conn: &mut Connection,
+    run_id: &str,
+    item_key: &str,
+    started_digest: &str,
+    live_digest: &str,
+    live_version: u32,
+    now: &str,
+) -> Result<Vec<String>> {
+    if !started_digest.trim().is_empty()
+        && !live_digest.trim().is_empty()
+        && started_digest == live_digest
+    {
+        return Ok(Vec::new());
+    }
+
+    global_run_locks().with_lock(run_id, || -> Result<Vec<String>> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stale_steps: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT check_step_id FROM blocks_v1_check_results
+                 WHERE run_id = ?1 AND item_key = ?2 AND status = 'passed'",
+            )?;
+            let rows = stmt
+                .query_map(params![run_id, item_key], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            rows
+        };
+
+        for step_id in &stale_steps {
+            tx.execute(
+                "UPDATE blocks_v1_check_results
+                 SET status = 'not_done', recorded_at = ?4
+                 WHERE run_id = ?1 AND item_key = ?2 AND check_step_id = ?3",
+                params![run_id, item_key, step_id, now],
+            )?;
+            let point_id = format!("check:{item_key}:{step_id}");
+            tx.execute(
+                "INSERT OR REPLACE INTO blocks_v1_open_points (
+                    run_id, point_id, kind, reason, subject_key, subject_version,
+                    settled_for_version, settled_for_good, showable, created_at
+                ) VALUES (?1, ?2, 'check', ?3, ?4, ?5, NULL, 0, 1, ?6)",
+                params![
+                    run_id,
+                    point_id,
+                    format!("check `{step_id}` voided after restart because `{item_key}` changed"),
+                    item_key,
+                    i64::from(live_version),
+                    now,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(stale_steps)
+    })
+}
+
+/// Saves a report durably when the server responds with HTTP 426 (test 26) so it is sent after
+/// update and never lost. Explicitly resets `report_status = 'pending'` so repeated 426s or later
+/// reports remain claimable.
+pub fn keep_report_after_426(
+    conn: &mut Connection,
+    run_id: &str,
+    report_json: &str,
+    now: &str,
+) -> Result<()> {
+    global_run_locks().with_lock(run_id, || -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO blocks_v1_run_recovery (
+                run_id, local_state, pending_report_json, report_status, updated_at
+            ) VALUES (?1, 'report_kept_426', ?2, 'pending', ?3)
+            ON CONFLICT(run_id) DO UPDATE SET
+                local_state = 'report_kept_426',
+                pending_report_json = excluded.pending_report_json,
+                report_status = 'pending',
+                updated_at = excluded.updated_at",
+            params![run_id, report_json, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Atomically claims a kept report for transmission (`pending` -> `in_flight`), preventing
+/// concurrent double-sends while preserving recoverability if transmission fails or returns 426.
+///
+/// Pass `allow_reclaim_in_flight = true` ONLY after a restart once `where` has confirmed the
+/// server did not accept the interrupted report.
+///
+/// Returns `Ok(None)` if a stop is persisted, a late-no card is open, or no claimable report exists.
+pub fn claim_kept_report_once(
+    conn: &mut Connection,
+    run_id: &str,
+    allow_reclaim_in_flight: bool,
+    now: &str,
+) -> Result<Option<String>> {
+    global_run_locks().with_lock(run_id, || -> Result<Option<String>> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let move_state = one_move::load_state(&tx, run_id)?;
+        if move_state.stopped_by_person
+            || move_state.late_no_stop_pressed
+            || move_state.late_no_hold
+        {
+            return Ok(None);
+        }
+        let row: Option<(Option<String>, String)> = tx
+            .query_row(
+                "SELECT pending_report_json, report_status FROM blocks_v1_run_recovery
+                 WHERE run_id = ?1",
+                params![run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((Some(json), status)) = row else {
+            return Ok(None);
+        };
+        let claimable = status == "pending" || (allow_reclaim_in_flight && status == "in_flight");
+        if !claimable {
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE blocks_v1_run_recovery
+             SET report_status = 'in_flight', updated_at = ?2
+             WHERE run_id = ?1",
+            params![run_id, now],
+        )?;
+        tx.commit()?;
+        Ok(Some(json))
+    })
+}
+
+/// Marks an in-flight kept report as confirmed sent by the server (`in_flight` -> `sent`) so it
+/// will never be sent again.
+pub fn confirm_kept_report_sent(conn: &mut Connection, run_id: &str, now: &str) -> Result<()> {
+    global_run_locks().with_lock(run_id, || -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE blocks_v1_run_recovery
+             SET report_status = 'sent', local_state = 'open', updated_at = ?2
+             WHERE run_id = ?1 AND report_status = 'in_flight'",
+            params![run_id, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Outcome of handling a server `unknown_run` response (test 20): NEVER marks the run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnknownRunHandling {
+    KeepLocalAsIs,
+}
+
+/// Handles `unknown_run` from `where` or `end`: keeps the run on the computer as-is and NEVER
+/// marks it ended (test 20).
+pub fn handle_unknown_run(conn: &Connection, run_id: &str) -> Result<UnknownRunHandling> {
+    let _ = get_local_run_state(conn, run_id)?;
+    Ok(UnknownRunHandling::KeepLocalAsIs)
+}
+
+/// Interprets a list-of-open-runs JSON response (test 27):
+/// - If `runs` (or `blocks_v1_runs`) is missing from the JSON object, returns `None` ("unknown,
+///   conclude nothing about open runs"), NEVER `Some(vec![])` ("none open").
+pub fn parse_open_runs_list(response: &serde_json::Value, field_name: &str) -> Option<Vec<String>> {
+    let arr = response.get(field_name)?.as_array()?;
+    let mut ids = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(id) = item.get("run_id").and_then(serde_json::Value::as_str) {
+            ids.push(id.to_owned());
+        }
+    }
+    Some(ids)
+}
