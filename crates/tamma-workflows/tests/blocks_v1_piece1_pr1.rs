@@ -734,7 +734,7 @@ fn one_move_enforces_priority_stop_before_report_and_late_no_begun_border() {
             one_move::on_report_clearly_refused(&mut conn, "run-late-2", "t9").unwrap();
         assert_eq!(
             after_refusal.pending_report.as_deref(),
-            Some(r#"{"result":"stopped"}"#)
+            Some(r#"{"result":"stopped","state":{}}"#)
         );
     }
 
