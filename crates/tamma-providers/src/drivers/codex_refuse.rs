@@ -478,23 +478,22 @@ fn check_machine(
     }
     #[cfg(target_os = "macos")]
     if strict_no_web {
-        let mut plist_paths = vec![PathBuf::from(
-            "/Library/Managed Preferences/com.openai.codex.plist",
-        )];
-        if let Ok(user) = std::env::var("USER") {
-            if !user.is_empty() && !user.contains('/') {
-                plist_paths.push(
-                    PathBuf::from("/Library/Managed Preferences")
-                        .join(user)
-                        .join("com.openai.codex.plist"),
-                );
+        let user = std::env::var("USER")
+            .ok()
+            .filter(|u| !u.is_empty() && !u.contains('/'))
+            .ok_or_else(|| unreadable(MACHINE, "managed preferences"))?;
+        let plist_paths = [
+            PathBuf::from("/Library/Managed Preferences/com.openai.codex.plist"),
+            PathBuf::from("/Library/Managed Preferences")
+                .join(user)
+                .join("com.openai.codex.plist"),
+        ];
+        for p in &plist_paths {
+            match std::fs::symlink_metadata(p) {
+                Ok(_) => return Err(unreadable(MACHINE, "managed preferences")),
+                Err(e) if e.kind() == IoKind::NotFound => {}
+                Err(_) => return Err(unreadable(MACHINE, "managed preferences")),
             }
-        }
-        if plist_paths
-            .iter()
-            .any(|p| std::fs::symlink_metadata(p).is_ok())
-        {
-            return Err(unreadable(MACHINE, "managed preferences"));
         }
     }
     Ok(configs)
@@ -1045,10 +1044,8 @@ mod tests {
     fn managed_config_web_search_is_refused_only_when_strict_no_web() {
         let tmp = tempfile::tempdir().unwrap();
         let machine = tmp.path().join("machine");
-        let home = tmp.path().join("home");
         let cwd = tmp.path().join("project");
         std::fs::create_dir_all(&machine).unwrap();
-        std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&cwd).unwrap();
 
         // managed_config.toml with web_search = "live": refused when strict_no_web = true,
@@ -1070,7 +1067,6 @@ mod tests {
         assert!(check_machine(&machine, &mut Hooks::default(), true).is_ok());
 
         // Person's config.toml with web_search = "live" passes (session config outranks user config).
-        std::fs::write(home.join("config.toml"), "web_search = \"live\"\n").unwrap();
         let layout = crate::profiles::ProfileLayout::new(tmp.path().join("providers")).unwrap();
         let mut reg = crate::registry::Registry::default();
         let inst = reg
@@ -1086,8 +1082,7 @@ mod tests {
             .unwrap()
             .clone();
         let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
-        let ambient = vec![("CODEX_HOME".to_owned(), home.to_string_lossy().into_owned())];
-        let env = crate::launch_env::LaunchEnv::build(&inst, &profile, &ambient, None);
+        let env = crate::launch_env::LaunchEnv::build(&inst, &profile, &[], None);
         let ctx = DriverContext {
             instance: inst,
             env,
@@ -1099,6 +1094,9 @@ mod tests {
             read_roots: Vec::new(),
             dial: None,
         };
+        let resolved_home = codex_home(&ctx).expect("resolved CODEX_HOME");
+        std::fs::create_dir_all(&resolved_home).unwrap();
+        std::fs::write(resolved_home.join("config.toml"), "web_search = \"live\"\n").unwrap();
         assert!(check_with_web_gate(&ctx, &machine, false, true).is_ok());
     }
 }
