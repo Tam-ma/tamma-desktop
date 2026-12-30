@@ -2,6 +2,7 @@
 //! files through the real `blocks_v1.answer`, `blocks_v1.late_no`, `BlockDriver`, and piece-1
 //! rule modules, plus a genuine (non-artificial) mutation-sensitivity test and a two-block
 //! store-reopen integration test for S1–S10.
+#![allow(clippy::disallowed_types, clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
