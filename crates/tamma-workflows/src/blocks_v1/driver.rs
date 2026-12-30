@@ -412,13 +412,20 @@ impl<'a> BlockDriver<'a> {
             if existing.block_number == block.number && has_unfinished_local_block {
                 return Ok(Ok(existing));
             }
-            if existing.block_number != block.number && has_unfinished_local_block {
+            if existing.block_number != block.number {
                 let move_state = super::one_move::load_state(self.conn, &block.run_id)?;
-                if move_state.pending_report.is_none() {
-                    return Ok(Err(DriverOutcome::WhereBlockNumberMismatch {
-                        saved_number: existing.block_number,
-                        server_number: block.number,
-                    }));
+                if has_unfinished_local_block || move_state.pending_report.is_some() {
+                    // When no report is waiting, ANY different block number is a mismatch.
+                    // When a report IS waiting, ONLY `existing.block_number + 1` can be the
+                    // server's answer to that report; any other number shows the same mismatch card.
+                    let is_expected_next_for_waiting_report = move_state.pending_report.is_some()
+                        && block.number == existing.block_number.saturating_add(1);
+                    if !is_expected_next_for_waiting_report {
+                        return Ok(Err(DriverOutcome::WhereBlockNumberMismatch {
+                            saved_number: existing.block_number,
+                            server_number: block.number,
+                        }));
+                    }
                 }
             }
         }

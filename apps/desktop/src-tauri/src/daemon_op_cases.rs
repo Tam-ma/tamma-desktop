@@ -137,9 +137,9 @@ cases! {
     WorkflowTiming "workflow_timing" => "workflow.timing", r#"{"workflow_id":"wf-5"}"#;
     WorkflowStatusAnswer "workflow_status_answer" => "workflow.status_answer", r#"{"project_id":"p1"}"#;
     WorkflowCancel "workflow_cancel" => "workflow.cancel", r#"{"workflow_id":"wf-1"}"#;
-    BlocksV1Answer "blocks_v1_answer" => "blocks_v1.answer", r#"{"run_id":"r-1","question_id":"q-1","step_id":"b1/s1","choice":"yes","is_yes":true,"tick_checked":false,"work_showable":true,"shown_version":1,"shown_digest":"d1","shown_open_points":[],"live_version":1,"live_digest":"d1"}"#;
+    BlocksV1Answer "blocks_v1_answer" => "blocks_v1.answer", r#"{"card_id":"card-1","button_id":"yes","tick_checked":false}"#;
     BlocksV1Stop "blocks_v1_stop" => "blocks_v1.stop", r#"{"run_id":"r-1"}"#;
-    BlocksV1LateNo "blocks_v1_late_no" => "blocks_v1.late_no", r#"{"run_id":"r-1","last_question_id":"q-1"}"#;
+    BlocksV1LateNo "blocks_v1_late_no" => "blocks_v1.late_no", r#"{"run_id":"r-1"}"#;
     BlocksV1CheckText "blocks_v1_check_text" => "blocks_v1.check_text", r#"{"run_id":"r-1","step_id":"b1/check","version":2}"#;
     WorkflowResume "workflow_resume" => "workflow.resume", r#"{"workflow_id":"wf-1","force_retest":true,"wait":false}"#;
     OrcChat "orc_chat" => "orc.chat", r#"{"project_id":"p","text":"message","command_id":"web-id"}"#;

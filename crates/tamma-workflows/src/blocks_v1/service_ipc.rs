@@ -1,22 +1,42 @@
 //! Daemon IPC service methods on [`Workflows`] for `blocks.v1`:
 //! `blocks_v1.status`, `blocks_v1.start`, `blocks_v1.answer`, `blocks_v1.message`,
-//! `blocks_v1.stop`, `blocks_v1.list`, and `blocks_v1.report`.
+//! `blocks_v1.stop`, `blocks_v1.list`, `blocks_v1.report`, `blocks_v1.late_no`, and
+//! `blocks_v1.check_text`.
 //!
-//! While `SUPPORTED_BLOCKS_V1_PIECE == 0`, `blocks_v1_start` always refuses with
-//! [`UNSUPPORTED_MESSAGE`].
+//! Security & authority invariant:
+//! - The daemon creates and persists every open card in `blocks_v1_open_cards` (superseding any
+//!   prior unanswered card for the same run so at most one card is open per run).
+//! - The window sends ONLY `{ card_id, button_id, tick_checked, words }` on `blocks_v1.answer`,
+//!   `{ run_id, text }` on `blocks_v1.message`, and `{ run_id }` on `blocks_v1.stop` /
+//!   `blocks_v1.late_no` (all with `#[serde(deny_unknown_fields)]`).
+//! - Everything else (live work version/digest — including real on-disk file hashing — live open
+//!   points, button meaning, `offers_tick`, private values, open-run/stopped/`late_no_hold` state,
+//!   and complete `stopped` report construction) is owned and read by the daemon itself.
+//! - Every answer commit (answer row, open-point tick settlement, pending words, card answered,
+//!   and driver state) and every late-No reversal commits atomically in ONE `IMMEDIATE`
+//!   transaction under the per-run lock.
+//! - While `SUPPORTED_BLOCKS_V1_PIECE == 0`, `blocks_v1_start` always refuses with
+//!   [`UNSUPPORTED_MESSAGE`].
 
-use rusqlite::params;
-use serde::Deserialize;
+use std::path::Path;
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{Result, WorkflowError};
 use crate::service::Workflows;
 
-use super::approvals::{self, AnswerOutcome, Answerer, CardAnswer, LiveWorkSnapshot, ShownCard};
-use super::choice_with_words::{self, WordsRequirement};
-use super::one_move::{self, OutboundAction};
+use super::approvals::{
+    self, AnswerOutcome, Answerer, CardAnswer, LiveWorkSnapshot, OpenPointKind, OpenPointSnapshot,
+    ShownCard,
+};
+use super::choice_with_words;
+use super::driver::{self, PersistedDriverState};
+use super::one_move::{self, global_run_locks, BegunState, OutboundAction};
 use super::open_points;
 use super::open_wish;
+use super::refusals;
 use super::restart_recovery::{self, LocalRunState};
 use super::safety;
 use super::{FORM_NAME, FORM_VERSION, SUPPORTED_BLOCKS_V1_PIECE, UNSUPPORTED_MESSAGE};
@@ -31,79 +51,573 @@ fn now_iso() -> String {
         .unwrap_or_else(|_| "2026-01-01T00:00:00Z".to_owned())
 }
 
+/// Ensures `blocks_v1_open_cards` and `blocks_v1_card_actions` exist so every card and every
+/// app-card button action is backed by an authoritative durable daemon record.
+pub fn ensure_tables(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS blocks_v1_open_cards (
+            card_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            card_kind TEXT NOT NULL,
+            question_id TEXT NOT NULL,
+            step_id TEXT NOT NULL,
+            computer TEXT NOT NULL DEFAULT '',
+            flow TEXT NOT NULL DEFAULT '',
+            version TEXT NOT NULL DEFAULT '',
+            reads_json TEXT NOT NULL,
+            tracked_files_json TEXT NOT NULL DEFAULT '[]',
+            shown_version INTEGER NOT NULL,
+            shown_digest TEXT NOT NULL,
+            shown_open_points_json TEXT NOT NULL,
+            work_showable INTEGER NOT NULL,
+            offers_tick INTEGER NOT NULL DEFAULT 0,
+            buttons_json TEXT NOT NULL,
+            previous_driver_state_json TEXT,
+            settled_point_ids_json TEXT,
+            answered INTEGER NOT NULL DEFAULT 0,
+            answered_choice TEXT,
+            answered_is_no INTEGER NOT NULL DEFAULT 0,
+            answered_words TEXT,
+            answered_at TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_blocks_v1_open_cards_run
+            ON blocks_v1_open_cards (run_id, answered, answered_at);
+        CREATE TABLE IF NOT EXISTS blocks_v1_card_actions (
+            action_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            card_id TEXT NOT NULL,
+            card_kind TEXT NOT NULL,
+            action TEXT NOT NULL,
+            consumed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+/// Durable app-card directive queued in `blocks_v1_card_actions` for the driver/host loop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCardAction {
+    pub action_id: String,
+    pub run_id: String,
+    pub card_id: String,
+    pub card_kind: String,
+    pub action: String,
+    pub created_at: String,
+}
+
+/// Authoritative button definition saved with an open flow-question card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedCardButton {
+    pub id: String,
+    pub is_yes: bool,
+    pub is_no: bool,
+    /// `"none"`, `"may_stay_empty"`, or `"must_be_filled"`.
+    pub takes_words: String,
+    pub next_step: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredOpenPointSnapshot {
+    point_id: String,
+    kind: String,
+    version: u32,
+}
+
+/// Daemon specification used to open and persist an authoritative card in `blocks_v1_open_cards`.
+#[derive(Debug, Clone)]
+pub struct OpenCardSpec {
+    pub card_id: String,
+    pub run_id: String,
+    pub card_kind: String,
+    pub question_id: String,
+    pub step_id: String,
+    pub computer: String,
+    pub flow: String,
+    pub version: String,
+    pub reads: Vec<String>,
+    /// Real filesystem paths covered by this card; hashed from disk at display AND answer time.
+    pub tracked_files: Vec<String>,
+    pub work_showable: bool,
+    pub offers_tick: bool,
+    pub buttons: Vec<SavedCardButton>,
+}
+
+/// Exhaustive action table for every button of every non-flow app card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppCardAction {
+    EndTheRun,
+    LateNoStopIt,
+    LateNoLetItFinish,
+    LookAgain,
+    TryAgain,
+    ChooseAnotherAi,
+    UseSameModelFresh,
+    LetSameAiCheck,
+    WaitForAi,
+    GoOnWithoutIt,
+    TakeItAsItIs,
+    WorkOnItAgain,
+}
+
+impl AppCardAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EndTheRun => "end_the_run",
+            Self::LateNoStopIt => "stop_it",
+            Self::LateNoLetItFinish => "let_it_finish",
+            Self::LookAgain => "look_again",
+            Self::TryAgain => "try_again",
+            Self::ChooseAnotherAi => "choose_another_ai",
+            Self::UseSameModelFresh => "use_same_model_fresh",
+            Self::LetSameAiCheck => "let_same_ai_check",
+            Self::WaitForAi => "wait",
+            Self::GoOnWithoutIt => "go_on_without_it",
+            Self::TakeItAsItIs => "take_it_as_is",
+            Self::WorkOnItAgain => "work_on_it_again",
+        }
+    }
+}
+
+/// Single canonical `(card_kind, button_id) -> AppCardAction` lookup table.
+pub fn resolve_app_card_action(card_kind: &str, button_id: &str) -> Option<AppCardAction> {
+    match (card_kind, button_id) {
+        ("run_damaged", "end_the_run") => Some(AppCardAction::EndTheRun),
+        ("unreadable_store", "try_again") => Some(AppCardAction::TryAgain),
+        ("unreadable_store", "end_the_run") => Some(AppCardAction::EndTheRun),
+        ("private_value_found", "try_again") => Some(AppCardAction::TryAgain),
+        ("private_value_found", "end_the_run") => Some(AppCardAction::EndTheRun),
+        ("old_ai_running", "look_again") => Some(AppCardAction::LookAgain),
+        ("old_ai_running", "end_the_run") => Some(AppCardAction::EndTheRun),
+        ("where_block_mismatch", "look_again") => Some(AppCardAction::LookAgain),
+        ("where_block_mismatch", "end_the_run") => Some(AppCardAction::EndTheRun),
+        ("waiting_for_provider", "choose_another_ai") => Some(AppCardAction::ChooseAnotherAi),
+        ("waiting_for_provider", "wait") => Some(AppCardAction::WaitForAi),
+        ("waiting_for_provider", "end_the_run") => Some(AppCardAction::EndTheRun),
+        ("before_ai_start", "choose_another_ai") => Some(AppCardAction::ChooseAnotherAi),
+        ("before_ai_start", "end_the_run") => Some(AppCardAction::EndTheRun),
+        ("who_checks", "choose_another_ai") => Some(AppCardAction::ChooseAnotherAi),
+        ("who_checks", "same_model_fresh") => Some(AppCardAction::UseSameModelFresh),
+        ("who_checks", "let_same_ai_check") => Some(AppCardAction::LetSameAiCheck),
+        ("who_checks", "wait") => Some(AppCardAction::WaitForAi),
+        ("who_checks", "end_the_run") => Some(AppCardAction::EndTheRun),
+        ("unreadable_message", "try_again") => Some(AppCardAction::TryAgain),
+        ("unreadable_message", "go_on_without_it") => Some(AppCardAction::GoOnWithoutIt),
+        ("unreadable_message", "end_the_run") => Some(AppCardAction::EndTheRun),
+        ("failed_step", "try_again") => Some(AppCardAction::TryAgain),
+        ("failed_step", "go_on_without_it") => Some(AppCardAction::GoOnWithoutIt),
+        ("failed_step", "end_the_run") => Some(AppCardAction::EndTheRun),
+        ("points_card", "take_it_as_is") => Some(AppCardAction::TakeItAsItIs),
+        ("points_card", "work_on_it_again") => Some(AppCardAction::WorkOnItAgain),
+        ("points_card", "end_the_run") => Some(AppCardAction::EndTheRun),
+        ("late_no", "stop_it") => Some(AppCardAction::LateNoStopIt),
+        ("late_no", "let_it_finish") => Some(AppCardAction::LateNoLetItFinish),
+        ("circle_limit", "end_the_run") => Some(AppCardAction::EndTheRun),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StopParams {
     run_id: String,
-    #[serde(default)]
-    late_no_stop_report_json: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MessageParams {
     run_id: String,
-    wish_id: String,
     text: String,
-    #[serde(default)]
-    private_values: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReportParams {
     run_id: String,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LateNoParams {
     run_id: String,
-    #[serde(default)]
-    last_question_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CheckTextParams {
     run_id: String,
     step_id: String,
     version: u32,
 }
 
+/// The ONLY fields the window may send when answering a `blocks.v1` card.
 #[derive(Debug, Deserialize)]
-struct ShownOpenPointParam {
-    point_id: String,
-    kind: String,
-    version: u32,
-}
-
-#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AnswerParams {
-    run_id: String,
-    question_id: String,
-    step_id: String,
-    choice: String,
-    #[serde(default)]
-    is_yes: bool,
+    card_id: String,
+    button_id: String,
     #[serde(default)]
     tick_checked: bool,
     #[serde(default)]
     words: Option<String>,
-    #[serde(default)]
+}
+
+struct SavedOpenCardRow {
+    card_id: String,
+    run_id: String,
+    card_kind: String,
+    question_id: String,
+    step_id: String,
+    computer: String,
+    flow: String,
+    version: String,
+    reads: Vec<String>,
+    tracked_files: Vec<String>,
     shown_version: u32,
-    #[serde(default)]
     shown_digest: String,
-    #[serde(default)]
-    shown_open_points: Option<Vec<ShownOpenPointParam>>,
-    #[serde(default)]
-    live_version: Option<u32>,
-    #[serde(default)]
-    live_digest: Option<String>,
-    #[serde(default)]
+    shown_open_points: Vec<OpenPointSnapshot>,
     work_showable: bool,
-    #[serde(default)]
-    next_step: String,
-    #[serde(default)]
-    private_values: Vec<String>,
+    offers_tick: bool,
+    buttons: Vec<SavedCardButton>,
+    previous_driver_state_json: Option<String>,
+    settled_point_ids_json: Option<String>,
+    answered: bool,
+    answered_words: Option<String>,
+}
+
+fn load_open_card(conn: &Connection, card_id: &str) -> Result<Option<SavedOpenCardRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT card_id, run_id, card_kind, question_id, step_id,
+                computer, flow, version, reads_json, tracked_files_json,
+                shown_version, shown_digest, shown_open_points_json, work_showable,
+                offers_tick, buttons_json, previous_driver_state_json, settled_point_ids_json,
+                answered, answered_words
+         FROM blocks_v1_open_cards
+         WHERE card_id = ?1",
+    )?;
+    let row = stmt
+        .query_row(params![card_id], |r| {
+            let reads_json: String = r.get(8)?;
+            let files_json: String = r.get(9)?;
+            let shown_ver: i64 = r.get(10)?;
+            let pts_json: String = r.get(12)?;
+            let buttons_json: String = r.get(15)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                reads_json,
+                files_json,
+                shown_ver,
+                r.get::<_, String>(11)?,
+                pts_json,
+                r.get::<_, i64>(13)? != 0,
+                r.get::<_, i64>(14)? != 0,
+                buttons_json,
+                r.get::<_, Option<String>>(16)?,
+                r.get::<_, Option<String>>(17)?,
+                r.get::<_, i64>(18)? != 0,
+                r.get::<_, Option<String>>(19)?,
+            ))
+        })
+        .optional()?;
+    let Some((
+        card_id,
+        run_id,
+        card_kind,
+        question_id,
+        step_id,
+        computer,
+        flow,
+        version,
+        reads_json,
+        files_json,
+        shown_ver,
+        shown_digest,
+        pts_json,
+        work_showable,
+        offers_tick,
+        buttons_json,
+        previous_driver_state_json,
+        settled_point_ids_json,
+        answered,
+        answered_words,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let reads: Vec<String> = serde_json::from_str(&reads_json)
+        .map_err(|e| WorkflowError::invalid(format!("corrupt card reads: {e}")))?;
+    let tracked_files: Vec<String> = serde_json::from_str(&files_json)
+        .map_err(|e| WorkflowError::invalid(format!("corrupt card tracked_files: {e}")))?;
+    let stored_pts: Vec<StoredOpenPointSnapshot> = serde_json::from_str(&pts_json)
+        .map_err(|e| WorkflowError::invalid(format!("corrupt card open points: {e}")))?;
+    let mut shown_open_points = Vec::with_capacity(stored_pts.len());
+    for pt in stored_pts {
+        let kind = open_points::kind_from_str(&pt.kind).ok_or_else(|| {
+            WorkflowError::invalid(format!("unknown open point kind `{}`", pt.kind))
+        })?;
+        shown_open_points.push(OpenPointSnapshot {
+            point_id: pt.point_id,
+            kind,
+            version: pt.version,
+        });
+    }
+    let buttons: Vec<SavedCardButton> = serde_json::from_str(&buttons_json)
+        .map_err(|e| WorkflowError::invalid(format!("corrupt card buttons: {e}")))?;
+    Ok(Some(SavedOpenCardRow {
+        card_id,
+        run_id,
+        card_kind,
+        question_id,
+        step_id,
+        computer,
+        flow,
+        version,
+        reads,
+        tracked_files,
+        shown_version: u32::try_from(shown_ver).unwrap_or(0),
+        shown_digest,
+        shown_open_points,
+        work_showable,
+        offers_tick,
+        buttons,
+        previous_driver_state_json,
+        settled_point_ids_json,
+        answered,
+        answered_words,
+    }))
+}
+
+/// Loads the MOST RECENT answered onward (`answered_is_no = 0`) flow question card for `run_id`.
+fn load_last_answered_onward_card(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Option<SavedOpenCardRow>> {
+    let cid: Option<String> = conn
+        .query_row(
+            "SELECT card_id
+             FROM blocks_v1_open_cards
+             WHERE run_id = ?1
+               AND card_kind = 'flow_question'
+               AND answered = 1
+               AND answered_choice != '__superseded__'
+               AND answered_is_no = 0
+             ORDER BY answered_at DESC, rowid DESC
+             LIMIT 1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match cid {
+        Some(id) => load_open_card(conn, &id),
+        None => Ok(None),
+    }
+}
+
+/// Computes a live `(version_sum, digest)` directly from SQLite step texts AND real on-disk
+/// `tracked_files`. If any tracked file cannot be read on disk, returns `Ok(None)` (fail closed).
+/// When both `reads` and `tracked_files` are empty, covers ALL saved texts in `run_id` oldest-first.
+fn compute_live_work_from_store_and_disk(
+    conn: &Connection,
+    run_id: &str,
+    reads: &[String],
+    tracked_files: &[String],
+) -> Result<Option<(u32, String)>> {
+    let mut ver_sum = 0u32;
+    let mut digest_input = String::new();
+    if reads.is_empty() {
+        for saved in safety::list_all_latest_versions_oldest_first(conn, run_id)? {
+            ver_sum = ver_sum.saturating_add(saved.version);
+            digest_input.push_str("step:");
+            digest_input.push_str(&saved.step_id);
+            digest_input.push(':');
+            digest_input.push_str(&saved.version.to_string());
+            digest_input.push(':');
+            digest_input.push_str(&saved.sha256);
+            digest_input.push('\n');
+        }
+    } else {
+        for step in reads {
+            if let Some(saved) = safety::latest_version(conn, run_id, step)? {
+                ver_sum = ver_sum.saturating_add(saved.version);
+                digest_input.push_str("step:");
+                digest_input.push_str(step);
+                digest_input.push(':');
+                digest_input.push_str(&saved.version.to_string());
+                digest_input.push(':');
+                digest_input.push_str(&saved.sha256);
+                digest_input.push('\n');
+            }
+        }
+    }
+    for file_path in tracked_files {
+        let Ok(bytes) = std::fs::read(Path::new(file_path)) else {
+            return Ok(None);
+        };
+        ver_sum = ver_sum.saturating_add(1);
+        digest_input.push_str("file:");
+        digest_input.push_str(file_path);
+        digest_input.push(':');
+        digest_input.push_str(&safety::sha256_hex(&bytes));
+        digest_input.push('\n');
+    }
+    let dig = if digest_input.is_empty() {
+        String::new()
+    } else {
+        safety::sha256_hex(digest_input.as_bytes())
+    };
+    Ok(Some((ver_sum, dig)))
 }
 
 impl Workflows {
+    fn daemon_private_values(&self) -> Vec<String> {
+        self.blocks_v1_private_values
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn read_live_work_snapshot(
+        &self,
+        conn: &Connection,
+        run_id: &str,
+        reads: &[String],
+        tracked_files: &[String],
+    ) -> Result<Option<(u32, String)>> {
+        compute_live_work_from_store_and_disk(conn, run_id, reads, tracked_files)
+    }
+
+    /// Lists unconsumed app-card directives queued for `run_id`.
+    pub fn blocks_v1_pending_card_actions(&self, run_id: &str) -> Result<Vec<PendingCardAction>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT action_id, run_id, card_id, card_kind, action, created_at
+                 FROM blocks_v1_card_actions
+                 WHERE run_id = ?1 AND consumed = 0
+                 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![run_id], |r| {
+                    Ok(PendingCardAction {
+                        action_id: r.get(0)?,
+                        run_id: r.get(1)?,
+                        card_id: r.get(2)?,
+                        card_kind: r.get(3)?,
+                        action: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Marks a queued app-card directive as consumed once the driver/host loop handles it.
+    pub fn blocks_v1_consume_card_action(&self, action_id: &str) -> Result<()> {
+        self.with_conn_mut(|conn| {
+            conn.execute(
+                "UPDATE blocks_v1_card_actions SET consumed = 1 WHERE action_id = ?1",
+                params![action_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Daemon-side helper: opens and persists an authoritative `blocks.v1` card in
+    /// `blocks_v1_open_cards`, superseding any prior unanswered card for the same `run_id`.
+    pub fn blocks_v1_open_card(&self, spec: OpenCardSpec) -> Result<String> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            let live_open_points: Vec<StoredOpenPointSnapshot> =
+                open_points::list_points(conn, &spec.run_id)?
+                    .into_iter()
+                    .filter(|pt| pt.is_open())
+                    .map(|pt| StoredOpenPointSnapshot {
+                        point_id: pt.point_id,
+                        kind: open_points::kind_as_str(pt.kind).to_owned(),
+                        version: pt.subject_version,
+                    })
+                    .collect();
+            let live_snap =
+                self.read_live_work_snapshot(conn, &spec.run_id, &spec.reads, &spec.tracked_files)?;
+            let (shown_version, shown_digest, effective_showable) = match live_snap {
+                Some((v, d)) => (v, d, spec.work_showable),
+                None => (0, String::new(), false),
+            };
+            let prev_state_json = driver::load_driver_state(conn, &spec.run_id)?
+                .map(|st| serde_json::to_string(&st))
+                .transpose()
+                .map_err(|e| WorkflowError::invalid(format!("serialize driver state: {e}")))?;
+            let reads_json = serde_json::to_string(&spec.reads)
+                .map_err(|e| WorkflowError::invalid(format!("serialize reads: {e}")))?;
+            let files_json = serde_json::to_string(&spec.tracked_files)
+                .map_err(|e| WorkflowError::invalid(format!("serialize tracked_files: {e}")))?;
+            let pts_json = serde_json::to_string(&live_open_points)
+                .map_err(|e| WorkflowError::invalid(format!("serialize open points: {e}")))?;
+            let buttons_json = serde_json::to_string(&spec.buttons)
+                .map_err(|e| WorkflowError::invalid(format!("serialize buttons: {e}")))?;
+
+            global_run_locks().with_lock(&spec.run_id, || -> Result<String> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let move_st = one_move::load_state(&tx, &spec.run_id)?;
+                if move_st.late_no_hold && spec.card_kind != "late_no" {
+                    return Err(WorkflowError::invalid(
+                        "cannot open a new card while a late-no card is unresolved",
+                    ));
+                }
+                // Supersede any earlier unanswered card for this run so only ONE card is open.
+                tx.execute(
+                    "UPDATE blocks_v1_open_cards
+                     SET answered = 1, answered_choice = '__superseded__', answered_at = ?2
+                     WHERE run_id = ?1 AND answered = 0",
+                    params![spec.run_id, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO blocks_v1_open_cards (
+                        card_id, run_id, card_kind, question_id, step_id,
+                        computer, flow, version, reads_json, tracked_files_json,
+                        shown_version, shown_digest, shown_open_points_json, work_showable,
+                        offers_tick, buttons_json, previous_driver_state_json,
+                        settled_point_ids_json, answered, answered_choice, answered_is_no,
+                        answered_words, answered_at, created_at
+                    ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                        ?11, ?12, ?13, ?14, ?15, ?16, ?17, NULL, 0, NULL, 0, NULL, NULL, ?18
+                    )",
+                    params![
+                        spec.card_id,
+                        spec.run_id,
+                        spec.card_kind,
+                        spec.question_id,
+                        spec.step_id,
+                        spec.computer,
+                        spec.flow,
+                        spec.version,
+                        reads_json,
+                        files_json,
+                        i64::from(shown_version),
+                        shown_digest,
+                        pts_json,
+                        i64::from(effective_showable),
+                        i64::from(spec.offers_tick),
+                        buttons_json,
+                        prev_state_json,
+                        now,
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(spec.card_id)
+            })
+        })
+    }
+
     /// `blocks_v1.status`: reports supported contract version and piece gate.
     pub fn blocks_v1_status(&self) -> Result<Value> {
         Ok(json!({
@@ -122,19 +636,12 @@ impl Workflows {
         Err(WorkflowError::invalid(UNSUPPORTED_MESSAGE))
     }
 
-    /// `blocks_v1.stop`: persists either the Stop button (`SendEnd`) or late-no "Stop it"
-    /// (`SendStoppedReport`) atomically under the per-run lock.
+    /// `blocks_v1.stop`: persists the Stop button (`SendEnd`) atomically under the per-run lock.
     pub fn blocks_v1_stop(&self, raw: Value) -> Result<Value> {
         let p: StopParams = serde_json::from_value(raw)
             .map_err(|e| WorkflowError::invalid(format!("invalid blocks_v1.stop params: {e}")))?;
         let now = now_iso();
-        let st = self.with_conn_mut(|conn| {
-            if let Some(stopped_json) = p.late_no_stop_report_json.as_deref() {
-                one_move::record_late_no_stop_it(conn, &p.run_id, stopped_json, &now)
-            } else {
-                one_move::record_person_stop(conn, &p.run_id, &now)
-            }
-        })?;
+        let st = self.with_conn_mut(|conn| one_move::record_person_stop(conn, &p.run_id, &now))?;
         let outbound = match one_move::next_outbound_action(&st) {
             OutboundAction::SendEnd => "end",
             OutboundAction::SendStoppedReport => "stopped_report",
@@ -150,173 +657,472 @@ impl Workflows {
         }))
     }
 
-    /// `blocks_v1.message`: records a person's message beside a run (if a report is in flight,
-    /// holds it as `pending_message`; otherwise records an open wish).
+    /// `blocks_v1.message`: records a person's message beside a run with a daemon-generated
+    /// `wish_id` (never caller-supplied) and daemon-owned private values.
     pub fn blocks_v1_message(&self, raw: Value) -> Result<Value> {
         let p: MessageParams = serde_json::from_value(raw).map_err(|e| {
             WorkflowError::invalid(format!("invalid blocks_v1.message params: {e}"))
         })?;
         let now = now_iso();
-        let cleaned = safety::scan_and_clean(&p.text, &p.private_values)
-            .map_err(|e| WorkflowError::invalid(e.reason))?
-            .text;
+        let privs = self.daemon_private_values();
+        let wish_id = format!("msg:{}:{}", p.run_id, uuid::Uuid::new_v4());
         self.with_conn_mut(|conn| {
             let st = one_move::load_state(conn, &p.run_id)?;
             if st.report_in_flight {
-                one_move::record_message_during_report(conn, &p.run_id, &cleaned, &now)?;
+                one_move::record_message_during_report(conn, &p.run_id, &p.text, &now)?;
                 return Ok(json!({
                     "run_id": p.run_id,
                     "held_during_report": true,
                 }));
             }
             open_wish::record_open_wish(
-                conn,
-                &p.run_id,
-                &p.wish_id,
-                &cleaned,
-                None,
-                false,
-                &p.private_values,
-                &now,
+                conn, &p.run_id, &wish_id, &p.text, None, false, &privs, &now,
             )?;
             Ok(json!({
                 "run_id": p.run_id,
-                "wish_id": p.wish_id,
+                "wish_id": wish_id,
                 "held_during_report": false,
             }))
         })
     }
 
-    /// `blocks_v1.answer`: validates and durably records a person's answer (plus optional cleaned
-    /// words). Fails closed whenever `work_showable` is false or the live/shown snapshots are
-    /// missing for a `yes` or checked tick.
+    /// `blocks_v1.answer`: handles a button click on a daemon-owned open card.
+    /// Accepts ONLY `{ card_id, button_id, tick_checked, words }` from the window.
     pub fn blocks_v1_answer(&self, raw: Value) -> Result<Value> {
         let p: AnswerParams = serde_json::from_value(raw)
             .map_err(|e| WorkflowError::invalid(format!("invalid blocks_v1.answer params: {e}")))?;
         let now = now_iso();
-
-        // Clean any supplied words BEFORE writing anything so raw private values can never land
-        // in `blocks_v1_answers` and a cleaning failure aborts cleanly before any DB write.
-        let cleaned_words = match p.words.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
-            Some(raw_w) => Some(
-                safety::scan_and_clean(raw_w, &p.private_values)
-                    .map_err(|e| WorkflowError::invalid(e.reason))?
-                    .text,
-            ),
-            None => None,
-        };
-
-        // Explicit fail-closed rejection when `yes` or a checked tick arrives without a live work
-        // snapshot or without the shown open-point snapshot (never rely on u32::MAX wraparound).
-        let missing_live = p.live_version.is_none() || p.live_digest.is_none();
-        let missing_shown_points = p.shown_open_points.is_none();
-        if (p.is_yes || p.tick_checked) && !p.work_showable {
-            return Ok(json!({
-                "run_id": p.run_id,
-                "question_id": p.question_id,
-                "status": "refused_unshowable",
-            }));
-        }
-        if (p.is_yes || p.tick_checked) && (missing_live || missing_shown_points) {
-            return Ok(json!({
-                "run_id": p.run_id,
-                "question_id": p.question_id,
-                "status": "void_reask",
-            }));
-        }
-
-        let shown_open_points: Vec<approvals::OpenPointSnapshot> = p
-            .shown_open_points
-            .unwrap_or_default()
-            .into_iter()
-            .map(|pt| {
-                let kind = open_points::kind_from_str(&pt.kind).ok_or_else(|| {
-                    WorkflowError::invalid(format!("unknown open point kind `{}`", pt.kind))
-                })?;
-                Ok(approvals::OpenPointSnapshot {
-                    point_id: pt.point_id,
-                    kind,
-                    version: pt.version,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let privs = self.daemon_private_values();
 
         self.with_conn_mut(|conn| {
-            let live_open_points: Vec<approvals::OpenPointSnapshot> =
-                open_points::list_points(conn, &p.run_id)?
+            let Some(saved_card) = load_open_card(conn, &p.card_id)? else {
+                return Ok(json!({
+                    "card_id": p.card_id,
+                    "status": "unknown_card",
+                    "message": "This card is no longer open.",
+                }));
+            };
+            if saved_card.answered {
+                return Ok(json!({
+                    "run_id": saved_card.run_id,
+                    "card_id": saved_card.card_id,
+                    "status": "already_answered",
+                    "message": "This card was already answered.",
+                }));
+            }
+
+            let local_state = restart_recovery::get_local_run_state(conn, &saved_card.run_id)?;
+            let move_state = one_move::load_state(conn, &saved_card.run_id)?;
+            if local_state != Some(LocalRunState::Open)
+                || move_state.stopped_by_person
+                || move_state.late_no_stop_pressed
+            {
+                return Ok(json!({
+                    "run_id": saved_card.run_id,
+                    "card_id": saved_card.card_id,
+                    "status": "run_not_open",
+                    "message": "This run is no longer open.",
+                }));
+            }
+            if move_state.late_no_hold && saved_card.card_kind != "late_no" {
+                return Ok(json!({
+                    "run_id": saved_card.run_id,
+                    "card_id": saved_card.card_id,
+                    "status": "late_no_hold",
+                    "message": "Finish the late-no choice (Stop it or Let it finish) first.",
+                }));
+            }
+
+            // 1. Non-flow app cards: dispatch strictly through `resolve_app_card_action` inside
+            //    ONE atomic `IMMEDIATE` transaction so state mutation, durable action receipt, and
+            //    card closure either all commit or all roll back together.
+            if saved_card.card_kind != "flow_question" {
+                let Some(action) = resolve_app_card_action(&saved_card.card_kind, &p.button_id)
+                else {
+                    return Ok(json!({
+                        "run_id": saved_card.run_id,
+                        "card_id": saved_card.card_id,
+                        "status": "unknown_button",
+                        "message": "That button is not valid for this card.",
+                    }));
+                };
+                let action_id = format!("act:{}:{}", saved_card.card_id, uuid::Uuid::new_v4());
+                let applied_status = global_run_locks().with_lock(
+                    &saved_card.run_id,
+                    || -> Result<Option<&'static str>> {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        let (status, consumed): (&'static str, i64) = match action {
+                            AppCardAction::EndTheRun => {
+                                let mut st = one_move::load_state(&tx, &saved_card.run_id)?;
+                                st.stopped_by_person = true;
+                                st.late_no_hold = false;
+                                st.pending_report = None;
+                                one_move::save_state(&tx, &st, &now)?;
+                                ("action_applied", 1)
+                            }
+                            AppCardAction::LateNoStopIt => {
+                                let drv_st = driver::load_driver_state(&tx, &saved_card.run_id)?;
+                                let stopped_report = json!({
+                                    "computer": saved_card.computer,
+                                    "run_id": saved_card.run_id,
+                                    "flow": saved_card.flow,
+                                    "version": saved_card.version,
+                                    "block": drv_st.as_ref().map(|s| s.block_id.as_str()).unwrap_or(""),
+                                    "number": drv_st.as_ref().map(|s| s.block_number).unwrap_or(1),
+                                    "result": "stopped",
+                                    "state": drv_st.as_ref().map(|s| Value::Object(s.state.clone())).unwrap_or_else(|| json!({})),
+                                })
+                                .to_string();
+                                let mut st = one_move::load_state(&tx, &saved_card.run_id)?;
+                                st.late_no_stop_pressed = true;
+                                st.late_no_hold = false;
+                                if !st.stopped_by_person {
+                                    st.pending_report = Some(stopped_report);
+                                }
+                                one_move::save_state(&tx, &st, &now)?;
+                                ("action_applied", 1)
+                            }
+                            AppCardAction::LateNoLetItFinish => {
+                                let mut st = one_move::load_state(&tx, &saved_card.run_id)?;
+                                st.late_no_hold = false;
+                                one_move::save_state(&tx, &st, &now)?;
+                                ("action_applied", 1)
+                            }
+                            AppCardAction::TakeItAsItIs => {
+                                let live_pts = open_points::list_points(&tx, &saved_card.run_id)?;
+                                let live_snaps: Vec<OpenPointSnapshot> = live_pts
+                                    .iter()
+                                    .filter(|pt| pt.is_open())
+                                    .map(|pt| OpenPointSnapshot {
+                                        point_id: pt.point_id.clone(),
+                                        kind: pt.kind,
+                                        version: pt.subject_version,
+                                    })
+                                    .collect();
+                                let unseen = live_snaps
+                                    .iter()
+                                    .any(|lp| !saved_card.shown_open_points.contains(lp));
+                                if unseen {
+                                    return Ok(None);
+                                }
+                                for sp in &saved_card.shown_open_points {
+                                    let is_showable = live_pts
+                                        .iter()
+                                        .any(|lp| lp.point_id == sp.point_id && lp.showable);
+                                    if !is_showable {
+                                        continue;
+                                    }
+                                    if sp.kind == OpenPointKind::UnreadableMessage {
+                                        tx.execute(
+                                            "UPDATE blocks_v1_open_points
+                                             SET settled_for_good = 1
+                                             WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
+                                            params![saved_card.run_id, sp.point_id],
+                                        )?;
+                                    } else {
+                                        tx.execute(
+                                            "UPDATE blocks_v1_open_points
+                                             SET settled_for_version = subject_version
+                                             WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
+                                            params![saved_card.run_id, sp.point_id],
+                                        )?;
+                                    }
+                                }
+                                ("action_applied", 1)
+                            }
+                            AppCardAction::WorkOnItAgain => {
+                                if let Some(mut drv_st) =
+                                    driver::load_driver_state(&tx, &saved_card.run_id)?
+                                {
+                                    drv_st.pending_end_result = None;
+                                    driver::save_driver_state_in_tx(&tx, &drv_st, &now)?;
+                                }
+                                ("action_applied", 1)
+                            }
+                            AppCardAction::GoOnWithoutIt => {
+                                // Settles open unreadable-message points shown on this card.
+                                for sp in &saved_card.shown_open_points {
+                                    if sp.kind == OpenPointKind::UnreadableMessage {
+                                        tx.execute(
+                                            "UPDATE blocks_v1_open_points
+                                             SET settled_for_good = 1
+                                             WHERE run_id = ?1 AND point_id = ?2",
+                                            params![saved_card.run_id, sp.point_id],
+                                        )?;
+                                    }
+                                }
+                                ("action_applied", 1)
+                            }
+                            AppCardAction::LookAgain
+                            | AppCardAction::TryAgain
+                            | AppCardAction::ChooseAnotherAi
+                            | AppCardAction::UseSameModelFresh
+                            | AppCardAction::LetSameAiCheck
+                            | AppCardAction::WaitForAi => ("action_queued", 0),
+                        };
+                        tx.execute(
+                            "INSERT INTO blocks_v1_card_actions (
+                                action_id, run_id, card_id, card_kind, action, consumed, created_at
+                            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![
+                                action_id,
+                                saved_card.run_id,
+                                saved_card.card_id,
+                                saved_card.card_kind,
+                                action.as_str(),
+                                consumed,
+                                now,
+                            ],
+                        )?;
+                        tx.execute(
+                            "UPDATE blocks_v1_open_cards
+                             SET answered = 1, answered_choice = ?2, answered_at = ?3
+                             WHERE card_id = ?1",
+                            params![saved_card.card_id, p.button_id, now],
+                        )?;
+                        tx.commit()?;
+                        Ok(Some(status))
+                    },
+                )?;
+                let Some(status) = applied_status else {
+                    return Ok(json!({
+                        "run_id": saved_card.run_id,
+                        "card_id": saved_card.card_id,
+                        "status": "void_reask",
+                        "message": "New open points appeared while this card was open; please review again.",
+                    }));
+                };
+                return Ok(json!({
+                    "run_id": saved_card.run_id,
+                    "card_id": saved_card.card_id,
+                    "action_id": action_id,
+                    "status": status,
+                    "action": action.as_str(),
+                    "message": format!("Action `{}` recorded.", action.as_str()),
+                }));
+            }
+
+            // 2. Flow question card: validate button, tick permission, and words permission
+            //    strictly against the daemon's saved card.
+            let Some(btn) = saved_card.buttons.iter().find(|b| b.id == p.button_id) else {
+                return Ok(json!({
+                    "run_id": saved_card.run_id,
+                    "card_id": saved_card.card_id,
+                    "status": "unknown_button",
+                    "message": "That choice is not offered on this card.",
+                }));
+            };
+            if p.tick_checked && !saved_card.offers_tick {
+                return Ok(json!({
+                    "run_id": saved_card.run_id,
+                    "card_id": saved_card.card_id,
+                    "status": "tick_not_offered",
+                    "message": "This card does not offer a tick box.",
+                }));
+            }
+            let raw_words_opt = p.words.as_deref().filter(|w| !w.trim().is_empty());
+            if raw_words_opt.is_some() && btn.takes_words == "none" {
+                return Ok(json!({
+                    "run_id": saved_card.run_id,
+                    "card_id": saved_card.card_id,
+                    "status": "words_not_allowed",
+                    "message": "This choice does not take words.",
+                }));
+            }
+            if btn.takes_words == "must_be_filled" && raw_words_opt.is_none() {
+                return Ok(json!({
+                    "run_id": saved_card.run_id,
+                    "card_id": saved_card.card_id,
+                    "status": "words_required",
+                    "message": "Please write your direction before choosing this option.",
+                }));
+            }
+            if (btn.is_yes || p.tick_checked) && !saved_card.work_showable {
+                return Ok(json!({
+                    "run_id": saved_card.run_id,
+                    "card_id": saved_card.card_id,
+                    "question_id": saved_card.question_id,
+                    "status": "refused_unshowable",
+                    "message": "This work cannot be shown and cannot be accepted.",
+                }));
+            }
+
+            // Read LIVE work snapshot (from disk / store) and LIVE open points at THIS moment.
+            let live_open_points: Vec<OpenPointSnapshot> =
+                open_points::list_points(conn, &saved_card.run_id)?
                     .into_iter()
                     .filter(|pt| pt.is_open())
-                    .map(|pt| approvals::OpenPointSnapshot {
+                    .map(|pt| OpenPointSnapshot {
                         point_id: pt.point_id,
                         kind: pt.kind,
                         version: pt.subject_version,
                     })
                     .collect();
+            let live_snap_opt = self.read_live_work_snapshot(
+                conn,
+                &saved_card.run_id,
+                &saved_card.reads,
+                &saved_card.tracked_files,
+            )?;
+            let (live_ver, live_dig) = match live_snap_opt {
+                Some((v, d)) => (v, d),
+                None if btn.is_yes || p.tick_checked => {
+                    return Ok(json!({
+                        "run_id": saved_card.run_id,
+                        "card_id": saved_card.card_id,
+                        "question_id": saved_card.question_id,
+                        "status": "void_reask",
+                        "message": "The current work could not be verified; please review the card again.",
+                    }));
+                }
+                None => (saved_card.shown_version, saved_card.shown_digest.clone()),
+            };
+
             let card = ShownCard {
-                run_id: p.run_id.clone(),
-                question_id: p.question_id.clone(),
-                step_id: p.step_id.clone(),
-                shown_version: p.shown_version,
-                shown_digest: p.shown_digest.clone(),
-                work_showable: p.work_showable,
-                open_points: shown_open_points,
+                run_id: saved_card.run_id.clone(),
+                question_id: saved_card.question_id.clone(),
+                step_id: saved_card.step_id.clone(),
+                shown_version: saved_card.shown_version,
+                shown_digest: saved_card.shown_digest.clone(),
+                work_showable: saved_card.work_showable,
+                open_points: saved_card.shown_open_points.clone(),
                 is_points_card: false,
                 tick_default: false,
             };
             let live = LiveWorkSnapshot {
-                version: p.live_version.unwrap_or(p.shown_version),
-                digest: p.live_digest.unwrap_or_else(|| p.shown_digest.clone()),
+                version: live_ver,
+                digest: live_dig,
                 open_points: live_open_points,
             };
             let ans = CardAnswer {
-                question_id: p.question_id.clone(),
-                choice: p.choice.clone(),
-                is_yes: p.is_yes,
+                question_id: saved_card.question_id.clone(),
+                choice: btn.id.clone(),
+                is_yes: btn.is_yes,
                 tick_checked: p.tick_checked,
-                words: cleaned_words.clone(),
+                // Keep the person's own words as written in the app's local store; outbound
+                // `blocks_v1_pending_words` is cleaned with daemon's `privs`.
+                words: raw_words_opt.map(str::to_owned),
                 answered_by: Answerer::Person,
                 opens_new_point: false,
             };
-            let next_step = if p.next_step.is_empty() {
-                "next"
-            } else {
-                p.next_step.as_str()
-            };
-            let outcome =
-                approvals::validate_and_record_answer(conn, &card, &ans, &live, next_step, &now)?;
-            let content_changed_before_handling =
-                matches!(outcome, AnswerOutcome::VoidReask { .. });
-            if matches!(
-                outcome,
-                AnswerOutcome::Accepted { .. } | AnswerOutcome::VoidReask { .. }
-            ) {
-                if let Some(words) = cleaned_words.as_deref() {
-                    let _ = choice_with_words::handle_choice_with_words(
-                        conn,
-                        &p.run_id,
-                        &format!("w:{}:{}", p.question_id, uuid::Uuid::new_v4()),
-                        &p.question_id,
-                        &p.choice,
-                        !p.is_yes,
-                        WordsRequirement::MayStayEmpty,
-                        Some(words),
-                        Answerer::Person,
-                        content_changed_before_handling,
-                        &p.private_values,
-                        &now,
-                    )?;
+
+            // ONE atomic `IMMEDIATE` transaction for answer + open-point tick settlement +
+            // pending words (cleaned) + card answered + driver cursor transition!
+            let outcome = global_run_locks().with_lock(&saved_card.run_id, || -> Result<AnswerOutcome> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let out = approvals::validate_and_record_answer(
+                    &tx,
+                    &card,
+                    &ans,
+                    &live,
+                    &btn.next_step,
+                    &now,
+                )?;
+                match &out {
+                    AnswerOutcome::Accepted {
+                        settled_point_ids, ..
+                    } => {
+                        for pid in settled_point_ids {
+                            tx.execute(
+                                "UPDATE blocks_v1_open_points
+                                 SET settled_for_version = subject_version
+                                 WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
+                                params![saved_card.run_id, pid],
+                            )?;
+                        }
+                        if let Some(raw_w) = raw_words_opt {
+                            let wid = format!("w:{}:{}", saved_card.question_id, uuid::Uuid::new_v4());
+                            let _ = choice_with_words::save_pending_words_in_tx(
+                                &tx,
+                                &saved_card.run_id,
+                                &wid,
+                                &saved_card.question_id,
+                                &btn.id,
+                                raw_w,
+                                &privs,
+                                &now,
+                            )?;
+                        }
+                        let settled_json = serde_json::to_string(settled_point_ids).map_err(|e| {
+                            WorkflowError::invalid(format!("serialize settled points: {e}"))
+                        })?;
+                        tx.execute(
+                            "UPDATE blocks_v1_open_cards
+                             SET answered = 1, answered_choice = ?2, answered_is_no = ?3,
+                                 answered_words = ?4, settled_point_ids_json = ?5, answered_at = ?6
+                             WHERE card_id = ?1",
+                            params![
+                                saved_card.card_id,
+                                btn.id,
+                                i64::from(btn.is_no),
+                                raw_words_opt,
+                                settled_json,
+                                now,
+                            ],
+                        )?;
+                        if let Some(mut drv_st) =
+                            driver::load_driver_state(&tx, &saved_card.run_id)?
+                        {
+                            drv_st.last_chosen_option = Some(btn.id.clone());
+                            if let Some(top) = drv_st.frames.last_mut() {
+                                top.stage_id = btn.next_step.clone();
+                            }
+                            driver::save_driver_state_in_tx(&tx, &drv_st, &now)?;
+                        }
+                        tx.commit()?;
+                    }
+                    AnswerOutcome::VoidReask { .. } if btn.is_no => {
+                        if let Some(raw_w) = raw_words_opt {
+                            let cleaned = safety::scan_and_clean(raw_w, &privs)
+                                .map_err(|e| WorkflowError::invalid(e.reason))?
+                                .text;
+                            let wish_id = format!(
+                                "no-words:{}:{}",
+                                saved_card.question_id,
+                                uuid::Uuid::new_v4()
+                            );
+                            refusals::record_no_to_text(
+                                &tx,
+                                &saved_card.run_id,
+                                &saved_card.question_id,
+                                &cleaned,
+                                &now,
+                            )?;
+                            tx.execute(
+                                "INSERT OR REPLACE INTO blocks_v1_wishes (
+                                    run_id, wish_id, words, forbids, as_info_only, task_settled, created_at
+                                ) VALUES (?1, ?2, ?3, NULL, 0, 0, ?4)",
+                                params![saved_card.run_id, wish_id, cleaned, now],
+                            )?;
+                            tx.commit()?;
+                        }
+                    }
+                    _ => {}
                 }
-            }
-            let status = match &outcome {
-                AnswerOutcome::Accepted { .. } => "accepted",
-                AnswerOutcome::VoidReask { .. } => "void_reask",
-                AnswerOutcome::RefusedUnshowable => "refused_unshowable",
-                AnswerOutcome::RefusedNeedsPerson { .. } => "refused_needs_person",
+                Ok(out)
+            })?;
+
+            let (status, message) = match &outcome {
+                AnswerOutcome::Accepted { .. } => ("accepted", "Answer recorded."),
+                AnswerOutcome::VoidReask { .. } => (
+                    "void_reask",
+                    "The work or open points changed while this card was open; please review again.",
+                ),
+                AnswerOutcome::RefusedUnshowable => (
+                    "refused_unshowable",
+                    "This work cannot be shown and cannot be accepted.",
+                ),
+                AnswerOutcome::RefusedNeedsPerson { .. } => (
+                    "refused_needs_person",
+                    "This choice requires the person to answer.",
+                ),
             };
             Ok(json!({
-                "run_id": p.run_id,
-                "question_id": p.question_id,
+                "run_id": saved_card.run_id,
+                "card_id": saved_card.card_id,
+                "question_id": saved_card.question_id,
                 "status": status,
+                "message": message,
             }))
         })
     }
@@ -347,14 +1153,18 @@ impl Workflows {
         })
     }
 
-    /// `blocks_v1.report`: builds the local end-report payload for `run_id` from durable saved
-    /// results (`partial_steps`), open points, and local recovery state.
+    /// `blocks_v1.report`: builds the local end-report payload for `run_id`.
+    /// Never reports an unknown run as `"open"`.
     pub fn blocks_v1_report(&self, raw: Value) -> Result<Value> {
         let p: ReportParams = serde_json::from_value(raw)
             .map_err(|e| WorkflowError::invalid(format!("invalid blocks_v1.report params: {e}")))?;
         self.read(|conn| {
-            let local_state = restart_recovery::get_local_run_state(conn, &p.run_id)?
-                .unwrap_or(LocalRunState::Open);
+            let Some(local_state) = restart_recovery::get_local_run_state(conn, &p.run_id)? else {
+                return Err(WorkflowError::invalid(format!(
+                    "unknown blocks.v1 run `{}`",
+                    p.run_id
+                )));
+            };
             let partial_steps: Vec<String> = safety::list_partial_steps(conn, &p.run_id)?
                 .into_iter()
                 .map(|s| s.step_id)
@@ -391,26 +1201,170 @@ impl Workflows {
         })
     }
 
-    /// `blocks_v1.late_no`: applies late-No semantics via [`one_move::apply_late_no`] (either
-    /// reverting an unbegun yes or holding for "Stop it" / "Let it finish").
+    /// `blocks_v1.late_no`: applies late-No semantics against the daemon's own record of the MOST
+    /// RECENT answered onward (`!is_no`) flow question for `run_id` in ONE atomic transaction.
     pub fn blocks_v1_late_no(&self, raw: Value) -> Result<Value> {
         let p: LateNoParams = serde_json::from_value(raw).map_err(|e| {
             WorkflowError::invalid(format!("invalid blocks_v1.late_no params: {e}"))
         })?;
         let now = now_iso();
-        let outcome = self.with_conn_mut(|conn| {
-            one_move::apply_late_no(conn, &p.run_id, p.last_question_id.as_deref(), &now)
-        })?;
-        match outcome {
-            one_move::LateNoOutcome::RevertedToQuestionWithNo => Ok(json!({
-                "run_id": p.run_id,
-                "outcome": "reverted_to_question_with_no",
-            })),
-            one_move::LateNoOutcome::HeldForPersonDecision { .. } => Ok(json!({
-                "run_id": p.run_id,
-                "outcome": "held_for_person_decision",
-            })),
-        }
+        let privs = self.daemon_private_values();
+
+        self.with_conn_mut(|conn| {
+            let local_state = restart_recovery::get_local_run_state(conn, &p.run_id)?;
+            let move_st = one_move::load_state(conn, &p.run_id)?;
+            if local_state != Some(LocalRunState::Open)
+                || move_st.stopped_by_person
+                || move_st.late_no_stop_pressed
+            {
+                return Ok(json!({
+                    "run_id": p.run_id,
+                    "outcome": "run_not_open",
+                }));
+            }
+            let Some(last_card) = load_last_answered_onward_card(conn, &p.run_id)? else {
+                return Ok(json!({
+                    "run_id": p.run_id,
+                    "outcome": "no_previous_answer",
+                }));
+            };
+
+            match move_st.begun {
+                BegunState::NotBegun => {
+                    // ONE atomic `IMMEDIATE` transaction: clear unsent report, delete last answer,
+                    // record durable refusal, reopen settled points, convert withdrawn words to an
+                    // info-only wish, restore previous driver state, and reopen the card!
+                    global_run_locks().with_lock(&p.run_id, || -> Result<()> {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        let mut st = one_move::load_state(&tx, &p.run_id)?;
+                        if !st.report_in_flight {
+                            st.pending_report = None;
+                        }
+                        one_move::save_state(&tx, &st, &now)?;
+                        tx.execute(
+                            "DELETE FROM blocks_v1_answers WHERE run_id = ?1 AND question_id = ?2",
+                            params![p.run_id, last_card.question_id],
+                        )?;
+                        refusals::record_no_to_text(
+                            &tx,
+                            &p.run_id,
+                            &last_card.question_id,
+                            &last_card.shown_digest,
+                            &now,
+                        )?;
+                        if let Some(settled_raw) = last_card.settled_point_ids_json.as_deref() {
+                            let ids: Vec<String> =
+                                serde_json::from_str(settled_raw).unwrap_or_default();
+                            for pid in ids {
+                                tx.execute(
+                                    "UPDATE blocks_v1_open_points
+                                     SET settled_for_version = NULL, settled_for_good = 0
+                                     WHERE run_id = ?1 AND point_id = ?2",
+                                    params![p.run_id, pid],
+                                )?;
+                            }
+                        }
+                        if let Some(withdrawn_w) = last_card.answered_words.as_deref() {
+                            // Remove withdrawn words from pending AI instructions so they NEVER
+                            // reach an AI step as instructions; keep them only as an info-only wish.
+                            tx.execute(
+                                "DELETE FROM blocks_v1_pending_words
+                                 WHERE run_id = ?1 AND question_id = ?2",
+                                params![p.run_id, last_card.question_id],
+                            )?;
+                            let cleaned = safety::scan_and_clean(withdrawn_w, &privs)
+                                .map_err(|e| WorkflowError::invalid(e.reason))?
+                                .text;
+                            let info_wish_id = format!(
+                                "withdrawn-words:{}:{}",
+                                last_card.question_id,
+                                uuid::Uuid::new_v4()
+                            );
+                            tx.execute(
+                                "INSERT OR REPLACE INTO blocks_v1_wishes (
+                                    run_id, wish_id, words, forbids, as_info_only, task_settled, created_at
+                                ) VALUES (?1, ?2, ?3, NULL, 1, 0, ?4)",
+                                params![p.run_id, info_wish_id, cleaned, now],
+                            )?;
+                        }
+                        if let Some(prev_raw) = last_card.previous_driver_state_json.as_deref() {
+                            if let Ok(prev_st) = serde_json::from_str::<PersistedDriverState>(prev_raw)
+                            {
+                                driver::save_driver_state_in_tx(&tx, &prev_st, &now)?;
+                            }
+                        }
+                        // Supersede any newer unanswered card so only the reopened card is active.
+                        tx.execute(
+                            "UPDATE blocks_v1_open_cards
+                             SET answered = 1, answered_choice = '__superseded__', answered_at = ?2
+                             WHERE run_id = ?1 AND answered = 0 AND card_id != ?3",
+                            params![p.run_id, now, last_card.card_id],
+                        )?;
+                        tx.execute(
+                            "UPDATE blocks_v1_open_cards
+                             SET answered = 0, answered_choice = NULL, answered_is_no = 0,
+                                 answered_words = NULL, settled_point_ids_json = NULL, answered_at = NULL
+                             WHERE card_id = ?1",
+                            params![last_card.card_id],
+                        )?;
+                        tx.commit()?;
+                        Ok(())
+                    })?;
+                    Ok(json!({
+                        "run_id": p.run_id,
+                        "reopened_card_id": last_card.card_id,
+                        "outcome": "reverted_to_question_with_no",
+                    }))
+                }
+                what_begun => {
+                    let report_may_be_out =
+                        matches!(what_begun, BegunState::ReportMayHaveGoneOut { .. });
+                    let late_card_id = format!("late-no:{}:{}", p.run_id, uuid::Uuid::new_v4());
+                    global_run_locks().with_lock(&p.run_id, || -> Result<()> {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        let mut st = one_move::load_state(&tx, &p.run_id)?;
+                        st.late_no_hold = true;
+                        one_move::save_state(&tx, &st, &now)?;
+                        tx.execute(
+                            "UPDATE blocks_v1_open_cards
+                             SET answered = 1, answered_choice = '__superseded__', answered_at = ?2
+                             WHERE run_id = ?1 AND answered = 0",
+                            params![p.run_id, now],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO blocks_v1_open_cards (
+                                card_id, run_id, card_kind, question_id, step_id,
+                                computer, flow, version, reads_json, tracked_files_json,
+                                shown_version, shown_digest, shown_open_points_json, work_showable,
+                                offers_tick, buttons_json, previous_driver_state_json,
+                                settled_point_ids_json, answered, answered_choice, answered_is_no,
+                                answered_words, answered_at, created_at
+                            ) VALUES (
+                                ?1, ?2, 'late_no', 'late_no', 'late_no',
+                                ?3, ?4, ?5, '[]', '[]', 0, '', '[]', 1, 0, '[]',
+                                NULL, NULL, 0, NULL, 0, NULL, NULL, ?6
+                            )",
+                            params![
+                                late_card_id,
+                                p.run_id,
+                                last_card.computer,
+                                last_card.flow,
+                                last_card.version,
+                                now,
+                            ],
+                        )?;
+                        tx.commit()?;
+                        Ok(())
+                    })?;
+                    Ok(json!({
+                        "run_id": p.run_id,
+                        "card_id": late_card_id,
+                        "report_may_be_out": report_may_be_out,
+                        "outcome": "held_for_person_decision",
+                    }))
+                }
+            }
+        })
     }
 
     /// `blocks_v1.check_text`: fetches the exact cleaned check text saved for `(run_id, step_id,
@@ -420,14 +1374,13 @@ impl Workflows {
             WorkflowError::invalid(format!("invalid blocks_v1.check_text params: {e}"))
         })?;
         self.read(|conn| {
-            let row: Option<(String, bool)> =
-                rusqlite::OptionalExtension::optional(conn.query_row(
-                    "SELECT text, is_only_a_part
+            let row: Option<(String, bool)> = OptionalExtension::optional(conn.query_row(
+                "SELECT text, is_only_a_part
                  FROM blocks_v1_texts
                  WHERE run_id = ?1 AND step_id = ?2 AND version = ?3",
-                    params![p.run_id, p.step_id, i64::from(p.version)],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
-                ))?;
+                params![p.run_id, p.step_id, i64::from(p.version)],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+            ))?;
             match row {
                 Some((text, is_only_a_part)) => Ok(json!({
                     "run_id": p.run_id,

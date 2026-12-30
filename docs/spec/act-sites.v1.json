@@ -7205,6 +7205,46 @@
       "site": "conn.execute("
     },
     {
+      "count": 8,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_answer",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_consume_card_action",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 8,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_late_no",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_open_card",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/step_progress.rs",
