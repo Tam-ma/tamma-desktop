@@ -130,6 +130,7 @@ pub enum RunnerStepOutcome {
 }
 
 /// Stateful piece-1 block runner bound to a SQLite connection and an external observer sink.
+#[derive(Debug)]
 pub struct BlockRunner<'a> {
     conn: &'a mut Connection,
     supported_piece: u32,
@@ -170,10 +171,12 @@ impl<'a> BlockRunner<'a> {
     }
 
     /// Validates a flow JSON against this runner's `supported_piece` before anything starts.
-    pub fn validate_flow(&self, flow_json: &Value) -> std::result::Result<(), RunnerStepOutcome> {
+    /// Returns `None` when valid, or `Some(RunnerStepOutcome::ValidationRejected { .. })` when
+    /// refused.
+    pub fn validate_flow(&self, flow_json: &Value) -> Option<RunnerStepOutcome> {
         match validator::validate_flow_for_piece(flow_json, self.supported_piece) {
-            Ok(()) => Ok(()),
-            Err(err) => Err(RunnerStepOutcome::ValidationRejected {
+            Ok(()) => None,
+            Err(err) => Some(RunnerStepOutcome::ValidationRejected {
                 code: err.code,
                 message: err.message,
             }),
