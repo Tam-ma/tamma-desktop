@@ -324,7 +324,11 @@ pub fn save_driver_state_in_tx(
     Ok(())
 }
 
-fn save_driver_state(conn: &mut Connection, st: &PersistedDriverState, now: &str) -> Result<()> {
+pub fn save_driver_state(
+    conn: &mut Connection,
+    st: &PersistedDriverState,
+    now: &str,
+) -> Result<()> {
     global_run_locks().with_lock(&st.run_id, || -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         save_driver_state_in_tx(&tx, st, now)?;
@@ -793,20 +797,18 @@ impl<'a> BlockDriver<'a> {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             for (action_id, action) in &rows {
-                match action.as_str() {
-                    "go_on" => {
-                        if let Some(mut st) = load_driver_state(&tx, run_id)? {
+                if let Some(mut st) = load_driver_state(&tx, run_id)? {
+                    match action.as_str() {
+                        "go_on" => {
                             st.loops.clear();
-                            save_driver_state_in_tx(&tx, &st, now)?;
                         }
-                    }
-                    "work_on_it_again" => {
-                        if let Some(mut st) = load_driver_state(&tx, run_id)? {
+                        "work_on_it_again" => {
                             st.pending_end_result = None;
-                            save_driver_state_in_tx(&tx, &st, now)?;
                         }
+                        _ => {}
                     }
-                    _ => {}
+                    st.last_chosen_option = Some(action.clone());
+                    save_driver_state_in_tx(&tx, &st, now)?;
                 }
                 tx.execute(
                     "UPDATE blocks_v1_card_actions SET consumed = 1 WHERE action_id = ?1",
@@ -826,11 +828,11 @@ impl<'a> BlockDriver<'a> {
     /// `blocks_v1_open_cards` and returns [`DriverOutcome::WaitingForCard`] so the real window or
     /// caller answers exclusively through `blocks_v1.answer`.
     #[allow(clippy::too_many_arguments)]
-    pub fn step_once_interactive(
+    pub fn step_once_interactive<P: DriverPort>(
         &mut self,
         block: &ServerBlock,
         st: &mut PersistedDriverState,
-        port: &mut dyn DriverPort,
+        port: &mut P,
         tracked_files: &[String],
         private_values: &[String],
         server_caps: ServerCapabilitiesState,
@@ -838,6 +840,7 @@ impl<'a> BlockDriver<'a> {
         old_ai_confirmed_gone: bool,
         now: &str,
     ) -> Result<DriverOutcome> {
+        let _ = self.apply_pending_card_actions(&block.run_id, now)?;
         if let Some(end_word) = st.pending_end_result.clone() {
             return self.finish_block_with_result(block, st, &end_word, private_values, now);
         }
@@ -865,7 +868,7 @@ impl<'a> BlockDriver<'a> {
             );
         }
 
-        let canonical_step = Self::canonical_step_name(&st.block_id, &top_frame);
+        let canonical_step = Self::canonical_step_name(st, &top_frame);
         let gate_blocked = {
             let mut runner =
                 BlockRunner::with_piece_and_faults(self.conn, self.supported_piece, self.faults);
@@ -933,11 +936,9 @@ impl<'a> BlockDriver<'a> {
         let cleaned_display =
             super::safety::clean_json_value_everywhere(&raw_display, private_values)?;
         let buttons = Self::extract_ask_buttons(stage, text_entry);
-        let offers_tick = !open_points::list_points(self.conn, &block.run_id)?
+        let offers_tick = open_points::list_points(self.conn, &block.run_id)?
             .into_iter()
-            .filter(|p| p.is_open())
-            .collect::<Vec<_>>()
-            .is_empty();
+            .any(|p| p.is_open());
         let card_id = format!("card:{}:{}:{}", block.run_id, qid, uuid::Uuid::new_v4());
         let block_json = serde_json::to_string(block)
             .map_err(|e| WorkflowError::invalid(format!("serialize block: {e}")))?;

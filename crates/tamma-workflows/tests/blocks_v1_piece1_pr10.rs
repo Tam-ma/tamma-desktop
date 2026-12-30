@@ -526,7 +526,10 @@ async fn end_to_end_via_real_blocks_v1_answer_with_file_change_and_stop_it_with_
     std::fs::write(&draft_file, "Initial draft on disk").unwrap();
     let tracked = vec![draft_file.to_string_lossy().into_owned()];
 
-    let cfg = tamma_workflows::WorkflowsConfig::for_dir(tmp.path().to_path_buf());
+    let cfg = tamma_workflows::WorkflowsConfig::new(
+        tmp.path().to_path_buf(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
     let wf = tamma_workflows::Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
 
     let run_id = Uuid::new_v4().to_string();
@@ -569,7 +572,7 @@ async fn end_to_end_via_real_blocks_v1_answer_with_file_change_and_stop_it_with_
                 let mut conn = Connection::open(&db_path).unwrap();
                 let mut drv =
                     BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
-                let mut st = drv.init_or_resume_block(&block, "t0").unwrap();
+                let mut st = drv.init_or_resume_block(&block, "t0").unwrap().unwrap();
                 drv.step_once_interactive(
                     &block,
                     &mut st,
@@ -684,10 +687,10 @@ async fn end_to_end_via_real_blocks_v1_answer_with_file_change_and_stop_it_with_
         restart_recovery::upsert_local_run(&mut conn, &stop_run_id, LocalRunState::Open, "t0")
             .unwrap();
         let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
-        let mut st = drv.init_or_resume_block(&stop_blk, "t0").unwrap();
+        let mut st = drv.init_or_resume_block(&stop_blk, "t0").unwrap().unwrap();
         st.state
             .insert("extra_local_field".into(), json!("value-1"));
-        driver::save_driver_state(&conn, &st, "t0").unwrap();
+        driver::save_driver_state(&mut conn, &st, "t0").unwrap();
     }
     let cid = wf
         .blocks_v1_open_card(tamma_workflows::blocks_v1::service_ipc::OpenCardSpec {

@@ -160,22 +160,22 @@ fn where_returned_blocks_pass_same_validation_gate_and_mismatched_number_is_reje
     }
 }
 
+fn open_wf(dir: &std::path::Path) -> tamma_workflows::Workflows {
+    let cfg = tamma_workflows::WorkflowsConfig::new(
+        dir.to_path_buf(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let wf = tamma_workflows::Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
+    wf.set_blocks_v1_private_values(vec!["priv-daemon-secret-42".to_owned()]);
+    wf
+}
+
 #[test]
 fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_and_full_late_no() {
     let tmp = tempfile::tempdir().unwrap();
     let draft_file = tmp.path().join("draft.md");
     std::fs::write(&draft_file, "Version 1 on disk").unwrap();
     let db_path = tmp.path().join("workflows.sqlite");
-
-    let open_wf = |dir: &std::path::Path| {
-        let cfg = tamma_workflows::WorkflowsConfig::new(
-            dir.to_path_buf(),
-            tamma_core::agent_pids::AgentPidRegistry::new(),
-        );
-        let wf = tamma_workflows::Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
-        wf.set_blocks_v1_private_values(vec!["priv-daemon-secret-42".to_owned()]);
-        wf
-    };
 
     let wf = open_wf(tmp.path());
 
@@ -206,7 +206,7 @@ fn daemon_owned_cards_enforce_real_disk_file_changes_open_points_single_answer_a
         let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
         let b1 = valid_block("run-9b", 1, "b1");
         let _ = drv.init_or_resume_block(&b1, "t0").unwrap();
-        let _ = safety::save_step_text(&mut conn, "run-9b", "b1/s_draft", "Draft v1", &[], "t0")
+        let _ = safety::save_cleaned_version(&conn, "run-9b", "b1/s_draft", "Draft v1", &[], "t0")
             .unwrap();
         open_points::save_step_work_and_points(
             &mut conn,
@@ -698,13 +698,13 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
                         "no": "no",
                         "routes": {
                             "yes": { "set": { "checked": true }, "end": "done" },
-                            "retry": { "count": "tries", "goto": "q_gate" },
+                            "retry": { "loop": "tries", "goto": "q_gate", "else": { "end": "limit_hit" } },
                             "no": { "end": "rejected" }
                         }
                     }
                 ],
                 "loops": {
-                    "tries": { "max": 2, "else": { "end": "limit_hit" } }
+                    "tries": { "max": 2 }
                 }
             }
         }),
@@ -730,7 +730,7 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
     let blk2 = make_counter_block("run-conc-2");
 
     // Open cards for both concurrent runs via `blocks_v1_open_card` with `block_json`.
-    let mut open_counter_card = |rid: &str, cid: &str, blk: &ServerBlock| {
+    let open_counter_card = |rid: &str, cid: &str, blk: &ServerBlock| {
         wf.blocks_v1_open_card(OpenCardSpec {
             card_id: cid.into(),
             run_id: rid.into(),
@@ -809,11 +809,18 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
             "normal no must record durable text refusal"
         );
     }
-    // Restore run-conc-2 frame so we can answer `yes` and prove refusal is cleared + block ends.
+    // Restore run-conc-2 active frame so we can answer `yes` and prove refusal is cleared + block ends.
     {
         let mut conn = Connection::open(&db_path).unwrap();
-        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
-        let _ = drv.init_or_resume_block(&blk2, "t2").unwrap();
+        let mut st = driver::load_driver_state(&conn, "run-conc-2")
+            .unwrap()
+            .unwrap();
+        st.pending_end_result = None;
+        st.frames = vec![driver::DriverFrame {
+            map_name: "inside".into(),
+            stage_id: "q_gate".into(),
+        }];
+        driver::save_driver_state(&mut conn, &st, "t2").unwrap();
     }
     let c2b = open_counter_card("run-conc-2", "c2-b", &blk2);
     assert_eq!(
@@ -857,7 +864,7 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
             .unwrap();
         let blk_lvl = make_counter_block("run-lvl");
         let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
-        let mut st = drv.init_or_resume_block(&blk_lvl, "t0").unwrap();
+        let mut st = drv.init_or_resume_block(&blk_lvl, "t0").unwrap().unwrap();
         struct LevelPort;
         impl driver::DriverPort for LevelPort {
             fn work_is_showable(&mut self, _: &str, _: &Value) -> bool {
@@ -953,9 +960,9 @@ fn pr9c_unified_answer_counters_block_end_concurrent_runs_refusals_and_behaviora
             .unwrap();
         let blk_b = make_counter_block("run-btns");
         let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
-        let mut st = drv.init_or_resume_block(&blk_b, "t0").unwrap();
+        let mut st = drv.init_or_resume_block(&blk_b, "t0").unwrap().unwrap();
         st.loops.insert("inside.tries".into(), 2);
-        driver::save_driver_state(&conn, &st, "t0").unwrap();
+        driver::save_driver_state(&mut conn, &st, "t0").unwrap();
     }
     let c426 = wf
         .blocks_v1_open_card(OpenCardSpec {

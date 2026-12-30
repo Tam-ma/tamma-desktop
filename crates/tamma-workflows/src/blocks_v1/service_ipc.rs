@@ -483,7 +483,7 @@ fn load_last_answered_onward_card(
              WHERE run_id = ?1
                AND card_kind = 'flow_question'
                AND answered = 1
-               AND answered_choice != '__superseded__'
+               AND answered_choice NOT IN ('__superseded__', '__void_reask__')
                AND answered_is_no = 0
              ORDER BY answered_at DESC, rowid DESC
              LIMIT 1",
@@ -688,6 +688,36 @@ fn reopen_card_with_fresh_snapshot_in_tx(
         .map(|st| serde_json::to_string(&st))
         .transpose()
         .map_err(|e| WorkflowError::invalid(format!("serialize driver state: {e}")))?;
+    // Refresh `offers_tick` and display JSON from the fresh live state so the replacement card
+    // never presents stale open-point / version metadata.
+    let fresh_offers_tick = if old.card_kind == "flow_question" {
+        !live_points.is_empty()
+    } else {
+        old.offers_tick
+    };
+    let mut display_val: Value =
+        serde_json::from_str(&old.card_display_json).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = display_val.as_object_mut() {
+        obj.insert("shown_version".into(), json!(shown_ver));
+        obj.insert("shown_digest".into(), json!(shown_dig));
+        obj.insert("open_points".into(), json!(stored_pts));
+        // Refresh sections from latest `reads` texts when available.
+        if !old.reads.is_empty() {
+            let mut refreshed_sections = Vec::new();
+            for step in &old.reads {
+                if let Some(saved) = safety::latest_version(tx, &old.run_id, step)? {
+                    refreshed_sections.push(json!({
+                        "heading": step,
+                        "body": saved.text,
+                    }));
+                }
+            }
+            if !refreshed_sections.is_empty() {
+                obj.insert("sections".into(), Value::Array(refreshed_sections));
+            }
+        }
+    }
+    let refreshed_display_json = display_val.to_string();
 
     tx.execute(
         "UPDATE blocks_v1_open_cards
@@ -724,10 +754,10 @@ fn reopen_card_with_fresh_snapshot_in_tx(
             shown_dig,
             pts_json,
             i64::from(effective_showable),
-            i64::from(old.offers_tick),
+            i64::from(fresh_offers_tick),
             buttons_json,
             old.block_json,
-            old.card_display_json,
+            refreshed_display_json,
             prev_state_json,
             now,
         ],
@@ -741,16 +771,6 @@ impl Workflows {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
-    }
-
-    fn read_live_work_snapshot(
-        &self,
-        conn: &Connection,
-        run_id: &str,
-        reads: &[String],
-        tracked_files: &[String],
-    ) -> Result<Option<(u32, String)>> {
-        compute_live_work_from_store_and_disk(conn, run_id, reads, tracked_files)
     }
 
     /// Lists unconsumed app-card directives queued for `run_id`.
@@ -1126,11 +1146,13 @@ impl Workflows {
                             }
                             AppCardAction::GoOnWithoutIt => {
                                 if saved_card.card_kind == "failed_step" {
-                                    safety::mark_step_partial(
+                                    let _ = safety::save_cleaned_version_with_part_flag(
                                         &tx,
                                         &saved_card.run_id,
                                         &saved_card.step_id,
-                                        "go_on_without_it",
+                                        "step skipped via Go on without it",
+                                        true,
+                                        &privs,
                                         &now,
                                     )?;
                                     if let Some(mut drv_st) =
@@ -1174,11 +1196,13 @@ impl Workflows {
                                 ("action_applied", 1)
                             }
                             AppCardAction::TakePart => {
-                                safety::mark_step_partial(
+                                let _ = safety::save_cleaned_version_with_part_flag(
                                     &tx,
                                     &saved_card.run_id,
                                     &saved_card.step_id,
-                                    "take_part",
+                                    "partial work accepted via Take the part",
+                                    true,
+                                    &privs,
                                     &now,
                                 )?;
                                 ("action_applied", 1)
@@ -1193,19 +1217,41 @@ impl Workflows {
                                 ("action_applied", 1)
                             }
                             AppCardAction::AllowOneStart => {
+                                // Key by `work_kind` (from card_display_json["work_kind"] or step_id)
+                                // to match `pre_start::decide_and_record_ai_start`.
+                                let work_kind = serde_json::from_str::<Value>(
+                                    &saved_card.card_display_json,
+                                )
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("work_kind")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                                .unwrap_or_else(|| saved_card.step_id.clone());
                                 refusals::grant_single_start_yes(
                                     &tx,
                                     &saved_card.run_id,
-                                    &saved_card.step_id,
+                                    &work_kind,
                                     &now,
                                 )?;
                                 ("action_applied", 1)
                             }
                             AppCardAction::RefuseStart => {
+                                let work_kind = serde_json::from_str::<Value>(
+                                    &saved_card.card_display_json,
+                                )
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("work_kind")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                                .unwrap_or_else(|| saved_card.step_id.clone());
                                 refusals::record_no_to_ai_start(
                                     &tx,
                                     &saved_card.run_id,
-                                    &saved_card.step_id,
+                                    &work_kind,
                                     "refused by person before AI start",
                                     &now,
                                 )?;
@@ -1308,71 +1354,82 @@ impl Workflows {
                 }));
             }
 
-            // Read LIVE work snapshot (from disk / store) and LIVE open points at THIS moment.
-            let live_open_points: Vec<OpenPointSnapshot> =
-                open_points::list_points(conn, &saved_card.run_id)?
-                    .into_iter()
-                    .filter(|pt| pt.is_open())
-                    .map(|pt| OpenPointSnapshot {
-                        point_id: pt.point_id,
-                        kind: pt.kind,
-                        version: pt.subject_version,
-                    })
-                    .collect();
-            let live_snap_opt = self.read_live_work_snapshot(
-                conn,
-                &saved_card.run_id,
-                &saved_card.reads,
-                &saved_card.tracked_files,
-            )?;
-            let (live_ver, live_dig) = match &live_snap_opt {
-                Some((v, d)) => (*v, d.clone()),
-                None if btn.is_yes || p.tick_checked => (
-                    saved_card.shown_version.saturating_add(1),
-                    "live-work-unavailable".to_owned(),
-                ),
-                None => (saved_card.shown_version, saved_card.shown_digest.clone()),
-            };
-
-            let card = ShownCard {
-                run_id: saved_card.run_id.clone(),
-                question_id: saved_card.question_id.clone(),
-                step_id: saved_card.step_id.clone(),
-                shown_version: saved_card.shown_version,
-                shown_digest: saved_card.shown_digest.clone(),
-                work_showable: saved_card.work_showable,
-                open_points: saved_card.shown_open_points.clone(),
-                is_points_card: false,
-                tick_default: false,
-            };
-            let live = LiveWorkSnapshot {
-                version: live_ver,
-                digest: live_dig,
-                open_points: live_open_points,
-            };
-            let ans = CardAnswer {
-                question_id: saved_card.question_id.clone(),
-                choice: btn.id.clone(),
-                is_yes: btn.is_yes,
-                tick_checked: p.tick_checked,
-                // Keep the person's own words as written in the app's local store; outbound
-                // `blocks_v1_pending_words` is cleaned with daemon's `privs`.
-                words: raw_words_opt.map(str::to_owned),
-                answered_by: Answerer::Person,
-                opens_new_point: false,
-            };
-
-            // ONE atomic `IMMEDIATE` transaction for answer + refusals + open-point tick
-            // settlement + pending words (cleaned) + card answered + FULL `compute_transition`
-            // driver state update (counters, resets, limits with `else`, state fields, block end)!
+            // Acquire the per-run lock and IMMEDIATE transaction BEFORE reading live open points,
+            // live work snapshot, and re-checking card/run status so concurrent mutations cannot
+            // race with approval validation or commit.
             let (outcome, new_card_id_opt) = global_run_locks().with_lock(
                 &saved_card.run_id,
                 || -> Result<(AnswerOutcome, Option<String>)> {
                     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let Some(locked_card) = load_open_card(&tx, &saved_card.card_id)? else {
+                        return Ok((
+                            AnswerOutcome::VoidReask {
+                                reason: "card_missing_under_lock",
+                            },
+                            None,
+                        ));
+                    };
+                    if locked_card.answered {
+                        return Ok((
+                            AnswerOutcome::VoidReask {
+                                reason: "card_already_answered_under_lock",
+                            },
+                            None,
+                        ));
+                    }
+                    let live_open_points: Vec<OpenPointSnapshot> =
+                        open_points::list_points(&tx, &locked_card.run_id)?
+                            .into_iter()
+                            .filter(|pt| pt.is_open())
+                            .map(|pt| OpenPointSnapshot {
+                                point_id: pt.point_id,
+                                kind: pt.kind,
+                                version: pt.subject_version,
+                            })
+                            .collect();
+                    let live_snap_opt = compute_live_work_from_store_and_disk(
+                        &tx,
+                        &locked_card.run_id,
+                        &locked_card.reads,
+                        &locked_card.tracked_files,
+                    )?;
+                    let (live_ver, live_dig) = match &live_snap_opt {
+                        Some((v, d)) => (*v, d.clone()),
+                        None if btn.is_yes || p.tick_checked => (
+                            locked_card.shown_version.saturating_add(1),
+                            "live-work-unavailable".to_owned(),
+                        ),
+                        None => (locked_card.shown_version, locked_card.shown_digest.clone()),
+                    };
+                    let card = ShownCard {
+                        run_id: locked_card.run_id.clone(),
+                        question_id: locked_card.question_id.clone(),
+                        step_id: locked_card.step_id.clone(),
+                        shown_version: locked_card.shown_version,
+                        shown_digest: locked_card.shown_digest.clone(),
+                        work_showable: locked_card.work_showable,
+                        open_points: locked_card.shown_open_points.clone(),
+                        is_points_card: false,
+                        tick_default: false,
+                    };
+                    let live = LiveWorkSnapshot {
+                        version: live_ver,
+                        digest: live_dig,
+                        open_points: live_open_points,
+                    };
+                    let ans = CardAnswer {
+                        question_id: locked_card.question_id.clone(),
+                        choice: btn.id.clone(),
+                        is_yes: btn.is_yes,
+                        tick_checked: p.tick_checked,
+                        words: raw_words_opt.map(str::to_owned),
+                        answered_by: Answerer::Person,
+                        opens_new_point: false,
+                    };
                     // Pre-compute full route transition when `block_json` + driver state exist.
-                    let drv_st_opt = driver::load_driver_state(&tx, &saved_card.run_id)?;
+                    let drv_st_opt = driver::load_driver_state(&tx, &locked_card.run_id)?;
                     let computed_transition: Option<(PersistedDriverState, String)> =
-                        match (&saved_card.block_json, &drv_st_opt) {
+                        match (&locked_card.block_json, &drv_st_opt) {
                             (Some(raw_blk), Some(drv_st)) => {
                                 let blk: ServerBlock =
                                     serde_json::from_str(raw_blk).map_err(|e| {
@@ -1683,8 +1740,16 @@ impl Workflows {
                                 st.pending_report = None;
                             }
                             one_move::save_state(&tx, &st, &now)?;
+                            // Delete ONLY the most recent visit's answer row so earlier visits'
+                            // history in `blocks_v1_answers` is preserved.
                             tx.execute(
-                                "DELETE FROM blocks_v1_answers WHERE run_id = ?1 AND question_id = ?2",
+                                "DELETE FROM blocks_v1_answers
+                                 WHERE rowid = (
+                                     SELECT rowid FROM blocks_v1_answers
+                                     WHERE run_id = ?1 AND question_id = ?2
+                                     ORDER BY answered_at DESC, rowid DESC
+                                     LIMIT 1
+                                 )",
                                 params![p.run_id, last_card.question_id],
                             )?;
                             refusals::record_no_to_text(
@@ -1714,7 +1779,12 @@ impl Workflows {
                             if let Some(withdrawn_w) = last_card.answered_words.as_deref() {
                                 tx.execute(
                                     "DELETE FROM blocks_v1_pending_words
-                                     WHERE run_id = ?1 AND question_id = ?2",
+                                     WHERE rowid = (
+                                         SELECT rowid FROM blocks_v1_pending_words
+                                         WHERE run_id = ?1 AND question_id = ?2
+                                         ORDER BY created_at DESC, rowid DESC
+                                         LIMIT 1
+                                     )",
                                     params![p.run_id, last_card.question_id],
                                 )?;
                                 let info_wish_id = format!(
