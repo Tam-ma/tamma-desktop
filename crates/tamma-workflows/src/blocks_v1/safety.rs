@@ -473,22 +473,43 @@ pub fn clean_json_value_everywhere(
 /// Looks up requested `sections` by their ORIGINAL (uncleaned) heading in `headings_in_work`,
 /// then cleans BOTH the heading and the matched body for display/storage.
 ///
-/// Returns a `Vec` preserving every requested section in order so two distinct headings that
-/// become equal after cleaning never swallow one another.
+/// Returns a `Vec` preserving every requested section in deterministic list order; if two
+/// distinct headings clean to the same text, subsequent occurrences receive a deterministic
+/// `" (2)"`, `" (3)"`, ... suffix (without reintroducing any private value) so neither swallows
+/// the other and the original uncleaned heading is never saved.
 pub fn lookup_and_clean_sections(
     sections_requested: &[&str],
     headings_in_work: &[(String, String)],
     private_values: &[String],
 ) -> Result<Vec<(String, Option<String>)>> {
     let mut out = Vec::with_capacity(sections_requested.len());
+    let mut seen_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for &orig_heading in sections_requested {
         let matched_body = headings_in_work
             .iter()
             .find(|(h, _)| h == orig_heading)
             .map(|(_, body)| body.as_str());
-        let clean_heading = scan_and_clean(orig_heading, private_values)
+        let base_heading = scan_and_clean(orig_heading, private_values)
             .map_err(|e| WorkflowError::invalid(e.reason))?
             .text;
+        let count = seen_counts.entry(base_heading.clone()).or_insert(0);
+        *count += 1;
+        let clean_heading = if *count == 1 {
+            base_heading
+        } else {
+            let mut n = *count;
+            let mut chosen: Option<String> = None;
+            for _ in 0..1024 {
+                let candidate = format!("{base_heading} ({n})");
+                if scan_and_clean(&candidate, private_values).is_ok_and(|c| c.redacted_count == 0) {
+                    chosen = Some(candidate);
+                    break;
+                }
+                n += 1;
+            }
+            chosen.unwrap_or_else(|| format!("{base_heading} {n}"))
+        };
         let clean_body = match matched_body {
             Some(body) => Some(
                 scan_and_clean(body, private_values)

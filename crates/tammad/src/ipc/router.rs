@@ -1027,7 +1027,7 @@ async fn dispatch(
         return super::run_timing::dispatch(state, raw).await;
     }
     if super::blocks_v1::handles(method) {
-        return super::blocks_v1::dispatch(method, raw).await;
+        return super::blocks_v1::dispatch(state, method, raw).await;
     }
     if super::workflows::handles(method) {
         return super::workflows::dispatch(state, peer, method, raw).await;

@@ -9,6 +9,11 @@ import type { DaemonOp } from "./daemon-ops";
 import type { Checkpoint } from "../inspect/pr";
 import type { ContextWindow } from "../usage/limits";
 import type { UsageRecord } from "../usage/model";
+import type {
+  BlocksV1CardModel,
+  BlocksV1EndReportModel,
+  LastAnswerButtonState,
+} from "../workflows/blocks-v1";
 
 // ---------------------------------------------------------------------------
 // Shell (native host) types — mirror src-tauri/src/{ipc,lifecycle,deep_link}.rs
@@ -453,6 +458,23 @@ export interface PeerMessageItem {
   at: number;
 }
 
+export interface BlocksV1CardItem {
+  kind: "blocks_v1_card";
+  id: string;
+  runId: string;
+  card: BlocksV1CardModel;
+  lastAnswerState?: LastAnswerButtonState;
+  at: number;
+}
+
+export interface BlocksV1EndReportItem {
+  kind: "blocks_v1_end_report";
+  id: string;
+  runId: string;
+  report: BlocksV1EndReportModel;
+  at: number;
+}
+
 export type OrcItem =
   | ReviewItem
   | RunCompletionItem
@@ -463,7 +485,9 @@ export type OrcItem =
   | DecisionItem
   | AgentMessageSentItem
   | AgentWaitItem
-  | PeerMessageItem;
+  | PeerMessageItem
+  | BlocksV1CardItem
+  | BlocksV1EndReportItem;
 
 export type SubThreadStatus = "running" | "waiting" | "error" | "done";
 

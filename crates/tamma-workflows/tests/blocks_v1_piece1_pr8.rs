@@ -972,7 +972,7 @@ fn private_values_in_all_flow_texts_and_keys_are_cleaned_and_headings_never_swal
         cleaned_sections[0].1.as_deref(),
         Some("Body A with [REDACTED]")
     );
-    assert_eq!(cleaned_sections[1].0, "Section [REDACTED]");
+    assert_eq!(cleaned_sections[1].0, "Section [REDACTED] (2)");
     assert_eq!(
         cleaned_sections[1].1.as_deref(),
         Some("Body B with [REDACTED]")

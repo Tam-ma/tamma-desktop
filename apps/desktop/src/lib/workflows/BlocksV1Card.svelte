@@ -73,6 +73,22 @@
     </div>
   {/if}
 
+  {#if card.workShowable && card.workItems && card.workItems.length > 0}
+    <div class="blocks-v1-work-items" data-testid="blocks-v1-work-items">
+      {#each card.workItems as item (`${item.stepId}-v${item.version}`)}
+        <article class="blocks-v1-work-item" data-testid="blocks-v1-work-item" data-step-id={item.stepId}>
+          <h4>
+            {item.title} (v{item.version})
+            {#if item.isOnlyAPart}
+              <span data-testid="blocks-v1-work-item-part">Only a part</span>
+            {/if}
+          </h4>
+          <pre data-testid="blocks-v1-work-item-content">{item.content}</pre>
+        </article>
+      {/each}
+    </div>
+  {/if}
+
   {#if card.sections.length > 0}
     <div class="blocks-v1-sections" data-testid="blocks-v1-sections">
       {#each card.sections as sec, idx (`${sec.heading}-${sec.sourceStep}-${idx}`)}
@@ -120,7 +136,7 @@
         bind:checked={tickChecked}
         data-testid="blocks-v1-tick"
       />
-      Accept with these open points
+      Take these as they are
     </label>
   {/if}
 

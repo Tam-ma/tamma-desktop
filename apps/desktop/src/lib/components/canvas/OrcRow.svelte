@@ -31,6 +31,8 @@
   import QuestionCard from "./QuestionCard.svelte";
   import RunCompletionCard from "./RunCompletionCard.svelte";
   import StartProposalCard from "./StartProposalCard.svelte";
+  import BlocksV1Card from "../../workflows/BlocksV1Card.svelte";
+  import BlocksV1EndReport from "../../workflows/BlocksV1EndReport.svelte";
 
   let { item }: { item: OrcItem } = $props();
 
@@ -249,6 +251,14 @@
   <div class="thread-col py-1.5"><div class="thread-measure"><PeerMessageRow {item} /></div></div>
 {:else if item.kind === "intervention"}
   <div class="thread-col py-0.5"><InterventionCard card={item} /></div>
+{:else if item.kind === "blocks_v1_card"}
+  <div class="thread-col py-1.5" data-testid="orc-row-blocks-v1-card">
+    <BlocksV1Card card={item.card} {...(item.lastAnswerState ? { lastAnswerState: item.lastAnswerState } : {})} />
+  </div>
+{:else if item.kind === "blocks_v1_end_report"}
+  <div class="thread-col py-1.5" data-testid="orc-row-blocks-v1-end-report">
+    <BlocksV1EndReport report={item.report} />
+  </div>
 {:else if item.kind === "decision"}
   {@const decision = daemon.state.decisions.find(d => item.kind === "decision" && d.id === item.decisionId)}
   {@const decided = decision ? decidedRowLabel(decision) : null}
