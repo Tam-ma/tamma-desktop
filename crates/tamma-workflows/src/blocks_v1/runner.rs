@@ -43,6 +43,9 @@ pub struct RunnerFaults {
     pub omit_open_points_from_card: bool,
     pub leak_private_text_on_wire: bool,
     pub send_report_before_persisting_in_flight: bool,
+    /// Planted fault: commits step result/answer/note BEFORE saving driver state (and aborts
+    /// before the second write) so crash-recovery tests catch non-atomic step transitions.
+    pub split_driver_state_write: bool,
 }
 
 impl RunnerFaults {
@@ -54,6 +57,7 @@ impl RunnerFaults {
             omit_open_points_from_card: false,
             leak_private_text_on_wire: false,
             send_report_before_persisting_in_flight: false,
+            split_driver_state_write: false,
         }
     }
 }
@@ -309,6 +313,51 @@ impl<'a> BlockRunner<'a> {
     where
         F: FnOnce(&str) -> AiStepReply,
     {
+        self.run_ai_task_step_with_tx_hook(
+            run_id,
+            start_id,
+            pre_start_input,
+            reads_steps,
+            done_when_document,
+            max_tries,
+            person_words,
+            project_areas_summary,
+            private_values,
+            server_caps,
+            where_checked_this_session,
+            old_ai_confirmed_gone,
+            now,
+            invoke_ai,
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Same as [`Self::run_ai_task_step`], but runs `after_save_in_tx(&tx, next_route_key)` inside
+    /// the SAME `IMMEDIATE` transaction as saving the cleaned result and open point so the driver
+    /// persists result + choice + counters + state + next step in ONE atomic write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_ai_task_step_with_tx_hook<F, H>(
+        &mut self,
+        run_id: &str,
+        start_id: &str,
+        pre_start_input: &PreStartInput,
+        reads_steps: &[&str],
+        done_when_document: bool,
+        max_tries: u32,
+        person_words: &[String],
+        project_areas_summary: Option<&str>,
+        private_values: &[String],
+        server_caps: ServerCapabilitiesState,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+        now: &str,
+        invoke_ai: F,
+        after_save_in_tx: H,
+    ) -> Result<RunnerStepOutcome>
+    where
+        F: FnOnce(&str) -> AiStepReply,
+        H: FnOnce(&Connection, &str) -> Result<()>,
+    {
         if let Some(blocked) = self.pre_step_gate(
             run_id,
             &pre_start_input.step_id,
@@ -458,6 +507,7 @@ impl<'a> BlockRunner<'a> {
                          WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
                             params![run_id, format!("part:{}", pre_start_input.step_id)],
                         )?;
+                        after_save_in_tx(&tx, "done")?;
                         tx.commit()?;
                         Ok(saved)
                     })?;
@@ -513,6 +563,7 @@ impl<'a> BlockRunner<'a> {
                                 now,
                             ],
                         )?;
+                        after_save_in_tx(&tx, "a_part")?;
                         tx.commit()?;
                         Ok(saved)
                     })?;
@@ -586,6 +637,41 @@ impl<'a> BlockRunner<'a> {
         old_ai_confirmed_gone: bool,
         now: &str,
     ) -> Result<RunnerStepOutcome> {
+        self.run_ask_step_with_tx_hook(
+            card,
+            no_button_ids,
+            answer,
+            live,
+            next_step,
+            question_was_locked,
+            server_caps,
+            where_checked_this_session,
+            old_ai_confirmed_gone,
+            now,
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Same as [`Self::run_ask_step`], but commits `approvals::validate_and_record_answer` and
+    /// `after_save_in_tx(&tx, &outcome)` inside ONE `IMMEDIATE` transaction under the per-run lock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_ask_step_with_tx_hook<H>(
+        &mut self,
+        card: &ShownCard,
+        no_button_ids: &[String],
+        answer: &CardAnswer,
+        live: &LiveWorkSnapshot,
+        next_step: &str,
+        question_was_locked: bool,
+        server_caps: ServerCapabilitiesState,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+        now: &str,
+        after_save_in_tx: H,
+    ) -> Result<RunnerStepOutcome>
+    where
+        H: FnOnce(&Connection, &AnswerOutcome) -> Result<()>,
+    {
         if let Some(blocked) = self.pre_step_gate(
             &card.run_id,
             &card.step_id,
@@ -622,8 +708,16 @@ impl<'a> BlockRunner<'a> {
             }
         }
 
-        let outcome =
-            approvals::validate_and_record_answer(self.conn, card, answer, live, next_step, now)?;
+        let outcome = global_run_locks().with_lock(&card.run_id, || -> Result<AnswerOutcome> {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let outcome =
+                approvals::validate_and_record_answer(&tx, card, answer, live, next_step, now)?;
+            after_save_in_tx(&tx, &outcome)?;
+            tx.commit()?;
+            Ok(outcome)
+        })?;
         self.observed.push(ObservedEvent::ButtonChosen {
             card_id,
             question_id: answer.question_id.clone(),

@@ -26,7 +26,8 @@ use super::step_progress;
 use super::validator;
 use super::SUPPORTED_BLOCKS_V1_PIECE;
 
-/// Ensures `blocks_v1_driver_state` table exists.
+/// Ensures `blocks_v1_driver_state` table exists (migrating older schemas to include
+/// `pending_end_result` and `last_chosen_option`).
 pub fn ensure_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS blocks_v1_driver_state (
@@ -36,9 +37,36 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             frames_json TEXT NOT NULL,
             loops_json TEXT NOT NULL,
             state_json TEXT NOT NULL,
+            pending_end_result TEXT,
+            last_chosen_option TEXT,
             updated_at TEXT NOT NULL
         );",
     )?;
+    let mut has_pending_end = false;
+    let mut has_last_choice = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(blocks_v1_driver_state)")?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in cols {
+            match col?.as_str() {
+                "pending_end_result" => has_pending_end = true,
+                "last_chosen_option" => has_last_choice = true,
+                _ => {}
+            }
+        }
+    }
+    if !has_pending_end {
+        conn.execute(
+            "ALTER TABLE blocks_v1_driver_state ADD COLUMN pending_end_result TEXT",
+            [],
+        )?;
+    }
+    if !has_last_choice {
+        conn.execute(
+            "ALTER TABLE blocks_v1_driver_state ADD COLUMN last_chosen_option TEXT",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -58,6 +86,13 @@ pub struct PersistedDriverState {
     pub frames: Vec<DriverFrame>,
     pub loops: HashMap<String, i64>,
     pub state: Map<String, Value>,
+    /// Set when the top frame finishes with `result_word` and is waiting on the points card or
+    /// final block report so a restart never resets the block back to stage 0.
+    #[serde(default)]
+    pub pending_end_result: Option<String>,
+    /// Chosen option saved atomically with the most recent step transition.
+    #[serde(default)]
+    pub last_chosen_option: Option<String>,
 }
 
 /// A block handed out by the server (`start`, `report`, or `where`).
@@ -125,16 +160,45 @@ pub enum DriverOutcome {
 
 /// Loads persisted driver state for `run_id`, if any.
 pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<PersistedDriverState>> {
-    let row: Option<(i64, String, String, String, String)> = conn
+    type DriverStateRow = (
+        i64,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    );
+    let row: Option<DriverStateRow> = conn
         .query_row(
-            "SELECT block_number, block_id, frames_json, loops_json, state_json
+            "SELECT block_number, block_id, frames_json, loops_json, state_json,
+                    pending_end_result, last_chosen_option
              FROM blocks_v1_driver_state
              WHERE run_id = ?1",
             params![run_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((num, block_id, frames_raw, loops_raw, state_raw)) = row else {
+    let Some((
+        num,
+        block_id,
+        frames_raw,
+        loops_raw,
+        state_raw,
+        pending_end_result,
+        last_chosen_option,
+    )) = row
+    else {
         return Ok(None);
     };
     let frames: Vec<DriverFrame> = serde_json::from_str(&frames_raw)
@@ -150,32 +214,48 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
         frames,
         loops,
         state,
+        pending_end_result,
+        last_chosen_option,
     }))
 }
 
-fn save_driver_state(conn: &mut Connection, st: &PersistedDriverState, now: &str) -> Result<()> {
+/// Persists `st` inside an existing transaction so step results, answers, and record notes commit
+/// atomically in ONE write together with the next step cursor, chosen option, counters, and state.
+pub fn save_driver_state_in_tx(
+    tx: &Connection,
+    st: &PersistedDriverState,
+    now: &str,
+) -> Result<()> {
     let frames_json = serde_json::to_string(&st.frames)
         .map_err(|e| WorkflowError::invalid(format!("serialize frames: {e}")))?;
     let loops_json = serde_json::to_string(&st.loops)
         .map_err(|e| WorkflowError::invalid(format!("serialize loops: {e}")))?;
     let state_json = serde_json::to_string(&st.state)
         .map_err(|e| WorkflowError::invalid(format!("serialize state: {e}")))?;
+    tx.execute(
+        "INSERT OR REPLACE INTO blocks_v1_driver_state (
+            run_id, block_number, block_id, frames_json, loops_json, state_json,
+            pending_end_result, last_chosen_option, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            st.run_id,
+            i64::try_from(st.block_number).unwrap_or(i64::MAX),
+            st.block_id,
+            frames_json,
+            loops_json,
+            state_json,
+            st.pending_end_result,
+            st.last_chosen_option,
+            now,
+        ],
+    )?;
+    Ok(())
+}
+
+fn save_driver_state(conn: &mut Connection, st: &PersistedDriverState, now: &str) -> Result<()> {
     global_run_locks().with_lock(&st.run_id, || -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO blocks_v1_driver_state (
-                run_id, block_number, block_id, frames_json, loops_json, state_json, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                st.run_id,
-                i64::try_from(st.block_number).unwrap_or(i64::MAX),
-                st.block_id,
-                frames_json,
-                loops_json,
-                state_json,
-                now,
-            ],
-        )?;
+        save_driver_state_in_tx(&tx, st, now)?;
         tx.commit()?;
         Ok(())
     })
@@ -264,7 +344,9 @@ impl<'a> BlockDriver<'a> {
         }
 
         if let Some(existing) = load_driver_state(self.conn, &block.run_id)? {
-            if existing.block_number == block.number && !existing.frames.is_empty() {
+            if existing.block_number == block.number
+                && (!existing.frames.is_empty() || existing.pending_end_result.is_some())
+            {
                 return Ok(Ok(existing));
             }
         }
@@ -292,6 +374,8 @@ impl<'a> BlockDriver<'a> {
             }],
             loops: HashMap::new(),
             state: block.initial_state.clone(),
+            pending_end_result: None,
+            last_chosen_option: None,
         };
         save_driver_state(self.conn, &st, now)?;
         Ok(Ok(st))
@@ -453,6 +537,147 @@ impl<'a> BlockDriver<'a> {
     /// Executes one step of `block` from persisted state `st` through `BlockRunner`'s single
     /// pre-step gate and persists the resulting state transition.
     #[allow(clippy::too_many_arguments)]
+    /// Pure route transition: clones `st`, advances `frames`/`loops`/`state`/`last_chosen_option`
+    /// (unwinding completed sub-part frames), and returns `(next_st, next_step_label, target)`
+    /// BEFORE any database commit so step writes and driver state commit in ONE transaction.
+    fn compute_transition(
+        block: &ServerBlock,
+        st: &PersistedDriverState,
+        map: &Value,
+        map_name: &str,
+        stage_idx: usize,
+        stage: &Value,
+        chosen_option: &str,
+    ) -> Result<(PersistedDriverState, String, TransitionTarget)> {
+        let routes = stage
+            .get("routes")
+            .and_then(Value::as_object)
+            .ok_or_else(|| WorkflowError::invalid("stage missing routes object"))?;
+        let stage_id = stage
+            .get("stage_id")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let route_val = routes.get(chosen_option).ok_or_else(|| {
+            WorkflowError::invalid(format!(
+                "stage `{stage_id}` has no route for option `{chosen_option}`"
+            ))
+        })?;
+
+        let mut next_st = st.clone();
+        next_st.last_chosen_option = Some(chosen_option.to_owned());
+        let mut target =
+            Self::resolve_route(route_val, map, map_name, stage_idx, block, &mut next_st)?;
+
+        loop {
+            match target {
+                RouteTarget::Goto(next_id) => {
+                    if let Some(last) = next_st.frames.last_mut() {
+                        last.stage_id = next_id.clone();
+                    }
+                    next_st.pending_end_result = None;
+                    return Ok((
+                        next_st,
+                        next_id.clone(),
+                        TransitionTarget::NextStage(next_id),
+                    ));
+                }
+                RouteTarget::EndFrame(result_word) => {
+                    next_st.frames.pop();
+                    if let Some(parent_frame) = next_st.frames.last().cloned() {
+                        let pmap = Self::current_map(block, &parent_frame.map_name)?;
+                        let (pidx, pstage) = Self::find_stage(pmap, &parent_frame.stage_id)?;
+                        let proutes = pstage
+                            .get("routes")
+                            .and_then(Value::as_object)
+                            .ok_or_else(|| WorkflowError::invalid("part caller missing routes"))?;
+                        let proute = proutes.get(&result_word).ok_or_else(|| {
+                            WorkflowError::invalid(format!(
+                                "part caller `{}` has no route for ending `{result_word}`",
+                                parent_frame.stage_id
+                            ))
+                        })?;
+                        target = Self::resolve_route(
+                            proute,
+                            pmap,
+                            &parent_frame.map_name,
+                            pidx,
+                            block,
+                            &mut next_st,
+                        )?;
+                        continue;
+                    }
+                    next_st.pending_end_result = Some(result_word.clone());
+                    let label = format!("end:{result_word}");
+                    return Ok((next_st, label, TransitionTarget::EndBlock(result_word)));
+                }
+            }
+        }
+    }
+
+    fn finish_block_with_result(
+        &mut self,
+        block: &ServerBlock,
+        st: &mut PersistedDriverState,
+        result_word: &str,
+        private_values: &[String],
+        now: &str,
+    ) -> Result<DriverOutcome> {
+        let ends_as_done = block.ends_as_done.iter().any(|r| r == result_word);
+        let meta = BlockReportMeta {
+            computer: &block.computer,
+            flow: &block.flow,
+            version: &block.version,
+            block_id: &st.block_id,
+            number: block.number,
+            result: result_word,
+            state: Value::Object(st.state.clone()),
+            ends_as_done,
+        };
+        let rep_out = {
+            let mut runner =
+                BlockRunner::with_piece_and_faults(self.conn, self.supported_piece, self.faults);
+            let out =
+                runner.prepare_block_report(&block.run_id, &meta, vec![], private_values, now)?;
+            self.observed
+                .extend(runner.observed_events().iter().cloned());
+            out
+        };
+        match rep_out {
+            RunnerStepOutcome::ReadyToReport {
+                report_json,
+                result,
+                partial_steps,
+                missing_steps,
+            } => {
+                st.pending_end_result = None;
+                save_driver_state(self.conn, st, now)?;
+                Ok(DriverOutcome::BlockReportReady {
+                    result,
+                    report_json,
+                    partial_steps,
+                    missing_steps,
+                })
+            }
+            RunnerStepOutcome::NeedsPointsCard {
+                open_point_ids,
+                partial_steps,
+            } => {
+                // Keep `pending_end_result` on disk so resuming after the points card goes
+                // straight to the same block report instead of restarting the block.
+                st.pending_end_result = Some(result_word.to_owned());
+                save_driver_state(self.conn, st, now)?;
+                Ok(DriverOutcome::NeedsPointsCard {
+                    open_point_ids,
+                    partial_steps,
+                })
+            }
+            RunnerStepOutcome::BlockedByGate(dec) => Ok(DriverOutcome::BlockedByGate(dec)),
+            _ => Err(WorkflowError::invalid(
+                "unexpected prepare_block_report outcome",
+            )),
+        }
+    }
+
     pub fn step_once<P: DriverPort>(
         &mut self,
         block: &ServerBlock,
@@ -464,6 +689,32 @@ impl<'a> BlockDriver<'a> {
         old_ai_confirmed_gone: bool,
         now: &str,
     ) -> Result<DriverOutcome> {
+        // If the block already reached its exit and is waiting on the points card or final report,
+        // resume straight to `finish_block_with_result` (never re-running earlier stages).
+        if let Some(pending_res) = st.pending_end_result.clone() {
+            let gate_blocked = {
+                let mut runner = BlockRunner::with_piece_and_faults(
+                    self.conn,
+                    self.supported_piece,
+                    self.faults,
+                );
+                let out = runner.check_pre_step_gate(
+                    &block.run_id,
+                    &st.block_id,
+                    server_caps,
+                    where_checked_this_session,
+                    old_ai_confirmed_gone,
+                )?;
+                self.observed
+                    .extend(runner.observed_events().iter().cloned());
+                out
+            };
+            if let Some(RunnerStepOutcome::BlockedByGate(dec)) = gate_blocked {
+                return Ok(DriverOutcome::BlockedByGate(dec));
+            }
+            return self.finish_block_with_result(block, st, &pending_res, private_values, now);
+        }
+
         let Some(top_frame) = st.frames.last().cloned() else {
             return Err(WorkflowError::invalid("driver has no active frame"));
         };
@@ -513,7 +764,7 @@ impl<'a> BlockDriver<'a> {
             .and_then(Value::as_str)
             .unwrap_or("unknown");
 
-        let chosen_option: String = match kind {
+        match kind {
             "task" => {
                 self.start_seq += 1;
                 let start_id = format!(
@@ -564,14 +815,18 @@ impl<'a> BlockDriver<'a> {
                     }),
                 };
 
+                let split_fault = self.faults.split_driver_state_write;
                 let mut chosen_override: Option<String> = None;
+                let mut committed_transition: Option<(PersistedDriverState, TransitionTarget)> =
+                    None;
+
                 let step_out = {
                     let mut runner = BlockRunner::with_piece_and_faults(
                         self.conn,
                         self.supported_piece,
                         self.faults,
                     );
-                    let out = runner.run_ai_task_step(
+                    let out = runner.run_ai_task_step_with_tx_hook(
                         &block.run_id,
                         &start_id,
                         &pre,
@@ -590,6 +845,23 @@ impl<'a> BlockDriver<'a> {
                             chosen_override = opt;
                             reply
                         },
+                        |tx, default_route_key| {
+                            let opt = chosen_override.as_deref().unwrap_or(default_route_key);
+                            let (next_st, _label, target) = Self::compute_transition(
+                                block,
+                                st,
+                                map,
+                                &top_frame.map_name,
+                                stage_idx,
+                                stage,
+                                opt,
+                            )?;
+                            if !split_fault {
+                                save_driver_state_in_tx(tx, &next_st, now)?;
+                            }
+                            committed_transition = Some((next_st, target));
+                            Ok(())
+                        },
                     )?;
                     self.observed
                         .extend(runner.observed_events().iter().cloned());
@@ -603,12 +875,88 @@ impl<'a> BlockDriver<'a> {
                     RunnerStepOutcome::PreStartBlocked(dec) => {
                         return Ok(DriverOutcome::PreStartBlocked(dec));
                     }
-                    RunnerStepOutcome::StepSaved { next_route_key, .. } => {
-                        chosen_override.unwrap_or(next_route_key)
+                    RunnerStepOutcome::StepSaved { .. } => {
+                        if split_fault {
+                            return Err(WorkflowError::invalid(
+                                "simulated crash between task result write and driver state write",
+                            ));
+                        }
+                        let (next_st, target) = committed_transition.ok_or_else(|| {
+                            WorkflowError::invalid("missing committed task transition")
+                        })?;
+                        *st = next_st;
+                        match target {
+                            TransitionTarget::NextStage(next_id) => Ok(DriverOutcome::Stepped {
+                                next_stage_id: next_id,
+                            }),
+                            TransitionTarget::EndBlock(res) => {
+                                self.finish_block_with_result(block, st, &res, private_values, now)
+                            }
+                        }
                     }
-                    RunnerStepOutcome::StepBlocked { .. } => "blocked".to_owned(),
-                    RunnerStepOutcome::StepRetryOrFailedCard { .. } => "failed".to_owned(),
-                    _ => "not_allowed".to_owned(),
+                    RunnerStepOutcome::StepBlocked { .. } => {
+                        let (next_st, _label, target) = Self::compute_transition(
+                            block,
+                            st,
+                            map,
+                            &top_frame.map_name,
+                            stage_idx,
+                            stage,
+                            "blocked",
+                        )?;
+                        save_driver_state(self.conn, &next_st, now)?;
+                        *st = next_st;
+                        match target {
+                            TransitionTarget::NextStage(next_id) => Ok(DriverOutcome::Stepped {
+                                next_stage_id: next_id,
+                            }),
+                            TransitionTarget::EndBlock(res) => {
+                                self.finish_block_with_result(block, st, &res, private_values, now)
+                            }
+                        }
+                    }
+                    RunnerStepOutcome::StepRetryOrFailedCard { .. } => {
+                        let (next_st, _label, target) = Self::compute_transition(
+                            block,
+                            st,
+                            map,
+                            &top_frame.map_name,
+                            stage_idx,
+                            stage,
+                            "failed",
+                        )?;
+                        save_driver_state(self.conn, &next_st, now)?;
+                        *st = next_st;
+                        match target {
+                            TransitionTarget::NextStage(next_id) => Ok(DriverOutcome::Stepped {
+                                next_stage_id: next_id,
+                            }),
+                            TransitionTarget::EndBlock(res) => {
+                                self.finish_block_with_result(block, st, &res, private_values, now)
+                            }
+                        }
+                    }
+                    _ => {
+                        let (next_st, _label, target) = Self::compute_transition(
+                            block,
+                            st,
+                            map,
+                            &top_frame.map_name,
+                            stage_idx,
+                            stage,
+                            "not_allowed",
+                        )?;
+                        save_driver_state(self.conn, &next_st, now)?;
+                        *st = next_st;
+                        match target {
+                            TransitionTarget::NextStage(next_id) => Ok(DriverOutcome::Stepped {
+                                next_stage_id: next_id,
+                            }),
+                            TransitionTarget::EndBlock(res) => {
+                                self.finish_block_with_result(block, st, &res, private_values, now)
+                            }
+                        }
+                    }
                 }
             }
             "ask" => {
@@ -694,41 +1042,68 @@ impl<'a> BlockDriver<'a> {
                 });
 
                 let ans = port.answer_question(&cleaned_stage, &card);
+                let (next_st, real_next_step, target) = Self::compute_transition(
+                    block,
+                    st,
+                    map,
+                    &top_frame.map_name,
+                    stage_idx,
+                    stage,
+                    &ans.choice,
+                )?;
+                let split_fault = self.faults.split_driver_state_write;
                 let ask_out = {
                     let mut runner = BlockRunner::with_piece_and_faults(
                         self.conn,
                         self.supported_piece,
                         self.faults,
                     );
-                    let out = runner.run_ask_step(
+                    let out = runner.run_ask_step_with_tx_hook(
                         &card,
                         &no_opts,
                         &ans,
                         &live,
-                        "next",
+                        &real_next_step,
                         false,
                         server_caps,
                         where_checked_this_session,
                         old_ai_confirmed_gone,
                         now,
+                        |tx, outcome| {
+                            if matches!(outcome, AnswerOutcome::Accepted { .. }) && !split_fault {
+                                save_driver_state_in_tx(tx, &next_st, now)?;
+                            }
+                            Ok(())
+                        },
                     )?;
                     self.observed
                         .extend(runner.observed_events().iter().cloned());
                     out
                 };
                 match ask_out {
-                    RunnerStepOutcome::BlockedByGate(dec) => {
-                        return Ok(DriverOutcome::BlockedByGate(dec));
+                    RunnerStepOutcome::BlockedByGate(dec) => Ok(DriverOutcome::BlockedByGate(dec)),
+                    RunnerStepOutcome::AskEvaluated(AnswerOutcome::Accepted { .. }) => {
+                        if split_fault {
+                            return Err(WorkflowError::invalid(
+                                "simulated crash between answer write and driver state write",
+                            ));
+                        }
+                        *st = next_st;
+                        match target {
+                            TransitionTarget::NextStage(next_id) => Ok(DriverOutcome::Stepped {
+                                next_stage_id: next_id,
+                            }),
+                            TransitionTarget::EndBlock(res) => {
+                                self.finish_block_with_result(block, st, &res, private_values, now)
+                            }
+                        }
                     }
-                    RunnerStepOutcome::AskEvaluated(AnswerOutcome::Accepted { .. }) => ans.choice,
                     RunnerStepOutcome::AskEvaluated(other) => {
-                        return Ok(DriverOutcome::AskNotAccepted(other));
+                        Ok(DriverOutcome::AskNotAccepted(other))
                     }
-                    _ => {
-                        return Err(WorkflowError::invalid(
-                            "unexpected outcome from run_ask_step",
-                        ));
-                    }
+                    _ => Err(WorkflowError::invalid(
+                        "unexpected outcome from run_ask_step",
+                    )),
                 }
             }
             "look" => {
@@ -753,7 +1128,26 @@ impl<'a> BlockDriver<'a> {
                 if let Some(RunnerStepOutcome::BlockedByGate(dec)) = gate_blocked {
                     return Ok(DriverOutcome::BlockedByGate(dec));
                 }
-                port.run_look(stage)
+                let opt = port.run_look(stage);
+                let (next_st, _label, target) = Self::compute_transition(
+                    block,
+                    st,
+                    map,
+                    &top_frame.map_name,
+                    stage_idx,
+                    stage,
+                    &opt,
+                )?;
+                save_driver_state(self.conn, &next_st, now)?;
+                *st = next_st;
+                match target {
+                    TransitionTarget::NextStage(next_id) => Ok(DriverOutcome::Stepped {
+                        next_stage_id: next_id,
+                    }),
+                    TransitionTarget::EndBlock(res) => {
+                        self.finish_block_with_result(block, st, &res, private_values, now)
+                    }
+                }
             }
             "record" => {
                 // Single pre-step gate check before local record.
@@ -778,135 +1172,52 @@ impl<'a> BlockDriver<'a> {
                     return Ok(DriverOutcome::BlockedByGate(dec));
                 }
                 let (note, opt) = port.run_record(stage);
-                step_progress::append_record_note(
-                    self.conn,
-                    &block.run_id,
-                    &top_frame.stage_id,
-                    &note,
-                    private_values,
-                    now,
+                let (next_st, _label, target) = Self::compute_transition(
+                    block,
+                    st,
+                    map,
+                    &top_frame.map_name,
+                    stage_idx,
+                    stage,
+                    &opt,
                 )?;
-                opt
-            }
-            other => {
-                return Ok(DriverOutcome::UnsupportedStepKind {
-                    kind: other.to_owned(),
-                });
-            }
-        };
-
-        // Resolve route strictly by the exact chosen option (never silently fall back to another
-        // route, which could convert a failure or refusal into a success branch).
-        let routes = stage
-            .get("routes")
-            .and_then(Value::as_object)
-            .ok_or_else(|| WorkflowError::invalid("stage missing routes object"))?;
-        let route_val = routes.get(&chosen_option).ok_or_else(|| {
-            WorkflowError::invalid(format!(
-                "stage `{}` has no route for option `{chosen_option}`",
-                top_frame.stage_id
-            ))
-        })?;
-
-        let mut target =
-            Self::resolve_route(route_val, map, &top_frame.map_name, stage_idx, block, st)?;
-
-        // Unwind any completed sub-part frames back into their parent frame.
-        loop {
-            match target {
-                RouteTarget::Goto(next_id) => {
-                    if let Some(last) = st.frames.last_mut() {
-                        last.stage_id = next_id.clone();
+                let split_fault = self.faults.split_driver_state_write;
+                global_run_locks().with_lock(&block.run_id, || -> Result<()> {
+                    let tx = self
+                        .conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    step_progress::append_record_note_in_tx(
+                        &tx,
+                        &block.run_id,
+                        &top_frame.stage_id,
+                        &note,
+                        private_values,
+                        now,
+                    )?;
+                    if !split_fault {
+                        save_driver_state_in_tx(&tx, &next_st, now)?;
                     }
-                    save_driver_state(self.conn, st, now)?;
-                    return Ok(DriverOutcome::Stepped {
+                    tx.commit()?;
+                    Ok(())
+                })?;
+                if split_fault {
+                    return Err(WorkflowError::invalid(
+                        "simulated crash between record note write and driver state write",
+                    ));
+                }
+                *st = next_st;
+                match target {
+                    TransitionTarget::NextStage(next_id) => Ok(DriverOutcome::Stepped {
                         next_stage_id: next_id,
-                    });
-                }
-                RouteTarget::EndFrame(result_word) => {
-                    st.frames.pop();
-                    if let Some(parent_frame) = st.frames.last().cloned() {
-                        let pmap = Self::current_map(block, &parent_frame.map_name)?;
-                        let (pidx, pstage) = Self::find_stage(pmap, &parent_frame.stage_id)?;
-                        let proutes = pstage
-                            .get("routes")
-                            .and_then(Value::as_object)
-                            .ok_or_else(|| WorkflowError::invalid("part caller missing routes"))?;
-                        let proute = proutes.get(&result_word).ok_or_else(|| {
-                            WorkflowError::invalid(format!(
-                                "part caller `{}` has no route for ending `{result_word}`",
-                                parent_frame.stage_id
-                            ))
-                        })?;
-                        target = Self::resolve_route(
-                            proute,
-                            pmap,
-                            &parent_frame.map_name,
-                            pidx,
-                            block,
-                            st,
-                        )?;
-                        continue;
+                    }),
+                    TransitionTarget::EndBlock(res) => {
+                        self.finish_block_with_result(block, st, &res, private_values, now)
                     }
-
-                    // Top frame ended -> prepare durable block report!
-                    let ends_as_done = block.ends_as_done.iter().any(|r| r == &result_word);
-                    let meta = BlockReportMeta {
-                        computer: &block.computer,
-                        flow: &block.flow,
-                        version: &block.version,
-                        block_id: &st.block_id,
-                        number: block.number,
-                        result: &result_word,
-                        state: Value::Object(st.state.clone()),
-                        ends_as_done,
-                    };
-                    let rep_out = {
-                        let mut runner = BlockRunner::with_piece_and_faults(
-                            self.conn,
-                            self.supported_piece,
-                            self.faults,
-                        );
-                        let out = runner.prepare_block_report(
-                            &block.run_id,
-                            &meta,
-                            vec![],
-                            private_values,
-                            now,
-                        )?;
-                        self.observed
-                            .extend(runner.observed_events().iter().cloned());
-                        out
-                    };
-                    save_driver_state(self.conn, st, now)?;
-                    return match rep_out {
-                        RunnerStepOutcome::ReadyToReport {
-                            report_json,
-                            result,
-                            partial_steps,
-                            missing_steps,
-                        } => Ok(DriverOutcome::BlockReportReady {
-                            result,
-                            report_json,
-                            partial_steps,
-                            missing_steps,
-                        }),
-                        RunnerStepOutcome::NeedsPointsCard {
-                            open_point_ids,
-                            partial_steps,
-                        } => Ok(DriverOutcome::NeedsPointsCard {
-                            open_point_ids,
-                            partial_steps,
-                        }),
-                        RunnerStepOutcome::BlockedByGate(dec) => {
-                            Ok(DriverOutcome::BlockedByGate(dec))
-                        }
-                        _ => Err(WorkflowError::invalid(
-                            "unexpected prepare_block_report outcome",
-                        )),
-                    };
                 }
             }
+            other => Ok(DriverOutcome::UnsupportedStepKind {
+                kind: other.to_owned(),
+            }),
         }
     }
 
@@ -1044,6 +1355,11 @@ pub enum ReportSendOutcome {
 enum RouteTarget {
     Goto(String),
     EndFrame(String),
+}
+
+enum TransitionTarget {
+    NextStage(String),
+    EndBlock(String),
 }
 
 /// Helper for tests: constructs a default person `CardAnswer` choosing `option_id`.

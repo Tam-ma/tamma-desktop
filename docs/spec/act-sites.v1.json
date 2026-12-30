@@ -6856,13 +6856,21 @@
       "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
       "function": "ensure_tables",
       "kind": "durable_state",
+      "site": "conn.execute(",
+      "count": 2,
+      "events": []
+    },
+    {
+      "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
       "site": "conn.execute_batch(",
       "count": 1,
       "events": []
     },
     {
       "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
-      "function": "save_driver_state",
+      "function": "save_driver_state_in_tx",
       "kind": "durable_state",
       "site": "tx.execute(",
       "count": 1,
@@ -7160,7 +7168,7 @@
       "count": 2,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/runner.rs",
-      "function": "run_ai_task_step",
+      "function": "run_ai_task_step_with_tx_hook",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7192,7 +7200,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/step_progress.rs",
-      "function": "append_record_note",
+      "function": "append_record_note_in_tx",
       "kind": "durable_state",
       "site": "tx.execute("
     },

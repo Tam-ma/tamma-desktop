@@ -326,9 +326,10 @@ pub fn record_blocked_text(
     Ok(cleaned)
 }
 
-/// Appends one `record` step note in chronological order (oldest first when read back).
-pub fn append_record_note(
-    conn: &mut Connection,
+/// Appends one `record` step note inside an existing transaction (used by `BlockDriver` to save
+/// the note atomically together with the next step cursor).
+pub fn append_record_note_in_tx(
+    tx: &Connection,
     run_id: &str,
     step_id: &str,
     raw_note: &str,
@@ -338,19 +339,33 @@ pub fn append_record_note(
     let cleaned = safety::scan_and_clean(raw_note, private_values)
         .map_err(|e| WorkflowError::invalid(e.reason))?
         .text;
+    let next_seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM blocks_v1_record_notes WHERE run_id = ?1",
+        params![run_id],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO blocks_v1_record_notes (
+            run_id, seq, step_id, note, withdrawn_by_late_no, created_at
+        ) VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+        params![run_id, next_seq, step_id, cleaned, now],
+    )?;
+    Ok(next_seq)
+}
+
+/// Appends one `record` step note in chronological order (oldest first when read back).
+pub fn append_record_note(
+    conn: &mut Connection,
+    run_id: &str,
+    step_id: &str,
+    raw_note: &str,
+    private_values: &[String],
+    now: &str,
+) -> Result<i64> {
     global_run_locks().with_lock(run_id, || -> Result<i64> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let next_seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM blocks_v1_record_notes WHERE run_id = ?1",
-            params![run_id],
-            |r| r.get(0),
-        )?;
-        tx.execute(
-            "INSERT INTO blocks_v1_record_notes (
-                run_id, seq, step_id, note, withdrawn_by_late_no, created_at
-            ) VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-            params![run_id, next_seq, step_id, cleaned, now],
-        )?;
+        let next_seq =
+            append_record_note_in_tx(&tx, run_id, step_id, raw_note, private_values, now)?;
         tx.commit()?;
         Ok(next_seq)
     })
