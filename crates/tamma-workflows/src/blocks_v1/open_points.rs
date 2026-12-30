@@ -355,20 +355,30 @@ pub fn settle_points(
     global_run_locks().with_lock(run_id, || {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for pid in point_ids {
-            if for_good {
+            let changed = if for_good {
                 tx.execute(
                     "UPDATE blocks_v1_open_points
                      SET settled_for_good = 1, settled_for_version = subject_version
                      WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
                     params![run_id, pid],
-                )?;
+                )?
             } else {
                 tx.execute(
                     "UPDATE blocks_v1_open_points
                      SET settled_for_version = subject_version
                      WHERE run_id = ?1 AND point_id = ?2 AND kind != 'unreadable_message' AND showable = 1",
                     params![run_id, pid],
-                )?;
+                )?
+            };
+            if changed > 0 {
+                if let Some(wish_id) = pid.strip_prefix("wish:") {
+                    tx.execute(
+                        "UPDATE blocks_v1_wishes
+                         SET task_settled = 1
+                         WHERE run_id = ?1 AND wish_id = ?2",
+                        params![run_id, wish_id],
+                    )?;
+                }
             }
         }
         tx.commit()?;

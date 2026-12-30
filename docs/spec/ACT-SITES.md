@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 569 | 452 |
 | network | 126 | 113 |
-| durable_state | 836 | 354 |
-| **all** | **1534** | **919** |
+| durable_state | 859 | 377 |
+| **all** | **1557** | **942** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -212,11 +212,15 @@ acts **Tamma itself** performs outside a turn.
 |---|---|---|
 | `approval_memory.rs` | `governance_memory_remove`: 1 durable_state; `open`: 1 durable_state; `remember`: 2 durable_state | (event via helper), APPROVAL.MEMORY.REMEMBERED [APPROVAL.MEMORY.REMOVED] |
 | `blocks_v1/approvals.rs` | `ensure_tables`: 1 durable_state; `validate_and_record_answer`: 1 durable_state | none |
+| `blocks_v1/choice_with_words.rs` | `ensure_tables`: 1 durable_state; `handle_choice_with_words`: 3 durable_state; `mark_words_delivered_to_ai`: 1 durable_state | none |
 | `blocks_v1/one_move.rs` | `apply_late_no`: 1 durable_state; `ensure_tables`: 1 durable_state; `save_state`: 1 durable_state | none |
-| `blocks_v1/open_points.rs` | `ensure_tables`: 1 durable_state; `save_step_work_and_points`: 3 durable_state; `settle_points`: 2 durable_state | none |
+| `blocks_v1/open_points.rs` | `ensure_tables`: 1 durable_state; `save_step_work_and_points`: 3 durable_state; `settle_points`: 3 durable_state | none |
+| `blocks_v1/open_wish.rs` | `ensure_tables`: 1 durable_state; `mark_wish_info_only`: 2 durable_state; `record_open_wish`: 2 durable_state; `settle_wish_task`: 2 durable_state | none |
 | `blocks_v1/pre_start.rs` | `check_and_record_ai_start`: 1 durable_state; `ensure_tables`: 1 durable_state; `grant_local_reads`: 1 durable_state; `mark_ai_start_finished`: 1 durable_state | none |
 | `blocks_v1/refusals.rs` | `clear_text_refusal_by_person_yes`: 1 durable_state; `consume_single_start_yes`: 1 durable_state; `ensure_tables`: 1 durable_state; `grant_single_start_yes`: 1 durable_state; `record_no_to_action`: 1 durable_state; `record_no_to_ai_start`: 1 durable_state; `record_no_to_text`: 1 durable_state; `restore_settings_for_work_kind`: 1 durable_state; `void_unused_yes`: 1 durable_state | none |
 | `blocks_v1/safety.rs` | `ensure_tables`: 1 durable_state; `save_cleaned_version`: 1 durable_state | none |
+| `blocks_v1/taken_back.rs` | `ensure_tables`: 1 durable_state; `record_withdrawal_during_run`: 2 durable_state; `try_accept_ai_result`: 1 durable_state | none |
+| `blocks_v1/who_checks.rs` | `ensure_tables`: 1 durable_state; `record_check_result`: 3 durable_state; `record_outside_change`: 1 durable_state; `record_work_author`: 1 durable_state | none |
 | `cloud_inputs.rs` | `record_cloud_filed_issue`: 1 durable_state | none |
 | `completion.rs` | `commit_decision`: 2 durable_state; `drop`: 1 fs_write; `record`: 1 durable_state; `record_input`: 1 durable_state; `retract_turn_input`: 1 durable_state | (event via helper) [WORKFLOW.COMPLETION.CHECKED, WORKFLOW.COMPLETION.FORMAT_RETRIED, WORKFLOW.COMPLETION.OVERRIDE_CARRIED, WORKFLOW.EXACT_STRING.MUTATED, WORKFLOW.RUN.NOT_DONE] |
 | `design_budget.rs` | `allow_held`: 1 durable_state; `design_budget_set`: 2 durable_state; `hold`: 1 durable_state; `learn_price`: 1 durable_state; `reserve_design_spend`: 1 durable_state; `settle_design_spend`: 2 durable_state; `take_allowed`: 1 durable_state | DESIGN.APPROVAL.ALLOWED, DESIGN.BUDGET.SET, DESIGN.BUDGET.SPENT [DESIGN.BUDGET.APPROVED] |
