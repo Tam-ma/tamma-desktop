@@ -4807,15 +4807,17 @@ impl Workflows {
                 super::runner::AiStepReply::Waiting { reason } => Some(reason.clone()),
             };
             let mut drv = BlockDriver::with_piece_and_faults(conn, supported_piece, faults);
+            let mut recovered_from_save_error = false;
             let outcome = match drv
                 .finish_ai_step_interactive(block, prepared, reply, chosen_opt, &privs, &now)
             {
                 Ok(out) => out,
                 Err(err) if !faults.split_driver_state_write => {
                     // Never allow a save error on any AI reply to restart the AI on the next
-                    // sweep: mark the start finished, keep the cleaned text/reason, and persist
-                    // a failed-step card so the open-card gate holds the run for the person.
-                    let _ = pre_start::mark_ai_start_finished(conn, &prepared.start_id, &now);
+                    // sweep: keep the cleaned text/reason, persist the `failed_step` card first,
+                    // and only then mark the AI start finished so any failure before card
+                    // persistence fails closed.
+                    recovered_from_save_error = true;
                     let detail = match reply_text_fallback
                         .as_deref()
                         .filter(|t| !t.trim().is_empty())
@@ -4829,19 +4831,18 @@ impl Workflows {
                         }
                         None => format!("Could not save step result: {}", err.message),
                     };
-                    if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-                        let _ = step_progress::record_step_try_with_reason_in_tx(
-                            &tx,
-                            &block.run_id,
-                            &prepared.canonical_step,
-                            None,
-                            None,
-                            Some(&detail),
-                            prepared.total_starts,
-                            &now,
-                        );
-                        let _ = tx.commit();
-                    }
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    step_progress::record_step_try_with_reason_in_tx(
+                        &tx,
+                        &block.run_id,
+                        &prepared.canonical_step,
+                        None,
+                        None,
+                        Some(&detail),
+                        prepared.total_starts,
+                        &now,
+                    )?;
+                    tx.commit()?;
                     DriverOutcome::NeedsFailedStepCard {
                         stage_id: prepared.canonical_step.clone(),
                         try_count: prepared.total_starts,
@@ -4866,6 +4867,9 @@ impl Workflows {
                 work_showable,
                 &now,
             )?;
+            if recovered_from_save_error {
+                pre_start::mark_ai_start_finished(conn, &prepared.start_id, &now)?;
+            }
             Ok((outcome, cid))
         })
     }

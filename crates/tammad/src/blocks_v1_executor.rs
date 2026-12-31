@@ -454,8 +454,12 @@ fn detect_repo_slug(run_folder: Option<&Path>) -> Option<String> {
     let root = run_folder?;
     let git = tamma_git::Git::system().ok()?;
     let guarded = tamma_git::repo_guard::for_checks(&git, root, false).ok()?;
-    let out = guarded.run(&["remote", "get-url", "origin"]).ok()?;
-    if !out.status.success() {
+    let out = guarded
+        .cmd(root)
+        .args(["remote", "get-url", "origin"])
+        .run()
+        .ok()?;
+    if !out.success() {
         return None;
     }
     let url = String::from_utf8_lossy(&out.stdout);
@@ -795,6 +799,14 @@ fn validate_gh_read_argv(
     true
 }
 
+fn extract_path_field(input: &Value) -> Option<&str> {
+    ["file_path", "path", "file", "dir", "directory", "cwd"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// Single validation entry point for every `blocks.v1` tool request.
 pub fn validate_blocks_v1_tool_request(
     resolved: &ResolvedBlocksV1Tools,
@@ -813,14 +825,6 @@ pub fn validate_blocks_v1_tool_request(
     let canonical = tamma_providers::tool_actions::canonical(req);
     let name = canonical.tool_name.as_str();
     let canonical_root = run_folder.and_then(|r| std::fs::canonicalize(r).ok());
-
-    let extract_path_field = |input: &Value| -> Option<&str> {
-        ["file_path", "path", "file", "dir", "directory", "cwd"]
-            .iter()
-            .find_map(|k| input.get(*k).and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    };
 
     match name {
         "Read" => {
