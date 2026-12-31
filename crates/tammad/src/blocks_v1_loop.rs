@@ -80,6 +80,36 @@ pub trait StepExecutor: Send + std::fmt::Debug {
     fn run_record(&mut self, stage: &Value) -> (String, String);
 }
 
+/// Extracts local-only `(project_id, run_folder)` from `params` (or legacy keys in `inputs`) and
+/// strips all local filesystem path keys (`workspace_path`, `repo_path`, `folder`, `run_folder`)
+/// from `inputs` so the server never receives local folder paths (W8).
+pub fn extract_and_strip_local_meta(
+    params: &Value,
+    inputs: &mut Value,
+) -> (Option<String>, Option<String>) {
+    let pick_str = |v: &Value, keys: &[&str]| -> Option<String> {
+        for k in keys {
+            if let Some(s) = v.get(*k).and_then(Value::as_str) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t.to_owned());
+                }
+            }
+        }
+        None
+    };
+    let project_id =
+        pick_str(params, &["project_id"]).or_else(|| pick_str(inputs, &["project_id"]));
+    let folder_keys = ["run_folder", "workspace_path", "repo_path", "folder"];
+    let run_folder = pick_str(params, &folder_keys).or_else(|| pick_str(inputs, &folder_keys));
+    if let Some(obj) = inputs.as_object_mut() {
+        for k in folder_keys {
+            obj.remove(k);
+        }
+    }
+    (project_id, run_folder)
+}
+
 /// Fail-closed default executor used when no live AI provider executor is attached yet.
 #[derive(Debug, Default)]
 pub struct UnavailableStepExecutor;

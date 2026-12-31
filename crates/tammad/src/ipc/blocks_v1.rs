@@ -159,36 +159,6 @@ pub fn spawn_caretaker(state: Arc<ServerState>) {
     });
 }
 
-/// Extracts local-only `(project_id, run_folder)` from `params` (or legacy keys in `inputs`) and
-/// strips all local filesystem path keys (`workspace_path`, `repo_path`, `folder`, `run_folder`)
-/// from `inputs` so the server never receives local folder paths (W8).
-pub fn extract_and_strip_local_meta(
-    params: &Value,
-    inputs: &mut Value,
-) -> (Option<String>, Option<String>) {
-    let pick_str = |v: &Value, keys: &[&str]| -> Option<String> {
-        for k in keys {
-            if let Some(s) = v.get(*k).and_then(Value::as_str) {
-                let t = s.trim();
-                if !t.is_empty() {
-                    return Some(t.to_owned());
-                }
-            }
-        }
-        None
-    };
-    let project_id =
-        pick_str(params, &["project_id"]).or_else(|| pick_str(inputs, &["project_id"]));
-    let folder_keys = ["run_folder", "workspace_path", "repo_path", "folder"];
-    let run_folder = pick_str(params, &folder_keys).or_else(|| pick_str(inputs, &folder_keys));
-    if let Some(obj) = inputs.as_object_mut() {
-        for k in folder_keys {
-            obj.remove(k);
-        }
-    }
-    (project_id, run_folder)
-}
-
 fn resolve_run_folder(
     wf: &tamma_workflows::Workflows,
     run_id: &str,
@@ -212,6 +182,9 @@ fn spawn_drive_tick(
 ) {
     tokio::spawn(async move {
         let (project_id, run_folder) = resolve_run_folder(&wf, &run_id);
+        if let Some(hub) = state.providers.as_ref() {
+            crate::blocks_v1_executor::ensure_verified_program_trials_recorded(&wf, hub);
+        }
         let executor = crate::blocks_v1_executor::DaemonStepExecutor::new(
             state.providers.clone(),
             wf.clone(),
@@ -307,7 +280,7 @@ pub async fn dispatch(
             .to_owned();
         let mut inputs = params.get("inputs").cloned().unwrap_or_else(|| json!({}));
         let (local_project_id, local_run_folder) =
-            extract_and_strip_local_meta(&params, &mut inputs);
+            crate::blocks_v1_loop::extract_and_strip_local_meta(&params, &mut inputs);
         let base_url = params
             .get("server_url")
             .and_then(Value::as_str)

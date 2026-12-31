@@ -1409,11 +1409,12 @@ pub fn list_step_authors_readonly(
     let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
     let mut out = Vec::new();
     let suffix = format!("/{step_id}");
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT DISTINCT author_account_id FROM blocks_v1_step_authors
-         WHERE run_id = ?1 AND (step_id = ?2 OR step_id LIKE '%' || ?3)
-         ORDER BY author_account_id ASC",
-    ) {
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT author_account_id FROM blocks_v1_step_authors
+             WHERE run_id = ?1 AND (step_id = ?2 OR step_id LIKE '%' || ?3)
+             ORDER BY author_account_id ASC",
+        )?;
         let rows = stmt.query_map(params![run_id, step_id, suffix], |r| r.get::<_, String>(0))?;
         for row in rows {
             let a = row?;
@@ -1422,12 +1423,13 @@ pub fn list_step_authors_readonly(
             }
         }
     }
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT DISTINCT account_id FROM blocks_v1_ai_starts
-         WHERE run_id = ?1 AND is_orchestrator = 0
-           AND (step_id = ?2 OR step_id LIKE '%' || ?3)
-         ORDER BY account_id ASC",
-    ) {
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT account_id FROM blocks_v1_ai_starts
+             WHERE run_id = ?1 AND is_orchestrator = 0
+               AND (step_id = ?2 OR step_id LIKE '%' || ?3)
+             ORDER BY account_id ASC",
+        )?;
         let rows = stmt.query_map(params![run_id, step_id, suffix], |r| r.get::<_, String>(0))?;
         for row in rows {
             let a = row?;

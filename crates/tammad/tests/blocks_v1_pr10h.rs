@@ -12,7 +12,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tamma_providers::approvals::ReadPolicy;
 use tamma_providers::driver::{ApprovalHandler, ApprovalRequest};
 use tamma_workflows::blocks_v1::driver::ServerBlock;
@@ -21,11 +21,14 @@ use tamma_workflows::blocks_v1::safety;
 use tamma_workflows::blocks_v1::service_ipc::{self, PersistedRunExpectation};
 use tamma_workflows::{Workflows, WorkflowsConfig};
 use tammad::blocks_v1_executor::{BlocksV1StepApprovalHandler, ResolvedBlocksV1Tools};
-use tammad::ipc::blocks_v1::extract_and_strip_local_meta;
+use tammad::blocks_v1_loop::extract_and_strip_local_meta;
 
 fn open_wf(root: &Path) -> Arc<Workflows> {
-    let cfg = WorkflowsConfig::new(root.join("workflows.sqlite"), root.join("artifacts"));
-    Arc::new(Workflows::open(cfg, tamma_workflows::events::null_sink()).unwrap())
+    let cfg = WorkflowsConfig::new(
+        root.to_path_buf(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    Arc::new(Workflows::open(cfg, tamma_workflows::null_sink()).unwrap())
 }
 
 #[test]
@@ -110,6 +113,12 @@ fn w1_tool_translation_approval_handler_and_section_k() {
         ))
         .is_allow());
     assert!(!handler
+        .decide(&req("Bash", json!({"command": "git branch -D main"})))
+        .is_allow());
+    assert!(!handler
+        .decide(&req("Bash", json!({"command": "git tag v1.0.0"})))
+        .is_allow());
+    assert!(!handler
         .decide(&req("Bash", json!({"command": "gh pr merge 42"})))
         .is_allow());
     assert!(!handler
@@ -180,7 +189,6 @@ fn w1a_w9_always_in_project_grant_and_program_trials() {
         computer: "desktop".into(),
         flow: "draft".into(),
         version: "1.0.0".into(),
-        block: "b1".into(),
         number: 1,
         definition: json!({
             "stage_id": "b1",
@@ -198,13 +206,12 @@ fn w1a_w9_always_in_project_grant_and_program_trials() {
                 }]
             }
         }),
-        parts: Default::default(),
-        settings: Default::default(),
-        texts: Default::default(),
-        app_parts: json!({}),
-        state: Default::default(),
-        at_limit: vec![],
-        piece: 1,
+        parts: Map::new(),
+        settings: Map::new(),
+        texts: Map::new(),
+        ends_as_done: vec!["done".to_owned()],
+        inputs: Map::new(),
+        initial_state: Map::new(),
     };
     let exp = PersistedRunExpectation {
         run_id: run_id.to_owned(),
@@ -286,12 +293,12 @@ mod unix_standin_ai {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
-    use tamma_brain_client::blocks_v1::{BlocksV1Client, RequestAuth, RunsStartRequest};
+    use tamma_brain_client::blocks_v1::{BlocksV1Client, RunsStartRequest};
     use tamma_brain_client::HttpSettings;
-    use tamma_providers::env::AmbientEnv;
-    use tamma_providers::hub::{HubConfig, ProviderHub, RegisterSpec};
+    use tamma_providers::hub::RegisterSpec;
+    use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
     use tamma_workflows::blocks_v1::driver::DriverOutcome;
-    use tammad::blocks_v1_executor::DaemonStepExecutor;
+    use tammad::blocks_v1_executor::{ensure_verified_program_trials_recorded, DaemonStepExecutor};
     use tammad::blocks_v1_loop::{BlocksV1RunLoop, DaemonDriverPort, LoopTickOutcome};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -433,16 +440,23 @@ print(json.dumps({{
                 let first_line = req_str.lines().next().unwrap_or("");
                 let body_str = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
                 let body_json: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
-                let resp_body = if first_line.contains("/runs/start")
-                    || first_line.contains("/where")
-                {
-                    serde_json::to_string(&start_resp).unwrap()
-                } else if first_line.contains("/report") {
-                    report_log.lock().unwrap().push(body_json);
-                    serde_json::to_string(&json!({ "status": "ended", "result": "done" })).unwrap()
-                } else {
-                    "{}".to_owned()
-                };
+                let resp_body =
+                    if first_line.contains("/runs/start") || first_line.contains("/where") {
+                        serde_json::to_string(&start_resp).unwrap()
+                    } else if first_line.contains("/report") {
+                        report_log.lock().unwrap().push(body_json);
+                        serde_json::to_string(&json!({
+                            "run_id": start_resp["run_id"],
+                            "flow": start_resp["flow"],
+                            "version": start_resp["version"],
+                            "number": start_resp["number"],
+                            "ended": "done",
+                            "state": {}
+                        }))
+                        .unwrap()
+                    } else {
+                        "{}".to_owned()
+                    };
                 let http = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     resp_body.len(),
@@ -471,19 +485,22 @@ print(json.dumps({{
         register_standin_account(&hub, "acct-reviewer", &fake_claude);
 
         let wf = open_wf(tmp.path());
-        // Record passing contract trial for the stand-in's real `--version` string (W9).
-        wf.blocks_v1_record_program_trial("claudeAgent", "fake-claude 2.1.358", true)
-            .unwrap();
+        // Record passing contract trial for the stand-in via the production helper (W9).
+        ensure_verified_program_trials_recorded(&wf, &hub);
+        assert!(wf
+            .blocks_v1_has_passed_program_trial("claudeAgent", "fake-claude 2.1.358")
+            .unwrap());
 
         let run_id = "run-10h-standin-flow";
         let start_resp = json!({
+            "form_version": "4.0",
+            "piece": 1,
             "run_id": run_id,
-            "computer": "desktop",
             "flow": "text-draft-review",
             "version": "1.0.0",
             "block": "b1",
             "number": 1,
-            "piece": 1,
+            "ends_as_done": ["done"],
             "state": {},
             "at_limit": [],
             "parts": {},
@@ -555,13 +572,14 @@ print(json.dumps({{
 
         let reports = Arc::new(Mutex::new(Vec::new()));
         let base_url = spawn_flow_server(start_resp, reports.clone()).await;
-        let client = BlocksV1Client::new(
+        let client = BlocksV1Client::with_http_settings(
             &base_url,
-            HttpSettings {
+            None,
+            1,
+            &HttpSettings {
                 allow_insecure_http: true,
-                ..Default::default()
+                ..HttpSettings::default()
             },
-            RequestAuth::default(),
         )
         .unwrap();
         let run_loop = BlocksV1RunLoop::with_piece(wf.clone(), client, 1);
@@ -594,7 +612,10 @@ print(json.dumps({{
 
         // Tick 1: pre-start opens `before_ai_start` card for unseen local reads.
         let mut port1 = make_port();
-        let t1 = run_loop.tick(run_id, &mut port1, false).await.unwrap();
+        let t1 = run_loop
+            .drive_until_waiting(run_id, &mut port1, false, 4)
+            .await
+            .unwrap();
         let card1_id = match t1 {
             LoopTickOutcome::WaitingForCard { card_id, .. } => card_id,
             other => panic!("expected before_ai_start card on first tick, got {other:?}"),

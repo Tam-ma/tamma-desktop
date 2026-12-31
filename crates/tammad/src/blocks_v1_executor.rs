@@ -41,7 +41,61 @@ use crate::blocks_v1_loop::StepExecutor;
 
 const MAX_TRACKED_FILES: usize = 2_000;
 
-static BINARY_VERSION_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+type BinaryVersionCacheKey = (String, u64, u64);
+
+static BINARY_VERSION_CACHE: OnceLock<Mutex<HashMap<BinaryVersionCacheKey, String>>> =
+    OnceLock::new();
+
+/// Default executable name for each canonical CLI driver when account config omits `binary`/`command`.
+fn default_driver_binary(driver: &str) -> &'static str {
+    match driver {
+        "claudeAgent" => "claude",
+        "codex" => "codex",
+        "cursor" => "cursor-agent",
+        "gemini" => "gemini",
+        "opencode" => "opencode",
+        "pi" => "pi",
+        _ => "",
+    }
+}
+
+/// Ensures verified CLI accounts currently registered in `hub` have a recorded contract trial
+/// entry in `blocks_v1_program_trials` (run outside the workflow write lock before driving a run,
+/// W9). Never overwrites an existing trial entry (e.g. an explicit failed trial).
+pub fn ensure_verified_program_trials_recorded(wf: &Workflows, hub: &ProviderHub) {
+    let listing = hub.list(false);
+    let Some(accounts) = listing.get("accounts").and_then(Value::as_array) else {
+        return;
+    };
+    for acc in accounts {
+        let enabled = acc.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+        let state = acc.get("state").and_then(Value::as_str).unwrap_or("active");
+        if !enabled || matches!(state, "removed" | "disabled") {
+            continue;
+        }
+        let driver = acc.get("driver").and_then(Value::as_str).unwrap_or("");
+        if !matches!(driver, "claudeAgent" | "codex") {
+            continue;
+        }
+        let binary = acc
+            .pointer("/config/binary")
+            .or_else(|| acc.pointer("/config/command"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_driver_binary(driver));
+        let version = DaemonStepExecutor::probe_binary_version(binary);
+        if version == "unknown" {
+            continue;
+        }
+        if wf
+            .blocks_v1_has_passed_program_trial(driver, &version)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let _ = wf.blocks_v1_record_program_trial(driver, &version, true);
+    }
+}
 
 #[derive(Debug, Default)]
 struct SelectedAccount {
@@ -189,20 +243,42 @@ impl BlocksV1StepApprovalHandler {
             return false;
         }
         if self.resolved.allow_git_read && tokens[0] == "git" {
-            return tokens.get(1).is_some_and(|sub| {
+            // Reject global git flags that redirect repos/config or write files.
+            if tokens.iter().any(|t| {
                 matches!(
-                    *sub,
-                    "status"
-                        | "diff"
-                        | "log"
-                        | "show"
-                        | "branch"
-                        | "rev-parse"
-                        | "ls-files"
-                        | "describe"
-                        | "tag"
-                )
-            });
+                    *t,
+                    "-c" | "-C" | "--git-dir" | "--work-tree" | "-o" | "--ext-diff"
+                ) || t.starts_with("--git-dir=")
+                    || t.starts_with("--work-tree=")
+                    || t.starts_with("--output=")
+                    || t.starts_with("--output")
+            }) {
+                return false;
+            }
+            return match tokens.get(1).copied() {
+                Some(
+                    "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "describe",
+                ) => true,
+                // `git branch` and `git tag` are read-only ONLY when listing (no create/delete/rename).
+                Some("branch") => tokens[2..].iter().all(|a| {
+                    matches!(
+                        *a,
+                        "--list"
+                            | "-l"
+                            | "-a"
+                            | "--all"
+                            | "-r"
+                            | "--remotes"
+                            | "--show-current"
+                            | "-v"
+                            | "-vv"
+                    )
+                }),
+                Some("tag") => tokens[2..]
+                    .iter()
+                    .all(|a| matches!(*a, "--list" | "-l" | "-n")),
+                _ => false,
+            };
         }
         if self.resolved.allow_forge_read
             && tokens.len() >= 3
@@ -281,9 +357,9 @@ impl ApprovalHandler for BlocksV1StepApprovalHandler {
                     .get("command")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if self.resolved.allow_full_shell && !self.resolved.is_check {
-                    ApprovalDecision::AllowOnce
-                } else if self.is_scoped_readonly_command(cmd) {
+                if (self.resolved.allow_full_shell && !self.resolved.is_check)
+                    || self.is_scoped_readonly_command(cmd)
+                {
                     ApprovalDecision::AllowOnce
                 } else {
                     ApprovalDecision::deny(
@@ -386,17 +462,36 @@ impl DaemonStepExecutor {
             || stage.get("work").and_then(Value::as_str) == Some("review")
     }
 
-    /// Probes the actual CLI binary `--version` output (cached per binary path) so
-    /// `ProgramVerification.version` reflects the real AI program binary version instead of a
-    /// settings generation number (W9).
+    /// Probes the actual CLI binary `--version` output (cached per `(binary_path, mtime, len)` so
+    /// binary upgrades invalidate the cache immediately) so `ProgramVerification.version` reflects
+    /// the real AI program binary version instead of a settings generation number (W9).
     fn probe_binary_version(binary_path: &str) -> String {
         let key = binary_path.trim();
         if key.is_empty() {
             return "unknown".to_owned();
         }
+        let (mtime_secs, file_len) = std::fs::metadata(key)
+            .ok()
+            .map(|m| {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                (mt, m.len())
+            })
+            .unwrap_or((0, 0));
+        let cache_key = (key.to_owned(), mtime_secs, file_len);
         let cache = BINARY_VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(cached) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(key) {
-            return cached.clone();
+        if mtime_secs > 0 || file_len > 0 {
+            if let Some(cached) = cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&cache_key)
+            {
+                return cached.clone();
+            }
         }
         let detected = std::process::Command::new(key)
             .arg("--version")
@@ -411,10 +506,12 @@ impl DaemonStepExecutor {
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "unknown".to_owned());
-        cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(key.to_owned(), detected.clone());
+        if mtime_secs > 0 || file_len > 0 {
+            cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(cache_key, detected.clone());
+        }
         detected
     }
 
@@ -566,7 +663,8 @@ impl DaemonStepExecutor {
                     .pointer("/config/binary")
                     .or_else(|| acc.pointer("/config/command"))
                     .and_then(Value::as_str)
-                    .unwrap_or("");
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| default_driver_binary(&driver));
                 Self::probe_binary_version(binary)
             };
             let trial_passed = if is_http_api {
@@ -904,30 +1002,21 @@ impl StepExecutor for DaemonStepExecutor {
             }
         }
 
-        // Re-check that the pinned account is not in `review_authors` (e.g. if `canonical_reads`
-        // expanded implicit reads beyond `stage["reads"]`).
-        let mut pinned_model = self.selected_pin.clone();
+        // W2: fail closed if the pre-start approved account is in `review_authors`; never swap
+        // silently to an unverified replacement account after pre-start.
+        let pinned_model = self.selected_pin.clone();
         if let Some(ref pin) = pinned_model {
             if review_authors.iter().any(|a| a == &pin.instance_id) {
-                let reselected = self.select_account_and_program(
-                    resolved_tools.needs_any_tool(),
-                    &review_authors,
-                    &[],
+                return (
+                    AiStepReply::Failed {
+                        maybe_text: Some(
+                            "pre-start approved account authored the work under review; \
+                             cannot run check without an independent verified reviewer"
+                                .to_owned(),
+                        ),
+                    },
+                    None,
                 );
-                pinned_model = reselected.account_id.map(|id| ModelPin {
-                    instance_id: id,
-                    model: reselected.default_model.unwrap_or_default(),
-                });
-                if pinned_model.is_none() {
-                    return (
-                        AiStepReply::Failed {
-                            maybe_text: Some(
-                                "no independent reviewer account is available".to_owned(),
-                            ),
-                        },
-                        None,
-                    );
-                }
             }
         }
 

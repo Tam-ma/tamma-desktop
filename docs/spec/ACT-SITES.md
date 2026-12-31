@@ -57,11 +57,11 @@ acts **Tamma itself** performs outside a turn.
 
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
-| spawn | 3 | 0 |
+| spawn | 5 | 2 |
 | fs_write | 569 | 452 |
 | network | 130 | 117 |
-| durable_state | 945 | 463 |
-| **all** | **1647** | **1032** |
+| durable_state | 959 | 477 |
+| **all** | **1663** | **1048** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
