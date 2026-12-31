@@ -131,14 +131,14 @@ async fn frame_runs_full_ipc_caretaker_flow_with_tool_request_restart_and_accoun
         .unwrap();
     assert_eq!(started["run_id"], run_id);
 
-    // 2. Caretaker sweep 1 opens the real `before_ai_start` permission card; person clicks
-    //    `"yes"` via IPC, then caretaker runs `draft` (stand-in asks for `Read` tool via
-    //    `can_use_tool`) and advances to `review`, which opens `who_checks`.
+    // 2. Caretaker sweep 1 opens the real `before_ai_start` local-read permission card; person
+    //    clicks `"always_in_project"` via IPC, then caretaker runs `draft` (stand-in asks for
+    //    `Read` tool via `can_use_tool`) and advances to `review`, which opens `who_checks`.
     let _ = frame.sweep().await;
     let start_card = frame.open_card(run_id).await;
     assert_eq!(start_card["card"]["card_kind"], "before_ai_start");
     let start_cid = start_card["card"]["card_id"].as_str().unwrap().to_owned();
-    let _ = frame.click(&start_cid, "yes", None).await;
+    let _ = frame.click(&start_cid, "always_in_project", None).await;
 
     let _ = frame.sweep().await;
     let _ = frame.sweep().await;
