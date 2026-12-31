@@ -22,7 +22,7 @@ use tamma_workflows::blocks_v1::orchestrator_boundary;
 use tamma_workflows::blocks_v1::pre_start::{
     PreStartDecision, PreStartInput, ProgramVerification, StartCard, StartCardButton,
 };
-use tamma_workflows::blocks_v1::restart_recovery::RestartDecision;
+use tamma_workflows::blocks_v1::restart_recovery::{self, LocalRunState, RestartDecision};
 use tamma_workflows::blocks_v1::runner::AiStepReply;
 use tamma_workflows::blocks_v1::service_ipc::{
     self, OpenCardSpec, PersistedRunExpectation, SavedCardButton,
@@ -644,6 +644,7 @@ fn r2_r9_r10_r11b_t1_t2_t3_authoritative_daemon_rules() {
 
     // --- T3: handover cleared ONLY by flow_question, points_card, or failed_step answers ---
     let mut conn = Connection::open(&db_path).unwrap();
+    restart_recovery::upsert_local_run(&mut conn, "run-t3", LocalRunState::Open, now).unwrap();
     orchestrator_boundary::record_handover(&mut conn, "run-t3", "open_point", now).unwrap();
     assert!(orchestrator_boundary::is_handed_over(&conn, "run-t3").unwrap());
     // Message does NOT clear handover.
@@ -802,6 +803,7 @@ fn r2_r9_r10_r11b_t1_t2_t3_authoritative_daemon_rules() {
     {
         let rid = format!("run-r9-{idx}");
         let cid = format!("card-r9-{idx}");
+        restart_recovery::upsert_local_run(&mut conn, &rid, LocalRunState::Open, now).unwrap();
         let _ = wf
             .blocks_v1_open_card(OpenCardSpec {
                 card_id: cid.clone(),
