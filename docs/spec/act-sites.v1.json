@@ -7288,6 +7288,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "compute_live_work_snapshot_readonly",
+      "kind": "durable_state",
+      "site": "let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "ensure_tables",
       "kind": "durable_state",
       "site": "conn.execute(ddl, [])?;"

@@ -131,7 +131,7 @@ pub async fn dispatch(
             .get("run_id")
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("run-{}", uuid::Uuid::new_v4()));
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let work_key = params
             .get("work_key")
             .and_then(Value::as_str)

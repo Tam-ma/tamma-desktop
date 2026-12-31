@@ -209,7 +209,9 @@ async fn r1_full_multi_block_run_loop_with_restart_against_reference_server() {
     let (_guard, base_url) = spawn_reference_http_server("valid/two-steps-of-one-name.json");
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
-    let run_id = "run-loop-r1-1";
+    let run_id_owned = uuid::Uuid::new_v4().to_string();
+    let run_id = run_id_owned.as_str();
+    let computer_id = uuid::Uuid::new_v4().to_string();
     let work_file = tmp.path().join("draft.md");
     std::fs::write(&work_file, "initial draft content").unwrap();
     let tracked = vec![work_file.to_string_lossy().into_owned()];
@@ -219,7 +221,7 @@ async fn r1_full_multi_block_run_loop_with_restart_against_reference_server() {
     let loop1 = BlocksV1RunLoop::with_piece(wf.clone(), make_client(&base_url), 1);
     let start_req = RunsStartRequest {
         run_id: run_id.into(),
-        computer: "comp-loop".into(),
+        computer: computer_id,
         flow: "two-lists".into(),
         inputs: json!({}),
     };
