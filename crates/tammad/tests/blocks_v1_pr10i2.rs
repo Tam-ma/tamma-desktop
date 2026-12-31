@@ -15,9 +15,13 @@ use serde_json::{json, Value};
 use tamma_brain_client::blocks_v1::{BlocksV1Client, RunsStartRequest};
 use tamma_brain_client::HttpSettings;
 use tamma_providers::approvals::ReadPolicy;
+#[cfg(unix)]
+use tamma_providers::chains::ChainEntry;
 use tamma_providers::driver::{ApprovalHandler, ApprovalRequest};
 #[cfg(unix)]
-use tamma_providers::hub::{AmbientEnv, HubConfig, ProviderHub, RegisterSpec};
+use tamma_providers::hub::{
+    AmbientEnv, HubConfig, ProviderHub, RegisterSpec, RoleRanking, RolesSetSpec,
+};
 use tamma_workflows::blocks_v1::approvals::{CardAnswer, ShownCard};
 use tamma_workflows::blocks_v1::driver::person_choice_answer;
 #[cfg(unix)]
@@ -589,6 +593,38 @@ async fn real_text_flow_omitted_reads_review_and_failed_reply_end_to_end() {
     let hub = open_test_hub(tmp.path(), &home_dir);
     register_standin_account(&hub, "acct-author", &standin, "claude-opus-4-6");
     register_standin_account(&hub, "acct-reviewer", &standin, "claude-sonnet-4-6");
+    let entries = vec![
+        ChainEntry {
+            instance_id: "acct-author".to_owned(),
+            model: "claude-opus-4-6".to_owned(),
+            tier: None,
+            allow_roles: Vec::new(),
+            deny_roles: Vec::new(),
+        },
+        ChainEntry {
+            instance_id: "acct-reviewer".to_owned(),
+            model: "claude-sonnet-4-6".to_owned(),
+            tier: None,
+            allow_roles: Vec::new(),
+            deny_roles: Vec::new(),
+        },
+    ];
+    hub.set_roles(RolesSetSpec {
+        roles: vec![
+            RoleRanking {
+                role: "developer".to_owned(),
+                entries: entries.clone(),
+                rules: None,
+            },
+            RoleRanking {
+                role: "reviewer".to_owned(),
+                entries,
+                rules: None,
+            },
+        ],
+        expected_revision: None,
+    })
+    .unwrap();
 
     let run_id = "run-10i2-e2e";
     {
