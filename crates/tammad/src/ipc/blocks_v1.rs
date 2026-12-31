@@ -381,7 +381,7 @@ pub async fn dispatch(
         let should_cancel = method == "blocks_v1.stop"
             || matches!(
                 res.get("outcome").and_then(Value::as_str),
-                Some("held_for_person_decision" | "reverted_to_question")
+                Some("held_for_person_decision" | "reverted_to_question_with_no")
             );
         if should_cancel {
             cancel_active_run_on_all_loops(state, &run_id);
