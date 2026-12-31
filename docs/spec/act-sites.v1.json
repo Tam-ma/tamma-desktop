@@ -7048,7 +7048,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/pre_start.rs",
-      "function": "check_and_record_ai_start",
+      "function": "check_and_record_ai_start_inner",
       "kind": "durable_state",
       "site": "tx.execute("
     },
