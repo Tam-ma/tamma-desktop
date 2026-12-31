@@ -101,9 +101,9 @@ fn make_single_task_start_resp(run_id: &str, flow: &str, number: u64) -> Value {
     })
 }
 
-async fn spawn_scripted_server(
-    handler: Arc<dyn Fn(&str, &Value) -> (u16, Value) + Send + Sync>,
-) -> String {
+type ScriptedHandler = Arc<dyn Fn(&str, &Value) -> (u16, Value) + Send + Sync>;
+
+async fn spawn_scripted_server(handler: ScriptedHandler) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
