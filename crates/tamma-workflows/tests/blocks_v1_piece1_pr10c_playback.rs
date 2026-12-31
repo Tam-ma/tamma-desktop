@@ -228,7 +228,7 @@ fn check_string_token(obs: &ObservedScene, token: &str) -> Result<bool, String> 
         "not_done_is_open" => obs.not_done_is_open,
         "the_check_is_open" | "the_other_is_open" => obs.check_is_open,
         "no_card" => obs.no_card,
-        "standard_help" => obs.standard_help_card_needed,
+        "standard_help" => obs.standard_help_card_needed && !obs.block_ended_as_stopped,
         "standard_help, then the block ends as `stopped`" => {
             obs.standard_help_card_needed && obs.block_ended_as_stopped
         }
@@ -1351,12 +1351,19 @@ fn piece1_pr10c_swap_expect_and_rule_mutation_proof() {
             play_five_file_case(file, b, RuleMutation::None).unwrap(),
             CaseDisposition::Played
         );
-        let mut swapped = a.clone();
-        swapped["expect"] = b["expect"].clone();
-        let res = play_five_file_case(file, &swapped, RuleMutation::None);
+        let mut swapped_ab = a.clone();
+        swapped_ab["expect"] = b["expect"].clone();
+        let res_ab = play_five_file_case(file, &swapped_ab, RuleMutation::None);
         assert!(
-            res.is_err(),
-            "{file}: swapping `{name_a}` expect with `{name_b}` expect MUST turn red, got {res:?}"
+            res_ab.is_err(),
+            "{file}: swapping `{name_a}` expect with `{name_b}` expect MUST turn red, got {res_ab:?}"
+        );
+        let mut swapped_ba = b.clone();
+        swapped_ba["expect"] = a["expect"].clone();
+        let res_ba = play_five_file_case(file, &swapped_ba, RuleMutation::None);
+        assert!(
+            res_ba.is_err(),
+            "{file}: swapping `{name_b}` expect with `{name_a}` expect MUST turn red, got {res_ba:?}"
         );
     }
 
