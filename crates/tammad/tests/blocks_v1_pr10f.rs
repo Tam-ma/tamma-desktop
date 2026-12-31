@@ -24,6 +24,7 @@ use tamma_brain_client::HttpSettings;
 use tamma_workflows::blocks_v1::approvals::{CardAnswer, ShownCard};
 use tamma_workflows::blocks_v1::driver::{person_choice_answer, ServerBlock};
 use tamma_workflows::blocks_v1::pre_start::{self, PreStartInput, ProgramVerification};
+use tamma_workflows::blocks_v1::restart_recovery::{self, LocalRunState};
 use tamma_workflows::blocks_v1::runner::{AiStepReply, RunnerFaults};
 use tamma_workflows::blocks_v1::service_ipc::{
     OpenCardSpec, PersistedRunExpectation, SavedCardButton,
@@ -80,13 +81,15 @@ fn make_task_ask_block(run_id: &str, folder: Option<&Path>) -> ServerBlock {
                         "stage_id": "t1",
                         "kind": "task",
                         "title": "Work step",
+                        "work": "write",
                         "brief": "Do the work",
                         "options": ["done"],
-                        "routes": { "done": "ask1" }
+                        "routes": { "done": { "goto": "ask1" } }
                     },
                     {
                         "stage_id": "ask1",
                         "kind": "ask",
+                        "title": "Review",
                         "question": "q1",
                         "who": "person",
                         "reads": ["b1/t1"],
@@ -94,11 +97,12 @@ fn make_task_ask_block(run_id: &str, folder: Option<&Path>) -> ServerBlock {
                         "no": "rework",
                         "routes": {
                             "approve": { "end": "done" },
-                            "rework": "t1"
+                            "rework": { "goto": "t1" }
                         }
                     }
                 ]
-            }
+            },
+            "routes": { "done": { "end": "completed" } }
         }),
         parts: Map::new(),
         settings: Map::new(),
@@ -135,6 +139,14 @@ fn seed_run(wf: &Workflows, blk: &ServerBlock) {
         exhausted_outer_counters_json: "[]".to_owned(),
         last_server_fingerprint: None,
     };
+    let mut c = Connection::open(wf.blocks_v1_db_path()).unwrap();
+    restart_recovery::upsert_local_run(
+        &mut c,
+        &blk.run_id,
+        LocalRunState::Open,
+        "2026-12-31T00:00:00Z",
+    )
+    .unwrap();
     wf.blocks_v1_save_expectation_and_block(&exp, Some(blk), 1, false, false)
         .unwrap()
         .unwrap();
