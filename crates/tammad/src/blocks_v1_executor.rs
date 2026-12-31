@@ -1307,7 +1307,7 @@ impl StepExecutor for DaemonStepExecutor {
                 if let Ok(git) = tamma_git::Git::system() {
                     if let Ok(git) = tamma_git::repo_guard::for_checks(&git, root, false) {
                         if let Ok(out) = git.cmd(root).args(["status", "--porcelain"]).run() {
-                            let dirty = !out.stdout.trim().is_empty();
+                            let dirty = !String::from_utf8_lossy(&out.stdout).trim().is_empty();
                             let candidates: &[&str] = if dirty {
                                 &["changed", "dirty", "yes"]
                             } else {
