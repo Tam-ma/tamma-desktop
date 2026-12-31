@@ -430,17 +430,11 @@ fn extract_apply_patch_paths(patch_text: &str) -> Vec<String> {
 
 fn parse_github_repo_slug_from_remote(url: &str) -> Option<String> {
     let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
-    let after = if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("http://github.com/") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("ssh://git@github.com/") {
-        rest
-    } else {
-        return None;
-    };
+    let after = trimmed
+        .strip_prefix("git@github.com:")
+        .or_else(|| trimmed.strip_prefix("https://github.com/"))
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+        .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))?;
     let mut parts = after.split('/');
     let owner = parts.next()?.trim();
     let repo = parts.next()?.trim();
