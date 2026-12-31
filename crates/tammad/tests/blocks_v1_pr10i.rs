@@ -159,6 +159,7 @@ async fn spawn_mock_server(
                     400 => "Bad Request",
                     401 => "Unauthorized",
                     403 => "Forbidden",
+                    409 => "Conflict",
                     426 => "Upgrade Required",
                     _ => "Error",
                 };
@@ -412,7 +413,7 @@ async fn x3_x4_x7_refused_start_account_isolation_and_report_426_late_no() {
         if first_line.contains("/runs/start") {
             start_hits_srv.fetch_add(1, Ordering::SeqCst);
         }
-        (400, json!({ "code": "not_built_yet" }))
+        (409, json!({ "code": "not_built_yet" }))
     })
     .await;
     let loop_refuse = BlocksV1RunLoop::with_piece(wf.clone(), make_client(&base_refuse), 1);
@@ -562,8 +563,8 @@ async fn x3_x4_x7_refused_start_account_isolation_and_report_426_late_no() {
     assert!(matches!(rep_out, LoopTickOutcome::RetryLater { .. }));
     let mv = wf.blocks_v1_load_move_state(run_x7).unwrap();
     assert!(
-        !mv.report_may_be_out,
-        "X7: 426 on /report must NOT set report_may_be_out"
+        mv.report_may_be_out_block.is_none(),
+        "X7: 426 on /report must clear report_may_be_out_block"
     );
 }
 

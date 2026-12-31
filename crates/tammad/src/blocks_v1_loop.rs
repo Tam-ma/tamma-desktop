@@ -1265,8 +1265,12 @@ impl BlocksV1RunLoop {
                         | RunsCallOutcome::SubscriptionRequired),
                     ) => {
                         // X7: 426, signed-out/401, and 403 mean the report was SURELY NOT taken;
-                        // do NOT mark `report_may_be_out`, so a late-no returns directly to the
-                        // question without an untrue "report may be out" card.
+                        // clear the pre-send `report_in_flight` / `report_may_be_out_block`
+                        // markers while keeping `pending_report`, so a late-no returns directly to
+                        // the question without an untrue "report may be out" card.
+                        self.wf
+                            .blocks_v1_on_report_clearly_refused(run_id)
+                            .map_err(|e| e.message)?;
                         return Ok(LoopTickOutcome::RetryLater {
                             reason: format!("report not sent ({other:?})"),
                         });

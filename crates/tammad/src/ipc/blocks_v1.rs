@@ -66,11 +66,13 @@ fn shared_run_loop(
     wf: Arc<tamma_workflows::Workflows>,
     base_url: String,
 ) -> Result<Arc<crate::blocks_v1_loop::BlocksV1RunLoop>, RpcError> {
+    let active_account = state.brain.as_ref().and_then(|b| b.signed_in_identity());
     let mut map = state
         .blocks_v1_loops
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if let Some(existing) = map.get(&base_url) {
+        existing.set_active_account_id(active_account);
         return Ok(existing.clone());
     }
     let mut client = tamma_brain_client::blocks_v1::BlocksV1Client::new(
@@ -87,6 +89,7 @@ fn shared_run_loop(
         });
     }
     let run_loop = Arc::new(crate::blocks_v1_loop::BlocksV1RunLoop::new(wf, client));
+    run_loop.set_active_account_id(active_account);
     map.insert(base_url, run_loop.clone());
     Ok(run_loop)
 }
@@ -372,7 +375,17 @@ pub async fn dispatch(
     .map_err(|e| RpcError::new(e.code, e.message))?;
 
     if let Some(run_id) = cancel_run_id {
-        cancel_active_run_on_all_loops(state, &run_id);
+        // W7: for `blocks_v1.stop` always cancel after saving; for `blocks_v1.late_no` cancel
+        // ONLY when the daemon actually took back or held the run (never on `no_previous_answer`
+        // or `cannot_take_back_no_or_handover`).
+        let should_cancel = method == "blocks_v1.stop"
+            || matches!(
+                res.get("outcome").and_then(Value::as_str),
+                Some("held_for_person_decision" | "reverted_to_question")
+            );
+        if should_cancel {
+            cancel_active_run_on_all_loops(state, &run_id);
+        }
     }
 
     // When `SUPPORTED_BLOCKS_V1_PIECE >= 1`, wake the shared run loop after person answers,

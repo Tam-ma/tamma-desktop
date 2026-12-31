@@ -4363,15 +4363,33 @@ impl Workflows {
                 restart_recovery::upsert_local_run(conn, run_id, LocalRunState::Open, &now)?;
             }
             let card_id = format!("app:{run_id}:run_refused:{}", uuid::Uuid::new_v4());
+            // X3: only offer `"try_again"` when the run already has a block to resume; a refused
+            // `/runs/start` has no block, so offer only `"end_the_run"` (never a dead button).
+            let mut buttons = Vec::new();
+            if block_json.is_some() {
+                buttons.push(json!({
+                    "id": "try_again",
+                    "label": "Try again",
+                    "app_word": "Try again",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none"
+                }));
+            }
+            buttons.push(json!({
+                "id": "end_the_run",
+                "label": "End the run",
+                "app_word": "End the run",
+                "is_yes": false,
+                "is_no": true,
+                "takes_words": "none"
+            }));
             let display = json!({
                 "card_kind": "run_refused",
                 "title": "Run refused",
                 "status_line": cleaned_reason,
                 "reason": cleaned_reason,
-                "buttons": [
-                    { "id": "try_again", "label": "Try again", "app_word": "Try again", "is_yes": false, "is_no": false, "takes_words": "none" },
-                    { "id": "end_the_run", "label": "End the run", "app_word": "End the run", "is_yes": false, "is_no": true, "takes_words": "none" }
-                ]
+                "buttons": buttons
             });
             persist_open_card_on_conn(
                 conn,
