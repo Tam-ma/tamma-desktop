@@ -158,6 +158,13 @@ pub enum PreStartDecision {
     UseOrchestratorHandover { reason: String },
     /// Show the start card to the person (always includes `"End the run"`).
     ShowStartCard(StartCard),
+    /// Show the `"Who may check"` card to the person when only the author's model is connected
+    /// (AA3 / CONTRACT "Who may check": never chosen by a level or Orchestrator).
+    ShowWhoChecksCard {
+        reason: String,
+        is_check_step: bool,
+        project_id: Option<String>,
+    },
     /// A message or stop arrived in the last look: handle it before starting any AI.
     DeferredToEvent { reason: &'static str },
 }

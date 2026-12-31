@@ -1998,6 +1998,66 @@ pub fn persist_app_card_for_outcome(
                     ),
                 }),
             ),
+            DriverOutcome::PreStartBlocked(PreStartDecision::ShowWhoChecksCard {
+                reason,
+                is_check_step,
+                project_id,
+            }) => {
+                let mut btns = vec![json!({
+                    "id": "same_model_fresh",
+                    "label": "Use the same model in a fresh start",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none",
+                })];
+                if project_id.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+                    btns.push(json!({
+                        "id": "always_in_project",
+                        "label": "Always in this project",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "none",
+                    }));
+                }
+                if *is_check_step {
+                    btns.push(json!({
+                        "id": "i_check_myself",
+                        "label": "I check it myself",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "none",
+                    }));
+                }
+                btns.push(json!({
+                    "id": "choose_another_ai",
+                    "label": "Choose another AI",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none",
+                }));
+                btns.push(json!({
+                    "id": "end_the_run",
+                    "label": "End the run",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none",
+                }));
+                (
+                    "who_checks",
+                    "who_checks".to_owned(),
+                    step_id,
+                    Vec::new(),
+                    true,
+                    btns,
+                    json!({
+                        "card_kind": "who_checks",
+                        "question": "Who may check this work?",
+                        "status_line": reason,
+                        "project_id": project_id,
+                        "is_check_step": is_check_step,
+                    }),
+                )
+            }
             DriverOutcome::PreStartBlocked(PreStartDecision::ShowStartCard(card)) => {
                 let btns: Vec<Value> = card
                     .buttons
@@ -4920,6 +4980,7 @@ impl Workflows {
                     // and only then mark the AI start finished so any failure before card
                     // persistence fails closed.
                     recovered_from_save_error = true;
+                    let short_detail = format!("Could not save step result: {}", err.message);
                     let detail = match reply_text_fallback
                         .as_deref()
                         .filter(|t| !t.trim().is_empty())
@@ -4931,10 +4992,10 @@ impl Workflows {
                                 err.message, cleaned.text
                             )
                         }
-                        None => format!("Could not save step result: {}", err.message),
+                        None => short_detail.clone(),
                     };
                     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    step_progress::record_step_try_with_reason_in_tx(
+                    let saved_detail = if step_progress::record_step_try_with_reason_in_tx(
                         &tx,
                         &block.run_id,
                         &prepared.canonical_step,
@@ -4943,12 +5004,30 @@ impl Workflows {
                         Some(&detail),
                         prepared.total_starts,
                         &now,
-                    )?;
+                    )
+                    .is_ok()
+                    {
+                        detail
+                    } else {
+                        // AA6: if saving the long text fails, fall back to the short error reason
+                        // without the long text so the card still opens and blocks a new start.
+                        step_progress::record_step_try_with_reason_in_tx(
+                            &tx,
+                            &block.run_id,
+                            &prepared.canonical_step,
+                            None,
+                            None,
+                            Some(&short_detail),
+                            prepared.total_starts,
+                            &now,
+                        )?;
+                        short_detail
+                    };
                     tx.commit()?;
                     DriverOutcome::NeedsFailedStepCard {
                         stage_id: prepared.canonical_step.clone(),
                         try_count: prepared.total_starts,
-                        last_reason: Some(detail),
+                        last_reason: Some(saved_detail),
                     }
                 }
                 Err(err) => return Err(err),
@@ -5218,4 +5297,49 @@ pub fn count_choose_another_ai_readonly(db_path: &Path, run_id: &str) -> Result<
         )
         .unwrap_or(0);
     Ok(count.max(0) as usize)
+}
+
+/// Checks whether the person has explicitly granted `"use_same_model_fresh"` / `"always_in_project"`
+/// / `"i_check_myself"` on a `"who_checks"` card for this run (or for `project_id` across runs)
+/// using an independent read-only connection (AA3).
+pub fn load_who_checks_grant_readonly(
+    db_path: &Path,
+    run_id: &str,
+    project_id: Option<&str>,
+) -> Result<Option<String>> {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let run_choice: Option<String> = conn
+        .query_row(
+            "SELECT action FROM blocks_v1_card_actions
+             WHERE run_id = ?1
+               AND card_kind = 'who_checks'
+               AND action IN ('use_same_model_fresh', 'let_same_ai_check', 'always_in_project', 'i_check_myself')
+             ORDER BY rowid DESC LIMIT 1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if run_choice.is_some() {
+        return Ok(run_choice);
+    }
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut stmt = conn.prepare(
+            "SELECT oc.card_display_json
+             FROM blocks_v1_card_actions ca
+             JOIN blocks_v1_open_cards oc ON oc.card_id = ca.card_id
+             WHERE ca.card_kind = 'who_checks' AND ca.action = 'always_in_project'
+             ORDER BY ca.rowid DESC LIMIT 64",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            if let Ok(raw) = row {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if v.get("project_id").and_then(Value::as_str) == Some(pid) {
+                        return Ok(Some("always_in_project".to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
 }

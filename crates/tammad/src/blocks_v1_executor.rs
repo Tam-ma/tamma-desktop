@@ -1047,6 +1047,8 @@ pub struct DaemonStepExecutor {
     selected_pin: Option<ModelPin>,
     selected_excluded_authors: Vec<String>,
     pending_waiting_reason: Option<String>,
+    pending_who_checks_card: Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest>,
+    allow_same_account_fresh: bool,
 }
 
 impl std::fmt::Debug for DaemonStepExecutor {
@@ -1077,6 +1079,8 @@ impl DaemonStepExecutor {
             selected_pin: None,
             selected_excluded_authors: Vec::new(),
             pending_waiting_reason: None,
+            pending_who_checks_card: None,
+            allow_same_account_fresh: false,
         }
     }
 
@@ -1262,21 +1266,28 @@ impl DaemonStepExecutor {
     /// Selects an enabled account using the person's saved role ranking order (`ProviderHub::roles`),
     /// excluding any author accounts for review/check steps (W2), skipping HTTP API drivers when
     /// tools are needed (W1d), skipping currently unavailable accounts (`exhausted`, `cooldown`,
-    /// `cannot_run`), honoring `"Choose another AI"` clicks (Y6), and verifying real CLI binary
-    /// version + recorded contract trials (W9).
+    /// `cannot_run`), honoring `"Choose another AI"` clicks (Y6), handling single-account check
+    /// eligibility via another model or the `"Who may check"` card (AA3), and verifying real CLI
+    /// binary version + recorded contract trials (W9).
     fn select_account_and_program(
         &self,
         is_check: bool,
+        has_check_field: bool,
         needs_tools: bool,
         excluded_authors: &[String],
         unsupported_tools: &[String],
-    ) -> (SelectedAccount, Option<String>) {
+    ) -> (
+        SelectedAccount,
+        Option<String>,
+        Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest>,
+        bool,
+    ) {
         let Some(hub) = self.providers.as_ref() else {
-            return (SelectedAccount::default(), None);
+            return (SelectedAccount::default(), None, None, false);
         };
         let listing = hub.list(false);
         let Some(accounts) = listing.get("accounts").and_then(Value::as_array) else {
-            return (SelectedAccount::default(), None);
+            return (SelectedAccount::default(), None, None, false);
         };
         let db_path = self.workflows.blocks_v1_db_path();
 
@@ -1342,9 +1353,75 @@ impl DaemonStepExecutor {
             }
         }
 
+        let build_selected =
+            |acc: &Value, id: &str, model_override: Option<String>| -> SelectedAccount {
+                let driver = acc
+                    .get("driver")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let is_http_api = matches!(
+                    driver.as_str(),
+                    "anthropicApi" | "openaiApi" | "openrouter" | "ollama" | "lmstudio"
+                );
+                let version = if is_http_api {
+                    acc.get("default_model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("http-api")
+                        .to_owned()
+                } else {
+                    let binary = acc
+                        .pointer("/config/binary")
+                        .or_else(|| acc.pointer("/config/command"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| default_driver_binary(&driver));
+                    Self::probe_binary_version(binary)
+                };
+                let trial_passed = if is_http_api {
+                    !needs_tools
+                } else {
+                    service_ipc::has_passed_program_trial_readonly(&db_path, &driver, &version)
+                        .unwrap_or(false)
+                };
+                let is_verified_cli = matches!(driver.as_str(), "claudeAgent" | "codex");
+                let enforces_tools = unsupported_tools.is_empty()
+                    && (is_http_api
+                        || is_verified_cli
+                        || matches!(driver.as_str(), "cursor" | "gemini" | "opencode" | "pi")
+                        || driver.starts_with("acpRegistry:"));
+                let disables_builtin_web_tools = is_http_api || is_verified_cli;
+                let has_unseen_egress = !(is_http_api || is_verified_cli);
+                let has_unseen_local_reads = !is_http_api;
+                let default_model = model_override.unwrap_or_else(|| {
+                    acc.get("default_model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned()
+                });
+                let prog = ProgramVerification {
+                    program: driver,
+                    version,
+                    version_tried: trial_passed,
+                    enforces_tools,
+                    disables_builtin_web_tools,
+                    has_unseen_egress,
+                    has_unseen_local_reads,
+                };
+                SelectedAccount {
+                    account_id: Some(id.to_owned()),
+                    default_model: Some(default_model),
+                    program: Some(prog),
+                    permission_revoked: false,
+                    over_spending_limit: false,
+                }
+            };
+
         let choose_skips =
             service_ipc::count_choose_another_ai_readonly(&db_path, &self.run_id).unwrap_or(0);
         let mut runnable: Vec<SelectedAccount> = Vec::new();
+        let mut author_only: Vec<(&Value, String)> = Vec::new();
         let mut waiting_reasons: Vec<String> = Vec::new();
 
         for acc in ordered_accounts {
@@ -1361,28 +1438,17 @@ impl DaemonStepExecutor {
             else {
                 continue;
             };
-            // W2: an author may never check its own work.
-            if excluded_authors.iter().any(|a| a == id) {
-                continue;
-            }
             let driver = acc
                 .get("driver")
                 .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
-            // Canonical `DriverKind::wire()` HTTP API drivers (no local shell/FS tools of their own).
+                .unwrap_or("unknown");
             let is_http_api = matches!(
-                driver.as_str(),
+                driver,
                 "anthropicApi" | "openaiApi" | "openrouter" | "ollama" | "lmstudio"
             );
-            // W1d: direct HTTP API accounts cannot run local tools; skip them for tool steps.
             if needs_tools && is_http_api {
                 continue;
             }
-            // Real `ProviderHub::account_status` values:
-            // "cannot_run" | "exhausted" | "cooldown" | "active" | "standby".
-            // Y6: skip unavailable accounts and try the next ranked account; exhausted/cooldown
-            // are waiting states (NEVER fake spending limit or permission revoked!).
             let status = acc
                 .get("status")
                 .and_then(Value::as_str)
@@ -1401,69 +1467,80 @@ impl DaemonStepExecutor {
                 }
                 _ => {}
             }
-            let version = if is_http_api {
-                acc.get("default_model")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("http-api")
-                    .to_owned()
-            } else {
-                let binary = acc
-                    .pointer("/config/binary")
-                    .or_else(|| acc.pointer("/config/command"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| default_driver_binary(&driver));
-                Self::probe_binary_version(binary)
-            };
-            let trial_passed = if is_http_api {
-                !needs_tools
-            } else {
-                service_ipc::has_passed_program_trial_readonly(&db_path, &driver, &version)
-                    .unwrap_or(false)
-            };
-            let is_verified_cli = matches!(driver.as_str(), "claudeAgent" | "codex");
-            let enforces_tools = unsupported_tools.is_empty()
-                && (is_http_api
-                    || is_verified_cli
-                    || matches!(driver.as_str(), "cursor" | "gemini" | "opencode" | "pi")
-                    || driver.starts_with("acpRegistry:"));
-            let disables_builtin_web_tools = is_http_api || is_verified_cli;
-            let has_unseen_egress = !(is_http_api || is_verified_cli);
-            let has_unseen_local_reads = !is_http_api;
-            let default_model = acc
-                .get("default_model")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let prog = ProgramVerification {
-                program: driver,
-                version,
-                version_tried: trial_passed,
-                enforces_tools,
-                disables_builtin_web_tools,
-                has_unseen_egress,
-                has_unseen_local_reads,
-            };
-            runnable.push(SelectedAccount {
-                account_id: Some(id.to_owned()),
-                default_model: Some(default_model),
-                program: Some(prog),
-                permission_revoked: false,
-                over_spending_limit: false,
-            });
+            if excluded_authors.iter().any(|a| a == id) {
+                author_only.push((acc, id.to_owned()));
+                continue;
+            }
+            runnable.push(build_selected(acc, id, None));
         }
 
         if !runnable.is_empty() {
             let idx = choose_skips % runnable.len();
-            return (runnable.swap_remove(idx), None);
+            return (runnable.swap_remove(idx), None, None, false);
         }
+
+        // AA3: when only the author's own connected account(s) exist for a check step:
+        // 1. Another model on the same account IS another model -> select it automatically in a
+        //    fresh start.
+        // 2. Otherwise, check whether the person explicitly allowed `"use_same_model_fresh"` /
+        //    `"always_in_project"` on a `"who_checks"` card; if not, open the `"who_checks"` card
+        //    instead of reporting "no connected AI account is available".
+        if is_check && !author_only.is_empty() {
+            for (acc, id) in &author_only {
+                let author_model = acc
+                    .get("default_model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(other_model) =
+                    acc.get("models").and_then(Value::as_array).and_then(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .find(|m| !m.is_empty() && *m != author_model)
+                    })
+                {
+                    return (
+                        build_selected(acc, id, Some(other_model.to_owned())),
+                        None,
+                        None,
+                        true,
+                    );
+                }
+            }
+
+            let grant = service_ipc::load_who_checks_grant_readonly(
+                &db_path,
+                &self.run_id,
+                self.project_id.as_deref(),
+            )
+            .ok()
+            .flatten();
+            if matches!(
+                grant.as_deref(),
+                Some("use_same_model_fresh" | "let_same_ai_check" | "always_in_project")
+            ) {
+                let (acc, id) = &author_only[0];
+                return (build_selected(acc, id, None), None, None, true);
+            }
+
+            return (
+                SelectedAccount::default(),
+                None,
+                Some(tamma_workflows::blocks_v1::driver::WhoChecksCardRequest {
+                    reason: "No other AI model is connected to check this work. Choose who may check it."
+                        .to_owned(),
+                    is_check_step: has_check_field,
+                    project_id: self.project_id.clone(),
+                }),
+                false,
+            );
+        }
+
         let wait = if !waiting_reasons.is_empty() {
             Some(format!("Waiting: {}", waiting_reasons.join("; ")))
         } else {
             None
         };
-        (SelectedAccount::default(), wait)
+        (SelectedAccount::default(), wait, None, false)
     }
 
     /// Interprets the JSON value returned by `ProviderHub::run_turn_streaming` structurally (Z1).
@@ -1792,13 +1869,18 @@ impl DaemonStepExecutor {
             };
         self.selected_excluded_authors = excluded_authors.clone();
 
-        let (selected, waiting_reason) = self.select_account_and_program(
-            is_check,
-            needs_tools,
-            &excluded_authors,
-            &unsupported_tools,
-        );
+        let has_check_field = stage.get("check").is_some();
+        let (selected, waiting_reason, who_checks_card, allow_same_fresh) = self
+            .select_account_and_program(
+                is_check,
+                has_check_field,
+                needs_tools,
+                &excluded_authors,
+                &unsupported_tools,
+            );
         self.pending_waiting_reason = waiting_reason;
+        self.pending_who_checks_card = who_checks_card;
+        self.allow_same_account_fresh = allow_same_fresh;
         self.selected_pin = selected.account_id.as_ref().map(|id| ModelPin {
             instance_id: id.clone(),
             model: selected.default_model.unwrap_or_default(),
@@ -1838,6 +1920,14 @@ impl StepExecutor for DaemonStepExecutor {
 
     fn provider_waiting_reason(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
         self.pending_waiting_reason.clone()
+    }
+
+    fn who_checks_card_request(
+        &mut self,
+        _run_id: &str,
+        _stage: &Value,
+    ) -> Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest> {
+        self.pending_who_checks_card.clone()
     }
 
     fn run_folder(&mut self, _run_id: &str) -> Option<PathBuf> {
@@ -1946,10 +2036,13 @@ impl StepExecutor for DaemonStepExecutor {
             }
         }
 
-        // W2: fail closed if the pre-start approved account is in `review_authors`; never swap
-        // silently to an unverified replacement account after pre-start.
+        // W2 & AA3: fail closed if the pre-start approved account is in `review_authors`, EXCEPT
+        // when AA3 explicitly approved another model on the same account or a fresh-start check
+        // after the person clicked `"same_model_fresh"` / `"always_in_project"` on `"who_checks"`.
         let pinned_model = self.selected_pin.clone();
-        if let Some(ref pin) = pinned_model {
+        if self.allow_same_account_fresh {
+            review_authors.clear();
+        } else if let Some(ref pin) = pinned_model {
             if review_authors.iter().any(|a| a == &pin.instance_id) {
                 return (
                     AiStepReply::Failed {

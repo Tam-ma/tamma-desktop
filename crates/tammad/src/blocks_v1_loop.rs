@@ -54,6 +54,13 @@ pub trait StepExecutor: Send + std::fmt::Debug {
     fn provider_waiting_reason(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
         None
     }
+    fn who_checks_card_request(
+        &mut self,
+        _run_id: &str,
+        _stage: &Value,
+    ) -> Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest> {
+        None
+    }
     fn work_is_showable(&mut self, _run_id: &str, _stage: &Value) -> bool {
         true
     }
@@ -249,6 +256,17 @@ impl DriverPort for DaemonDriverPort {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .provider_waiting_reason(run_id, stage)
+    }
+
+    fn who_checks_card_request(
+        &mut self,
+        run_id: &str,
+        stage: &Value,
+    ) -> Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest> {
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .who_checks_card_request(run_id, stage)
     }
 
     fn live_work_snapshot(&mut self, run_id: &str, stage: &Value) -> Option<LiveWorkSnapshot> {
@@ -1553,7 +1571,7 @@ impl BlocksV1RunLoop {
                         let brief_for_ai = prepared.scrubbed_brief.clone();
                         let reads_for_ai = prepared.review_reads.clone();
                         let cancel_for_ai = cancel.clone();
-                        tokio::task::spawn_blocking(move || {
+                        match tokio::task::spawn_blocking(move || {
                             let on_pid: Arc<dyn Fn(u32, u64) + Send + Sync> =
                                 Arc::new(move |pid: u32, start_time: u64| {
                                     let _ = wf_for_pid.blocks_v1_record_ai_start_process(
@@ -1572,7 +1590,17 @@ impl BlocksV1RunLoop {
                             )
                         })
                         .await
-                        .map_err(|e| format!("AI step worker task panicked: {e}"))?
+                        {
+                            Ok(pair) => pair,
+                            Err(join_err) => (
+                                // AA6: a worker panic counts as a failed try instead of leaving
+                                // the step uncounted.
+                                AiStepReply::Failed {
+                                    maybe_text: Some(format!("AI worker panicked: {join_err}")),
+                                },
+                                None,
+                            ),
+                        }
                     };
 
                     // Z2: if a `late_no` card is currently open (person has NOT yet chosen
