@@ -6893,6 +6893,14 @@
       "site": "tx.execute("
     },
     {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
+      "function": "step_once_interactive",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
       "count": 2,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
@@ -6923,6 +6931,14 @@
       "function": "ensure_tables",
       "kind": "durable_state",
       "site": "conn.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/one_move.rs",
+      "function": "on_report_clearly_refused",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 1,
@@ -7205,7 +7221,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 2,
+      "count": 3,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/runner.rs",
       "function": "run_ai_task_step_with_tx_hook",

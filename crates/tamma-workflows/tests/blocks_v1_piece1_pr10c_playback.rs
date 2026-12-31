@@ -128,6 +128,7 @@ fn make_demo_block(run_id: &str) -> ServerBlock {
                     {
                         "stage_id": "ask_review",
                         "kind": "ask",
+                        "who": "person",
                         "title": "Review",
                         "question": "q_review",
                         "reads": ["write"],
@@ -1302,36 +1303,60 @@ fn piece1_pr10c_swap_expect_and_rule_mutation_proof() {
     let dir = fixtures_messages_dir();
 
     // 1. Swap-expect mutation: for EVERY ONE of the 5 files, swap the `expect` of two genuinely
-    //    played cases with different expectations and assert that playback turns RED.
-    for &file in FIVE_FILES {
+    //    played cases with opposite outcomes and assert that playback turns RED.
+    let swap_pairs: &[(&str, &str, &str)] = &[
+        (
+            "one-move.json",
+            "a message right before a level accepts",
+            "stop and yes",
+        ),
+        (
+            "open-points.json",
+            "a task failed for good, the flow leads to a finished result",
+            "the same, and the step succeeded later",
+        ),
+        (
+            "step-broke-off.json",
+            "the flow names no part",
+            "the own card is answered with: end the run",
+        ),
+        (
+            "yes-to-what-was-shown.json",
+            "all of it can be shown",
+            "it can not be read",
+        ),
+        (
+            "after-a-restart.json",
+            "open points and used counters",
+            "the run was ended on another computer while this one was closed",
+        ),
+    ];
+    for &(file, name_a, name_b) in swap_pairs {
         let raw = std::fs::read_to_string(dir.join(file)).unwrap();
         let doc: Value = serde_json::from_str(&raw).unwrap();
         let cases = doc["cases"].as_array().unwrap();
-        let played: Vec<&Value> = cases
+        let a = cases
             .iter()
-            .filter(|c| {
-                c.get("piece").and_then(Value::as_u64).unwrap_or(1) == 1
-                    && play_five_file_case(file, c, RuleMutation::None).ok()
-                        == Some(CaseDisposition::Played)
-            })
-            .collect();
-        let pair = played.iter().find_map(|a| {
-            played
-                .iter()
-                .find(|b| a["expect"] != b["expect"])
-                .map(|b| (*a, *b))
-        });
-        let (a, b) = pair.unwrap_or_else(|| {
-            panic!("{file}: expected at least 2 played cases with distinct `expect` values")
-        });
+            .find(|c| c["name"].as_str() == Some(name_a))
+            .unwrap_or_else(|| panic!("{file}: missing `{name_a}`"));
+        let b = cases
+            .iter()
+            .find(|c| c["name"].as_str() == Some(name_b))
+            .unwrap_or_else(|| panic!("{file}: missing `{name_b}`"));
+        assert_eq!(
+            play_five_file_case(file, a, RuleMutation::None).unwrap(),
+            CaseDisposition::Played
+        );
+        assert_eq!(
+            play_five_file_case(file, b, RuleMutation::None).unwrap(),
+            CaseDisposition::Played
+        );
         let mut swapped = a.clone();
         swapped["expect"] = b["expect"].clone();
         let res = play_five_file_case(file, &swapped, RuleMutation::None);
         assert!(
             res.is_err(),
-            "{file}: swapping `{}` expect with `{}` expect MUST turn red, got {res:?}",
-            a["name"],
-            b["name"]
+            "{file}: swapping `{name_a}` expect with `{name_b}` expect MUST turn red, got {res:?}"
         );
     }
 
