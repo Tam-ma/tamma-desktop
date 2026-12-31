@@ -942,7 +942,11 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     // Hosted Lawh online again is a connection back: the flow store is checked at once.
     if let Some(hosted) = &server_state.lawh_hosted {
         let connected = server_state.flow_store_connected.clone();
-        hosted.on_online(Arc::new(move || connected.notify_one()));
+        let blocks_connected = server_state.blocks_v1_connected.clone();
+        hosted.on_online(Arc::new(move || {
+            connected.notify_one();
+            blocks_connected.notify_one();
+        }));
     }
     // The public device id (no keychain read): an installation that has never made one has
     // none to register yet.
@@ -1040,6 +1044,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     // Storage sizes need the workspace and workflows to tell an active run from a finished one.
     server_state.storage = crate::storage::Storage::for_state(&server_state);
     let state = Arc::new(server_state);
+    crate::ipc::blocks_v1::spawn_caretaker(state.clone());
     // Bind and publish only once every subsystem is initialized, right before the accept loop
     // starts, so probing clients never connect into a listen backlog before `serve()` runs.
     let listener = match Listener::bind(&root) {

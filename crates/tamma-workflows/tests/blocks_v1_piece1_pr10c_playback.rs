@@ -1033,7 +1033,8 @@ fn play_yes_to_what_was_shown_case(
             let res = wf
                 .blocks_v1_answer(json!({ "card_id": cid, "button_id": "approve" }))
                 .unwrap();
-            obs.yes_is_void = res["status"] == "void_reask" || res["status"] == "refused_unshowable";
+            obs.yes_is_void =
+                res["status"] == "void_reask" || res["status"] == "refused_unshowable";
             obs.reask_card_opened = res["new_card_id"].as_str().is_some();
         }
         "the question names two steps in `reads`: one made its work, the other made nothing yet in this run" =>
@@ -1687,8 +1688,9 @@ fn piece1_pr10c_r4_through_r8_end_to_end() {
         );
     }
 
-    // --- R7: Deleted and binary tracked files have distinct digest/display states and allow `yes`,
-    // while recreating a deleted file invalidates the yes ---
+    // --- R7: Deleted tracked files have distinct digest/display states and allow `yes`,
+    // recreating a deleted file invalidates the yes, and binary files stay visible on the card
+    // while stripping `yes` ---
     {
         let tmp = tempfile::tempdir().unwrap();
         let wf = open_wf(tmp.path());
@@ -1710,7 +1712,6 @@ fn piece1_pr10c_r4_through_r8_end_to_end() {
         let tracked = vec![
             mod_path.to_string_lossy().into_owned(),
             del_path.to_string_lossy().into_owned(),
-            bin_path.to_string_lossy().into_owned(),
         ];
         let cid = wf
             .blocks_v1_open_card(OpenCardSpec {
@@ -1740,7 +1741,7 @@ fn piece1_pr10c_r4_through_r8_end_to_end() {
                 }],
             })
             .unwrap();
-        // Deleted + binary files are showable -> `yes` succeeds when nothing changed!
+        // Modified + run-deleted text files are showable -> `yes` succeeds when nothing changed.
         let ok = wf
             .blocks_v1_answer(json!({ "card_id": cid, "button_id": "approve" }))
             .unwrap();
@@ -1780,6 +1781,53 @@ fn piece1_pr10c_r4_through_r8_end_to_end() {
             .blocks_v1_answer(json!({ "card_id": cid2, "button_id": "approve" }))
             .unwrap();
         assert_eq!(voided["status"], "void_reask");
+
+        // Binary tracked files remain visible on the card (`state == "binary"`) while stripping
+        // `is_yes` buttons.
+        let cid_bin = wf
+            .blocks_v1_open_card(OpenCardSpec {
+                card_id: "c-r7-bin".into(),
+                run_id: run_id.into(),
+                card_kind: "flow_question".into(),
+                question_id: "q_review".into(),
+                step_id: "b1/ask_review".into(),
+                computer: "comp-10c".into(),
+                flow: "flow-10c".into(),
+                version: "1.0.0".into(),
+                reads: vec![],
+                tracked_files: vec![
+                    mod_path.to_string_lossy().into_owned(),
+                    bin_path.to_string_lossy().into_owned(),
+                ],
+                work_showable: true,
+                offers_tick: false,
+                block_json: Some(serde_json::to_string(&make_demo_block(run_id)).unwrap()),
+                card_display_json: None,
+                buttons: vec![SavedCardButton {
+                    id: "approve".into(),
+                    is_yes: true,
+                    is_no: false,
+                    is_handover: false,
+                    takes_words: "none".into(),
+                    next_step: "done".into(),
+                    app_word: "Yes".into(),
+                    label: "Yes".into(),
+                }],
+            })
+            .unwrap();
+        let bin_card = wf
+            .blocks_v1_get_open_card(json!({ "run_id": run_id }))
+            .unwrap();
+        let has_binary = bin_card["card"]["display"]["changed_files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|f| f["state"] == "binary");
+        assert!(has_binary, "binary file must remain visible on the card");
+        let bin_ans = wf
+            .blocks_v1_answer(json!({ "card_id": cid_bin, "button_id": "approve" }))
+            .unwrap();
+        assert_eq!(bin_ans["status"], "unknown_button");
     }
 
     // --- R8: Orchestrator with an open point may ONLY go back; otherwise takes `handover` to

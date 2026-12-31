@@ -259,6 +259,7 @@ async fn old_server_compatibility_timeout_redirect_429_403_and_missing_runs() {
     .with_auth(RequestAuth {
         bearer_token: Some("seat-tok-1".into()),
         dpop_signer: Some(Arc::new(|method, path| format!("proof:{method}:{path}"))),
+        dynamic_auth: None,
     });
 
     // Test 1 & 2: Old server rejects unknown fields on `/v1/workflows/active` with 400.

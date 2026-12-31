@@ -55,12 +55,24 @@ pub enum ServerBlocksSupport {
 /// Per-request DPoP proof generator bound to `(http_method, path)`.
 pub type DpopSigner = Arc<dyn Fn(&str, &str) -> String + Send + Sync>;
 
+/// Boxed future returning fresh `(bearer_token, dpop_proof)` headers for one HTTP call.
+pub type AuthHeadersFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<(String, String)>> + Send + 'a>>;
+
+/// Dynamic per-request auth provider returning fresh `(bearer_token, dpop_proof)` on each HTTP
+/// call (U7). Returning `None` signals that the person is signed out (`ReauthRequired`, waiting,
+/// never ending the run).
+pub trait DynamicRequestAuth: Send + Sync {
+    fn auth_headers<'a>(&'a self, method: &'a str, path: &'a str) -> AuthHeadersFuture<'a>;
+}
+
 /// Optional seat `Bearer` token and per-request `(method, path)`-bound DPoP signer matching the
 /// Brain gateway's authentication contract.
 #[derive(Clone, Default)]
 pub struct RequestAuth {
     pub bearer_token: Option<String>,
     pub dpop_signer: Option<DpopSigner>,
+    pub dynamic_auth: Option<Arc<dyn DynamicRequestAuth>>,
 }
 
 impl std::fmt::Debug for RequestAuth {
@@ -68,6 +80,7 @@ impl std::fmt::Debug for RequestAuth {
         f.debug_struct("RequestAuth")
             .field("has_bearer", &self.bearer_token.is_some())
             .field("has_dpop_signer", &self.dpop_signer.is_some())
+            .field("has_dynamic_auth", &self.dynamic_auth.is_some())
             .finish()
     }
 }
@@ -1011,13 +1024,16 @@ impl BlocksV1Client {
         self
     }
 
-    fn apply_headers(
+    /// Applies capability and fresh per-request auth headers (U7). Returns `Err(())` when a
+    /// `dynamic_auth` provider is attached and reports that the person is signed out.
+    async fn apply_headers(
         &self,
         mut req: reqwest::RequestBuilder,
         method: &str,
         path: &str,
         advertise_blocks_v1: bool,
-    ) -> reqwest::RequestBuilder {
+        require_dynamic_auth: bool,
+    ) -> Result<reqwest::RequestBuilder, ()> {
         if advertise_blocks_v1 {
             let caps = with_blocks_v1_capability(self.client_capabilities_header.as_deref());
             if !caps.is_empty() {
@@ -1029,13 +1045,24 @@ impl BlocksV1Client {
                 req = req.header(CLIENT_CAPABILITIES_HEADER, stripped);
             }
         }
-        if let Some(bearer) = &self.auth.bearer_token {
-            req = req.header("authorization", format!("Bearer {bearer}"));
+        if let Some(dyn_auth) = &self.auth.dynamic_auth {
+            match dyn_auth.auth_headers(method, path).await {
+                Some((bearer, dpop)) => {
+                    req = req.header("authorization", format!("Bearer {bearer}"));
+                    req = req.header(DPOP_HEADER, dpop);
+                }
+                None if require_dynamic_auth => return Err(()),
+                None => {}
+            }
+        } else {
+            if let Some(bearer) = &self.auth.bearer_token {
+                req = req.header("authorization", format!("Bearer {bearer}"));
+            }
+            if let Some(signer) = &self.auth.dpop_signer {
+                req = req.header(DPOP_HEADER, signer(method, path));
+            }
         }
-        if let Some(signer) = &self.auth.dpop_signer {
-            req = req.header(DPOP_HEADER, signer(method, path));
-        }
-        req
+        Ok(req)
     }
 
     /// Probes the server's capabilities fresh on this connection (never cached).
@@ -1043,16 +1070,19 @@ impl BlocksV1Client {
     /// or returns invalid JSON.
     pub async fn probe_server_capabilities(&self) -> ServerBlocksSupport {
         let url = format!("{}{}", self.base_url, runs_paths::CAPABILITIES);
-        let resp = match self
+        let Ok(req) = self
             .apply_headers(
                 self.http.get(&url),
                 "GET",
                 runs_paths::CAPABILITIES,
                 self.supported_piece >= 1,
+                false,
             )
-            .send()
             .await
-        {
+        else {
+            return ServerBlocksSupport::Unreadable;
+        };
+        let resp = match req.send().await {
             Ok(r) => r,
             Err(_) => return ServerBlocksSupport::Unreadable,
         };
@@ -1116,13 +1146,22 @@ impl BlocksV1Client {
             map.insert("computer".into(), Value::String(computer_id.to_owned()));
         }
         let url = format!("{}{}", self.base_url, runs_paths::ACTIVE);
-        let resp = self
+        let req = self
             .apply_headers(
                 self.http.post(&url).json(&Value::Object(map)),
                 "POST",
                 runs_paths::ACTIVE,
                 send_blocks,
+                true,
             )
+            .await
+            .map_err(|()| BrainClientError::Api {
+                status: 401,
+                code: None,
+                message: "sign in required".to_owned(),
+                retry_after_ms: None,
+            })?;
+        let resp = req
             .send()
             .await
             .map_err(|e| BrainClientError::Transport(e.to_string()))?;
@@ -1205,16 +1244,19 @@ impl BlocksV1Client {
     /// Calls `POST /v1/runs/start`.
     pub async fn start_run(&self, req: &RunsStartRequest, was_ever_sent: bool) -> RunsStartOutcome {
         let url = format!("{}{}", self.base_url, runs_paths::START);
-        let resp = match self
+        let Ok(http_req) = self
             .apply_headers(
                 self.http.post(&url).json(req),
                 "POST",
                 runs_paths::START,
                 self.supported_piece >= 1,
+                true,
             )
-            .send()
             .await
-        {
+        else {
+            return RunsStartOutcome::ReauthRequired;
+        };
+        let resp = match http_req.send().await {
             Ok(r) => r,
             Err(_) => {
                 return RunsStartOutcome::RetryAskAgain {
@@ -1276,16 +1318,19 @@ impl BlocksV1Client {
         body: &T,
     ) -> RunsCallOutcome {
         let url = format!("{}{}", self.base_url, path);
-        let resp = match self
+        let Ok(http_req) = self
             .apply_headers(
                 self.http.post(&url).json(body),
                 "POST",
                 path,
                 self.supported_piece >= 1,
+                true,
             )
-            .send()
             .await
-        {
+        else {
+            return RunsCallOutcome::ReauthRequired;
+        };
+        let resp = match http_req.send().await {
             Ok(r) => r,
             Err(_) => {
                 return RunsCallOutcome::RetryAskAgain {
@@ -1464,59 +1509,7 @@ impl BlocksV1Client {
                 };
                 match self.where_is_run(&where_req).await {
                     RunsCallOutcome::Ok(raw_val) => {
-                        let raw_fingerprint = raw_server_fingerprint(&raw_val);
-                        let Ok(parsed) =
-                            parse_blocks_v1_200_answer(Runs200Endpoint::Where, &raw_val)
-                        else {
-                            return CheckedServerOutcome::Call(RunsCallOutcome::UnknownAnswerShape);
-                        };
-                        // If `where` advanced past `req.number` (or ended the run), validate it
-                        // against the submitted report context (`check_local`) and apply possible
-                        // counter resets from the reported result so 409 recovery never bypasses
-                        // route validation or loses counter resets.
-                        let advanced_past_reported = match &parsed {
-                            Runs200Answer::Ended(_) => true,
-                            Runs200Answer::Block(b) => b
-                                .get("number")
-                                .and_then(Value::as_u64)
-                                .is_some_and(|n| n > req.number),
-                            _ => false,
-                        };
-                        let mut where_local = check_local.clone();
-                        if !advanced_past_reported {
-                            where_local.reported_result = None;
-                        }
-                        match check_server_answer_against_local_record(&parsed, &where_local) {
-                            AnswerConsistencyOutcome::ContradictionShowMismatchCard { reason } => {
-                                CheckedServerOutcome::MismatchCard {
-                                    reason,
-                                    raw_fingerprint,
-                                }
-                            }
-                            AnswerConsistencyOutcome::Consistent => {
-                                let new_block = match &parsed {
-                                    Runs200Answer::Block(b) => Some(b),
-                                    _ => None,
-                                };
-                                let routes_snapshot = check_local.reported_block_routes.clone();
-                                if advanced_past_reported {
-                                    local.reported_state = check_local.reported_state;
-                                    update_exhausted_outer_counters(
-                                        local,
-                                        Some(&req.result),
-                                        routes_snapshot.as_ref(),
-                                        new_block,
-                                    );
-                                } else {
-                                    update_exhausted_outer_counters(local, None, None, new_block);
-                                }
-                                CheckedServerOutcome::RecoveredFromWhere {
-                                    code,
-                                    answer: parsed,
-                                    raw_fingerprint,
-                                }
-                            }
-                        }
+                        Self::validate_and_apply_where_answer(raw_val, local, Some(req), Some(code))
                     }
                     other => CheckedServerOutcome::Call(other),
                 }
@@ -1525,45 +1518,105 @@ impl BlocksV1Client {
         }
     }
 
-    /// Calls `POST /v1/runs/where` through the single checked 200-answer gate:
-    /// `raw_server_fingerprint`, `parse_blocks_v1_200_answer`,
-    /// `check_server_answer_against_local_record`, and `update_exhausted_outer_counters`.
+    /// Single shared validator + counter-reset updater for BOTH 409 recovery inside
+    /// [`Self::send_report_checked`] and restart recovery inside
+    /// [`Self::where_is_run_checked_with_pending_report`] (U5).
+    ///
+    /// When `pending_report` is `Some(rep)` and `where` advanced past `rep.number` (or ended),
+    /// validates the server answer against `rep.result` and `rep.state` and applies any outer
+    /// counter resets declared by `rep.result`'s route so a healthy run after restart is never
+    /// flagged as a mismatch.
+    fn validate_and_apply_where_answer(
+        raw_val: Value,
+        local: &mut LocalRunExpectation,
+        pending_report: Option<&RunsReportRequest>,
+        recovered_code: Option<String>,
+    ) -> CheckedServerOutcome {
+        let raw_fingerprint = raw_server_fingerprint(&raw_val);
+        let Ok(parsed) = parse_blocks_v1_200_answer(Runs200Endpoint::Where, &raw_val) else {
+            return CheckedServerOutcome::Call(RunsCallOutcome::UnknownAnswerShape);
+        };
+        let advanced_past_reported = match (pending_report, &parsed) {
+            (Some(_), Runs200Answer::Ended(_)) => true,
+            (Some(rep), Runs200Answer::Block(b)) => b
+                .get("number")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > rep.number),
+            _ => false,
+        };
+        let mut check_local = local.clone();
+        if let (Some(rep), true) = (pending_report, advanced_past_reported) {
+            check_local.reported_result = Some(rep.result.clone());
+            if let Some(obj) = rep.state.as_object() {
+                check_local.reported_state = obj.clone();
+            }
+        } else {
+            check_local.reported_result = None;
+        }
+        match check_server_answer_against_local_record(&parsed, &check_local) {
+            AnswerConsistencyOutcome::ContradictionShowMismatchCard { reason } => {
+                CheckedServerOutcome::MismatchCard {
+                    reason,
+                    raw_fingerprint,
+                }
+            }
+            AnswerConsistencyOutcome::Consistent => {
+                let new_block = match &parsed {
+                    Runs200Answer::Block(b) => Some(b),
+                    _ => None,
+                };
+                let routes_snapshot = check_local.reported_block_routes.clone();
+                if let (Some(rep), true) = (pending_report, advanced_past_reported) {
+                    local.reported_state = check_local.reported_state;
+                    update_exhausted_outer_counters(
+                        local,
+                        Some(&rep.result),
+                        routes_snapshot.as_ref(),
+                        new_block,
+                    );
+                } else {
+                    update_exhausted_outer_counters(local, None, None, new_block);
+                }
+                match recovered_code {
+                    Some(code) => CheckedServerOutcome::RecoveredFromWhere {
+                        code,
+                        answer: parsed,
+                        raw_fingerprint,
+                    },
+                    None => CheckedServerOutcome::Accepted {
+                        answer: parsed,
+                        raw_fingerprint,
+                    },
+                }
+            }
+        }
+    }
+
+    /// Calls `POST /v1/runs/where` through the single checked 200-answer gate with an optional
+    /// waiting report (`pending_report`) so restart recovery uses the exact same validation and
+    /// counter-reset logic as 409 recovery (U5).
+    pub async fn where_is_run_checked_with_pending_report(
+        &self,
+        req: &RunsWhereRequest,
+        local: &mut LocalRunExpectation,
+        pending_report: Option<&RunsReportRequest>,
+    ) -> CheckedServerOutcome {
+        match self.where_is_run(req).await {
+            RunsCallOutcome::Ok(raw_val) => {
+                Self::validate_and_apply_where_answer(raw_val, local, pending_report, None)
+            }
+            other => CheckedServerOutcome::Call(other),
+        }
+    }
+
+    /// Calls `POST /v1/runs/where` through the single checked 200-answer gate (no pending report).
     pub async fn where_is_run_checked(
         &self,
         req: &RunsWhereRequest,
         local: &mut LocalRunExpectation,
     ) -> CheckedServerOutcome {
-        let mut check_local = local.clone();
-        check_local.reported_result = None;
-        match self.where_is_run(req).await {
-            RunsCallOutcome::Ok(raw_val) => {
-                let raw_fingerprint = raw_server_fingerprint(&raw_val);
-                let Ok(parsed) = parse_blocks_v1_200_answer(Runs200Endpoint::Where, &raw_val)
-                else {
-                    return CheckedServerOutcome::Call(RunsCallOutcome::UnknownAnswerShape);
-                };
-                match check_server_answer_against_local_record(&parsed, &check_local) {
-                    AnswerConsistencyOutcome::ContradictionShowMismatchCard { reason } => {
-                        CheckedServerOutcome::MismatchCard {
-                            reason,
-                            raw_fingerprint,
-                        }
-                    }
-                    AnswerConsistencyOutcome::Consistent => {
-                        let new_block = match &parsed {
-                            Runs200Answer::Block(b) => Some(b),
-                            _ => None,
-                        };
-                        update_exhausted_outer_counters(local, None, None, new_block);
-                        CheckedServerOutcome::Accepted {
-                            answer: parsed,
-                            raw_fingerprint,
-                        }
-                    }
-                }
-            }
-            other => CheckedServerOutcome::Call(other),
-        }
+        self.where_is_run_checked_with_pending_report(req, local, None)
+            .await
     }
 
     /// Calls `POST /v1/runs/end`.

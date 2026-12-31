@@ -43,24 +43,22 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             flow TEXT NOT NULL,
             run_id TEXT NOT NULL,
             cleared INTEGER NOT NULL DEFAULT 0,
+            request_json TEXT,
             sent_at TEXT NOT NULL,
             PRIMARY KEY (work_key, flow)
         );",
     )?;
     // Migrate earlier installations whose `blocks_v1_sent_starts` lacked `work_key` / `cleared`
-    // (safe while `SUPPORTED_BLOCKS_V1_PIECE == 0` with no production rows).
-    let mut has_work_key = false;
+    // or `request_json` (safe while `SUPPORTED_BLOCKS_V1_PIECE == 0` with no production rows).
+    let mut existing_cols = std::collections::HashSet::new();
     {
         let mut stmt = conn.prepare("PRAGMA table_info(blocks_v1_sent_starts)")?;
         let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
         for col in cols {
-            if col? == "work_key" {
-                has_work_key = true;
-                break;
-            }
+            existing_cols.insert(col?);
         }
     }
-    if !has_work_key {
+    if !existing_cols.contains("work_key") {
         conn.execute_batch(
             "DROP TABLE blocks_v1_sent_starts;
             CREATE TABLE blocks_v1_sent_starts (
@@ -68,12 +66,151 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
                 flow TEXT NOT NULL,
                 run_id TEXT NOT NULL,
                 cleared INTEGER NOT NULL DEFAULT 0,
+                request_json TEXT,
                 sent_at TEXT NOT NULL,
                 PRIMARY KEY (work_key, flow)
             );",
         )?;
+    } else if !existing_cols.contains("request_json") {
+        let _ = conn.execute(
+            "ALTER TABLE blocks_v1_sent_starts ADD COLUMN request_json TEXT",
+            [],
+        );
     }
     Ok(())
+}
+
+/// One unresolved start whose HTTP reply has not yet produced a persisted run (U6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSentStart {
+    pub work_key: String,
+    pub flow: String,
+    pub run_id: String,
+    pub request_json: Option<String>,
+}
+
+/// Durably records BEFORE `POST /v1/runs/start` goes out that a start for `(work_key, flow)` with
+/// `run_id` and serialized `request_json` has been sent (U6).
+///
+/// If an unresolved (`cleared = 0`) start already exists for `(work_key, flow)`, returns that
+/// existing `run_id` without creating a duplicate so a second start press shows/retries the same
+/// run instead of failing with a conflict.
+pub fn record_start_sent_with_request(
+    conn: &mut Connection,
+    work_key: &str,
+    flow: &str,
+    run_id: &str,
+    request_json: Option<&str>,
+    now: &str,
+) -> Result<String> {
+    let lock_key = format!("work:{work_key}:{flow}");
+    global_run_locks().with_lock(&lock_key, || -> Result<String> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, i64, Option<String>)> = tx
+            .query_row(
+                "SELECT run_id, cleared, request_json FROM blocks_v1_sent_starts
+                 WHERE work_key = ?1 AND flow = ?2",
+                params![work_key, flow],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((prev_run_id, cleared, prev_req)) = existing {
+            if cleared == 0 {
+                if prev_req.is_none() && request_json.is_some() && prev_run_id == run_id {
+                    tx.execute(
+                        "UPDATE blocks_v1_sent_starts
+                         SET request_json = ?3, sent_at = ?4
+                         WHERE work_key = ?1 AND flow = ?2 AND run_id = ?5",
+                        params![work_key, flow, request_json, now, run_id],
+                    )?;
+                    tx.commit()?;
+                }
+                return Ok(prev_run_id);
+            }
+        }
+        tx.execute(
+            "INSERT INTO blocks_v1_sent_starts (work_key, flow, run_id, cleared, request_json, sent_at)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5)
+             ON CONFLICT(work_key, flow) DO UPDATE SET
+                 run_id = excluded.run_id,
+                 cleared = 0,
+                 request_json = excluded.request_json,
+                 sent_at = excluded.sent_at
+             WHERE blocks_v1_sent_starts.cleared = 1",
+            params![work_key, flow, run_id, request_json, now],
+        )?;
+        tx.commit()?;
+        Ok(run_id.to_owned())
+    })
+}
+
+/// Looks up an unresolved (`cleared = 0`) sent start for `(work_key, flow)`, if any (U6).
+/// Read-only so IPC can reuse an existing pending `run_id` without pre-recording a new start
+/// before `was_ever_sent` is checked.
+pub fn find_pending_sent_start(
+    conn: &Connection,
+    work_key: &str,
+    flow: &str,
+) -> Result<Option<PendingSentStart>> {
+    let row = conn
+        .query_row(
+            "SELECT work_key, flow, run_id, request_json
+             FROM blocks_v1_sent_starts
+             WHERE work_key = ?1 AND flow = ?2 AND cleared = 0",
+            params![work_key, flow],
+            |r| {
+                Ok(PendingSentStart {
+                    work_key: r.get(0)?,
+                    flow: r.get(1)?,
+                    run_id: r.get(2)?,
+                    request_json: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Lists unresolved sent starts that have not yet reached `blocks_v1_run_recovery` so the
+/// caretaker can retry them with the EXACT SAME `run_id` (U6).
+pub fn list_pending_sent_starts(conn: &Connection) -> Result<Vec<PendingSentStart>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.work_key, s.flow, s.run_id, s.request_json
+         FROM blocks_v1_sent_starts s
+         WHERE s.cleared = 0
+           AND NOT EXISTS (
+               SELECT 1 FROM blocks_v1_run_recovery r WHERE r.run_id = s.run_id
+           )
+         ORDER BY s.sent_at ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(PendingSentStart {
+            work_key: r.get(0)?,
+            flow: r.get(1)?,
+            run_id: r.get(2)?,
+            request_json: r.get(3)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Lists all non-ended `run_id`s in `blocks_v1_run_recovery` for the daemon caretaker (U3).
+pub fn list_open_run_ids(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT run_id FROM blocks_v1_run_recovery
+         WHERE local_state != 'ended'
+         ORDER BY updated_at ASC",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 /// Durably records BEFORE `POST /v1/runs/start` goes out that a start for `(work_key, flow)` with
