@@ -2009,6 +2009,11 @@ fn revert_last_answered_card_to_no_in_tx(
     Ok(("reverted_to_question_with_no", None))
 }
 
+/// Outcome of [`Workflows::blocks_v1_save_expectation_and_block`]: either the initialized/resumed
+/// driver state (`Ok`) or `(blocking_outcome, persisted_card_id)` (`Err`).
+pub type SaveExpectationBlockResult =
+    std::result::Result<Option<PersistedDriverState>, (DriverOutcome, Option<String>)>;
+
 impl Workflows {
     fn daemon_private_values(&self) -> Vec<String> {
         self.blocks_v1_private_values
@@ -3525,7 +3530,7 @@ impl Workflows {
     }
 
     /// Persists server-answer expectations together with optional block initialization/resume and
-    /// accepted-report clearance (R1).
+    /// accepted-report clearance atomically in ONE `IMMEDIATE` transaction (R1).
     pub fn blocks_v1_save_expectation_and_block(
         &self,
         exp: &PersistedRunExpectation,
@@ -3533,59 +3538,61 @@ impl Workflows {
         supported_piece: u32,
         clear_accepted_report: bool,
         ended: bool,
-    ) -> Result<std::result::Result<Option<PersistedDriverState>, (DriverOutcome, Option<String>)>>
-    {
+    ) -> Result<SaveExpectationBlockResult> {
         let now = now_iso();
         let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
-            let tx_result = global_run_locks().with_lock(&exp.run_id, || {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                if ended {
-                    if clear_accepted_report {
-                        one_move::clear_accepted_report_in_tx(&tx, &exp.run_id, &now)?;
-                    }
-                    let mut move_st = one_move::load_state(&tx, &exp.run_id)?;
-                    move_st.begun = BegunState::RunAlreadyFinished;
-                    move_st.pending_report = None;
-                    move_st.report_in_flight = false;
-                    move_st.late_no_hold = false;
-                    move_st.late_no_stop_pressed = false;
-                    one_move::save_state(&tx, &move_st, &now)?;
-                    restart_recovery::upsert_local_run_in_tx(
-                        &tx,
-                        &exp.run_id,
-                        LocalRunState::Ended,
-                        &now,
-                    )?;
-                    restart_recovery::clear_sent_start_by_run_id_in_tx(&tx, &exp.run_id, &now)?;
-                    save_run_expectation_in_tx(&tx, exp, &now)?;
-                    tx.commit()?;
-                    return Ok(Ok(None));
-                }
-                if let Some(blk) = block {
-                    match BlockDriver::init_or_resume_block_in_tx(
-                        &tx,
-                        supported_piece,
-                        blk,
-                        clear_accepted_report,
-                        &now,
-                    )? {
-                        Ok(st) => {
-                            save_run_expectation_in_tx(&tx, exp, &now)?;
-                            tx.commit()?;
-                            Ok(Ok(Some(st)))
+            let tx_result = global_run_locks().with_lock(
+                &exp.run_id,
+                || -> Result<std::result::Result<Option<PersistedDriverState>, DriverOutcome>> {
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    if ended {
+                        if clear_accepted_report {
+                            one_move::clear_accepted_report_in_tx(&tx, &exp.run_id, &now)?;
                         }
-                        Err(outcome) => Ok(Err(outcome)),
+                        let mut move_st = one_move::load_state(&tx, &exp.run_id)?;
+                        move_st.begun = BegunState::RunAlreadyFinished;
+                        move_st.pending_report = None;
+                        move_st.report_in_flight = false;
+                        move_st.late_no_hold = false;
+                        move_st.late_no_stop_pressed = false;
+                        one_move::save_state(&tx, &move_st, &now)?;
+                        restart_recovery::upsert_local_run_in_tx(
+                            &tx,
+                            &exp.run_id,
+                            LocalRunState::Ended,
+                            &now,
+                        )?;
+                        restart_recovery::clear_sent_start_by_run_id_in_tx(&tx, &exp.run_id, &now)?;
+                        save_run_expectation_in_tx(&tx, exp, &now)?;
+                        tx.commit()?;
+                        return Ok(Ok(None));
                     }
-                } else {
-                    if clear_accepted_report {
-                        one_move::clear_accepted_report_in_tx(&tx, &exp.run_id, &now)?;
+                    if let Some(blk) = block {
+                        match BlockDriver::init_or_resume_block_in_tx(
+                            &tx,
+                            supported_piece,
+                            blk,
+                            clear_accepted_report,
+                            &now,
+                        )? {
+                            Ok(st) => {
+                                save_run_expectation_in_tx(&tx, exp, &now)?;
+                                tx.commit()?;
+                                Ok(Ok(Some(st)))
+                            }
+                            Err(outcome) => Ok(Err(outcome)),
+                        }
+                    } else {
+                        if clear_accepted_report {
+                            one_move::clear_accepted_report_in_tx(&tx, &exp.run_id, &now)?;
+                        }
+                        save_run_expectation_in_tx(&tx, exp, &now)?;
+                        tx.commit()?;
+                        Ok(Ok(None))
                     }
-                    save_run_expectation_in_tx(&tx, exp, &now)?;
-                    tx.commit()?;
-                    Ok(Ok(None))
-                }
-            })?;
+                },
+            )?;
             match tx_result {
                 Ok(st_opt) => Ok(Ok(st_opt)),
                 Err(outcome) => {

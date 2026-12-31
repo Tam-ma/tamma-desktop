@@ -71,9 +71,24 @@ fn spawn_drive_tick(
             Vec::new(),
             Box::new(crate::blocks_v1_loop::UnavailableStepExecutor),
         );
-        let _ = run_loop
-            .drive_until_waiting(&run_id, &mut port, true, 32)
-            .await;
+        // Fail closed (`old_ai_confirmed_gone = false`) so the unfinished-AI restart gate is
+        // never bypassed without an explicit process check; keep yielding and continuing until
+        // the run reaches a card wait, end, mismatch, or refusal.
+        loop {
+            match run_loop
+                .drive_until_waiting(&run_id, &mut port, false, 32)
+                .await
+            {
+                Ok(
+                    crate::blocks_v1_loop::LoopTickOutcome::BlockReady { .. }
+                    | crate::blocks_v1_loop::LoopTickOutcome::Stepped { .. }
+                    | crate::blocks_v1_loop::LoopTickOutcome::ReportSaved { .. },
+                ) => {
+                    tokio::task::yield_now().await;
+                }
+                _ => break,
+            }
+        }
     });
 }
 
