@@ -1047,6 +1047,8 @@ pub struct DaemonStepExecutor {
     selected_pin: Option<ModelPin>,
     selected_excluded_authors: Vec<String>,
     pending_waiting_reason: Option<String>,
+    pending_who_checks_card: Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest>,
+    allow_same_account_fresh: bool,
 }
 
 impl std::fmt::Debug for DaemonStepExecutor {
@@ -1077,6 +1079,8 @@ impl DaemonStepExecutor {
             selected_pin: None,
             selected_excluded_authors: Vec::new(),
             pending_waiting_reason: None,
+            pending_who_checks_card: None,
+            allow_same_account_fresh: false,
         }
     }
 
@@ -1262,33 +1266,60 @@ impl DaemonStepExecutor {
     /// Selects an enabled account using the person's saved role ranking order (`ProviderHub::roles`),
     /// excluding any author accounts for review/check steps (W2), skipping HTTP API drivers when
     /// tools are needed (W1d), skipping currently unavailable accounts (`exhausted`, `cooldown`,
-    /// `cannot_run`), honoring `"Choose another AI"` clicks (Y6), and verifying real CLI binary
-    /// version + recorded contract trials (W9).
+    /// `cannot_run`), honoring `"Choose another AI"` clicks (Y6), handling single-account check
+    /// eligibility via another model or the `"Who may check"` card (AA3), and verifying real CLI
+    /// binary version + recorded contract trials (W9).
     fn select_account_and_program(
         &self,
         is_check: bool,
+        has_check_field: bool,
         needs_tools: bool,
         excluded_authors: &[String],
+        reviewed_steps: &[String],
         unsupported_tools: &[String],
-    ) -> (SelectedAccount, Option<String>) {
+    ) -> Result<
+        (
+            SelectedAccount,
+            Option<String>,
+            Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest>,
+            bool,
+        ),
+        String,
+    > {
         let Some(hub) = self.providers.as_ref() else {
-            return (SelectedAccount::default(), None);
+            return Ok((SelectedAccount::default(), None, None, false));
         };
         let listing = hub.list(false);
         let Some(accounts) = listing.get("accounts").and_then(Value::as_array) else {
-            return (SelectedAccount::default(), None);
+            return Ok((SelectedAccount::default(), None, None, false));
         };
         let db_path = self.workflows.blocks_v1_db_path();
+        // AA3/Y7: load recorded author models and any person `who_checks` grant BEFORE selecting
+        // any reviewer account; fail closed on lookup error.
+        let who_checks_snap = if is_check {
+            service_ipc::load_who_checks_grant_readonly(
+                &db_path,
+                &self.run_id,
+                self.project_id.as_deref(),
+                reviewed_steps,
+            )
+            .map_err(|e| format!("cannot load reviewer eligibility: {}", e.message))?
+        } else {
+            service_ipc::WhoChecksReadonlySnapshot::default()
+        };
 
-        // Y6: respect the person's saved account ranking order for `developer` / `reviewer`,
-        // falling back to remaining enabled accounts in listing order.
+        // Y6 & BB3: respect the person's saved account/model ranking for `developer` / `reviewer`.
+        // When a ranking is saved (`saved == true`), ONLY accounts and models present in that
+        // saved ranking are used (never falling back to accounts/models the person took out).
+        // When no ranking is saved, fall back to `suggested_by_role` and then listing order.
         let role_key = if is_check { "reviewer" } else { "developer" };
         let roles_val = hub.roles(RolesGetSpec {
             project_id: self.project_id.clone(),
             visible: None,
         });
-        let mut ranked_ids: Vec<String> = Vec::new();
-        let push_entries = |entries: &[Value], out: &mut Vec<String>| {
+        let mut ranked_entries: Vec<(String, Option<String>)> = Vec::new();
+        let mut has_saved_ranking = false;
+        let push_entries = |entries: &[Value], out: &mut Vec<(String, Option<String>)>| {
             for entry in entries {
                 if let Some(id) = entry
                     .get("instance_id")
@@ -1296,8 +1327,15 @@ impl DaemonStepExecutor {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    if !out.iter().any(|x| x == id) {
-                        out.push(id.to_owned());
+                    let m = entry
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let pair = (id.to_owned(), m);
+                    if !out.iter().any(|x| x == &pair) {
+                        out.push(pair);
                     }
                 }
             }
@@ -1307,47 +1345,134 @@ impl DaemonStepExecutor {
                 .iter()
                 .find(|r| r.get("id").and_then(Value::as_str) == Some(role_key))
             {
-                if let Some(entries) = role_obj.get("entries").and_then(Value::as_array) {
-                    push_entries(entries, &mut ranked_ids);
+                if role_obj
+                    .get("saved")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    has_saved_ranking = true;
+                    if let Some(entries) = role_obj.get("entries").and_then(Value::as_array) {
+                        push_entries(entries, &mut ranked_entries);
+                    }
                 }
             }
         }
-        if ranked_ids.is_empty() {
+        if !has_saved_ranking {
             if let Some(entries) = roles_val
                 .pointer(&format!("/suggested_by_role/{role_key}/entries"))
                 .and_then(Value::as_array)
             {
-                push_entries(entries, &mut ranked_ids);
+                push_entries(entries, &mut ranked_entries);
             }
         }
-        let mut ordered_accounts: Vec<&Value> = Vec::with_capacity(accounts.len());
-        for rid in &ranked_ids {
+        let mut ordered_candidates: Vec<(&Value, Option<String>)> = Vec::new();
+        for (rid, rmodel) in &ranked_entries {
             if let Some(acc) = accounts.iter().find(|a| {
                 a.get("instance_id")
                     .or_else(|| a.get("id"))
                     .and_then(Value::as_str)
                     == Some(rid.as_str())
             }) {
-                ordered_accounts.push(acc);
+                ordered_candidates.push((acc, rmodel.clone()));
             }
         }
-        for acc in accounts {
-            let id = acc
-                .get("instance_id")
-                .or_else(|| acc.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !ranked_ids.iter().any(|x| x == id) {
-                ordered_accounts.push(acc);
+        if !has_saved_ranking {
+            for acc in accounts {
+                let id = acc
+                    .get("instance_id")
+                    .or_else(|| acc.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !ranked_entries.iter().any(|(x, _)| x == id) {
+                    ordered_candidates.push((acc, None));
+                }
             }
         }
+
+        let build_selected =
+            |acc: &Value, id: &str, model_override: Option<String>| -> SelectedAccount {
+                let driver = acc
+                    .get("driver")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let is_http_api = matches!(
+                    driver.as_str(),
+                    "anthropicApi" | "openaiApi" | "openrouter" | "ollama" | "lmstudio"
+                );
+                let version = if is_http_api {
+                    acc.get("default_model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("http-api")
+                        .to_owned()
+                } else {
+                    let binary = acc
+                        .pointer("/config/binary")
+                        .or_else(|| acc.pointer("/config/command"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| default_driver_binary(&driver));
+                    Self::probe_binary_version(binary)
+                };
+                let trial_passed = if is_http_api {
+                    !needs_tools
+                } else {
+                    service_ipc::has_passed_program_trial_readonly(&db_path, &driver, &version)
+                        .unwrap_or(false)
+                };
+                let is_verified_cli = matches!(driver.as_str(), "claudeAgent" | "codex");
+                let enforces_tools = unsupported_tools.is_empty()
+                    && (is_http_api
+                        || is_verified_cli
+                        || matches!(driver.as_str(), "cursor" | "gemini" | "opencode" | "pi")
+                        || driver.starts_with("acpRegistry:"));
+                let disables_builtin_web_tools = is_http_api || is_verified_cli;
+                let has_unseen_egress = !(is_http_api || is_verified_cli);
+                let has_unseen_local_reads = !is_http_api;
+                let default_model = model_override.unwrap_or_else(|| {
+                    acc.get("default_model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            if has_saved_ranking {
+                                None
+                            } else {
+                                acc.get("models")
+                                    .and_then(Value::as_array)
+                                    .and_then(|a| a.first())
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                            }
+                        })
+                        .unwrap_or("")
+                        .to_owned()
+                });
+                let prog = ProgramVerification {
+                    program: driver,
+                    version,
+                    version_tried: trial_passed,
+                    enforces_tools,
+                    disables_builtin_web_tools,
+                    has_unseen_egress,
+                    has_unseen_local_reads,
+                };
+                SelectedAccount {
+                    account_id: Some(id.to_owned()),
+                    default_model: Some(default_model),
+                    program: Some(prog),
+                    permission_revoked: false,
+                    over_spending_limit: false,
+                }
+            };
 
         let choose_skips =
             service_ipc::count_choose_another_ai_readonly(&db_path, &self.run_id).unwrap_or(0);
         let mut runnable: Vec<SelectedAccount> = Vec::new();
+        let mut author_only: Vec<(&Value, String, Option<String>)> = Vec::new();
         let mut waiting_reasons: Vec<String> = Vec::new();
 
-        for acc in ordered_accounts {
+        for (acc, ranked_model) in ordered_candidates {
             let enabled = acc.get("enabled").and_then(Value::as_bool).unwrap_or(false);
             let state = acc.get("state").and_then(Value::as_str).unwrap_or("active");
             if !enabled || matches!(state, "removed" | "disabled") {
@@ -1361,28 +1486,17 @@ impl DaemonStepExecutor {
             else {
                 continue;
             };
-            // W2: an author may never check its own work.
-            if excluded_authors.iter().any(|a| a == id) {
-                continue;
-            }
             let driver = acc
                 .get("driver")
                 .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
-            // Canonical `DriverKind::wire()` HTTP API drivers (no local shell/FS tools of their own).
+                .unwrap_or("unknown");
             let is_http_api = matches!(
-                driver.as_str(),
+                driver,
                 "anthropicApi" | "openaiApi" | "openrouter" | "ollama" | "lmstudio"
             );
-            // W1d: direct HTTP API accounts cannot run local tools; skip them for tool steps.
             if needs_tools && is_http_api {
                 continue;
             }
-            // Real `ProviderHub::account_status` values:
-            // "cannot_run" | "exhausted" | "cooldown" | "active" | "standby".
-            // Y6: skip unavailable accounts and try the next ranked account; exhausted/cooldown
-            // are waiting states (NEVER fake spending limit or permission revoked!).
             let status = acc
                 .get("status")
                 .and_then(Value::as_str)
@@ -1401,69 +1515,156 @@ impl DaemonStepExecutor {
                 }
                 _ => {}
             }
-            let version = if is_http_api {
-                acc.get("default_model")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("http-api")
-                    .to_owned()
-            } else {
-                let binary = acc
-                    .pointer("/config/binary")
-                    .or_else(|| acc.pointer("/config/command"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| default_driver_binary(&driver));
-                Self::probe_binary_version(binary)
-            };
-            let trial_passed = if is_http_api {
-                !needs_tools
-            } else {
-                service_ipc::has_passed_program_trial_readonly(&db_path, &driver, &version)
-                    .unwrap_or(false)
-            };
-            let is_verified_cli = matches!(driver.as_str(), "claudeAgent" | "codex");
-            let enforces_tools = unsupported_tools.is_empty()
-                && (is_http_api
-                    || is_verified_cli
-                    || matches!(driver.as_str(), "cursor" | "gemini" | "opencode" | "pi")
-                    || driver.starts_with("acpRegistry:"));
-            let disables_builtin_web_tools = is_http_api || is_verified_cli;
-            let has_unseen_egress = !(is_http_api || is_verified_cli);
-            let has_unseen_local_reads = !is_http_api;
-            let default_model = acc
-                .get("default_model")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let prog = ProgramVerification {
-                program: driver,
-                version,
-                version_tried: trial_passed,
-                enforces_tools,
-                disables_builtin_web_tools,
-                has_unseen_egress,
-                has_unseen_local_reads,
-            };
-            runnable.push(SelectedAccount {
-                account_id: Some(id.to_owned()),
-                default_model: Some(default_model),
-                program: Some(prog),
-                permission_revoked: false,
-                over_spending_limit: false,
-            });
+            if excluded_authors.iter().any(|a| a == id) {
+                author_only.push((acc, id.to_owned(), ranked_model));
+                continue;
+            }
+            if is_check && !who_checks_snap.author_models.is_empty() {
+                let candidate_model = ranked_model.as_deref().unwrap_or_else(|| {
+                    acc.get("default_model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            if has_saved_ranking {
+                                None
+                            } else {
+                                acc.get("models")
+                                    .and_then(Value::as_array)
+                                    .and_then(|a| a.first())
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                            }
+                        })
+                        .unwrap_or("")
+                });
+                if who_checks_snap
+                    .author_models
+                    .iter()
+                    .any(|am| am == candidate_model)
+                {
+                    if !has_saved_ranking {
+                        if let Some(other_model) =
+                            acc.get("models").and_then(Value::as_array).and_then(|arr| {
+                                arr.iter().filter_map(Value::as_str).find(|m| {
+                                    !m.is_empty()
+                                        && !who_checks_snap.author_models.iter().any(|am| am == m)
+                                })
+                            })
+                        {
+                            runnable.push(build_selected(acc, id, Some(other_model.to_owned())));
+                            continue;
+                        }
+                    }
+                    author_only.push((acc, id.to_owned(), ranked_model));
+                    continue;
+                }
+            }
+            runnable.push(build_selected(acc, id, ranked_model));
         }
 
         if !runnable.is_empty() {
             let idx = choose_skips % runnable.len();
-            return (runnable.swap_remove(idx), None);
+            return Ok((runnable.swap_remove(idx), None, None, false));
         }
+
+        // AA3: when only the author's own connected account(s)/model(s) exist for a check step:
+        // 1. If the person chose `"i_check_myself"`, present the check stage directly to the
+        //    person instead of reopening `"who_checks"`.
+        // 2. Another model on the same account (from the person's ranked models if saved, or
+        //    configured models if unranked) distinct from ALL recorded author models IS another
+        //    model -> select it automatically in a fresh start.
+        // 3. Otherwise, if the person explicitly granted `"use_same_model_fresh"` /
+        //    `"always_in_project"`, run in a fresh start; else open the `"who_checks"` card.
+        if is_check && !author_only.is_empty() {
+            if who_checks_snap.grant_action.as_deref() == Some("i_check_myself") {
+                return Ok((
+                    SelectedAccount::default(),
+                    None,
+                    Some(tamma_workflows::blocks_v1::driver::WhoChecksCardRequest::PersonChecks),
+                    false,
+                ));
+            }
+
+            for (acc, id, ranked_model) in &author_only {
+                let default_model = acc
+                    .get("default_model")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        acc.get("models")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("");
+                if let Some(rm) = ranked_model.as_deref() {
+                    if !rm.is_empty() && !who_checks_snap.author_models.iter().any(|am| am == rm) {
+                        return Ok((
+                            build_selected(acc, id, Some(rm.to_owned())),
+                            None,
+                            None,
+                            true,
+                        ));
+                    }
+                    if has_saved_ranking {
+                        continue;
+                    }
+                }
+                if !has_saved_ranking {
+                    if let Some(other_model) =
+                        acc.get("models").and_then(Value::as_array).and_then(|arr| {
+                            arr.iter().filter_map(Value::as_str).find(|m| {
+                                !m.is_empty()
+                                    && *m != default_model
+                                    && !who_checks_snap.author_models.iter().any(|am| am == m)
+                            })
+                        })
+                    {
+                        return Ok((
+                            build_selected(acc, id, Some(other_model.to_owned())),
+                            None,
+                            None,
+                            true,
+                        ));
+                    }
+                }
+            }
+
+            if matches!(
+                who_checks_snap.grant_action.as_deref(),
+                Some("use_same_model_fresh" | "let_same_ai_check" | "always_in_project")
+            ) {
+                let (acc, id, ranked_model) = &author_only[0];
+                return Ok((
+                    build_selected(acc, id, ranked_model.clone()),
+                    None,
+                    None,
+                    true,
+                ));
+            }
+
+            return Ok((
+                SelectedAccount::default(),
+                None,
+                Some(
+                    tamma_workflows::blocks_v1::driver::WhoChecksCardRequest::ShowCard {
+                        reason: "No other AI model is connected to check this work. Choose who may check it."
+                            .to_owned(),
+                        is_check_step: has_check_field,
+                        project_id: self.project_id.clone(),
+                    },
+                ),
+                false,
+            ));
+        }
+
         let wait = if !waiting_reasons.is_empty() {
             Some(format!("Waiting: {}", waiting_reasons.join("; ")))
         } else {
             None
         };
-        (SelectedAccount::default(), wait)
+        Ok((SelectedAccount::default(), wait, None, false))
     }
 
     /// Interprets the JSON value returned by `ProviderHub::run_turn_streaming` structurally (Z1).
@@ -1792,13 +1993,22 @@ impl DaemonStepExecutor {
             };
         self.selected_excluded_authors = excluded_authors.clone();
 
-        let (selected, waiting_reason) = self.select_account_and_program(
-            is_check,
-            needs_tools,
-            &excluded_authors,
-            &unsupported_tools,
-        );
+        let has_check_field = stage.get("check").is_some();
+        let (selected, waiting_reason, who_checks_card, allow_same_fresh) = match self
+            .select_account_and_program(
+                is_check,
+                has_check_field,
+                needs_tools,
+                &excluded_authors,
+                resolved_reads,
+                &unsupported_tools,
+            ) {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
         self.pending_waiting_reason = waiting_reason;
+        self.pending_who_checks_card = who_checks_card;
+        self.allow_same_account_fresh = allow_same_fresh;
         self.selected_pin = selected.account_id.as_ref().map(|id| ModelPin {
             instance_id: id.clone(),
             model: selected.default_model.unwrap_or_default(),
@@ -1838,6 +2048,14 @@ impl StepExecutor for DaemonStepExecutor {
 
     fn provider_waiting_reason(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
         self.pending_waiting_reason.clone()
+    }
+
+    fn who_checks_card_request(
+        &mut self,
+        _run_id: &str,
+        _stage: &Value,
+    ) -> Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest> {
+        self.pending_who_checks_card.clone()
     }
 
     fn run_folder(&mut self, _run_id: &str) -> Option<PathBuf> {
@@ -1946,10 +2164,13 @@ impl StepExecutor for DaemonStepExecutor {
             }
         }
 
-        // W2: fail closed if the pre-start approved account is in `review_authors`; never swap
-        // silently to an unverified replacement account after pre-start.
+        // W2 & AA3: fail closed if the pre-start approved account is in `review_authors`, EXCEPT
+        // when AA3 explicitly approved another model on the same account or a fresh-start check
+        // after the person clicked `"same_model_fresh"` / `"always_in_project"` on `"who_checks"`.
         let pinned_model = self.selected_pin.clone();
-        if let Some(ref pin) = pinned_model {
+        if self.allow_same_account_fresh {
+            review_authors.clear();
+        } else if let Some(ref pin) = pinned_model {
             if review_authors.iter().any(|a| a == &pin.instance_id) {
                 return (
                     AiStepReply::Failed {
@@ -2076,7 +2297,42 @@ impl StepExecutor for DaemonStepExecutor {
         }
 
         match result {
-            Ok(val) => Self::interpret_hub_turn_result(&val, &valid_options, &partly_options),
+            Ok(val) => {
+                let parsed = Self::interpret_hub_turn_result(&val, &valid_options, &partly_options);
+                // AA3: record the actual author model used on non-check tasks so later checks
+                // compare against recorded authorship even if the account's default model changes.
+                if !is_check && matches!(parsed.0, AiStepReply::Done { .. }) {
+                    if let Some(ref pin) = self.selected_pin {
+                        let used_model = val
+                            .pointer("/selected/model")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&pin.model);
+                        let used_provider = val
+                            .pointer("/selected/driver")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        if let Err(err) = self.workflows.blocks_v1_record_work_author(
+                            &self.run_id,
+                            &stage_id,
+                            &pin.instance_id,
+                            used_model,
+                            used_provider,
+                        ) {
+                            return (
+                                AiStepReply::Failed {
+                                    maybe_text: Some(format!(
+                                        "failed to record work author: {}",
+                                        err.message
+                                    )),
+                                },
+                                None,
+                            );
+                        }
+                    }
+                }
+                parsed
+            }
             Err(err) => (
                 AiStepReply::Failed {
                     maybe_text: Some(err.to_string()),

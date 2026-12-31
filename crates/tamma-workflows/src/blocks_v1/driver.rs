@@ -145,6 +145,18 @@ pub struct ServerBlock {
     pub initial_state: Map<String, Value>,
 }
 
+/// Request to present the `"Who may check"` card (or direct person check after `"I check it
+/// myself"`) when only the author's model is connected (AA3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WhoChecksCardRequest {
+    ShowCard {
+        reason: String,
+        is_check_step: bool,
+        project_id: Option<String>,
+    },
+    PersonChecks,
+}
+
 /// External IO / UI port implemented by production daemon adapters or deterministic test doubles.
 pub trait DriverPort {
     /// Supplies the live pre-start facts (account, verified program, spend/permission state,
@@ -168,6 +180,15 @@ pub trait DriverPort {
     /// cooling down) populated by `pre_start_input_with_reads` so the driver waits without
     /// burning a try or showing an untrue card.
     fn provider_waiting_reason(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
+        None
+    }
+    /// Optional `"Who may check"` card request populated when only the author's own model is
+    /// connected for a check/review step (AA3).
+    fn who_checks_card_request(
+        &mut self,
+        _run_id: &str,
+        _stage: &Value,
+    ) -> Option<WhoChecksCardRequest> {
         None
     }
     /// Supplies the live work snapshot right after `answer_question` returns (to detect unshown
@@ -1715,6 +1736,25 @@ impl<'a> BlockDriver<'a> {
             ));
         };
         if pre.account_id.is_none() {
+            if let Some(req) = port.who_checks_card_request(&block.run_id, &cleaned_stage) {
+                let dec = match req {
+                    WhoChecksCardRequest::ShowCard {
+                        reason,
+                        is_check_step,
+                        project_id,
+                    } => PreStartDecision::ShowWhoChecksCard {
+                        reason,
+                        is_check_step,
+                        project_id,
+                    },
+                    WhoChecksCardRequest::PersonChecks => PreStartDecision::PersonChecks {
+                        stage_id: canonical_step.clone(),
+                    },
+                };
+                return Ok(PreparedStepOutcome::Completed(
+                    DriverOutcome::PreStartBlocked(dec),
+                ));
+            }
             if let Some(reason) = port.provider_waiting_reason(&block.run_id, &cleaned_stage) {
                 return Ok(PreparedStepOutcome::Completed(
                     DriverOutcome::WaitingForProvider { reason },
@@ -2868,6 +2908,23 @@ impl<'a> BlockDriver<'a> {
                     ));
                 };
                 if pre.account_id.is_none() {
+                    if let Some(req) = port.who_checks_card_request(&block.run_id, &cleaned_stage) {
+                        let dec = match req {
+                            WhoChecksCardRequest::ShowCard {
+                                reason,
+                                is_check_step,
+                                project_id,
+                            } => PreStartDecision::ShowWhoChecksCard {
+                                reason,
+                                is_check_step,
+                                project_id,
+                            },
+                            WhoChecksCardRequest::PersonChecks => PreStartDecision::PersonChecks {
+                                stage_id: canonical_step.clone(),
+                            },
+                        };
+                        return Ok(DriverOutcome::PreStartBlocked(dec));
+                    }
                     if let Some(reason) =
                         port.provider_waiting_reason(&block.run_id, &cleaned_stage)
                     {

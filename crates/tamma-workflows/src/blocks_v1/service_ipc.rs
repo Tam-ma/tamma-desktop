@@ -1755,6 +1755,107 @@ pub fn persist_app_card_for_outcome(
                 .to_owned()
         });
 
+    if let DriverOutcome::PreStartBlocked(PreStartDecision::PersonChecks { stage_id }) = outcome {
+        // AA3: person chose `"I check it myself"` — present the active check stage's own options
+        // directly as a `flow_question` card so the person can answer and advance the flow.
+        let active_stage = drv_st
+            .as_ref()
+            .and_then(|st| st.frames.last())
+            .and_then(|top| {
+                let stages = if top.map_name == "inside" {
+                    block.definition.pointer("/inside/stages")
+                } else {
+                    block.parts.get(&top.map_name).and_then(|m| m.get("stages"))
+                }
+                .and_then(Value::as_array)?;
+                stages.iter().find(|s| {
+                    s.get("stage_id").and_then(Value::as_str) == Some(top.stage_id.as_str())
+                })
+            });
+        let good_opt = active_stage
+            .and_then(|s| s.pointer("/check/good"))
+            .and_then(Value::as_str);
+        let options: Vec<String> = active_stage
+            .and_then(|s| s.get("options"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let saved_buttons: Vec<SavedCardButton> = options
+            .iter()
+            .map(|opt| {
+                let is_good = good_opt == Some(opt.as_str());
+                SavedCardButton {
+                    id: opt.clone(),
+                    is_yes: is_good,
+                    is_no: !is_good,
+                    is_handover: false,
+                    takes_words: "may_stay_empty".to_owned(),
+                    next_step: String::new(),
+                    app_word: if is_good {
+                        "Yes".to_owned()
+                    } else {
+                        "No".to_owned()
+                    },
+                    label: opt.clone(),
+                }
+            })
+            .collect();
+        let buttons_disp: Vec<Value> = saved_buttons
+            .iter()
+            .map(|b| {
+                json!({
+                    "id": b.id,
+                    "label": b.id,
+                    "is_yes": b.is_yes,
+                    "is_no": b.is_no,
+                    "takes_words": b.takes_words,
+                })
+            })
+            .collect();
+        let display = safety::clean_json_value_everywhere(
+            &json!({
+                "card_kind": "flow_question",
+                "checked_by": "person",
+                "question": active_stage
+                    .and_then(|s| s.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Check this work yourself"),
+                "status_line": "You chose to check this work yourself.",
+                "buttons": buttons_disp,
+            }),
+            private_values,
+        )?;
+        let card_id = format!("person_check:{}:{}", block.run_id, uuid::Uuid::new_v4());
+        persist_open_card_on_conn(
+            conn,
+            OpenCardSpec {
+                card_id: card_id.clone(),
+                run_id: block.run_id.clone(),
+                card_kind: "flow_question".to_owned(),
+                question_id: stage_id.clone(),
+                step_id: stage_id.clone(),
+                computer: block.computer.clone(),
+                flow: block.flow.clone(),
+                version: block.version.clone(),
+                reads: Vec::new(),
+                tracked_files: tracked_files.to_vec(),
+                work_showable,
+                offers_tick: false,
+                buttons: saved_buttons,
+                block_json: Some(block_json),
+                card_display_json: Some(display.to_string()),
+            },
+            private_values,
+            now,
+        )?;
+        return Ok(Some(card_id));
+    }
+
     let (card_kind, question_id, card_step_id, reads, card_showable, buttons_disp, extra_display) =
         match outcome {
             DriverOutcome::NeedsPointsCard {
@@ -1998,6 +2099,66 @@ pub fn persist_app_card_for_outcome(
                     ),
                 }),
             ),
+            DriverOutcome::PreStartBlocked(PreStartDecision::ShowWhoChecksCard {
+                reason,
+                is_check_step,
+                project_id,
+            }) => {
+                let mut btns = vec![json!({
+                    "id": "same_model_fresh",
+                    "label": "Use the same model in a fresh start",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none",
+                })];
+                if project_id.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+                    btns.push(json!({
+                        "id": "always_in_project",
+                        "label": "Always in this project",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "none",
+                    }));
+                }
+                if *is_check_step {
+                    btns.push(json!({
+                        "id": "i_check_myself",
+                        "label": "I check it myself",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "none",
+                    }));
+                }
+                btns.push(json!({
+                    "id": "choose_another_ai",
+                    "label": "Choose another AI",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none",
+                }));
+                btns.push(json!({
+                    "id": "end_the_run",
+                    "label": "End the run",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none",
+                }));
+                (
+                    "who_checks",
+                    "who_checks".to_owned(),
+                    step_id,
+                    Vec::new(),
+                    true,
+                    btns,
+                    json!({
+                        "card_kind": "who_checks",
+                        "question": "Who may check this work?",
+                        "status_line": reason,
+                        "project_id": project_id,
+                        "is_check_step": is_check_step,
+                    }),
+                )
+            }
             DriverOutcome::PreStartBlocked(PreStartDecision::ShowStartCard(card)) => {
                 let btns: Vec<Value> = card
                     .buttons
@@ -4920,6 +5081,7 @@ impl Workflows {
                     // and only then mark the AI start finished so any failure before card
                     // persistence fails closed.
                     recovered_from_save_error = true;
+                    let short_detail = format!("Could not save step result: {}", err.message);
                     let detail = match reply_text_fallback
                         .as_deref()
                         .filter(|t| !t.trim().is_empty())
@@ -4931,10 +5093,10 @@ impl Workflows {
                                 err.message, cleaned.text
                             )
                         }
-                        None => format!("Could not save step result: {}", err.message),
+                        None => short_detail.clone(),
                     };
                     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    step_progress::record_step_try_with_reason_in_tx(
+                    let saved_detail = if step_progress::record_step_try_with_reason_in_tx(
                         &tx,
                         &block.run_id,
                         &prepared.canonical_step,
@@ -4943,12 +5105,30 @@ impl Workflows {
                         Some(&detail),
                         prepared.total_starts,
                         &now,
-                    )?;
+                    )
+                    .is_ok()
+                    {
+                        detail
+                    } else {
+                        // AA6: if saving the long text fails, fall back to the short error reason
+                        // without the long text so the card still opens and blocks a new start.
+                        step_progress::record_step_try_with_reason_in_tx(
+                            &tx,
+                            &block.run_id,
+                            &prepared.canonical_step,
+                            None,
+                            None,
+                            Some(&short_detail),
+                            prepared.total_starts,
+                            &now,
+                        )?;
+                        short_detail
+                    };
                     tx.commit()?;
                     DriverOutcome::NeedsFailedStepCard {
                         stage_id: prepared.canonical_step.clone(),
                         try_count: prepared.total_starts,
-                        last_reason: Some(detail),
+                        last_reason: Some(saved_detail),
                     }
                 }
                 Err(err) => return Err(err),
@@ -5191,6 +5371,37 @@ impl Workflows {
         })
     }
 
+    /// Records the author `(account_id, model, provider)` of a completed task step in
+    /// `blocks_v1_work_authors` so later checks compare against the actual recorded author model
+    /// rather than a mutable account default (AA3).
+    pub fn blocks_v1_record_work_author(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        account_id: &str,
+        model: &str,
+        provider: &str,
+    ) -> Result<()> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            let ver = safety::latest_version(conn, run_id, step_id)?
+                .map(|v| v.version)
+                .unwrap_or(1);
+            super::who_checks::record_work_author(
+                conn,
+                run_id,
+                step_id,
+                ver,
+                &super::who_checks::AuthorRecord {
+                    conversation_id: account_id.to_owned(),
+                    model: model.to_owned(),
+                    provider: provider.to_owned(),
+                },
+                &now,
+            )
+        })
+    }
+
     /// Returns whether `(program, program_version)` has a passing contract trial on record (W9).
     pub fn blocks_v1_has_passed_program_trial(
         &self,
@@ -5218,4 +5429,78 @@ pub fn count_choose_another_ai_readonly(db_path: &Path, run_id: &str) -> Result<
         )
         .unwrap_or(0);
     Ok(count.max(0) as usize)
+}
+
+/// Read-only snapshot of `"who_checks"` grants and recorded author models for `reviewed_steps`
+/// on a single independent read-only connection (AA3).
+#[derive(Debug, Clone, Default)]
+pub struct WhoChecksReadonlySnapshot {
+    pub grant_action: Option<String>,
+    pub author_models: Vec<String>,
+}
+
+/// Checks whether the person has explicitly granted `"use_same_model_fresh"` / `"always_in_project"`
+/// / `"i_check_myself"` on a `"who_checks"` card for this run (or for `project_id` across runs),
+/// and collects the recorded author models for `reviewed_steps` using ONE independent read-only
+/// connection (AA3).
+pub fn load_who_checks_grant_readonly(
+    db_path: &Path,
+    run_id: &str,
+    project_id: Option<&str>,
+    reviewed_steps: &[String],
+) -> Result<WhoChecksReadonlySnapshot> {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut snap = WhoChecksReadonlySnapshot::default();
+    for step_id in reviewed_steps {
+        let bare = step_id.rsplit('/').next().unwrap_or(step_id.as_str());
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT DISTINCT model FROM blocks_v1_work_authors
+             WHERE run_id = ?1 AND (item_key = ?2 OR item_key = ?3) AND model != ''",
+        ) {
+            if let Ok(rows) =
+                stmt.query_map(params![run_id, step_id, bare], |r| r.get::<_, String>(0))
+            {
+                for m in rows.flatten() {
+                    if !snap.author_models.contains(&m) {
+                        snap.author_models.push(m);
+                    }
+                }
+            }
+        }
+    }
+    let run_choice: Option<String> = conn
+        .query_row(
+            "SELECT action FROM blocks_v1_card_actions
+             WHERE run_id = ?1
+               AND card_kind = 'who_checks'
+               AND action IN ('use_same_model_fresh', 'let_same_ai_check', 'always_in_project', 'i_check_myself')
+             ORDER BY rowid DESC LIMIT 1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if run_choice.is_some() {
+        snap.grant_action = run_choice;
+        return Ok(snap);
+    }
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let project_granted: bool = conn
+            .query_row(
+                "SELECT 1
+                 FROM blocks_v1_card_actions ca
+                 JOIN blocks_v1_open_cards oc ON oc.card_id = ca.card_id
+                 WHERE ca.card_kind = 'who_checks'
+                   AND ca.action = 'always_in_project'
+                   AND json_extract(oc.card_display_json, '$.project_id') = ?1
+                 LIMIT 1",
+                params![pid],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if project_granted {
+            snap.grant_action = Some("always_in_project".to_owned());
+        }
+    }
+    Ok(snap)
 }
