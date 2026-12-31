@@ -660,7 +660,7 @@ describe('blocks.v1 screens (PR 6)', () => {
       });
       expect(screen.getByText('First section body')).toBeTruthy();
       expect(screen.getByText('Second section body')).toBeTruthy();
-      expect(screen.getByTestId('blocks-v1-last-answer-btn').textContent?.trim()).toBe(
+      expect(screen.getByTestId('blocks-v1-last-answer-button').textContent?.trim()).toBe(
         'No, not this: work on it again',
       );
     } finally {
