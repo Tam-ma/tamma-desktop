@@ -2890,6 +2890,7 @@ pub type SaveExpectationBlockResult =
 
 /// Outcome of [`Workflows::blocks_v1_prepare_step_with_faults`] (U2).
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum PreparedBlockStep {
     Completed(DriverOutcome, Option<String>),
     RunAi(driver::PreparedAiStep),

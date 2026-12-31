@@ -468,6 +468,7 @@ pub struct PreparedAiStep {
 
 /// Outcome of [`BlockDriver::prepare_step_interactive`] (U2).
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum PreparedStepOutcome {
     /// Non-AI step (or early gate/card stop) completed immediately under the short lock.
     Completed(DriverOutcome),

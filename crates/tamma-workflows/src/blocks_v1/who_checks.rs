@@ -535,6 +535,7 @@ pub enum CheckOutcome {
 ///   `not_allowed` or `left_out` (a failed check stays failed even if later disallowed).
 /// - Synchronizes a durable `OpenPointKind::Check` in `blocks_v1_open_points`: opens it on any
 ///   non-passing status and settles it for `started_version` only when `passed`.
+///
 /// Records a check's result inside an existing transaction (CC3).
 ///
 /// Called by both [`record_check_result`] and the production commit paths (`BlockDriver` for AI
