@@ -1464,6 +1464,21 @@ impl BlocksV1Client {
         req: &RunsReportRequest,
         local: &mut LocalRunExpectation,
     ) -> CheckedServerOutcome {
+        self.send_report_checked_guarded(req, local, || true).await
+    }
+
+    /// Variant of [`Self::send_report_checked`] that invokes `allow_recovery_where` before
+    /// sending a conflict-recovery `/where` call so dynamic account switches never send `/where`
+    /// under another account's credentials (Z5).
+    pub async fn send_report_checked_guarded<F>(
+        &self,
+        req: &RunsReportRequest,
+        local: &mut LocalRunExpectation,
+        allow_recovery_where: F,
+    ) -> CheckedServerOutcome
+    where
+        F: FnOnce() -> bool,
+    {
         let mut check_local = local.clone();
         check_local.reported_result = Some(req.result.clone());
         if let Some(obj) = req.state.as_object() {
@@ -1504,6 +1519,9 @@ impl BlocksV1Client {
                 }
             }
             RunsCallOutcome::AskWhere { code } => {
+                if !allow_recovery_where() {
+                    return CheckedServerOutcome::Call(RunsCallOutcome::ReauthRequired);
+                }
                 let where_req = RunsWhereRequest {
                     run_id: req.run_id.clone(),
                 };

@@ -26,7 +26,7 @@ use tamma_providers::approvals::ReadPolicy;
 use tamma_providers::driver::{
     ApprovalDecision, ApprovalHandler, ApprovalRequest, TurnControl, TurnExecutionContext,
 };
-use tamma_providers::hub::{ModelPin, TurnPlace, TurnSpec};
+use tamma_providers::hub::{ModelPin, RolesGetSpec, TurnPlace, TurnSpec};
 use tamma_providers::run_ports::TurnAnchorSlot;
 use tamma_providers::ProviderHub;
 use tamma_workflows::blocks_v1::approvals::{CardAnswer, ShownCard};
@@ -1046,6 +1046,7 @@ pub struct DaemonStepExecutor {
     run_id: String,
     selected_pin: Option<ModelPin>,
     selected_excluded_authors: Vec<String>,
+    pending_waiting_reason: Option<String>,
 }
 
 impl std::fmt::Debug for DaemonStepExecutor {
@@ -1075,6 +1076,7 @@ impl DaemonStepExecutor {
             run_id,
             selected_pin: None,
             selected_excluded_authors: Vec::new(),
+            pending_waiting_reason: None,
         }
     }
 
@@ -1257,24 +1259,95 @@ impl DaemonStepExecutor {
         Ok(authors)
     }
 
-    /// Selects an enabled account from `ProviderHub::list(false)`, excluding any author accounts
-    /// for review/check steps (W2), skipping HTTP API drivers when tools are needed (W1d), and
-    /// verifying real CLI binary version + recorded contract trials (W9).
+    /// Selects an enabled account using the person's saved role ranking order (`ProviderHub::roles`),
+    /// excluding any author accounts for review/check steps (W2), skipping HTTP API drivers when
+    /// tools are needed (W1d), skipping currently unavailable accounts (`exhausted`, `cooldown`,
+    /// `cannot_run`), honoring `"Choose another AI"` clicks (Y6), and verifying real CLI binary
+    /// version + recorded contract trials (W9).
     fn select_account_and_program(
         &self,
+        is_check: bool,
         needs_tools: bool,
         excluded_authors: &[String],
         unsupported_tools: &[String],
-    ) -> SelectedAccount {
+    ) -> (SelectedAccount, Option<String>) {
         let Some(hub) = self.providers.as_ref() else {
-            return SelectedAccount::default();
+            return (SelectedAccount::default(), None);
         };
         let listing = hub.list(false);
         let Some(accounts) = listing.get("accounts").and_then(Value::as_array) else {
-            return SelectedAccount::default();
+            return (SelectedAccount::default(), None);
         };
         let db_path = self.workflows.blocks_v1_db_path();
+
+        // Y6: respect the person's saved account ranking order for `developer` / `reviewer`,
+        // falling back to remaining enabled accounts in listing order.
+        let role_key = if is_check { "reviewer" } else { "developer" };
+        let roles_val = hub.roles(RolesGetSpec {
+            project_id: self.project_id.clone(),
+            visible: None,
+        });
+        let mut ranked_ids: Vec<String> = Vec::new();
+        let push_entries = |entries: &[Value], out: &mut Vec<String>| {
+            for entry in entries {
+                if let Some(id) = entry
+                    .get("instance_id")
+                    .or_else(|| entry.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !out.iter().any(|x| x == id) {
+                        out.push(id.to_owned());
+                    }
+                }
+            }
+        };
+        if let Some(roles_arr) = roles_val.get("roles").and_then(Value::as_array) {
+            if let Some(role_obj) = roles_arr
+                .iter()
+                .find(|r| r.get("id").and_then(Value::as_str) == Some(role_key))
+            {
+                if let Some(entries) = role_obj.get("entries").and_then(Value::as_array) {
+                    push_entries(entries, &mut ranked_ids);
+                }
+            }
+        }
+        if ranked_ids.is_empty() {
+            if let Some(entries) = roles_val
+                .pointer(&format!("/suggested_by_role/{role_key}/entries"))
+                .and_then(Value::as_array)
+            {
+                push_entries(entries, &mut ranked_ids);
+            }
+        }
+        let mut ordered_accounts: Vec<&Value> = Vec::with_capacity(accounts.len());
+        for rid in &ranked_ids {
+            if let Some(acc) = accounts.iter().find(|a| {
+                a.get("instance_id")
+                    .or_else(|| a.get("id"))
+                    .and_then(Value::as_str)
+                    == Some(rid.as_str())
+            }) {
+                ordered_accounts.push(acc);
+            }
+        }
         for acc in accounts {
+            let id = acc
+                .get("instance_id")
+                .or_else(|| acc.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !ranked_ids.iter().any(|x| x == id) {
+                ordered_accounts.push(acc);
+            }
+        }
+
+        let choose_skips =
+            service_ipc::count_choose_another_ai_readonly(&db_path, &self.run_id).unwrap_or(0);
+        let mut runnable: Vec<SelectedAccount> = Vec::new();
+        let mut waiting_reasons: Vec<String> = Vec::new();
+
+        for acc in ordered_accounts {
             let enabled = acc.get("enabled").and_then(Value::as_bool).unwrap_or(false);
             let state = acc.get("state").and_then(Value::as_str).unwrap_or("active");
             if !enabled || matches!(state, "removed" | "disabled") {
@@ -1308,13 +1381,26 @@ impl DaemonStepExecutor {
             }
             // Real `ProviderHub::account_status` values:
             // "cannot_run" | "exhausted" | "cooldown" | "active" | "standby".
-            // W2: cooldown / exhausted are waiting states, NOT permission revoked.
+            // Y6: skip unavailable accounts and try the next ranked account; exhausted/cooldown
+            // are waiting states (NEVER fake spending limit or permission revoked!).
             let status = acc
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("standby");
-            let permission_revoked = status == "cannot_run";
-            let over_spending_limit = matches!(status, "exhausted" | "cooldown");
+            match status {
+                "exhausted" => {
+                    waiting_reasons.push(format!("AI account `{id}` quota is exhausted"));
+                    continue;
+                }
+                "cooldown" => {
+                    waiting_reasons.push(format!("AI account `{id}` is cooling down"));
+                    continue;
+                }
+                "cannot_run" => {
+                    continue;
+                }
+                _ => {}
+            }
             let version = if is_http_api {
                 acc.get("default_model")
                     .and_then(Value::as_str)
@@ -1359,15 +1445,129 @@ impl DaemonStepExecutor {
                 has_unseen_egress,
                 has_unseen_local_reads,
             };
-            return SelectedAccount {
+            runnable.push(SelectedAccount {
                 account_id: Some(id.to_owned()),
                 default_model: Some(default_model),
                 program: Some(prog),
-                permission_revoked,
-                over_spending_limit,
+                permission_revoked: false,
+                over_spending_limit: false,
+            });
+        }
+
+        if !runnable.is_empty() {
+            let idx = choose_skips % runnable.len();
+            return (runnable.swap_remove(idx), None);
+        }
+        let wait = if !waiting_reasons.is_empty() {
+            Some(format!("Waiting: {}", waiting_reasons.join("; ")))
+        } else {
+            None
+        };
+        (SelectedAccount::default(), wait)
+    }
+
+    /// Interprets the JSON value returned by `ProviderHub::run_turn_streaming` structurally (Z1).
+    /// Reads `status` (`"suspended"` / `"failed"`) and `error.kind` (never matching words in
+    /// free-text error messages): quota exhaustion, rate-limit cooldown, expired sign-in, and
+    /// non-timeout provider unavailability return `AiStepReply::Waiting`; turn timeouts and
+    /// permanent failures return `AiStepReply::Failed`.
+    pub fn interpret_hub_turn_result(
+        val: &Value,
+        valid_options: &[String],
+        partly_options: &[String],
+    ) -> (AiStepReply, Option<String>) {
+        let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+        if status == "suspended" {
+            let detail = val
+                .pointer("/suspension/detail")
+                .or_else(|| val.pointer("/error/message"))
+                .or_else(|| val.get("message"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("AI provider is temporarily suspended");
+            return (
+                AiStepReply::Waiting {
+                    reason: format!("Waiting: {detail}"),
+                },
+                None,
+            );
+        }
+        if status == "failed" {
+            let kind = val
+                .pointer("/error/kind")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let code = val
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let uncertain = val
+                .get("reconcile_required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || val
+                    .pointer("/error/outcome_uncertain")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            let timed_out = val
+                .pointer("/error/timed_out")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || matches!(code, "turn_timeout" | "step_timeout" | "timeout");
+            let msg = val
+                .pointer("/error/message")
+                .or_else(|| val.get("message"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("AI turn failed");
+            return match kind {
+                "quota_exhausted" => (
+                    AiStepReply::Waiting {
+                        reason: format!("Waiting: AI account quota is exhausted ({msg})"),
+                    },
+                    None,
+                ),
+                "rate_limited" => (
+                    AiStepReply::Waiting {
+                        reason: format!("Waiting: AI account is cooling down ({msg})"),
+                    },
+                    None,
+                ),
+                "auth_expired" => (
+                    AiStepReply::Waiting {
+                        reason: format!("Waiting: AI account needs sign-in ({msg})"),
+                    },
+                    None,
+                ),
+                "unavailable"
+                    if !uncertain && !timed_out && !msg.eq_ignore_ascii_case("turn timed out") =>
+                {
+                    (
+                        AiStepReply::Waiting {
+                            reason: format!("Waiting: AI provider unavailable ({msg})"),
+                        },
+                        None,
+                    )
+                }
+                _ => (
+                    AiStepReply::Failed {
+                        maybe_text: Some(msg.to_owned()),
+                    },
+                    None,
+                ),
             };
         }
-        SelectedAccount::default()
+        let output = val
+            .get("output")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                val.get("result")
+                    .and_then(|r| r.get("output"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| val.as_str())
+            .unwrap_or("");
+        Self::parse_ai_reply(output, valid_options, partly_options)
     }
 
     /// Parses an AI turn output into `(AiStepReply, Option<String>)`, admitting ONLY option words
@@ -1592,8 +1792,13 @@ impl DaemonStepExecutor {
             };
         self.selected_excluded_authors = excluded_authors.clone();
 
-        let selected =
-            self.select_account_and_program(needs_tools, &excluded_authors, &unsupported_tools);
+        let (selected, waiting_reason) = self.select_account_and_program(
+            is_check,
+            needs_tools,
+            &excluded_authors,
+            &unsupported_tools,
+        );
+        self.pending_waiting_reason = waiting_reason;
         self.selected_pin = selected.account_id.as_ref().map(|id| ModelPin {
             instance_id: id.clone(),
             model: selected.default_model.unwrap_or_default(),
@@ -1629,6 +1834,10 @@ impl StepExecutor for DaemonStepExecutor {
         resolved_reads: &[String],
     ) -> Option<PreStartInput> {
         self.pre_start_input_inner(run_id, stage, resolved_reads)
+    }
+
+    fn provider_waiting_reason(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
+        self.pending_waiting_reason.clone()
     }
 
     fn run_folder(&mut self, _run_id: &str) -> Option<PathBuf> {
@@ -1867,50 +2076,13 @@ impl StepExecutor for DaemonStepExecutor {
         }
 
         match result {
-            Ok(val) => {
-                let output = val
-                    .get("output")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        val.get("result")
-                            .and_then(|r| r.get("output"))
-                            .and_then(Value::as_str)
-                    })
-                    .or_else(|| val.as_str())
-                    .unwrap_or("");
-                Self::parse_ai_reply(output, &valid_options, &partly_options)
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                let lower = msg.to_ascii_lowercase();
-                // W11: no network, account exhausted/cooldown, or signed out waits without
-                // burning a failed try.
-                let is_transient_wait = lower.contains("network")
-                    || lower.contains("offline")
-                    || lower.contains("timed out")
-                    || lower.contains("timeout")
-                    || lower.contains("connection refused")
-                    || lower.contains("dns")
-                    || lower.contains("exhausted")
-                    || lower.contains("cooldown")
-                    || lower.contains("rate limit")
-                    || lower.contains("429")
-                    || lower.contains("503")
-                    || lower.contains("401")
-                    || lower.contains("unauthorized")
-                    || lower.contains("signed out")
-                    || lower.contains("temporarily unavailable");
-                if is_transient_wait {
-                    (AiStepReply::Waiting { reason: msg }, None)
-                } else {
-                    (
-                        AiStepReply::Failed {
-                            maybe_text: Some(msg),
-                        },
-                        None,
-                    )
-                }
-            }
+            Ok(val) => Self::interpret_hub_turn_result(&val, &valid_options, &partly_options),
+            Err(err) => (
+                AiStepReply::Failed {
+                    maybe_text: Some(err.to_string()),
+                },
+                None,
+            ),
         }
     }
 

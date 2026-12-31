@@ -51,6 +51,9 @@ pub trait StepExecutor: Send + std::fmt::Debug {
     ) -> Option<PreStartInput> {
         self.pre_start_input(run_id, stage)
     }
+    fn provider_waiting_reason(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
+        None
+    }
     fn work_is_showable(&mut self, _run_id: &str, _stage: &Value) -> bool {
         true
     }
@@ -239,6 +242,13 @@ impl DriverPort for DaemonDriverPort {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .pre_start_input_with_reads(run_id, stage, resolved_reads)
+    }
+
+    fn provider_waiting_reason(&mut self, run_id: &str, stage: &Value) -> Option<String> {
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .provider_waiting_reason(run_id, stage)
     }
 
     fn live_work_snapshot(&mut self, run_id: &str, stage: &Value) -> Option<LiveWorkSnapshot> {
@@ -488,6 +498,17 @@ fn expectation_to_persisted(
 
 /// Daemon-side `blocks.v1` run loop (R1).
 ///
+/// AI result completed while a `late_no` hold card ("Stop it" / "Let it finish") was open (Z2).
+/// Kept in memory so clicking "Let it finish" commits the exact finished result without starting
+/// the AI a second time, while "Stop it" or Stop discards it.
+#[derive(Debug)]
+struct HeldAiResult {
+    prepared: tamma_workflows::blocks_v1::driver::PreparedAiStep,
+    reply: AiStepReply,
+    chosen_opt: Option<String>,
+    existing_before: Vec<String>,
+}
+
 /// Serializes all work per `run_id` ("one run = one loop"), checks `where` first on a fresh
 /// process session, persists `LocalRunExpectation` alongside every accepted block/report, and
 /// drives `BlockDriver::step_once_interactive` through [`DaemonDriverPort`].
@@ -505,6 +526,8 @@ pub struct BlocksV1RunLoop {
     /// Active signed-in Brain account ID (X4). When set, starts are tagged with this account and
     /// caretaker sweeps skip runs owned by another account; changing accounts clears `where` cache.
     active_account_id: Mutex<Option<String>>,
+    /// Completed AI results held while a `late_no` decision card is open (Z2).
+    held_ai_results: Mutex<HashMap<String, HeldAiResult>>,
 }
 
 struct ActiveCancelGuard {
@@ -563,6 +586,7 @@ impl BlocksV1RunLoop {
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
             waiting_reasons: Mutex::new(HashMap::new()),
             active_account_id: Mutex::new(None),
+            held_ai_results: Mutex::new(HashMap::new()),
         }
     }
 
@@ -597,6 +621,17 @@ impl BlocksV1RunLoop {
             self.wf.blocks_v1_load_run_account(run_id).ok().flatten(),
             Some(owner) if owner != active
         )
+    }
+
+    /// Single pre-send ownership check called before every server request (`start`, `where`,
+    /// `report`, `end`) so another account's credentials can never be used on this run (Z5).
+    fn check_account_ownership(&self, run_id: &str) -> Result<(), LoopTickOutcome> {
+        if self.is_owned_by_other_account(run_id) {
+            let reason = "This run belongs to another account".to_owned();
+            self.set_waiting_reason(run_id, Some(reason.clone()));
+            return Err(LoopTickOutcome::RetryLater { reason });
+        }
+        Ok(())
     }
 
     /// Returns the current transient wait reason (e.g. network / sign-in / 429) for `run_id`, if any (U3).
@@ -637,6 +672,9 @@ impl BlocksV1RunLoop {
         let _ = self
             .wf
             .blocks_v1_mark_broken_form_ended(run_id, computer, flow, version, &reason);
+        if let Err(other_acct) = self.check_account_ownership(run_id) {
+            return other_acct;
+        }
         match self
             .client
             .end_run(&RunsEndRequest {
@@ -656,10 +694,15 @@ impl BlocksV1RunLoop {
         }
     }
 
-    /// Immediately cancels any currently running AI step for `run_id` (U2). Safe to call from
-    /// IPC handlers (`blocks_v1.stop`, `blocks_v1.late_no`) without waiting on the run lock or
-    /// SQLite mutex.
+    /// Immediately cancels any currently running AI step for `run_id` (U2) and discards any
+    /// AI result held behind a `late_no` card (Z2). Safe to call from IPC handlers
+    /// (`blocks_v1.stop`, `blocks_v1.late_no`, `blocks_v1.answer`) without waiting on the run
+    /// lock or SQLite mutex.
     pub fn cancel_run(&self, run_id: &str) {
+        self.held_ai_results
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(run_id);
         if let Some(tok) = self
             .active_cancels
             .lock()
@@ -704,6 +747,10 @@ impl BlocksV1RunLoop {
         let lock = self.run_lock(&req.run_id);
         let _guard = lock.lock().await;
 
+        // Z5: check ownership before recording or sending `/runs/start`.
+        if let Err(other_acct) = self.check_account_ownership(&req.run_id) {
+            return Ok(other_acct);
+        }
         let was_ever_sent = self
             .wf
             .blocks_v1_was_start_ever_sent(&req.run_id)
@@ -712,6 +759,9 @@ impl BlocksV1RunLoop {
             serde_json::to_string(req).map_err(|e| format!("serialize start request: {e}"))?;
         if let Some(acc) = self.current_account_id() {
             let _ = self.wf.blocks_v1_save_run_account(&req.run_id, &acc);
+        }
+        if let Err(other_acct) = self.check_account_ownership(&req.run_id) {
+            return Ok(other_acct);
         }
         let effective_run_id = self
             .wf
@@ -904,10 +954,37 @@ impl BlocksV1RunLoop {
             .ok_or_else(|| format!("no persisted expectation for run `{run_id}`"))?;
         let mut local = expectation_from_persisted(&persisted_exp);
 
+        // X1, X2, Z3 & Z6: check the open-card waiting gate BEFORE `/where` so an unanswered
+        // mismatch/refusal/question card is never replaced at every sweep, while `SendEnd` and
+        // `SendStoppedReport` always proceed.
+        let initial_move = self
+            .wf
+            .blocks_v1_load_move_state(run_id)
+            .map_err(|e| e.message)?;
+        let initial_outbound = one_move::next_outbound_action(&initial_move);
+        if !matches!(
+            initial_outbound,
+            OutboundAction::SendEnd | OutboundAction::SendStoppedReport
+        ) && !self.faults.skip_late_no_hold
+        {
+            if let Some(open_cid) = self
+                .wf
+                .blocks_v1_unanswered_open_card_id(run_id)
+                .map_err(|e| e.message)?
+            {
+                return Ok(LoopTickOutcome::WaitingForCard {
+                    card_id: Some(open_cid),
+                });
+            }
+        }
+
         // 1. After a restart (fresh `BlocksV1RunLoop` instance), ALWAYS check `where` first,
         // passing any saved pending report so counter resets from an already-accepted report are
         // validated and applied identically to 409 recovery (U5).
         if !self.is_where_checked(run_id) && !self.faults.skip_where_check_after_restart {
+            if let Err(other_acct) = self.check_account_ownership(run_id) {
+                return Ok(other_acct);
+            }
             let where_req = RunsWhereRequest {
                 run_id: run_id.to_owned(),
             };
@@ -1072,10 +1149,14 @@ impl BlocksV1RunLoop {
             .map_err(|e| e.message)?;
         let outbound = one_move::next_outbound_action(&move_st);
 
-        // X1 & X2: an unanswered open card means waiting — unless the person explicitly pressed
-        // Stop (`SendEnd`), do NOT replace the open card, do NOT resend a refused report, and do
-        // NOT start another AI turn!
-        if !matches!(outbound, OutboundAction::SendEnd) && !self.faults.skip_late_no_hold {
+        // X1, X2 & Z3: an unanswered open card means waiting — unless the person explicitly
+        // pressed Stop (`SendEnd`) or Late-No "Stop it" (`SendStoppedReport`), do NOT replace
+        // the open card, do NOT resend a refused report, and do NOT start another AI turn!
+        if !matches!(
+            outbound,
+            OutboundAction::SendEnd | OutboundAction::SendStoppedReport
+        ) && !self.faults.skip_late_no_hold
+        {
             if let Some(open_cid) = self
                 .wf
                 .blocks_v1_unanswered_open_card_id(run_id)
@@ -1089,6 +1170,9 @@ impl BlocksV1RunLoop {
 
         match outbound {
             OutboundAction::SendEnd => {
+                if let Err(other_acct) = self.check_account_ownership(run_id) {
+                    return Ok(other_acct);
+                }
                 let end_req = RunsEndRequest {
                     run_id: run_id.to_owned(),
                 };
@@ -1117,6 +1201,10 @@ impl BlocksV1RunLoop {
                 }
             }
             OutboundAction::SendSavedReport(_) | OutboundAction::SendStoppedReport => {
+                if let Err(other_acct) = self.check_account_ownership(run_id) {
+                    return Ok(other_acct);
+                }
+                let is_stopped_report = matches!(outbound, OutboundAction::SendStoppedReport);
                 let block_id = persisted_exp
                     .current_block_json
                     .as_deref()
@@ -1139,7 +1227,9 @@ impl BlocksV1RunLoop {
                     .map_err(|e| format!("corrupt saved report JSON: {e}"))?;
                 match self
                     .client
-                    .send_report_checked(&report_req, &mut local)
+                    .send_report_checked_guarded(&report_req, &mut local, || {
+                        !self.is_owned_by_other_account(run_id)
+                    })
                     .await
                 {
                     CheckedServerOutcome::Accepted {
@@ -1269,6 +1359,20 @@ impl BlocksV1RunLoop {
                         self.wf
                             .blocks_v1_on_report_clearly_refused(run_id)
                             .map_err(|e| e.message)?;
+                        // Z3: when sending a `SendStoppedReport` after Late-No "Stop it", NEVER
+                        // open a `run_refused` card (whose buttons would return `run_not_open`);
+                        // end the run cleanly instead.
+                        if is_stopped_report
+                            || move_st.late_no_stop_pressed
+                            || move_st.stopped_by_person
+                        {
+                            self.wf
+                                .blocks_v1_on_end_accepted(run_id)
+                                .map_err(|e| e.message)?;
+                            return Ok(LoopTickOutcome::RunEnded {
+                                ended: "stopped".to_owned(),
+                            });
+                        }
                         let _ = self.wf.blocks_v1_record_refusal_card(
                             run_id,
                             &persisted_exp.computer,
@@ -1331,143 +1435,224 @@ impl BlocksV1RunLoop {
             .blocks_v1_capture_file_baselines_once(run_id, run_folder.as_deref(), &tracked)
             .map_err(|e| e.message)?;
 
-        // U4: verify any unfinished AI starts via saved PID + start time before deciding whether
-        // the old AI is confirmed gone.
-        let effective_old_ai_gone = if old_ai_confirmed_gone {
-            true
-        } else {
-            self.wf
-                .blocks_v1_confirm_old_ai_gone(run_id, self.process_control.as_ref())
-                .map_err(|e| e.message)?
-        };
-
-        // U2 (#3): register the per-run CancellationToken BEFORE Phase 1 so a Stop arriving
-        // between Phase 1 and Phase 2 is never missed.
-        let cancel = CancellationToken::new();
-        self.active_cancels
+        // Z2: if an AI step finished while a `late_no` hold card was open and the person has now
+        // clicked "Let it finish" (clearing `late_no_hold`), commit that exact held result now
+        // without starting the AI a second time!
+        let held_ready = self
+            .held_ai_results
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(run_id.to_owned(), cancel.clone());
-        let _cancel_guard = ActiveCancelGuard {
-            map: self.active_cancels.clone(),
-            run_id: run_id.to_owned(),
-        };
-
-        let (outcome, persisted_card_id) = match self
-            .wf
-            .blocks_v1_prepare_step_with_faults(
-                &block,
-                port,
-                &tracked,
-                self.supported_piece,
-                self.faults,
-                true,
-                effective_old_ai_gone,
-            )
-            .map_err(|e| e.message)?
-        {
-            PreparedBlockStep::Completed(out, cid) => (out, cid),
-            PreparedBlockStep::RunAi(prepared) => {
-                // Snapshot which tracked files exist on disk BEFORE the AI runs so any file
-                // deleted by this step can be recorded after Phase 3 accepts the result (U1/T2).
-                let existing_before: Vec<String> = tracked
-                    .iter()
-                    .filter(|p| Path::new(p).exists())
-                    .cloned()
-                    .collect();
-
-                // W7: re-check cancellation, persisted stop, AND persisted late-no hold right
-                // before launching Phase 2 AI.
-                let move_before_launch = self
-                    .wf
-                    .blocks_v1_load_move_state(run_id)
-                    .map_err(|e| e.message)?;
-                let stopped_before_launch = cancel.is_cancelled()
-                    || move_before_launch.stopped_by_person
-                    || (move_before_launch.late_no_hold && !self.faults.skip_late_no_hold);
-
-                let (reply, chosen_opt) = if stopped_before_launch {
-                    (
-                        AiStepReply::Failed {
-                            maybe_text: Some("stopped before AI launch".to_owned()),
-                        },
-                        None,
-                    )
-                } else {
-                    // Phase 2 (U2): run the AI on its own blocking thread with NO SQLite lock held!
-                    let exec_arc = port.executor_arc();
-                    let wf_for_pid = self.wf.clone();
-                    let start_id_for_pid = prepared.start_id.clone();
-                    let stage_for_ai = prepared.cleaned_stage.clone();
-                    let brief_for_ai = prepared.scrubbed_brief.clone();
-                    let reads_for_ai = prepared.review_reads.clone();
-                    let cancel_for_ai = cancel.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let on_pid: Arc<dyn Fn(u32, u64) + Send + Sync> =
-                            Arc::new(move |pid: u32, start_time: u64| {
-                                let _ = wf_for_pid.blocks_v1_record_ai_start_process(
-                                    &start_id_for_pid,
-                                    pid,
-                                    start_time,
-                                );
-                            });
-                        let mut exec = exec_arc.lock().unwrap_or_else(|p| p.into_inner());
-                        exec.run_task_cancellable(
-                            &stage_for_ai,
-                            &brief_for_ai,
-                            &reads_for_ai,
-                            cancel_for_ai,
-                            on_pid,
-                        )
-                    })
-                    .await
-                    .map_err(|e| format!("AI step worker task panicked: {e}"))?
-                };
-
-                let mut tracked_after = port.effective_tracked_files(run_id, &block.definition);
-                for p in &existing_before {
-                    if !tracked_after.contains(p) {
-                        tracked_after.push(p.clone());
+            .remove(run_id);
+        let (outcome, persisted_card_id) = if let Some(held) = held_ready {
+            let mut tracked_after = port.effective_tracked_files(run_id, &block.definition);
+            for p in &held.existing_before {
+                if !tracked_after.contains(p) {
+                    tracked_after.push(p.clone());
+                }
+            }
+            let (finish_outcome, finish_card_id) = self
+                .wf
+                .blocks_v1_finish_ai_step_with_faults(
+                    &block,
+                    &held.prepared,
+                    held.reply,
+                    held.chosen_opt,
+                    &tracked_after,
+                    self.supported_piece,
+                    self.faults,
+                )
+                .map_err(|e| e.message)?;
+            if !matches!(
+                finish_outcome,
+                DriverOutcome::ResultIgnoredAfterWithdrawal { .. }
+            ) {
+                for path in &held.existing_before {
+                    let p = Path::new(path);
+                    let parent_exists = p
+                        .parent()
+                        .is_none_or(|dir| dir.as_os_str().is_empty() || dir.is_dir());
+                    if !p.exists() && parent_exists {
+                        let _ = self.wf.blocks_v1_record_deleted_file(
+                            run_id,
+                            &held.prepared.canonical_step,
+                            path,
+                        );
                     }
                 }
+            }
+            (finish_outcome, finish_card_id)
+        } else {
+            // U4: verify any unfinished AI starts via saved PID + start time before deciding
+            // whether the old AI is confirmed gone.
+            let effective_old_ai_gone = if old_ai_confirmed_gone {
+                true
+            } else {
+                self.wf
+                    .blocks_v1_confirm_old_ai_gone(run_id, self.process_control.as_ref())
+                    .map_err(|e| e.message)?
+            };
 
-                // Phase 3 (U2): re-acquire SQLite briefly to verify no stop/withdrawal/message/
-                // block move occurred while the AI ran, and commit the result atomically.
-                let (finish_outcome, finish_card_id) = self
-                    .wf
-                    .blocks_v1_finish_ai_step_with_faults(
-                        &block,
-                        &prepared,
-                        reply,
-                        chosen_opt,
-                        &tracked_after,
-                        self.supported_piece,
-                        self.faults,
-                    )
-                    .map_err(|e| e.message)?;
+            // U2 (#3): register the per-run CancellationToken BEFORE Phase 1 so a Stop arriving
+            // between Phase 1 and Phase 2 is never missed.
+            let cancel = CancellationToken::new();
+            self.active_cancels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(run_id.to_owned(), cancel.clone());
+            let _cancel_guard = ActiveCancelGuard {
+                map: self.active_cancels.clone(),
+                run_id: run_id.to_owned(),
+            };
 
-                // U1/T2 (#5): record any tracked file deleted during this AI step ONLY when
-                // Phase 3 did not ignore a late/withdrawn result (and parent folder still exists).
-                if !matches!(
-                    finish_outcome,
-                    DriverOutcome::ResultIgnoredAfterWithdrawal { .. }
-                ) {
-                    for path in &existing_before {
-                        let p = Path::new(path);
-                        let parent_exists = p
-                            .parent()
-                            .is_none_or(|dir| dir.as_os_str().is_empty() || dir.is_dir());
-                        if !p.exists() && parent_exists {
-                            let _ = self.wf.blocks_v1_record_deleted_file(
-                                run_id,
-                                &prepared.canonical_step,
-                                path,
+            match self
+                .wf
+                .blocks_v1_prepare_step_with_faults(
+                    &block,
+                    port,
+                    &tracked,
+                    self.supported_piece,
+                    self.faults,
+                    true,
+                    effective_old_ai_gone,
+                )
+                .map_err(|e| e.message)?
+            {
+                PreparedBlockStep::Completed(out, cid) => (out, cid),
+                PreparedBlockStep::RunAi(prepared) => {
+                    // Snapshot which tracked files exist on disk BEFORE the AI runs so any file
+                    // deleted by this step can be recorded after Phase 3 accepts the result (U1/T2).
+                    let existing_before: Vec<String> = tracked
+                        .iter()
+                        .filter(|p| Path::new(p).exists())
+                        .cloned()
+                        .collect();
+
+                    // W7: re-check cancellation, persisted stop, AND persisted late-no hold right
+                    // before launching Phase 2 AI.
+                    let move_before_launch = self
+                        .wf
+                        .blocks_v1_load_move_state(run_id)
+                        .map_err(|e| e.message)?;
+                    let stopped_before_launch = cancel.is_cancelled()
+                        || move_before_launch.stopped_by_person
+                        || (move_before_launch.late_no_hold && !self.faults.skip_late_no_hold);
+
+                    let (reply, chosen_opt) = if stopped_before_launch {
+                        (
+                            AiStepReply::Failed {
+                                maybe_text: Some("stopped before AI launch".to_owned()),
+                            },
+                            None,
+                        )
+                    } else {
+                        // Phase 2 (U2): run the AI on its own blocking thread with NO SQLite lock held!
+                        let exec_arc = port.executor_arc();
+                        let wf_for_pid = self.wf.clone();
+                        let start_id_for_pid = prepared.start_id.clone();
+                        let stage_for_ai = prepared.cleaned_stage.clone();
+                        let brief_for_ai = prepared.scrubbed_brief.clone();
+                        let reads_for_ai = prepared.review_reads.clone();
+                        let cancel_for_ai = cancel.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let on_pid: Arc<dyn Fn(u32, u64) + Send + Sync> =
+                                Arc::new(move |pid: u32, start_time: u64| {
+                                    let _ = wf_for_pid.blocks_v1_record_ai_start_process(
+                                        &start_id_for_pid,
+                                        pid,
+                                        start_time,
+                                    );
+                                });
+                            let mut exec = exec_arc.lock().unwrap_or_else(|p| p.into_inner());
+                            exec.run_task_cancellable(
+                                &stage_for_ai,
+                                &brief_for_ai,
+                                &reads_for_ai,
+                                cancel_for_ai,
+                                on_pid,
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("AI step worker task panicked: {e}"))?
+                    };
+
+                    // Z2: if a `late_no` card is currently open (person has NOT yet chosen
+                    // "Stop it" or "Let it finish"), keep the finished AI result instead of
+                    // discarding it so "Let it finish" commits it without starting a new AI!
+                    let move_after_ai = self
+                        .wf
+                        .blocks_v1_load_move_state(run_id)
+                        .map_err(|e| e.message)?;
+                    if !stopped_before_launch
+                        && move_after_ai.late_no_hold
+                        && !move_after_ai.stopped_by_person
+                        && !move_after_ai.late_no_stop_pressed
+                        && !self.faults.skip_late_no_hold
+                    {
+                        self.held_ai_results
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(
+                                run_id.to_owned(),
+                                HeldAiResult {
+                                    prepared,
+                                    reply,
+                                    chosen_opt,
+                                    existing_before,
+                                },
                             );
+                        let open_cid = self
+                            .wf
+                            .blocks_v1_unanswered_open_card_id(run_id)
+                            .ok()
+                            .flatten();
+                        return Ok(LoopTickOutcome::WaitingForCard { card_id: open_cid });
+                    }
+
+                    let mut tracked_after = port.effective_tracked_files(run_id, &block.definition);
+                    for p in &existing_before {
+                        if !tracked_after.contains(p) {
+                            tracked_after.push(p.clone());
                         }
                     }
-                }
 
-                (finish_outcome, finish_card_id)
+                    // Phase 3 (U2): re-acquire SQLite briefly to verify no stop/withdrawal/message/
+                    // block move occurred while the AI ran, and commit the result atomically.
+                    let (finish_outcome, finish_card_id) = self
+                        .wf
+                        .blocks_v1_finish_ai_step_with_faults(
+                            &block,
+                            &prepared,
+                            reply,
+                            chosen_opt,
+                            &tracked_after,
+                            self.supported_piece,
+                            self.faults,
+                        )
+                        .map_err(|e| e.message)?;
+
+                    // U1/T2 (#5): record any tracked file deleted during this AI step ONLY when
+                    // Phase 3 did not ignore a late/withdrawn result (and parent folder still exists).
+                    if !matches!(
+                        finish_outcome,
+                        DriverOutcome::ResultIgnoredAfterWithdrawal { .. }
+                    ) {
+                        for path in &existing_before {
+                            let p = Path::new(path);
+                            let parent_exists = p
+                                .parent()
+                                .is_none_or(|dir| dir.as_os_str().is_empty() || dir.is_dir());
+                            if !p.exists() && parent_exists {
+                                let _ = self.wf.blocks_v1_record_deleted_file(
+                                    run_id,
+                                    &prepared.canonical_step,
+                                    path,
+                                );
+                            }
+                        }
+                    }
+
+                    (finish_outcome, finish_card_id)
+                }
             }
         };
 
@@ -1576,6 +1761,17 @@ impl BlocksV1RunLoop {
         let mut results = Vec::new();
         for entry in pending {
             if self.is_owned_by_other_account(&entry.run_id) {
+                continue;
+            }
+            // Z6: never retry a pending start while an unanswered card (e.g. mismatch or
+            // broken-form card) is already open for this run.
+            if self
+                .wf
+                .blocks_v1_unanswered_open_card_id(&entry.run_id)
+                .ok()
+                .flatten()
+                .is_some()
+            {
                 continue;
             }
             let Some(raw) = entry.request_json.as_deref() else {
