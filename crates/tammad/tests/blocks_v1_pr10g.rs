@@ -281,9 +281,9 @@ async fn u5_restart_where_applies_pending_report_counter_reset() {
     let run_bad = "run-u5-bad";
     let blk1_b = make_block(run_bad, 1, "b1");
     let mut blk2_b = make_block(run_bad, 2, "b2");
-    // Give block 2 a loop referencing `outer_c` so `block_mentions_counter` requires `outer_c`
-    // in `at_limit` when it was not reset.
-    blk2_b.definition["inside"]["loops"] = json!({ "outer_c": { "limit": 2 } });
+    // Give block 2 a top-level route referencing `loop: "outer_c"` so `block_mentions_counter`
+    // requires `outer_c` in `at_limit` when it was not reset.
+    blk2_b.definition["routes"]["done"] = json!({ "goto": "b2", "loop": "outer_c" });
     let routes_no_reset = json!({
         "done": { "goto": "b2" }
     });
@@ -628,7 +628,7 @@ async fn u8_refusal_card_v4_binary_strips_yes_and_v8_partial_reset() {
     // V8: `GoOnWithoutIt` on a `failed_step` card resets `__partial__:<step>`!
     let run_v8 = "run-v8-partial-reset";
     let mut blk_v8 = make_block(run_v8, 1, "b1");
-    blk_v8.definition["inside"]["stages"][0]["routes"]["without_it"] = json!({ "goto": "ask1" });
+    blk_v8.definition["inside"]["stages"][0]["without_it"] = json!({ "goto": "ask1" });
     let exp_v8 = PersistedRunExpectation {
         run_id: run_v8.to_owned(),
         computer: blk_v8.computer.clone(),
