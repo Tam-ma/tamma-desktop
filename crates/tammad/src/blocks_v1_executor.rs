@@ -1435,11 +1435,15 @@ impl DaemonStepExecutor {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .or_else(|| {
-                            acc.get("models")
-                                .and_then(Value::as_array)
-                                .and_then(|a| a.first())
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
+                            if has_saved_ranking {
+                                None
+                            } else {
+                                acc.get("models")
+                                    .and_then(Value::as_array)
+                                    .and_then(|a| a.first())
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                            }
                         })
                         .unwrap_or("")
                         .to_owned()
@@ -1521,11 +1525,15 @@ impl DaemonStepExecutor {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .or_else(|| {
-                            acc.get("models")
-                                .and_then(Value::as_array)
-                                .and_then(|a| a.first())
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
+                            if has_saved_ranking {
+                                None
+                            } else {
+                                acc.get("models")
+                                    .and_then(Value::as_array)
+                                    .and_then(|a| a.first())
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                            }
                         })
                         .unwrap_or("")
                 });
