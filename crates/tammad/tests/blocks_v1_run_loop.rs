@@ -327,6 +327,7 @@ async fn r12_where_returning_block_further_on_than_next_shows_mismatch_card() {
             "stage_id": "b3",
             "title": "Block 3",
             "options": ["done"],
+            "state": {},
             "inside": {
                 "stages": [{
                     "stage_id": "t1",
@@ -374,6 +375,7 @@ async fn r12_where_returning_block_further_on_than_next_shows_mismatch_card() {
             "stage_id": "b1",
             "title": "Block 1",
             "options": ["done"],
+            "state": {},
             "inside": {
                 "stages": [{
                     "stage_id": "t1",
@@ -863,6 +865,7 @@ fn r2_r9_r10_r11b_t1_t2_t3_authoritative_daemon_rules() {
             "stage_id": "b1",
             "title": "App Words Block",
             "options": ["done"],
+            "state": {},
             "inside": {
                 "stages": [
                     {
