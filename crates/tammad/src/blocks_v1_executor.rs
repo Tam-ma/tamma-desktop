@@ -1304,27 +1304,25 @@ impl StepExecutor for DaemonStepExecutor {
 
         if matches!(look_kind, Some("git_status" | "working_tree_clean")) {
             if let Some(root) = self.run_folder.as_deref() {
-                if let Ok(out) = tamma_core::process::Cmd::new("git")
-                    .args(["status", "--porcelain"])
-                    .current_dir(root)
-                    .output()
-                {
-                    if out.status.success() {
-                        let dirty = !String::from_utf8_lossy(&out.stdout).trim().is_empty();
-                        let candidates: &[&str] = if dirty {
-                            &["changed", "dirty", "yes"]
-                        } else {
-                            &["clean", "unchanged", "no"]
-                        };
-                        if let Some(word) =
-                            candidates.iter().find(|c| options.iter().any(|o| o == **c))
-                        {
-                            return (
-                                Some(format!(
-                                    "look `{stage_id}`: git_status dirty={dirty}, result={word}"
-                                )),
-                                (*word).to_owned(),
-                            );
+                if let Ok(git) = tamma_git::Git::system() {
+                    if let Ok(git) = tamma_git::repo_guard::for_checks(&git, root, false) {
+                        if let Ok(out) = git.cmd(root).args(["status", "--porcelain"]).run() {
+                            let dirty = !out.stdout.trim().is_empty();
+                            let candidates: &[&str] = if dirty {
+                                &["changed", "dirty", "yes"]
+                            } else {
+                                &["clean", "unchanged", "no"]
+                            };
+                            if let Some(word) =
+                                candidates.iter().find(|c| options.iter().any(|o| o == **c))
+                            {
+                                return (
+                                    Some(format!(
+                                        "look `{stage_id}`: git_status dirty={dirty}, result={word}"
+                                    )),
+                                    (*word).to_owned(),
+                                );
+                            }
                         }
                     }
                 }
