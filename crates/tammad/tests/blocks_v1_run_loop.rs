@@ -3,7 +3,7 @@
 //!
 //! `SUPPORTED_BLOCKS_V1_PIECE` remains `0` throughout this PR; tests explicitly configure
 //! `BlocksV1RunLoop::with_piece(..., 1)` while asserting the production switch is still `0`.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::disallowed_types, clippy::unwrap_used)]
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
