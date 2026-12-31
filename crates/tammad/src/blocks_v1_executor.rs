@@ -19,7 +19,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tamma_providers::approvals::ReadPolicy;
 use tamma_providers::driver::{TurnControl, TurnExecutionContext};
-use tamma_providers::hub::{TurnPlace, TurnSpec};
+use tamma_providers::hub::{ModelPin, TurnPlace, TurnSpec};
 use tamma_providers::run_ports::TurnAnchorSlot;
 use tamma_providers::ProviderHub;
 use tamma_workflows::blocks_v1::approvals::{CardAnswer, ShownCard};
@@ -40,6 +40,7 @@ pub struct DaemonStepExecutor {
     project_id: Option<String>,
     run_folder: Option<PathBuf>,
     run_id: String,
+    selected_pin: Option<ModelPin>,
 }
 
 impl std::fmt::Debug for DaemonStepExecutor {
@@ -67,6 +68,7 @@ impl DaemonStepExecutor {
             project_id,
             run_folder,
             run_id,
+            selected_pin: None,
         }
     }
 
@@ -154,20 +156,29 @@ impl DaemonStepExecutor {
     }
 
     /// Selects an enabled account from `ProviderHub::list(false)` and maps it to
-    /// `(account_id, ProgramVerification)`. Returns `(None, None)` when no provider hub or
-    /// enabled account is available so `pre_start` fails closed with the start card.
-    fn select_account_and_program(&self) -> (Option<String>, Option<ProgramVerification>) {
+    /// `(account_id, model, ProgramVerification, permission_revoked, over_spending_limit)`.
+    /// Returns `(None, None, None, false, false)` when no provider hub or enabled account is
+    /// available so `pre_start` fails closed with the start card.
+    fn select_account_and_program(
+        &self,
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<ProgramVerification>,
+        bool,
+        bool,
+    ) {
         let Some(hub) = self.providers.as_ref() else {
-            return (None, None);
+            return (None, None, None, false, false);
         };
         let listing = hub.list(false);
         let Some(accounts) = listing.get("accounts").and_then(Value::as_array) else {
-            return (None, None);
+            return (None, None, None, false, false);
         };
         for acc in accounts {
             let enabled = acc.get("enabled").and_then(Value::as_bool).unwrap_or(true);
             let status = acc.get("status").and_then(Value::as_str).unwrap_or("ready");
-            if !enabled || matches!(status, "removed" | "disabled" | "revoked") {
+            if !enabled || matches!(status, "removed" | "disabled") {
                 continue;
             }
             let Some(id) = acc
@@ -178,29 +189,65 @@ impl DaemonStepExecutor {
             else {
                 continue;
             };
+            let permission_revoked = matches!(status, "revoked" | "permission_revoked");
+            let over_spending_limit =
+                matches!(status, "over_budget" | "spending_limit" | "budget_exceeded");
             let driver = acc
                 .get("driver")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_owned();
-            let version = acc
+            let cli_version = acc
                 .get("version")
-                .or_else(|| acc.get("default_model"))
+                .or_else(|| acc.get("cli_version"))
                 .and_then(Value::as_str)
-                .unwrap_or("1")
+                .filter(|s| !s.is_empty());
+            let is_http_api = driver == "http_api" || driver == "httpApi";
+            let (version, version_tried) = match cli_version {
+                Some(v) => (v.to_owned(), true),
+                None if is_http_api => ("http_api".to_owned(), true),
+                None => ("unknown".to_owned(), false),
+            };
+            let caps = acc.get("capabilities");
+            let enforces_tools = caps
+                .and_then(|c| c.get("enforces_tools"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let disables_builtin_web_tools = caps
+                .and_then(|c| c.get("disables_builtin_web_tools"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let has_unseen_egress = caps
+                .and_then(|c| c.get("has_unseen_egress"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_unseen_local_reads = caps
+                .and_then(|c| c.get("has_unseen_local_reads"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let default_model = acc
+                .get("default_model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
                 .to_owned();
             let prog = ProgramVerification {
                 program: driver,
                 version,
-                version_tried: true,
-                enforces_tools: true,
-                disables_builtin_web_tools: true,
-                has_unseen_egress: false,
-                has_unseen_local_reads: false,
+                version_tried,
+                enforces_tools,
+                disables_builtin_web_tools,
+                has_unseen_egress,
+                has_unseen_local_reads,
             };
-            return (Some(id.to_owned()), Some(prog));
+            return (
+                Some(id.to_owned()),
+                Some(default_model),
+                Some(prog),
+                permission_revoked,
+                over_spending_limit,
+            );
         }
-        (None, None)
+        (None, None, None, false, false)
     }
 
     /// Parses an AI turn output into `(AiStepReply, Option<String>)`, admitting ONLY option words
@@ -308,7 +355,12 @@ impl StepExecutor for DaemonStepExecutor {
             .and_then(Value::as_str)
             .unwrap_or("task")
             .to_owned();
-        let (account_id, program) = self.select_account_and_program();
+        let (account_id, default_model, program, permission_revoked, over_spending_limit) =
+            self.select_account_and_program();
+        self.selected_pin = account_id.as_ref().map(|id| ModelPin {
+            instance_id: id.clone(),
+            model: default_model.unwrap_or_default(),
+        });
         Some(PreStartInput {
             run_id: run_id.to_owned(),
             project_id: self
@@ -320,8 +372,8 @@ impl StepExecutor for DaemonStepExecutor {
             is_orchestrator: false,
             step_allows_web,
             account_id,
-            permission_revoked: false,
-            over_spending_limit: false,
+            permission_revoked,
+            over_spending_limit,
             message_waiting: false,
             brief_too_long_for_ai: false,
             has_other_ai_with_larger_window: false,
@@ -333,24 +385,39 @@ impl StepExecutor for DaemonStepExecutor {
         self.run_folder.clone()
     }
 
-    fn tracked_files(&mut self, _run_id: &str, _stage: &Value) -> Vec<String> {
-        let Some(root) = self.run_folder.as_deref() else {
-            return Vec::new();
+    fn tracked_files(&mut self, run_id: &str, _stage: &Value) -> Vec<String> {
+        let mut files = match self.run_folder.as_deref() {
+            Some(root) if root.is_dir() => Self::collect_run_files(root),
+            _ => Vec::new(),
         };
-        if !root.is_dir() {
-            return Vec::new();
+        // Keep files recorded as deleted by earlier steps of this run in `tracked_files` so
+        // subsequent cards continue to show `"deleted"` with a `yes` button (U1/T2).
+        if let Ok(deleted) = self.workflows.blocks_v1_list_deleted_files(run_id) {
+            for p in deleted {
+                if !files.contains(&p) {
+                    files.push(p);
+                }
+            }
         }
-        Self::collect_run_files(root)
+        files.sort();
+        files
     }
 
     fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>) {
-        self.run_task_cancellable(stage, brief, CancellationToken::new(), Arc::new(|_, _| {}))
+        self.run_task_cancellable(
+            stage,
+            brief,
+            &[],
+            CancellationToken::new(),
+            Arc::new(|_, _| {}),
+        )
     }
 
     fn run_task_cancellable(
         &mut self,
         stage: &Value,
         brief: &str,
+        canonical_reads: &[String],
         cancel: CancellationToken,
         on_pid: Arc<dyn Fn(u32, u64) + Send + Sync>,
     ) -> (AiStepReply, Option<String>) {
@@ -388,22 +455,36 @@ impl StepExecutor for DaemonStepExecutor {
         let allow_edits = Self::stage_allows_edits(&tools, is_check);
         let valid_options = Self::stage_options(stage);
 
-        // Reviewer independence: for check steps, exclude accounts that authored the read steps.
+        // Reviewer independence: for check steps, look up authors using the driver's resolved
+        // canonical step names (including implicit reads) and fail closed on lookup error.
         let mut review_authors = Vec::new();
         if is_check {
-            if let Some(reads) = stage.get("reads").and_then(Value::as_array) {
-                for r in reads.iter().filter_map(Value::as_str) {
-                    if let Ok(authors) = self.workflows.blocks_v1_step_authors(&self.run_id, r) {
+            for r in canonical_reads {
+                match self.workflows.blocks_v1_step_authors(&self.run_id, r) {
+                    Ok(authors) => {
                         for a in authors {
                             if !review_authors.contains(&a) {
                                 review_authors.push(a);
                             }
                         }
                     }
+                    Err(e) => {
+                        return (
+                            AiStepReply::Failed {
+                                maybe_text: Some(format!(
+                                    "cannot verify reviewer independence for `{r}`: {}",
+                                    e.message
+                                )),
+                            },
+                            None,
+                        );
+                    }
                 }
             }
         }
 
+        let pinned_model = self.selected_pin.clone();
+        let strict_pin = pinned_model.is_some();
         let spec = TurnSpec {
             stage_id: Some(stage_id.clone()),
             place: TurnPlace {
@@ -442,10 +523,10 @@ impl StepExecutor for DaemonStepExecutor {
             mcp_servers: Vec::new(),
             allowed_tools: Some(tools),
             max_turns: None,
-            model: None,
+            model: pinned_model,
             options: None,
             long_task: false,
-            strict_pin: false,
+            strict_pin,
             quota_switch: Default::default(),
             exclude_accounts: Vec::new(),
             private_folder: false,
@@ -458,21 +539,24 @@ impl StepExecutor for DaemonStepExecutor {
             .with_agent_anchor(anchor.clone())
             .with_control(TurnControl::from_token(cancel.clone()));
 
-        // Watch `TurnAnchorSlot` on a lightweight thread so the spawned OS PID + start time is
-        // persisted to SQLite IMMEDIATELY while the AI is still running (U1/U4).
+        // Watch `TurnAnchorSlot` for the entire turn (including failover to a second process) so
+        // `blocks_v1_ai_starts` always records the latest live OS PID + start time (U1/U4).
         let done = Arc::new(AtomicBool::new(false));
         let done_watch = done.clone();
         let anchor_watch = anchor.clone();
-        let recorded = Arc::new(AtomicBool::new(false));
-        let recorded_watch = recorded.clone();
         let on_pid_watch = on_pid.clone();
+        let last_pid = Arc::new(std::sync::Mutex::new(None::<u32>));
+        let last_pid_watch = last_pid.clone();
         let watcher = std::thread::spawn(move || {
             while !done_watch.load(Ordering::SeqCst) {
                 if let Some(pa) = anchor_watch.get() {
-                    if let Seen::Alive(start_time) = OsProcesses.seen(pa.pid) {
-                        on_pid_watch(pa.pid, start_time);
-                        recorded_watch.store(true, Ordering::SeqCst);
-                        break;
+                    let prev = *last_pid_watch.lock().unwrap_or_else(|p| p.into_inner());
+                    if prev != Some(pa.pid) {
+                        if let Seen::Alive(start_time) = OsProcesses.seen(pa.pid) {
+                            on_pid_watch(pa.pid, start_time);
+                            *last_pid_watch.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(pa.pid);
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(15));
@@ -483,8 +567,9 @@ impl StepExecutor for DaemonStepExecutor {
         done.store(true, Ordering::SeqCst);
         let _ = watcher.join();
 
-        if !recorded.load(Ordering::SeqCst) {
-            if let Some(pa) = anchor.get() {
+        if let Some(pa) = anchor.get() {
+            let prev = *last_pid.lock().unwrap_or_else(|p| p.into_inner());
+            if prev != Some(pa.pid) {
                 if let Seen::Alive(start_time) = OsProcesses.seen(pa.pid) {
                     on_pid(pa.pid, start_time);
                 }

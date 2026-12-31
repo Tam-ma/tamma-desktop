@@ -9,6 +9,8 @@
 //!   capture or ticks, raw SHA-256 fingerprint omits unchanged files and labels line-ending/unknown
 //!   cases honestly.
 
+#![allow(clippy::disallowed_types, clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,6 +20,7 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 use tamma_brain_client::blocks_v1::BlocksV1Client;
+use tamma_brain_client::HttpSettings;
 use tamma_workflows::blocks_v1::approvals::{CardAnswer, ShownCard};
 use tamma_workflows::blocks_v1::driver::{person_choice_answer, ServerBlock};
 use tamma_workflows::blocks_v1::pre_start::{self, PreStartInput, ProgramVerification};
@@ -27,7 +30,7 @@ use tamma_workflows::blocks_v1::service_ipc::{
 };
 use tamma_workflows::blocks_v1::SUPPORTED_BLOCKS_V1_PIECE;
 use tamma_workflows::processes::{ProcessControl, Seen, Signal, Target};
-use tamma_workflows::{Config as WfConfig, Workflows};
+use tamma_workflows::{Workflows, WorkflowsConfig};
 use tammad::blocks_v1_executor::DaemonStepExecutor;
 use tammad::blocks_v1_loop::{BlocksV1RunLoop, DaemonDriverPort, LoopTickOutcome, StepExecutor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,18 +38,20 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 fn open_wf(root: &Path) -> Arc<Workflows> {
-    let wf = Workflows::open(WfConfig {
-        db_path: root.join("workflows.sqlite"),
-        data_root: root.to_path_buf(),
-        ..Default::default()
-    })
-    .unwrap();
-    wf.ensure_blocks_v1_tables().unwrap();
+    let cfg = WorkflowsConfig::new(
+        root.to_path_buf(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let wf = Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
     Arc::new(wf)
 }
 
 fn make_client(base_url: &str) -> BlocksV1Client {
-    BlocksV1Client::new(base_url.to_owned(), None, 1).unwrap()
+    let settings = HttpSettings {
+        allow_insecure_http: true,
+        ..HttpSettings::default()
+    };
+    BlocksV1Client::with_http_settings(base_url, None, 1, &settings).unwrap()
 }
 
 fn make_task_ask_block(run_id: &str, folder: Option<&Path>) -> ServerBlock {
@@ -149,6 +154,7 @@ async fn spawn_where_server(blk: &ServerBlock) -> String {
         "texts": blk.texts,
         "ends_as_done": blk.ends_as_done,
         "state": blk.initial_state,
+        "at_limit": [],
         "app_parts": {}
     })
     .to_string();
@@ -227,6 +233,7 @@ impl StepExecutor for WaitingExecutor {
         &mut self,
         _stage: &Value,
         _brief: &str,
+        _canonical_reads: &[String],
         cancel: CancellationToken,
         on_pid: Arc<dyn Fn(u32, u64) + Send + Sync>,
     ) -> (AiStepReply, Option<String>) {
@@ -323,7 +330,8 @@ async fn u2_ai_step_releases_sqlite_lock_and_stop_cancels_immediately() {
     let msg_res = wf
         .blocks_v1_message(json!({ "run_id": run_id, "text": "hold on" }))
         .unwrap();
-    assert_eq!(msg_res["status"], "recorded");
+    assert_eq!(msg_res["held_during_report"], false);
+    assert!(msg_res["wish_id"].as_str().is_some());
     assert!(
         t1.elapsed() < Duration::from_secs(1),
         "message blocked while AI ran!"
@@ -333,7 +341,7 @@ async fn u2_ai_step_releases_sqlite_lock_and_stop_cancels_immediately() {
     let t2 = Instant::now();
     run_loop.cancel_run(run_id);
     let stop_res = wf.blocks_v1_stop(json!({ "run_id": run_id })).unwrap();
-    assert_eq!(stop_res["status"], "stopped");
+    assert_eq!(stop_res["stopped_by_person"], true);
     assert!(
         t2.elapsed() < Duration::from_secs(1),
         "stop blocked while AI ran!"
@@ -414,6 +422,9 @@ impl ProcessControl for MockProcessControl {
     fn session_of(&self, _pid: u32) -> Option<u32> {
         None
     }
+    fn group_in_session(&self, _group: u32, _session: u32) -> Option<bool> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -421,11 +432,25 @@ struct FastDoneExecutor {
     calls: Arc<AtomicUsize>,
     delete_on_run: Option<std::path::PathBuf>,
     create_on_run: Option<(std::path::PathBuf, String)>,
+    delegate_files: Option<DaemonStepExecutor>,
 }
 
 impl StepExecutor for FastDoneExecutor {
     fn pre_start_input(&mut self, run_id: &str, stage: &Value) -> Option<PreStartInput> {
         Some(ok_pre_start(run_id, stage))
+    }
+
+    fn run_folder(&mut self, run_id: &str) -> Option<std::path::PathBuf> {
+        self.delegate_files
+            .as_mut()
+            .and_then(|d| d.run_folder(run_id))
+    }
+
+    fn tracked_files(&mut self, run_id: &str, stage: &Value) -> Vec<String> {
+        self.delegate_files
+            .as_mut()
+            .map(|d| d.tracked_files(run_id, stage))
+            .unwrap_or_default()
     }
 
     fn run_task(&mut self, _stage: &Value, _brief: &str) -> (AiStepReply, Option<String>) {
@@ -506,6 +531,7 @@ async fn u4_restart_verifies_saved_pid_and_start_time_before_continuing() {
             calls: calls.clone(),
             delete_on_run: None,
             create_on_run: None,
+            delegate_files: None,
         }),
     );
 
@@ -626,20 +652,28 @@ async fn u1_daemon_step_executor_and_deleted_file_recording() {
     assert_eq!(o2.as_deref(), Some("a_part"));
 
     // 5. Real deletion during an AI step inside `BlocksV1RunLoop` automatically calls
-    // `blocks_v1_record_deleted_file`, so the subsequent ask card shows `"deleted"` WITH `yes`!
+    // `blocks_v1_record_deleted_file`, and `DaemonStepExecutor::tracked_files` retains the
+    // deleted path via `blocks_v1_list_deleted_files` even with empty default tracked files!
     let run_del = "run-u1-del";
     let blk = make_task_ask_block(run_del, Some(&run_dir));
     seed_run(&wf, &blk);
     let base_url = spawn_where_server(&blk).await;
     let run_loop = BlocksV1RunLoop::with_piece(wf.clone(), make_client(&base_url), 1);
-    let tracked = vec![target.to_string_lossy().into_owned()];
+    let del_tracker = DaemonStepExecutor::new(
+        None,
+        wf.clone(),
+        run_del.to_owned(),
+        Some("proj-u1".to_owned()),
+        Some(run_dir.clone()),
+    );
     let mut port = DaemonDriverPort::new(
         wf.blocks_v1_db_path(),
-        tracked,
+        Vec::new(),
         Box::new(FastDoneExecutor {
             calls: Arc::new(AtomicUsize::new(0)),
             delete_on_run: Some(target.clone()),
             create_on_run: None,
+            delegate_files: Some(del_tracker),
         }),
     );
     let out = run_loop
@@ -731,7 +765,9 @@ async fn v1_v2_v3_baselines_sealed_once_uncleanable_safe_and_raw_sha_labels() {
                 app_word: "Approve".into(),
                 is_yes: true,
                 is_no: false,
+                is_handover: false,
                 takes_words: "none".into(),
+                next_step: String::new(),
             }],
             block_json: None,
             card_display_json: Some(json!({ "question": "Approve?" }).to_string()),
@@ -797,7 +833,9 @@ async fn v1_v2_v3_baselines_sealed_once_uncleanable_safe_and_raw_sha_labels() {
                     app_word: "Approve".into(),
                     is_yes: true,
                     is_no: false,
+                    is_handover: false,
                     takes_words: "none".into(),
+                    next_step: String::new(),
                 },
                 SavedCardButton {
                     id: "rework".into(),
@@ -805,7 +843,9 @@ async fn v1_v2_v3_baselines_sealed_once_uncleanable_safe_and_raw_sha_labels() {
                     app_word: "Rework".into(),
                     is_yes: false,
                     is_no: true,
+                    is_handover: false,
                     takes_words: "none".into(),
+                    next_step: String::new(),
                 },
             ],
             block_json: None,

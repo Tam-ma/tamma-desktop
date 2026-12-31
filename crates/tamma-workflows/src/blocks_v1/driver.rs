@@ -403,6 +403,7 @@ pub struct PreparedAiStep {
     pub done_when_doc: bool,
     pub total_starts: u32,
     pub pending_word_ids: Vec<String>,
+    pub open_wish_count_at_start: usize,
 }
 
 /// Outcome of [`BlockDriver::prepare_step_interactive`] (U2).
@@ -1562,6 +1563,16 @@ impl<'a> BlockDriver<'a> {
                 "unexpected early prepare outcome: {other:?}"
             ))),
             PreparedAiRunnerStep::Ready { scrubbed_brief } => {
+                let open_wish_count_at_start: usize = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM blocks_v1_wishes
+                         WHERE run_id = ?1 AND task_settled = 0",
+                        params![&block.run_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    .max(0) as usize;
                 Ok(PreparedStepOutcome::RunAi(PreparedAiStep {
                     run_id: block.run_id.clone(),
                     block_number: block.number,
@@ -1577,6 +1588,7 @@ impl<'a> BlockDriver<'a> {
                     done_when_doc,
                     total_starts,
                     pending_word_ids,
+                    open_wish_count_at_start,
                 }))
             }
         }
@@ -1596,9 +1608,20 @@ impl<'a> BlockDriver<'a> {
         now: &str,
     ) -> Result<DriverOutcome> {
         let move_st = super::one_move::load_state(self.conn, &prepared.run_id)?;
+        let current_open_wishes: usize = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM blocks_v1_wishes
+                 WHERE run_id = ?1 AND task_settled = 0",
+                params![&prepared.run_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
         if move_st.stopped_by_person
             || move_st.late_no_hold
             || move_st.pending_message.is_some()
+            || current_open_wishes > prepared.open_wish_count_at_start
             || matches!(
                 move_st.begun,
                 super::one_move::BegunState::RunAlreadyFinished
@@ -1606,14 +1629,16 @@ impl<'a> BlockDriver<'a> {
         {
             let _ = super::pre_start::mark_ai_start_finished(self.conn, &prepared.start_id, now);
             return Ok(DriverOutcome::ResultIgnoredAfterWithdrawal {
-                saved_artifacts_summary:
-                    "run was stopped or received a person event while the AI was running".to_owned(),
+                saved_artifacts_summary: Some(
+                    "run was stopped or received a person event while the AI was running"
+                        .to_owned(),
+                ),
             });
         }
         let Some(mut st) = load_driver_state(self.conn, &prepared.run_id)? else {
             let _ = super::pre_start::mark_ai_start_finished(self.conn, &prepared.start_id, now);
             return Ok(DriverOutcome::ResultIgnoredAfterWithdrawal {
-                saved_artifacts_summary: "driver state no longer present".to_owned(),
+                saved_artifacts_summary: Some("driver state no longer present".to_owned()),
             });
         };
         let same_spot = st.block_number == prepared.block_number
@@ -1623,8 +1648,9 @@ impl<'a> BlockDriver<'a> {
         if !same_spot {
             let _ = super::pre_start::mark_ai_start_finished(self.conn, &prepared.start_id, now);
             return Ok(DriverOutcome::ResultIgnoredAfterWithdrawal {
-                saved_artifacts_summary: "run moved to another block or step while AI was running"
-                    .to_owned(),
+                saved_artifacts_summary: Some(
+                    "run moved to another block or step while AI was running".to_owned(),
+                ),
             });
         }
 

@@ -66,6 +66,7 @@ pub trait StepExecutor: Send + std::fmt::Debug {
         &mut self,
         stage: &Value,
         brief: &str,
+        _canonical_reads: &[String],
         _cancel: CancellationToken,
         _on_pid: Arc<dyn Fn(u32, u64) + Send + Sync>,
     ) -> (AiStepReply, Option<String>) {
@@ -1062,6 +1063,18 @@ impl BlocksV1RunLoop {
                 .map_err(|e| e.message)?
         };
 
+        // U2 (#3): register the per-run CancellationToken BEFORE Phase 1 so a Stop arriving
+        // between Phase 1 and Phase 2 is never missed.
+        let cancel = CancellationToken::new();
+        self.active_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(run_id.to_owned(), cancel.clone());
+        let _cancel_guard = ActiveCancelGuard {
+            map: self.active_cancels.clone(),
+            run_id: run_id.to_owned(),
+        };
+
         let (outcome, persisted_card_id) = match self
             .wf
             .blocks_v1_prepare_step_with_faults(
@@ -1078,65 +1091,70 @@ impl BlocksV1RunLoop {
             PreparedBlockStep::Completed(out, cid) => (out, cid),
             PreparedBlockStep::RunAi(prepared) => {
                 // Snapshot which tracked files exist on disk BEFORE the AI runs so any file
-                // deleted by this step is recorded via `blocks_v1_record_deleted_file` (U1/T2).
+                // deleted by this step can be recorded after Phase 3 accepts the result (U1/T2).
                 let existing_before: Vec<String> = tracked
                     .iter()
                     .filter(|p| Path::new(p).exists())
                     .cloned()
                     .collect();
 
-                let cancel = CancellationToken::new();
-                self.active_cancels
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(run_id.to_owned(), cancel.clone());
-                let _cancel_guard = ActiveCancelGuard {
-                    map: self.active_cancels.clone(),
-                    run_id: run_id.to_owned(),
+                // Re-check cancellation & persisted stop before launching Phase 2.
+                let stopped_before_launch = cancel.is_cancelled()
+                    || self
+                        .wf
+                        .blocks_v1_load_move_state(run_id)
+                        .map_err(|e| e.message)?
+                        .stopped_by_person;
+
+                let (reply, chosen_opt) = if stopped_before_launch {
+                    (
+                        AiStepReply::Failed {
+                            maybe_text: Some("stopped before AI launch".to_owned()),
+                        },
+                        None,
+                    )
+                } else {
+                    // Phase 2 (U2): run the AI on its own blocking thread with NO SQLite lock held!
+                    let exec_arc = port.executor_arc();
+                    let wf_for_pid = self.wf.clone();
+                    let start_id_for_pid = prepared.start_id.clone();
+                    let stage_for_ai = prepared.cleaned_stage.clone();
+                    let brief_for_ai = prepared.scrubbed_brief.clone();
+                    let reads_for_ai = prepared.reads_owned.clone();
+                    let cancel_for_ai = cancel.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let on_pid: Arc<dyn Fn(u32, u64) + Send + Sync> =
+                            Arc::new(move |pid: u32, start_time: u64| {
+                                let _ = wf_for_pid.blocks_v1_record_ai_start_process(
+                                    &start_id_for_pid,
+                                    pid,
+                                    start_time,
+                                );
+                            });
+                        let mut exec = exec_arc.lock().unwrap_or_else(|p| p.into_inner());
+                        exec.run_task_cancellable(
+                            &stage_for_ai,
+                            &brief_for_ai,
+                            &reads_for_ai,
+                            cancel_for_ai,
+                            on_pid,
+                        )
+                    })
+                    .await
+                    .map_err(|e| format!("AI step worker task panicked: {e}"))?
                 };
 
-                // Phase 2 (U2): run the AI on its own blocking thread with NO SQLite lock held!
-                let exec_arc = port.executor_arc();
-                let wf_for_pid = self.wf.clone();
-                let start_id_for_pid = prepared.start_id.clone();
-                let stage_for_ai = prepared.cleaned_stage.clone();
-                let brief_for_ai = prepared.scrubbed_brief.clone();
-                let cancel_for_ai = cancel.clone();
-                let (reply, chosen_opt) = tokio::task::spawn_blocking(move || {
-                    let on_pid: Arc<dyn Fn(u32, u64) + Send + Sync> =
-                        Arc::new(move |pid: u32, start_time: u64| {
-                            let _ = wf_for_pid.blocks_v1_record_ai_start_process(
-                                &start_id_for_pid,
-                                pid,
-                                start_time,
-                            );
-                        });
-                    let mut exec = exec_arc.lock().unwrap_or_else(|p| p.into_inner());
-                    exec.run_task_cancellable(&stage_for_ai, &brief_for_ai, cancel_for_ai, on_pid)
-                })
-                .await
-                .map_err(|e| format!("AI step worker task panicked: {e}"))?;
-
-                // U1/T2: record any tracked file deleted during this AI step (when parent folder
-                // still exists).
-                for path in &existing_before {
-                    let p = Path::new(path);
-                    let parent_exists = p
-                        .parent()
-                        .is_none_or(|dir| dir.as_os_str().is_empty() || dir.is_dir());
-                    if !p.exists() && parent_exists {
-                        let _ = self.wf.blocks_v1_record_deleted_file(
-                            run_id,
-                            &prepared.canonical_step,
-                            path,
-                        );
+                let mut tracked_after = port.effective_tracked_files(run_id, &block.definition);
+                for p in &existing_before {
+                    if !tracked_after.contains(p) {
+                        tracked_after.push(p.clone());
                     }
                 }
-                let tracked_after = port.effective_tracked_files(run_id, &block.definition);
 
-                // Phase 3 (U2): re-acquire SQLite briefly to verify no stop/withdrawal/block
-                // move occurred while the AI ran, and commit the result atomically.
-                self.wf
+                // Phase 3 (U2): re-acquire SQLite briefly to verify no stop/withdrawal/message/
+                // block move occurred while the AI ran, and commit the result atomically.
+                let (finish_outcome, finish_card_id) = self
+                    .wf
                     .blocks_v1_finish_ai_step_with_faults(
                         &block,
                         &prepared,
@@ -1146,7 +1164,30 @@ impl BlocksV1RunLoop {
                         self.supported_piece,
                         self.faults,
                     )
-                    .map_err(|e| e.message)?
+                    .map_err(|e| e.message)?;
+
+                // U1/T2 (#5): record any tracked file deleted during this AI step ONLY when
+                // Phase 3 did not ignore a late/withdrawn result (and parent folder still exists).
+                if !matches!(
+                    finish_outcome,
+                    DriverOutcome::ResultIgnoredAfterWithdrawal { .. }
+                ) {
+                    for path in &existing_before {
+                        let p = Path::new(path);
+                        let parent_exists = p
+                            .parent()
+                            .is_none_or(|dir| dir.as_os_str().is_empty() || dir.is_dir());
+                        if !p.exists() && parent_exists {
+                            let _ = self.wf.blocks_v1_record_deleted_file(
+                                run_id,
+                                &prepared.canonical_step,
+                                path,
+                            );
+                        }
+                    }
+                }
+
+                (finish_outcome, finish_card_id)
             }
         };
 

@@ -776,22 +776,24 @@ fn load_baseline_seal(conn: &Connection, run_id: &str) -> Result<Option<bool>> {
     Ok(row.map(|v| v != 0))
 }
 
-fn collect_folder_files_bounded(root: &Path, max_files: usize) -> Vec<String> {
+fn collect_folder_files_bounded(root: &Path, max_files: usize) -> (Vec<String>, bool) {
     let mut out = Vec::new();
+    let mut complete = true;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        if out.len() >= max_files {
-            break;
-        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
+            complete = false;
             continue;
         };
-        let mut children: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+        let mut children = Vec::new();
+        for entry_res in entries {
+            match entry_res {
+                Ok(e) => children.push(e),
+                Err(_) => complete = false,
+            }
+        }
         children.sort_by_key(|e| e.file_name());
         for entry in children {
-            if out.len() >= max_files {
-                break;
-            }
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if matches!(
@@ -801,16 +803,21 @@ fn collect_folder_files_bounded(root: &Path, max_files: usize) -> Vec<String> {
                 continue;
             }
             let path = entry.path();
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_dir() {
-                    stack.push(path);
-                } else if ft.is_file() {
+            match entry.file_type() {
+                Ok(ft) if ft.is_dir() => stack.push(path),
+                Ok(ft) if ft.is_file() => {
+                    if out.len() >= max_files {
+                        complete = false;
+                        return (out, complete);
+                    }
                     out.push(path.to_string_lossy().into_owned());
                 }
+                Ok(_) => {}
+                Err(_) => complete = false,
             }
         }
     }
-    out
+    (out, complete)
 }
 
 /// Computes a compact multi-hunk unified line diff between `before` and `after` (T5) using an
@@ -4210,6 +4217,24 @@ impl Workflows {
         self.with_conn_mut(|conn| record_run_deleted_file(conn, run_id, step_id, file_path, &now))
     }
 
+    /// Lists file paths recorded as deleted by steps of `run_id` so subsequent cards keep them
+    /// in `tracked_files` and display `"deleted"` with a `yes` button (U1/T2).
+    pub fn blocks_v1_list_deleted_files(&self, run_id: &str) -> Result<Vec<String>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT file_path FROM blocks_v1_deleted_files
+                 WHERE run_id = ?1
+                 ORDER BY file_path ASC",
+            )?;
+            let rows = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
     /// Records the pre-run baseline state of `file_path` for `run_id` ONCE (T5).
     pub fn blocks_v1_record_file_baseline(
         &self,
@@ -4255,8 +4280,9 @@ impl Workflows {
                 let mut folder_scanned = false;
                 if let Some(root) = folder_root {
                     if root.is_dir() {
-                        folder_scanned = true;
-                        for p in collect_folder_files_bounded(root, 2_000) {
+                        let (scanned, complete) = collect_folder_files_bounded(root, 2_000);
+                        folder_scanned = complete;
+                        for p in scanned {
                             paths.insert(p);
                         }
                     }
