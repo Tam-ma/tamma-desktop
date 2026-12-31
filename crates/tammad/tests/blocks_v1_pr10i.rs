@@ -176,10 +176,12 @@ async fn spawn_mock_server(
     format!("http://{addr}")
 }
 
+type ScriptedReplies = Arc<Mutex<Vec<(AiStepReply, Option<String>)>>>;
+
 #[derive(Debug)]
 struct ScriptedExecutor {
     calls: Arc<AtomicUsize>,
-    replies: Arc<Mutex<Vec<(AiStepReply, Option<String>)>>>,
+    replies: ScriptedReplies,
 }
 
 impl StepExecutor for ScriptedExecutor {

@@ -155,6 +155,7 @@
         not_made_steps?: string[];
         open_points?: { point_id: string; kind: string; reason?: string; showable?: boolean }[];
         partial_steps?: string[];
+        reason?: string;
       };
     };
     if (typeof c.card_id !== "string") return null;
