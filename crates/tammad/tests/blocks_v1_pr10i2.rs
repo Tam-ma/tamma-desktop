@@ -438,38 +438,55 @@ fn write_standin_claude_with_failed_first_review(dir: &Path) -> PathBuf {
     let state_file = dir.join("review_calls.count");
     let script = dir.join("standin-claude-10i2");
     let body = format!(
-        r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-  echo "claude 2.1.0-standin"
-  exit 0
-fi
-PROMPT=""
-for arg in "$@"; do
-  PROMPT="$arg"
-done
-case "$PROMPT" in
-  *"REVIEW_STEP"*)
-    COUNT=0
-    if [ -f "{state}" ]; then
-      COUNT=$(cat "{state}")
-    fi
-    COUNT=$((COUNT + 1))
-    echo "$COUNT" > "{state}"
-    if [ "$COUNT" -eq 1 ]; then
-      TEXT="First review attempt hit a transient issue\nRESULT: failed"
-    else
-      TEXT="Independent review passed on retry\nRESULT: ok"
-    fi
-    ;;
-  *)
-    TEXT="Draft document prepared for review\nRESULT: done"
-    ;;
-esac
-printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-10i2"}}'
-printf '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"%s"}}]}}}}\n' "$TEXT"
-printf '{{"type":"result","subtype":"success","session_id":"sess-10i2","result":"%s","is_error":false}}\n' "$TEXT"
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+if "--version" in sys.argv:
+    print("claude 2.1.358")
+    sys.exit(0)
+
+state_file = {state_file:?}
+
+def first_prompt():
+    settings = {{"permissions": {{"ask": ["*"]}}, "disableAllHooks": True, "sandbox": {{"autoAllowBashIfSandboxed": False}}}}
+    for _ in range(2):
+        raw = sys.stdin.readline()
+        if not raw:
+            return ""
+        asked = json.loads(raw)
+        version = asked["request"]["subtype"] == "get_binary_version"
+        answer = {{"version": "2.1.358"}} if version else {{"effective": settings, "sources": []}}
+        print(json.dumps({{"type": "control_response", "response": {{"subtype": "success", "request_id": asked["request_id"], "response": answer}}}}), flush=True)
+    return sys.stdin.readline()
+
+prompt_line = first_prompt()
+if not prompt_line:
+    sys.exit(2)
+
+if "REVIEW_STEP" in prompt_line:
+    count = 0
+    if os.path.exists(state_file):
+        with open(state_file, "r") as f:
+            count = int(f.read().strip() or "0")
+    count += 1
+    with open(state_file, "w") as f:
+        f.write(str(count))
+    if count == 1:
+        text = "First review attempt hit a transient issue\nRESULT: failed"
+    else:
+        text = "Independent review passed on retry\nRESULT: ok"
+else:
+    text = "Draft document prepared for review\nRESULT: done"
+
+print(json.dumps({{
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "session_id": "sess-10i2",
+    "result": text,
+}}), flush=True)
 "#,
-        state = state_file.display()
+        state_file = state_file.to_string_lossy()
     );
     std::fs::write(&script, body).unwrap();
     let mut perms = std::fs::metadata(&script).unwrap().permissions();
@@ -579,7 +596,7 @@ async fn real_text_flow_omitted_reads_review_and_failed_reply_end_to_end() {
         pre_start::record_program_trial(
             &conn,
             "claudeAgent",
-            "claude 2.1.0-standin",
+            "claude 2.1.358",
             true,
             "2026-12-31T00:00:00Z",
         )
@@ -588,7 +605,7 @@ async fn real_text_flow_omitted_reads_review_and_failed_reply_end_to_end() {
             &conn,
             "proj-10i2",
             "claudeAgent",
-            "claude 2.1.0-standin",
+            "claude 2.1.358",
             "2026-12-31T00:00:00Z",
         )
         .unwrap();
