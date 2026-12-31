@@ -42,6 +42,13 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             program_version TEXT NOT NULL,
             granted_at TEXT NOT NULL,
             PRIMARY KEY (project_id, program, program_version)
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_program_trials (
+            program TEXT NOT NULL,
+            program_version TEXT NOT NULL,
+            tried_ok INTEGER NOT NULL DEFAULT 0,
+            tried_at TEXT NOT NULL,
+            PRIMARY KEY (program, program_version)
         );",
     )?;
     // Idempotent migration for existing databases created before process tracking columns.
@@ -120,6 +127,25 @@ pub struct StartCard {
     pub buttons: Vec<StartCardButton>,
     /// True when no button may override this refusal (e.g. unseen way out of the computer).
     pub cannot_be_allowed: bool,
+    /// Optional project scope for `"Always in this project"` local-read grants (W1a/W9).
+    pub project_id: Option<String>,
+    /// Optional AI program name for `"Always in this project"` local-read grants.
+    pub program: Option<String>,
+    /// Optional AI program binary version for `"Always in this project"` local-read grants.
+    pub program_version: Option<String>,
+}
+
+impl StartCard {
+    pub fn simple(reason: String, buttons: Vec<StartCardButton>, cannot_be_allowed: bool) -> Self {
+        Self {
+            reason,
+            buttons,
+            cannot_be_allowed,
+            project_id: None,
+            program: None,
+            program_version: None,
+        }
+    }
 }
 
 /// Result of [`check_and_record_ai_start`].
@@ -137,6 +163,7 @@ pub enum PreStartDecision {
 }
 
 /// Records the person's explicit yes for unseen local reads on `(project_id, program, version)`.
+/// Refuses empty/unknown project or version values so a grant can never apply to a fallback key.
 pub fn grant_local_reads(
     conn: &Connection,
     project_id: &str,
@@ -144,11 +171,17 @@ pub fn grant_local_reads(
     program_version: &str,
     now: &str,
 ) -> Result<()> {
+    let proj = project_id.trim();
+    let prog = program.trim();
+    let ver = program_version.trim();
+    if proj.is_empty() || prog.is_empty() || ver.is_empty() || ver == "unknown" {
+        return Ok(());
+    }
     conn.execute(
         "INSERT OR REPLACE INTO blocks_v1_local_read_grants (
             project_id, program, program_version, granted_at
         ) VALUES (?1, ?2, ?3, ?4)",
-        params![project_id, program, program_version, now],
+        params![proj, prog, ver, now],
     )?;
     Ok(())
 }
@@ -160,10 +193,78 @@ pub fn has_local_read_grant(
     program: &str,
     program_version: &str,
 ) -> Result<bool> {
+    let proj = project_id.trim();
+    let prog = program.trim();
+    let ver = program_version.trim();
+    if proj.is_empty() || prog.is_empty() || ver.is_empty() || ver == "unknown" {
+        return Ok(false);
+    }
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM blocks_v1_local_read_grants
          WHERE project_id = ?1 AND program = ?2 AND program_version = ?3",
-        params![project_id, program, program_version],
+        params![proj, prog, ver],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// Records the outcome of a contract trial for `(program, program_version)` (W9).
+pub fn record_program_trial(
+    conn: &Connection,
+    program: &str,
+    program_version: &str,
+    tried_ok: bool,
+    now: &str,
+) -> Result<()> {
+    let prog = program.trim();
+    let ver = program_version.trim();
+    if prog.is_empty() || ver.is_empty() || ver == "unknown" {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO blocks_v1_program_trials (
+            program, program_version, tried_ok, tried_at
+        ) VALUES (?1, ?2, ?3, ?4)",
+        params![prog, ver, i64::from(tried_ok), now],
+    )?;
+    Ok(())
+}
+
+/// Returns whether `(program, program_version)` has any recorded trial (passing or failed) (W9).
+pub fn has_any_program_trial(
+    conn: &Connection,
+    program: &str,
+    program_version: &str,
+) -> Result<bool> {
+    let prog = program.trim();
+    let ver = program_version.trim();
+    if prog.is_empty() || ver.is_empty() || ver == "unknown" {
+        return Ok(false);
+    }
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM blocks_v1_program_trials
+         WHERE program = ?1 AND program_version = ?2",
+        params![prog, ver],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// Returns whether `(program, program_version)` has a passing contract trial on record (W9).
+pub fn has_passed_program_trial(
+    conn: &Connection,
+    program: &str,
+    program_version: &str,
+) -> Result<bool> {
+    let prog = program.trim();
+    let ver = program_version.trim();
+    if prog.is_empty() || ver.is_empty() || ver == "unknown" {
+        return Ok(false);
+    }
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM blocks_v1_program_trials
+         WHERE program = ?1 AND program_version = ?2 AND tried_ok = 1",
+        params![prog, ver],
         |r| r.get(0),
     )?;
     Ok(count > 0)
@@ -240,11 +341,11 @@ fn check_and_record_ai_start_inner(
             if input.is_orchestrator {
                 PreStartDecision::UseOrchestratorHandover { reason }
             } else {
-                PreStartDecision::ShowStartCard(StartCard {
+                PreStartDecision::ShowStartCard(StartCard::simple(
                     reason,
                     buttons,
                     cannot_be_allowed,
-                })
+                ))
             }
         };
 
@@ -318,18 +419,30 @@ fn check_and_record_ai_start_inner(
         if prog.has_unseen_local_reads
             && !has_local_read_grant(&tx, &input.project_id, &prog.program, &prog.version)?
         {
-            return Ok(block(
-                format!(
-                    "{} {} can read project files without Tamma seeing each read",
-                    prog.program, prog.version
-                ),
-                vec![
-                    StartCardButton::AllowLocalReadsForProject,
-                    StartCardButton::ChooseAnotherAi,
-                    StartCardButton::EndTheRun,
-                ],
-                false,
-            ));
+            let reason = format!(
+                "{} {} can read project files without Tamma seeing each read",
+                prog.program, prog.version
+            );
+            if input.is_orchestrator {
+                return Ok(PreStartDecision::UseOrchestratorHandover { reason });
+            }
+            let can_grant_project = !input.project_id.trim().is_empty()
+                && !prog.version.trim().is_empty()
+                && prog.version.trim() != "unknown";
+            let mut buttons = Vec::new();
+            if can_grant_project {
+                buttons.push(StartCardButton::AllowLocalReadsForProject);
+            }
+            buttons.push(StartCardButton::ChooseAnotherAi);
+            buttons.push(StartCardButton::EndTheRun);
+            return Ok(PreStartDecision::ShowStartCard(StartCard {
+                reason,
+                buttons,
+                cannot_be_allowed: false,
+                project_id: can_grant_project.then(|| input.project_id.trim().to_owned()),
+                program: Some(prog.program.clone()),
+                program_version: Some(prog.version.clone()),
+            }));
         }
 
         // 6. Prior person `no` to this work kind requires a fresh single-start yes.

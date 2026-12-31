@@ -950,11 +950,11 @@ fn r2_r9_r10_r11b_t1_t2_t3_authoritative_daemon_rules() {
             total_bytes: 99999,
             max_bytes: 40000,
         },
-        DriverOutcome::PreStartBlocked(PreStartDecision::ShowStartCard(StartCard {
-            reason: "needs approval".into(),
-            buttons: vec![StartCardButton::AllowOnce, StartCardButton::EndTheRun],
-            cannot_be_allowed: false,
-        })),
+        DriverOutcome::PreStartBlocked(PreStartDecision::ShowStartCard(StartCard::simple(
+            "needs approval".into(),
+            vec![StartCardButton::AllowOnce, StartCardButton::EndTheRun],
+            false,
+        ))),
         DriverOutcome::BlockedByGate(RestartDecision::WaitForOldAiCard { buttons: vec![] }),
     ] {
         let cid = service_ipc::persist_app_card_for_outcome(

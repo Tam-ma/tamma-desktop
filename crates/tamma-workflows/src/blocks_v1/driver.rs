@@ -187,6 +187,12 @@ pub trait DriverPort {
     fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>);
     /// Presents an `ask` card and returns the person's (or level/orchestrator's) answer.
     fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer;
+    /// Checks whether a `look` stage is implemented by this port before executing it (W3).
+    /// Returns `Err(reason)` when a look is not built yet so the driver refuses plainly instead
+    /// of guessing a result.
+    fn check_look_supported(&mut self, _stage: &Value) -> std::result::Result<(), String> {
+        Ok(())
+    }
     /// Runs a deterministic local `look` step and returns one of `stage["options"]`.
     fn run_look(&mut self, stage: &Value) -> String;
     /// Runs a deterministic local `look` step and returns `(optional_result_text, chosen_option)`.
@@ -1482,11 +1488,11 @@ impl<'a> BlockDriver<'a> {
         let cleaned_stage = super::safety::clean_json_value_everywhere(stage, private_values)?;
         let Some(mut pre) = port.pre_start_input(&block.run_id, &cleaned_stage) else {
             return Ok(PreparedStepOutcome::Completed(
-                DriverOutcome::PreStartBlocked(PreStartDecision::ShowStartCard(StartCard {
-                    reason: "pre-start facts are unavailable for this AI step".to_owned(),
-                    buttons: vec![StartCardButton::ChooseAnotherAi, StartCardButton::EndTheRun],
-                    cannot_be_allowed: true,
-                })),
+                DriverOutcome::PreStartBlocked(PreStartDecision::ShowStartCard(StartCard::simple(
+                    "pre-start facts are unavailable for this AI step".to_owned(),
+                    vec![StartCardButton::ChooseAnotherAi, StartCardButton::EndTheRun],
+                    true,
+                ))),
             ));
         };
         pre.step_id = canonical_step.clone();
@@ -1508,6 +1514,26 @@ impl<'a> BlockDriver<'a> {
         } else {
             None
         };
+        let stage_options: Vec<String> = stage
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let partly_options: Vec<String> = stage
+            .get("partly")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         let extra_brief = step_progress::ExtraBriefInputs {
             stage_brief,
             role,
@@ -1519,6 +1545,8 @@ impl<'a> BlockDriver<'a> {
             is_check,
             changed_files_summary: changed_files.as_deref(),
             may_read_project,
+            stage_options: &stage_options,
+            partly_options: &partly_options,
         };
 
         let prep = {
@@ -2641,14 +2669,11 @@ impl<'a> BlockDriver<'a> {
                 // driver's canonical `box/step` name so results/tries/open points never collide.
                 let Some(mut pre) = port.pre_start_input(&block.run_id, &cleaned_stage) else {
                     return Ok(DriverOutcome::PreStartBlocked(
-                        PreStartDecision::ShowStartCard(StartCard {
-                            reason: "pre-start facts are unavailable for this AI step".to_owned(),
-                            buttons: vec![
-                                StartCardButton::ChooseAnotherAi,
-                                StartCardButton::EndTheRun,
-                            ],
-                            cannot_be_allowed: true,
-                        }),
+                        PreStartDecision::ShowStartCard(StartCard::simple(
+                            "pre-start facts are unavailable for this AI step".to_owned(),
+                            vec![StartCardButton::ChooseAnotherAi, StartCardButton::EndTheRun],
+                            true,
+                        )),
                     ));
                 };
                 pre.step_id = canonical_step.clone();
@@ -2677,6 +2702,27 @@ impl<'a> BlockDriver<'a> {
                     None
                 };
 
+                let stage_options: Vec<String> = stage
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let partly_options: Vec<String> = stage
+                    .get("partly")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
                 let extra_brief = step_progress::ExtraBriefInputs {
                     stage_brief,
                     role,
@@ -2688,6 +2734,8 @@ impl<'a> BlockDriver<'a> {
                     is_check,
                     changed_files_summary: changed_files.as_deref(),
                     may_read_project,
+                    stage_options: &stage_options,
+                    partly_options: &partly_options,
                 };
 
                 let split_fault = self.faults.split_driver_state_write;
@@ -2977,14 +3025,11 @@ impl<'a> BlockDriver<'a> {
                             .collect(),
                         Err(_) => {
                             return Ok(DriverOutcome::PreStartBlocked(
-                                PreStartDecision::ShowStartCard(StartCard {
-                                    reason: "open points cannot be read right now".to_owned(),
-                                    buttons: vec![
-                                        StartCardButton::TryAgain,
-                                        StartCardButton::EndTheRun,
-                                    ],
-                                    cannot_be_allowed: false,
-                                }),
+                                PreStartDecision::ShowStartCard(StartCard::simple(
+                                    "open points cannot be read right now".to_owned(),
+                                    vec![StartCardButton::TryAgain, StartCardButton::EndTheRun],
+                                    false,
+                                )),
                             ));
                         }
                     };
@@ -3122,14 +3167,11 @@ impl<'a> BlockDriver<'a> {
                                 .collect(),
                             Err(_) => {
                                 return Ok(DriverOutcome::PreStartBlocked(
-                                    PreStartDecision::ShowStartCard(StartCard {
-                                        reason: "open points cannot be read right now".to_owned(),
-                                        buttons: vec![
-                                            StartCardButton::TryAgain,
-                                            StartCardButton::EndTheRun,
-                                        ],
-                                        cannot_be_allowed: false,
-                                    }),
+                                    PreStartDecision::ShowStartCard(StartCard::simple(
+                                        "open points cannot be read right now".to_owned(),
+                                        vec![StartCardButton::TryAgain, StartCardButton::EndTheRun],
+                                        false,
+                                    )),
                                 ));
                             }
                         };
@@ -3411,6 +3453,15 @@ impl<'a> BlockDriver<'a> {
                 }
                 let cleaned_stage =
                     super::safety::clean_json_value_everywhere(stage, private_values)?;
+                if let Err(reason) = port.check_look_supported(&cleaned_stage) {
+                    return Ok(DriverOutcome::PreStartBlocked(
+                        PreStartDecision::ShowStartCard(StartCard::simple(
+                            reason,
+                            vec![StartCardButton::EndTheRun],
+                            true,
+                        )),
+                    ));
+                }
                 let (look_text_opt, opt) = port.run_look_with_text(&cleaned_stage);
                 let saved_look_text = look_text_opt.unwrap_or_else(|| opt.clone());
                 let (next_st, _label, target) = Self::compute_transition(

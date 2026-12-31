@@ -39,7 +39,7 @@ use super::one_move::{self, global_run_locks, BegunState, OutboundAction};
 use super::open_points;
 use super::open_wish;
 use super::orchestrator_boundary::{self, PersonCardKind};
-use super::pre_start::{PreStartDecision, StartCardButton};
+use super::pre_start::{self, PreStartDecision, StartCardButton};
 use super::refusals;
 use super::restart_recovery::{self, LocalRunState, RestartDecision};
 use super::safety;
@@ -135,6 +135,12 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             reported_state_json TEXT NOT NULL DEFAULT '{}',
             exhausted_outer_counters_json TEXT NOT NULL DEFAULT '[]',
             last_server_fingerprint TEXT,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_run_local_meta (
+            run_id TEXT PRIMARY KEY,
+            project_id TEXT,
+            run_folder TEXT,
             updated_at TEXT NOT NULL
         );",
     )?;
@@ -1391,6 +1397,46 @@ pub fn list_deleted_files_readonly(db_path: &Path, run_id: &str) -> Result<Vec<S
     Ok(out)
 }
 
+/// Lists distinct author account IDs for `step_id` (matching exact or suffix `/{step_id}`) over
+/// a separate read-only SQLite connection so `pre_start_input` can enforce reviewer independence
+/// without deadlocking on the workflow connection mutex (W2).
+pub fn list_step_authors_readonly(
+    db_path: &Path,
+    run_id: &str,
+    step_id: &str,
+) -> Result<Vec<String>> {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    let mut out = Vec::new();
+    let suffix = format!("/{step_id}");
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT account_id FROM blocks_v1_ai_starts
+         WHERE run_id = ?1 AND is_orchestrator = 0
+           AND (step_id = ?2 OR step_id LIKE '%' || ?3)
+         ORDER BY account_id ASC",
+    )?;
+    let rows = stmt.query_map(params![run_id, step_id, suffix], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        let a = row?;
+        if !a.is_empty() && !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    Ok(out)
+}
+
+/// Checks whether `(program, program_version)` has a passing contract trial recorded in
+/// `blocks_v1_program_trials` over a separate read-only SQLite connection (W9).
+pub fn has_passed_program_trial_readonly(
+    db_path: &Path,
+    program: &str,
+    program_version: &str,
+) -> Result<bool> {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    pre_start::has_passed_program_trial(&conn, program, program_version)
+}
+
 /// Computes a full [`LiveWorkSnapshot`] (version sum, digest over SQLite step texts + on-disk
 /// tracked files, and live open points) over a separate read-only SQLite connection to `db_path`
 /// (R11b). Safe to call from `DaemonDriverPort` while `BlockDriver` holds `&mut Connection`.
@@ -2008,6 +2054,9 @@ pub fn persist_app_card_for_outcome(
                         "question": "Before this AI starts",
                         "status_line": card.reason,
                         "work_kind": active_work_kind,
+                        "project_id": card.project_id,
+                        "program": card.program,
+                        "program_version": card.program_version,
                     }),
                 )
             }
@@ -3437,12 +3486,44 @@ impl Workflows {
                             )?;
                             ("action_applied", 1)
                         }
+                        AppCardAction::AlwaysInProject => {
+                            if saved_card.card_kind == "before_ai_start" {
+                                let display =
+                                    serde_json::from_str::<Value>(&saved_card.card_display_json)
+                                        .ok();
+                                let proj = display
+                                    .as_ref()
+                                    .and_then(|v| v.get("project_id"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let prog = display
+                                    .as_ref()
+                                    .and_then(|v| v.get("program"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let ver = display
+                                    .as_ref()
+                                    .and_then(|v| v.get("program_version"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty() && *s != "unknown");
+                                if let (Some(proj), Some(prog), Some(ver)) = (proj, prog, ver) {
+                                    pre_start::grant_local_reads(&tx, proj, prog, ver, &now)?;
+                                    ("action_applied", 1)
+                                } else {
+                                    ("action_queued", 0)
+                                }
+                            } else {
+                                ("action_queued", 0)
+                            }
+                        }
                         AppCardAction::LookAgain
                         | AppCardAction::ChooseAnotherAi
                         | AppCardAction::UseSameModelFresh
                         | AppCardAction::LetSameAiCheck
                         | AppCardAction::ICheckMyself
-                        | AppCardAction::AlwaysInProject
                         | AppCardAction::WaitForAi => ("action_queued", 0),
                     };
                     tx.execute(
@@ -4769,6 +4850,90 @@ impl Workflows {
                 &now,
             )?;
             Ok((outcome, cid))
+        })
+    }
+
+    /// Saves local-only run metadata (`project_id`, `run_folder`) in `blocks_v1_run_local_meta`
+    /// so the local folder path never travels inside `inputs` to the server (W8).
+    pub fn blocks_v1_save_run_local_meta(
+        &self,
+        run_id: &str,
+        project_id: Option<&str>,
+        run_folder: Option<&str>,
+    ) -> Result<()> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            ensure_tables(conn)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO blocks_v1_run_local_meta (
+                    run_id, project_id, run_folder, updated_at
+                ) VALUES (?1, ?2, ?3, ?4)",
+                params![run_id, project_id, run_folder, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Loads local-only run metadata (`(project_id, run_folder)`) for `run_id` (W8).
+    pub fn blocks_v1_load_run_local_meta(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(Option<String>, Option<String>)>> {
+        self.with_conn_mut(|conn| {
+            ensure_tables(conn)?;
+            let row = conn
+                .query_row(
+                    "SELECT project_id, run_folder FROM blocks_v1_run_local_meta
+                     WHERE run_id = ?1",
+                    params![run_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
+
+    /// Records the outcome of a contract trial for `(program, program_version)` (W9).
+    pub fn blocks_v1_record_program_trial(
+        &self,
+        program: &str,
+        program_version: &str,
+        tried_ok: bool,
+    ) -> Result<()> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            ensure_tables(conn)?;
+            pre_start::record_program_trial(conn, program, program_version, tried_ok, &now)
+        })
+    }
+
+    /// Returns whether `(program, program_version)` has any recorded contract trial (passing or
+    /// failed) so automatic trial registration never overwrites a failed trial (W9).
+    pub fn blocks_v1_has_any_program_trial(
+        &self,
+        program: &str,
+        program_version: &str,
+    ) -> Result<bool> {
+        self.with_conn_mut(|conn| {
+            ensure_tables(conn)?;
+            pre_start::has_any_program_trial(conn, program, program_version)
+        })
+    }
+
+    /// Returns whether `(program, program_version)` has a passing contract trial on record (W9).
+    pub fn blocks_v1_has_passed_program_trial(
+        &self,
+        program: &str,
+        program_version: &str,
+    ) -> Result<bool> {
+        self.with_conn_mut(|conn| {
+            ensure_tables(conn)?;
+            pre_start::has_passed_program_trial(conn, program, program_version)
         })
     }
 }
