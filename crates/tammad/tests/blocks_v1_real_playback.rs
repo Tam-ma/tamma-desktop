@@ -702,9 +702,9 @@ async fn play_after_restart_ended_elsewhere(faults: RunnerFaults) -> RealObserva
     seed_run(&wf, &blk);
     // Persist real work text before restart so we can verify `the_work_is_kept`.
     {
-        let mut conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
+        let conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
         let _ = tamma_workflows::blocks_v1::safety::save_cleaned_version(
-            &mut conn,
+            &conn,
             run_id,
             "b1/t1",
             "saved work before restart",
