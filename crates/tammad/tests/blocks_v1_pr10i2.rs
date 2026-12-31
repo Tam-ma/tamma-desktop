@@ -3,6 +3,7 @@
 //! Integration tests for `blocks.v1` tool request validation, canonical path containment,
 //! shared pre-start review-reads resolution, and failure/save-error handling.
 
+use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,28 +12,32 @@ use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use tamma_brain_client::blocks_v1::{BlocksV1Client, BlocksV1HttpSettings, RequestAuth};
+use tamma_brain_client::blocks_v1::BlocksV1Client;
+use tamma_brain_client::HttpSettings;
 use tamma_providers::approvals::ReadPolicy;
 use tamma_providers::driver::{ApprovalHandler, ApprovalRequest};
 #[cfg(unix)]
-use tamma_providers::env::AmbientEnv;
-#[cfg(unix)]
-use tamma_providers::hub::ProviderHub;
-#[cfg(unix)]
-use tamma_providers::ids::{DriverKind, ProviderKind};
-use tamma_workflows::blocks_v1::approvals::{CardAnswer, ShownCard};
+use tamma_providers::hub::{AmbientEnv, HubConfig, ProviderHub, RegisterSpec};
+use tamma_workflows::blocks_v1::approvals::{person_choice_answer, CardAnswer, ShownCard};
 use tamma_workflows::blocks_v1::driver::ServerBlock;
 #[cfg(unix)]
 use tamma_workflows::blocks_v1::pre_start;
 use tamma_workflows::blocks_v1::pre_start::{PreStartInput, ProgramVerification};
-use tamma_workflows::blocks_v1::runner::{AiStepReply, RunnerFaults};
+use tamma_workflows::blocks_v1::runner::AiStepReply;
 use tamma_workflows::blocks_v1::service_ipc::PersistedRunExpectation;
-use tamma_workflows::processes::OsProcesses;
 use tamma_workflows::{Workflows, WorkflowsConfig};
 use tammad::blocks_v1_executor::{
     parse_strict_argv, BlocksV1StepApprovalHandler, DaemonStepExecutor, ResolvedBlocksV1Tools,
 };
 use tammad::blocks_v1_loop::{BlocksV1RunLoop, DaemonDriverPort, LoopTickOutcome, StepExecutor};
+
+fn open_wf(root: &Path) -> Arc<Workflows> {
+    let cfg = WorkflowsConfig::new(
+        root.to_path_buf(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    Arc::new(Workflows::open(cfg, tamma_workflows::null_sink()).unwrap())
+}
 
 fn make_req(tool_name: &str, input: Value) -> ApprovalRequest {
     ApprovalRequest {
@@ -349,7 +354,57 @@ fn tool_validator_canonical_path_and_protected_file_rules() {
 }
 
 #[cfg(unix)]
-fn write_standin_claude_with_failed_first_review(dir: &std::path::Path) -> PathBuf {
+fn open_test_hub(state_dir: &Path, home_dir: &Path) -> Arc<ProviderHub> {
+    let sink: tamma_providers::events::EventSink = Arc::new(|_| {});
+    let mut ambient = vec![
+        (
+            "PATH".to_owned(),
+            "/usr/bin:/bin:/usr/sbin:/sbin".to_owned(),
+        ),
+        ("HOME".to_owned(), home_dir.to_string_lossy().into_owned()),
+    ];
+    if let Ok(path) = std::env::var("PATH") {
+        ambient[0].1 = path;
+    }
+    let cfg = HubConfig {
+        secrets: None,
+        providers_dir: state_dir.join("providers"),
+        factory: Arc::new(tamma_providers::drivers::OfficialDriverFactory),
+        clock: Arc::new(tamma_providers::clock::SystemClock),
+        ambient: AmbientEnv::Fixed(ambient),
+        default_mcp_servers: Vec::new(),
+        env_secrets: Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default()),
+        sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+    };
+    Arc::new(ProviderHub::open(cfg, sink, tamma_core::agent_pids::AgentPidRegistry::new()).unwrap())
+}
+
+#[cfg(unix)]
+fn register_standin_account(hub: &Arc<ProviderHub>, id: &str, binary: &Path, model: &str) {
+    hub.register(RegisterSpec {
+        account_home: tamma_providers::registry::AccountHome::Isolated,
+        instance_id: id.into(),
+        driver: "claude".into(),
+        display_name: None,
+        account: Some(id.into()),
+        plan: None,
+        billing: None,
+        accent_color: None,
+        enabled: Some(true),
+        models: vec![model.into()],
+        config: Some(json!({
+            "binary": binary.to_string_lossy(),
+            "transport": "stream_json",
+        })),
+        env: Default::default(),
+        plan_limits: Vec::new(),
+        credential: None,
+    })
+    .unwrap();
+}
+
+#[cfg(unix)]
+fn write_standin_claude_with_failed_first_review(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let state_file = dir.join("review_calls.count");
     let script = dir.join("standin-claude-10i2");
@@ -461,41 +516,19 @@ fn make_real_text_flow_block(run_id: &str) -> ServerBlock {
 #[tokio::test]
 async fn real_text_flow_omitted_reads_review_and_failed_reply_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();
+    let run_dir = tmp.path().join("repo");
+    let home_dir = tmp.path().join("home");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::write(run_dir.join("README.md"), "# project\n").unwrap();
+
     let bin_dir = tempfile::tempdir().unwrap();
     let standin = write_standin_claude_with_failed_first_review(bin_dir.path());
-    std::fs::write(tmp.path().join("README.md"), "# project\n").unwrap();
 
-    let wf = Arc::new(
-        Workflows::open(
-            WorkflowsConfig::new(tmp.path().to_path_buf()),
-            Arc::new(|_, _| {}),
-        )
-        .unwrap(),
-    );
-    let hub = Arc::new(ProviderHub::new(
-        tmp.path().to_path_buf(),
-        Arc::new(AmbientEnv::default()),
-    ));
-
-    let cfg = json!({ "binary": standin.to_string_lossy() });
-    hub.register(
-        "acct-author".into(),
-        ProviderKind::Anthropic,
-        DriverKind::ClaudeAgent,
-        "Author AI".into(),
-        "claude-opus-4-6".into(),
-        cfg.clone(),
-    )
-    .unwrap();
-    hub.register(
-        "acct-reviewer".into(),
-        ProviderKind::Anthropic,
-        DriverKind::ClaudeAgent,
-        "Reviewer AI".into(),
-        "claude-sonnet-4-6".into(),
-        cfg,
-    )
-    .unwrap();
+    let wf = open_wf(tmp.path());
+    let hub = open_test_hub(tmp.path(), &home_dir);
+    register_standin_account(&hub, "acct-author", &standin, "claude-opus-4-6");
+    register_standin_account(&hub, "acct-reviewer", &standin, "claude-sonnet-4-6");
 
     let run_id = "run-10i2-e2e";
     let blk = make_real_text_flow_block(run_id);
@@ -519,39 +552,40 @@ async fn real_text_flow_omitted_reads_review_and_failed_reply_end_to_end() {
         .unwrap();
     }
 
-    // Seed open run via persisted expectation + block (same state as `/runs/start`).
     let exp = PersistedRunExpectation {
         run_id: run_id.to_owned(),
         computer: blk.computer.clone(),
         flow: blk.flow.clone(),
         version: blk.version.clone(),
-        expected_block_number: Some(blk.number),
-        expected_state_json: "{}".to_owned(),
         current_block_json: Some(serde_json::to_string(&blk).unwrap()),
-        last_answer_fingerprint: None,
-        work_key: Some("wk-10i2".to_owned()),
+        reported_block_routes_json: None,
+        run_inputs_json: "{}".to_owned(),
+        reported_state_json: "{}".to_owned(),
+        exhausted_outer_counters_json: "[]".to_owned(),
+        last_server_fingerprint: None,
     };
     wf.blocks_v1_save_expectation_and_block(&exp, Some(&blk), 1, false, false)
+        .unwrap()
         .unwrap();
 
-    let client =
-        BlocksV1Client::with_http_settings("http://127.0.0.1:1", BlocksV1HttpSettings::default())
-            .unwrap();
-    let run_loop = BlocksV1RunLoop::new(
-        wf.clone(),
-        client,
-        RequestAuth::default(),
+    let client = BlocksV1Client::with_http_settings(
+        "http://127.0.0.1:1",
+        None,
         1,
-        RunnerFaults::none(),
-        Arc::new(OsProcesses),
-    );
+        &HttpSettings {
+            allow_insecure_http: true,
+            ..HttpSettings::default()
+        },
+    )
+    .unwrap();
+    let run_loop = BlocksV1RunLoop::with_piece(wf.clone(), client, 1);
 
     let exec = DaemonStepExecutor::new(
         Some(hub.clone()),
         wf.clone(),
-        Some("proj-10i2".to_owned()),
-        Some(tmp.path().to_path_buf()),
         run_id.to_owned(),
+        Some("proj-10i2".to_owned()),
+        Some(run_dir),
     );
     let mut port = DaemonDriverPort::new(wf.blocks_v1_db_path(), Vec::new(), Box::new(exec));
 
@@ -654,8 +688,16 @@ impl StepExecutor for ScriptedExecutor {
         }
     }
 
-    fn answer_question(&mut self, _stage: &Value, _card: &ShownCard) -> CardAnswer {
-        CardAnswer::Person
+    fn answer_question(&mut self, _stage: &Value, card: &ShownCard) -> CardAnswer {
+        person_choice_answer(&card.question_id, "", false)
+    }
+
+    fn run_look_with_text(&mut self, _stage: &Value) -> (Option<String>, String) {
+        (None, "cannot_tell".into())
+    }
+
+    fn run_record(&mut self, _stage: &Value) -> (String, String) {
+        ("recorded".into(), "done".into())
     }
 }
 
@@ -692,13 +734,7 @@ async fn reply_normalization_and_save_error_opens_card_without_restarting() {
     // 2. Save error during commit (e.g. a declared option missing from `routes`) opens a
     // `failed_step` card immediately, and 3 subsequent sweeps wait on that card with 0 new starts.
     let tmp = tempfile::tempdir().unwrap();
-    let wf = Arc::new(
-        Workflows::open(
-            WorkflowsConfig::new(tmp.path().to_path_buf()),
-            Arc::new(|_, _| {}),
-        )
-        .unwrap(),
-    );
+    let wf = open_wf(tmp.path());
     let run_id = "run-10i2-save-err";
     let blk = ServerBlock {
         run_id: run_id.to_owned(),
@@ -738,26 +774,28 @@ async fn reply_normalization_and_save_error_opens_card_without_restarting() {
         computer: blk.computer.clone(),
         flow: blk.flow.clone(),
         version: blk.version.clone(),
-        expected_block_number: Some(blk.number),
-        expected_state_json: "{}".to_owned(),
         current_block_json: Some(serde_json::to_string(&blk).unwrap()),
-        last_answer_fingerprint: None,
-        work_key: Some("wk-save-err".to_owned()),
+        reported_block_routes_json: None,
+        run_inputs_json: "{}".to_owned(),
+        reported_state_json: "{}".to_owned(),
+        exhausted_outer_counters_json: "[]".to_owned(),
+        last_server_fingerprint: None,
     };
     wf.blocks_v1_save_expectation_and_block(&exp, Some(&blk), 1, false, false)
+        .unwrap()
         .unwrap();
 
-    let client =
-        BlocksV1Client::with_http_settings("http://127.0.0.1:1", BlocksV1HttpSettings::default())
-            .unwrap();
-    let run_loop = BlocksV1RunLoop::new(
-        wf.clone(),
-        client,
-        RequestAuth::default(),
+    let client = BlocksV1Client::with_http_settings(
+        "http://127.0.0.1:1",
+        None,
         1,
-        RunnerFaults::none(),
-        Arc::new(OsProcesses),
-    );
+        &HttpSettings {
+            allow_insecure_http: true,
+            ..HttpSettings::default()
+        },
+    )
+    .unwrap();
+    let run_loop = BlocksV1RunLoop::with_piece(wf.clone(), client, 1);
     let calls = Arc::new(AtomicUsize::new(0));
     let exec = ScriptedExecutor {
         calls: calls.clone(),
