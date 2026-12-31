@@ -61,10 +61,11 @@ pub fn handles(method: &str) -> bool {
     )
 }
 
-fn shared_run_loop(
+fn shared_run_loop_with_piece(
     state: &Arc<ServerState>,
     wf: Arc<tamma_workflows::Workflows>,
     base_url: String,
+    piece: u32,
 ) -> Result<Arc<crate::blocks_v1_loop::BlocksV1RunLoop>, RpcError> {
     let active_account = state.brain.as_ref().and_then(|b| b.signed_in_identity());
     let mut map = state
@@ -75,12 +76,9 @@ fn shared_run_loop(
         existing.set_active_account_id(active_account);
         return Ok(existing.clone());
     }
-    let mut client = tamma_brain_client::blocks_v1::BlocksV1Client::new(
-        base_url.clone(),
-        None,
-        SUPPORTED_BLOCKS_V1_PIECE,
-    )
-    .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+    let mut client =
+        tamma_brain_client::blocks_v1::BlocksV1Client::new(base_url.clone(), None, piece)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
     if let Some(brain) = state.brain.clone() {
         client = client.with_auth(RequestAuth {
             bearer_token: None,
@@ -88,10 +86,50 @@ fn shared_run_loop(
             dynamic_auth: Some(Arc::new(BrainDynamicAuth(brain))),
         });
     }
-    let run_loop = Arc::new(crate::blocks_v1_loop::BlocksV1RunLoop::new(wf, client));
+    let run_loop = Arc::new(crate::blocks_v1_loop::BlocksV1RunLoop::with_piece(
+        wf, client, piece,
+    ));
     run_loop.set_active_account_id(active_account);
     map.insert(base_url, run_loop.clone());
     Ok(run_loop)
+}
+
+/// Runs one caretaker sweep across all unresolved starts and open runs for `piece`.
+///
+/// Called by [`spawn_caretaker`] on every sweep interval and by full-stack integration tests.
+pub async fn caretaker_sweep_once_with_piece(
+    state: &Arc<ServerState>,
+    piece: u32,
+) -> Vec<(String, crate::blocks_v1_loop::LoopTickOutcome)> {
+    let (Some(wf), Some(base_url)) = (
+        state.workflows.clone(),
+        state
+            .brain
+            .as_ref()
+            .and_then(|b| b.store().settings().ok().map(|s| s.brain_url)),
+    ) else {
+        return Vec::new();
+    };
+    let Ok(run_loop) = shared_run_loop_with_piece(state, wf.clone(), base_url, piece) else {
+        return Vec::new();
+    };
+    run_loop
+        .drive_open_runs_once(|run_id| {
+            let (project_id, run_folder) = resolve_run_folder(&wf, run_id);
+            let executor = crate::blocks_v1_executor::DaemonStepExecutor::new(
+                state.providers.clone(),
+                wf.clone(),
+                run_id.to_owned(),
+                project_id,
+                run_folder,
+            );
+            crate::blocks_v1_loop::DaemonDriverPort::new(
+                wf.blocks_v1_db_path(),
+                Vec::new(),
+                Box::new(executor),
+            )
+        })
+        .await
 }
 
 /// Spawns the daemon-wide `blocks.v1` caretaker task (U3/U6):
@@ -111,38 +149,13 @@ pub fn spawn_caretaker(state: Arc<ServerState>) {
             if state.shutdown.is_cancelled() {
                 break;
             }
-            let mut any_retry_later = false;
-            if let (Some(wf), Some(base_url)) = (
-                state.workflows.clone(),
-                state
-                    .brain
-                    .as_ref()
-                    .and_then(|b| b.store().settings().ok().map(|s| s.brain_url)),
-            ) {
-                if let Ok(run_loop) = shared_run_loop(&state, wf.clone(), base_url) {
-                    let results = tokio::select! {
-                        () = state.shutdown.cancelled() => break,
-                        res = run_loop.drive_open_runs_once(|run_id| {
-                            let (project_id, run_folder) = resolve_run_folder(&wf, run_id);
-                            let executor = crate::blocks_v1_executor::DaemonStepExecutor::new(
-                                state.providers.clone(),
-                                wf.clone(),
-                                run_id.to_owned(),
-                                project_id,
-                                run_folder,
-                            );
-                            crate::blocks_v1_loop::DaemonDriverPort::new(
-                                wf.blocks_v1_db_path(),
-                                Vec::new(),
-                                Box::new(executor),
-                            )
-                        }) => res,
-                    };
-                    any_retry_later = results.iter().any(|(_, o)| {
-                        matches!(o, crate::blocks_v1_loop::LoopTickOutcome::RetryLater { .. })
-                    });
-                }
-            }
+            let results = tokio::select! {
+                () = state.shutdown.cancelled() => break,
+                res = caretaker_sweep_once_with_piece(&state, SUPPORTED_BLOCKS_V1_PIECE) => res,
+            };
+            let any_retry_later = results.iter().any(|(_, o)| {
+                matches!(o, crate::blocks_v1_loop::LoopTickOutcome::RetryLater { .. })
+            });
             let wait_dur = if any_retry_later {
                 let d = Duration::from_secs(backoff_secs);
                 backoff_secs = (backoff_secs.saturating_mul(2)).min(60);
@@ -234,15 +247,31 @@ pub async fn dispatch(
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
+    dispatch_with_piece(state, method, raw, SUPPORTED_BLOCKS_V1_PIECE, true).await
+}
+
+/// Dispatches a `blocks_v1.*` IPC method with an explicit `piece` gate and background-tick toggle.
+///
+/// Production IPC always calls [`dispatch`] (which passes `SUPPORTED_BLOCKS_V1_PIECE` and
+/// `spawn_bg = true`). Full-stack integration tests pass `piece = 1` while the release switch
+/// remains `0`, and may set `spawn_bg = false` to step deterministically via
+/// [`caretaker_sweep_once_with_piece`].
+pub async fn dispatch_with_piece(
+    state: &Arc<ServerState>,
+    method: &str,
+    raw: Option<Value>,
+    piece: u32,
+    spawn_bg: bool,
+) -> Result<Value, RpcError> {
     if method == "blocks_v1.status" {
         return Ok(json!({
             "form": FORM_NAME,
             "form_version": FORM_VERSION,
-            "supported_piece": SUPPORTED_BLOCKS_V1_PIECE,
-            "enabled": is_piece_enabled(SUPPORTED_BLOCKS_V1_PIECE),
+            "supported_piece": piece,
+            "enabled": is_piece_enabled(piece),
         }));
     }
-    if method == "blocks_v1.start" && !is_piece_enabled(SUPPORTED_BLOCKS_V1_PIECE) {
+    if method == "blocks_v1.start" && !is_piece_enabled(piece) {
         return Err(RpcError::new(
             ErrorCode::InvalidRequest,
             UNSUPPORTED_MESSAGE,
@@ -332,15 +361,17 @@ pub async fn dispatch(
             )
             .map_err(|e| RpcError::new(e.code, e.message))?;
         }
-        let run_loop = shared_run_loop(state, wf.clone(), base_url)?;
+        let run_loop = shared_run_loop_with_piece(state, wf.clone(), base_url, piece)?;
         let outcome = run_loop
             .start_run(&req, &work_key)
             .await
             .map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
-        if matches!(
-            outcome,
-            crate::blocks_v1_loop::LoopTickOutcome::BlockReady { .. }
-        ) {
+        if spawn_bg
+            && matches!(
+                outcome,
+                crate::blocks_v1_loop::LoopTickOutcome::BlockReady { .. }
+            )
+        {
             spawn_drive_tick(state.clone(), run_loop, wf, effective_run_id.clone());
         }
         return Ok(json!({
@@ -404,9 +435,10 @@ pub async fn dispatch(
         }
     }
 
-    // When `SUPPORTED_BLOCKS_V1_PIECE >= 1`, wake the shared run loop after person answers,
+    // When `piece >= 1` and `spawn_bg` is enabled, wake the shared run loop after person answers,
     // messages (W6), stop, or late-no so the run continues driving automatically.
-    if is_piece_enabled(SUPPORTED_BLOCKS_V1_PIECE)
+    if spawn_bg
+        && is_piece_enabled(piece)
         && matches!(
             method,
             "blocks_v1.answer" | "blocks_v1.message" | "blocks_v1.stop" | "blocks_v1.late_no"
@@ -418,7 +450,9 @@ pub async fn dispatch(
                 .as_ref()
                 .and_then(|b| b.store().settings().ok().map(|s| s.brain_url))
             {
-                if let Ok(run_loop) = shared_run_loop(state, wf_for_drive.clone(), base_url) {
+                if let Ok(run_loop) =
+                    shared_run_loop_with_piece(state, wf_for_drive.clone(), base_url, piece)
+                {
                     spawn_drive_tick(state.clone(), run_loop, wf_for_drive, run_id.to_owned());
                 }
             }
