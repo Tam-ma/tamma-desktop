@@ -39,7 +39,7 @@ use super::one_move::{self, global_run_locks, BegunState, OutboundAction};
 use super::open_points;
 use super::open_wish;
 use super::orchestrator_boundary::{self, PersonCardKind};
-use super::pre_start::{PreStartDecision, StartCardButton};
+use super::pre_start::{self, PreStartDecision, StartCardButton};
 use super::refusals;
 use super::restart_recovery::{self, LocalRunState, RestartDecision};
 use super::safety;
