@@ -109,6 +109,14 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             deleted_at TEXT NOT NULL,
             PRIMARY KEY (run_id, file_path)
         );
+        CREATE TABLE IF NOT EXISTS blocks_v1_file_baselines (
+            run_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            existed INTEGER NOT NULL,
+            baseline_text TEXT,
+            recorded_at TEXT NOT NULL,
+            PRIMARY KEY (run_id, file_path)
+        );
         CREATE TABLE IF NOT EXISTS blocks_v1_run_expectations (
             run_id TEXT PRIMARY KEY,
             computer TEXT NOT NULL,
@@ -607,6 +615,95 @@ pub fn is_file_recorded_deleted_by_run(
     Ok(found.is_some())
 }
 
+/// Records the pre-run baseline state of `file_path` for `run_id` (T5: enables `"new"` vs
+/// `"changed"` vs `"deleted"` diffs against pre-run content, including showing what was in a
+/// deleted file before deletion).
+pub fn record_file_baseline_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    file_path: &str,
+    existed: bool,
+    baseline_text: Option<&str>,
+    now: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO blocks_v1_file_baselines (
+            run_id, file_path, existed, baseline_text, recorded_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![run_id, file_path, i64::from(existed), baseline_text, now],
+    )?;
+    Ok(())
+}
+
+/// Records the pre-run baseline state of `file_path` for `run_id` under the per-run lock.
+pub fn record_file_baseline(
+    conn: &mut Connection,
+    run_id: &str,
+    file_path: &str,
+    existed: bool,
+    baseline_text: Option<&str>,
+    now: &str,
+) -> Result<()> {
+    global_run_locks().with_lock(run_id, || -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        record_file_baseline_in_tx(&tx, run_id, file_path, existed, baseline_text, now)?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+fn load_file_baseline(
+    conn: &Connection,
+    run_id: &str,
+    file_path: &str,
+) -> Result<Option<(bool, Option<String>)>> {
+    let row: Option<(i64, Option<String>)> = conn
+        .query_row(
+            "SELECT existed, baseline_text FROM blocks_v1_file_baselines
+             WHERE run_id = ?1 AND file_path = ?2",
+            params![run_id, file_path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(ex, txt)| (ex != 0, txt)))
+}
+
+/// Computes a compact unified-style line diff between `before` and `after` (T5) so long files
+/// with a small edit show only the changed lines plus 1 line of surrounding context instead of
+/// dumping the whole file inline.
+pub fn compute_unified_line_diff(before: &str, after: &str) -> String {
+    let a: Vec<&str> = before.lines().collect();
+    let b: Vec<&str> = after.lines().collect();
+    if a == b {
+        return String::new();
+    }
+    // Trim common prefix and suffix lines to focus on the changed region.
+    let mut prefix = 0usize;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut a_end = a.len();
+    let mut b_end = b.len();
+    while a_end > prefix && b_end > prefix && a[a_end - 1] == b[b_end - 1] {
+        a_end -= 1;
+        b_end -= 1;
+    }
+    let mut out = Vec::new();
+    if prefix > 0 {
+        out.push(format!(" {}", a[prefix - 1]));
+    }
+    for line in &a[prefix..a_end] {
+        out.push(format!("-{line}"));
+    }
+    for line in &b[prefix..b_end] {
+        out.push(format!("+{line}"));
+    }
+    if a_end < a.len() {
+        out.push(format!(" {}", a[a_end]));
+    }
+    out.join("\n")
+}
+
 /// Durable server-answer expectation record persisted alongside each accepted block/report (R1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedRunExpectation {
@@ -801,6 +898,7 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
         let cleaned_path = safety::scan_and_clean(file_path, private_values)
             .map_err(|e| WorkflowError::invalid(e.reason))?
             .text;
+        let baseline = load_file_baseline(conn, run_id, file_path)?;
         match std::fs::read(Path::new(file_path)) {
             Ok(bytes) => {
                 ver_sum = ver_sum.saturating_add(1);
@@ -810,6 +908,21 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                         let cleaned_text = safety::scan_and_clean(text, private_values)
                             .map_err(|e| WorkflowError::invalid(e.reason))?
                             .text;
+                        let (file_state, diff_text) = match &baseline {
+                            Some((false, _)) => {
+                                ("new", compute_unified_line_diff("", &cleaned_text))
+                            }
+                            Some((true, Some(base_raw))) => {
+                                let cleaned_base = safety::scan_and_clean(base_raw, private_values)
+                                    .map_err(|e| WorkflowError::invalid(e.reason))?
+                                    .text;
+                                (
+                                    "changed",
+                                    compute_unified_line_diff(&cleaned_base, &cleaned_text),
+                                )
+                            }
+                            _ => ("changed", compute_unified_line_diff("", &cleaned_text)),
+                        };
                         digest_input.push_str("file:");
                         digest_input.push_str(file_path);
                         digest_input.push_str(":text:");
@@ -817,10 +930,10 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                         digest_input.push('\n');
                         changed_files.push(json!({
                             "path": cleaned_path,
-                            "state": "modified",
+                            "state": file_state,
+                            "diff": diff_text,
                             "content": cleaned_text,
                             "sha256": sha,
-                            "diff_link": format!("diff://{cleaned_path}"),
                         }));
                     }
                     Err(_) => {
@@ -835,7 +948,6 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                             "size_bytes": bytes.len(),
                             "sha256": sha,
                             "summary": format!("Binary file ({} bytes)", bytes.len()),
-                            "diff_link": format!("diff://{cleaned_path}"),
                         }));
                     }
                 }
@@ -852,6 +964,15 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                 if !parent_exists || !deleted_by_run {
                     return Ok(None);
                 }
+                let deleted_diff = match &baseline {
+                    Some((true, Some(base_raw))) => {
+                        let cleaned_base = safety::scan_and_clean(base_raw, private_values)
+                            .map_err(|e| WorkflowError::invalid(e.reason))?
+                            .text;
+                        compute_unified_line_diff(&cleaned_base, "")
+                    }
+                    _ => String::new(),
+                };
                 ver_sum = ver_sum.saturating_add(1);
                 digest_input.push_str("file:");
                 digest_input.push_str(file_path);
@@ -859,8 +980,8 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                 changed_files.push(json!({
                     "path": cleaned_path,
                     "state": "deleted",
+                    "diff": deleted_diff,
                     "summary": "Deleted",
-                    "diff_link": format!("diff://{cleaned_path}"),
                 }));
             }
             Err(_) => return Ok(None),
@@ -990,6 +1111,24 @@ pub fn persist_open_card_on_conn(
     private_values: &[String],
     now: &str,
 ) -> Result<String> {
+    persist_open_card_on_conn_with_faults(
+        conn,
+        spec,
+        private_values,
+        super::runner::RunnerFaults::none(),
+        now,
+    )
+}
+
+/// Internal variant supporting test-only [`super::runner::RunnerFaults`] for rule-removal
+/// mutation proofs (T4). Production paths always use [`persist_open_card_on_conn`].
+pub(crate) fn persist_open_card_on_conn_with_faults(
+    conn: &mut Connection,
+    spec: OpenCardSpec,
+    private_values: &[String],
+    faults: super::runner::RunnerFaults,
+    now: &str,
+) -> Result<String> {
     let live_open_points: Vec<StoredOpenPointSnapshot> =
         open_points::list_points(conn, &spec.run_id)?
             .into_iter()
@@ -1009,7 +1148,12 @@ pub fn persist_open_card_on_conn(
     )?;
     let (shown_version, shown_digest, effective_showable, snap_changed_files) = match live_snap {
         Some((v, d, cf)) => (v, d, spec.work_showable, cf),
-        None => (0, String::new(), false, Vec::new()),
+        None => (
+            0,
+            String::new(),
+            faults.skip_unshowable_yes_strip,
+            Vec::new(),
+        ),
     };
     let prev_drv_opt = driver::load_driver_state(conn, &spec.run_id)?;
     let card_block_number = prev_drv_opt.as_ref().map(|s| s.block_number).unwrap_or(0);
@@ -2811,6 +2955,14 @@ impl Workflows {
                                  WHERE run_id = ?1 AND subject_key = ?2 AND kind = 'part'",
                                 params![saved_card.run_id, saved_card.step_id, now],
                             )?;
+                            // T6: reset `__partial__:<step>` when the part is taken so a future
+                            // revisit to this step gets its fresh automatic retry.
+                            step_progress::reset_step_tries_in_tx(
+                                &tx,
+                                &saved_card.run_id,
+                                &format!("__partial__:{}", saved_card.step_id),
+                                &now,
+                            )?;
                             driver::save_driver_state_in_tx(&tx, &next_st, &now)?;
                             ("action_applied", 1)
                         }
@@ -3700,6 +3852,20 @@ impl Workflows {
         self.with_conn_mut(|conn| record_run_deleted_file(conn, run_id, step_id, file_path, &now))
     }
 
+    /// Records the pre-run baseline state of `file_path` for `run_id` (T5).
+    pub fn blocks_v1_record_file_baseline(
+        &self,
+        run_id: &str,
+        file_path: &str,
+        existed: bool,
+        baseline_text: Option<&str>,
+    ) -> Result<()> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            record_file_baseline(conn, run_id, file_path, existed, baseline_text, &now)
+        })
+    }
+
     /// Executes one interactive step of `block` through `BlockDriver::step_once_interactive` and
     /// persists any authoritative app card (R2) if the step stops on a person decision. Returns
     /// `(outcome, persisted_app_card_id)`.
@@ -3713,14 +3879,34 @@ impl Workflows {
         where_checked_this_session: bool,
         old_ai_confirmed_gone: bool,
     ) -> Result<(DriverOutcome, Option<String>)> {
+        self.blocks_v1_step_block_with_faults(
+            block,
+            port,
+            tracked_files,
+            supported_piece,
+            super::runner::RunnerFaults::none(),
+            where_checked_this_session,
+            old_ai_confirmed_gone,
+        )
+    }
+
+    /// Variant accepting test-only [`super::runner::RunnerFaults`] for rule-removal mutation
+    /// verification (T4). Production callers always use [`Self::blocks_v1_step_block`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn blocks_v1_step_block_with_faults<P: driver::DriverPort>(
+        &self,
+        block: &ServerBlock,
+        port: &mut P,
+        tracked_files: &[String],
+        supported_piece: u32,
+        faults: super::runner::RunnerFaults,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+    ) -> Result<(DriverOutcome, Option<String>)> {
         let now = now_iso();
         let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
-            let mut drv = BlockDriver::with_piece_and_faults(
-                conn,
-                supported_piece,
-                super::runner::RunnerFaults::none(),
-            );
+            let mut drv = BlockDriver::with_piece_and_faults(conn, supported_piece, faults);
             let mut st = match drv.init_or_resume_block(block, &now)? {
                 Ok(s) => s,
                 Err(outcome) => {

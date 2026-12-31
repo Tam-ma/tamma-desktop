@@ -28,7 +28,7 @@ use tamma_workflows::blocks_v1::driver::{DriverOutcome, DriverPort, ServerBlock}
 use tamma_workflows::blocks_v1::one_move::{self, OutboundAction};
 use tamma_workflows::blocks_v1::pre_start::PreStartInput;
 use tamma_workflows::blocks_v1::restart_recovery::RestartDecision;
-use tamma_workflows::blocks_v1::runner::AiStepReply;
+use tamma_workflows::blocks_v1::runner::{AiStepReply, RunnerFaults};
 use tamma_workflows::blocks_v1::service_ipc::{
     compute_live_work_snapshot_readonly, PersistedRunExpectation,
 };
@@ -361,6 +361,7 @@ pub struct BlocksV1RunLoop {
     wf: Arc<Workflows>,
     client: BlocksV1Client,
     supported_piece: u32,
+    faults: RunnerFaults,
     run_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     where_checked_runs: Mutex<HashSet<String>>,
 }
@@ -374,10 +375,22 @@ impl BlocksV1RunLoop {
     /// Constructor with explicit `supported_piece` (used by tests while production
     /// `SUPPORTED_BLOCKS_V1_PIECE` stays `0`).
     pub fn with_piece(wf: Arc<Workflows>, client: BlocksV1Client, supported_piece: u32) -> Self {
+        Self::with_piece_and_faults(wf, client, supported_piece, RunnerFaults::none())
+    }
+
+    /// Constructor with explicit `supported_piece` and test-only [`RunnerFaults`] for rule-removal
+    /// mutation verification (T4).
+    pub fn with_piece_and_faults(
+        wf: Arc<Workflows>,
+        client: BlocksV1Client,
+        supported_piece: u32,
+        faults: RunnerFaults,
+    ) -> Self {
         Self {
             wf,
             client,
             supported_piece,
+            faults,
             run_locks: Mutex::new(HashMap::new()),
             where_checked_runs: Mutex::new(HashSet::new()),
         }
@@ -572,7 +585,7 @@ impl BlocksV1RunLoop {
         let mut local = expectation_from_persisted(&persisted_exp);
 
         // 1. After a restart (fresh `BlocksV1RunLoop` instance), ALWAYS check `where` first.
-        if !self.is_where_checked(run_id) {
+        if !self.is_where_checked(run_id) && !self.faults.skip_where_check_after_restart {
             let where_req = RunsWhereRequest {
                 run_id: run_id.to_owned(),
             };
@@ -737,7 +750,9 @@ impl BlocksV1RunLoop {
                 }
             }
             OutboundAction::HoldForLateNoCard => {
-                return Ok(LoopTickOutcome::WaitingForCard { card_id: None });
+                if !self.faults.skip_late_no_hold {
+                    return Ok(LoopTickOutcome::WaitingForCard { card_id: None });
+                }
             }
             OutboundAction::SendSavedReport(_) | OutboundAction::SendStoppedReport => {
                 let block_id = persisted_exp
@@ -913,11 +928,12 @@ impl BlocksV1RunLoop {
         let tracked = port.default_tracked_files.clone();
         let (outcome, persisted_card_id) = self
             .wf
-            .blocks_v1_step_block(
+            .blocks_v1_step_block_with_faults(
                 &block,
                 port,
                 &tracked,
                 self.supported_piece,
+                self.faults,
                 true,
                 old_ai_confirmed_gone,
             )

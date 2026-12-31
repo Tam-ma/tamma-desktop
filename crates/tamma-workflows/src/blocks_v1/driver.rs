@@ -1368,8 +1368,8 @@ impl<'a> BlockDriver<'a> {
             private_values,
         )?;
         let tracked_files_readable = single_snapshot.is_some();
-        let work_showable_for_stage =
-            port.work_is_showable(&block.run_id, stage) && tracked_files_readable;
+        let work_showable_for_stage = self.faults.skip_unshowable_yes_strip
+            || (port.work_is_showable(&block.run_id, stage) && tracked_files_readable);
 
         // M5 + Item 11: check for an already-open matching card BEFORE re-asking Level or the
         // Orchestrator, so an open card is returned immediately without re-invoking the AI.
@@ -1656,7 +1656,7 @@ impl<'a> BlockDriver<'a> {
             .map_err(|e| WorkflowError::invalid(format!("serialize block: {e}")))?;
         let display_json = cleaned_display.to_string();
 
-        super::service_ipc::persist_open_card_on_conn(
+        super::service_ipc::persist_open_card_on_conn_with_faults(
             self.conn,
             super::service_ipc::OpenCardSpec {
                 card_id: card_id.clone(),
@@ -1676,6 +1676,7 @@ impl<'a> BlockDriver<'a> {
                 card_display_json: Some(display_json),
             },
             private_values,
+            self.faults,
             now,
         )?;
         Ok(DriverOutcome::WaitingForCard {

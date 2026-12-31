@@ -39,11 +39,11 @@ export interface BlocksV1WorkItem {
 
 export interface BlocksV1ChangedFile {
   path: string;
-  state: 'modified' | 'deleted' | 'binary';
+  state: 'new' | 'changed' | 'modified' | 'deleted' | 'binary';
+  diff?: string;
   content?: string;
   summary?: string;
   sizeBytes?: number;
-  diffLink?: string;
 }
 
 export interface BlocksV1CardOption {

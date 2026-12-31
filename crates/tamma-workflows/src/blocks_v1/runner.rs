@@ -48,6 +48,16 @@ pub struct RunnerFaults {
     /// Planted fault: commits step result/answer/note BEFORE saving driver state (and aborts
     /// before the second write) so crash-recovery tests catch non-atomic step transitions.
     pub split_driver_state_write: bool,
+    /// Planted fault (T4): skips the `where_checked_this_session` check in `pre_step_gate`.
+    pub skip_where_check_after_restart: bool,
+    /// Planted fault (T4): skips stripping `yes` buttons when work is unshowable.
+    pub skip_unshowable_yes_strip: bool,
+    /// Planted fault (T4): skips the partial-result auto-retry cap and marks partial work done.
+    pub skip_partial_retry_cap: bool,
+    /// Planted fault (T4): ignores open points when finishing a block as done.
+    pub skip_open_point_block: bool,
+    /// Planted fault (T4): ignores `late_no_hold` in `pre_step_gate`.
+    pub skip_late_no_hold: bool,
 }
 
 impl RunnerFaults {
@@ -60,6 +70,11 @@ impl RunnerFaults {
             leak_private_text_on_wire: false,
             send_report_before_persisting_in_flight: false,
             split_driver_state_write: false,
+            skip_where_check_after_restart: false,
+            skip_unshowable_yes_strip: false,
+            skip_partial_retry_cap: false,
+            skip_open_point_block: false,
+            skip_late_no_hold: false,
         }
     }
 }
@@ -254,9 +269,11 @@ impl<'a> BlockRunner<'a> {
                 )));
             }
             one_move::OutboundAction::HoldForLateNoCard => {
-                return Ok(Some(RunnerStepOutcome::BlockedByGate(
-                    RestartDecision::WaitForLateNoCard,
-                )));
+                if !self.faults.skip_late_no_hold {
+                    return Ok(Some(RunnerStepOutcome::BlockedByGate(
+                        RestartDecision::WaitForLateNoCard,
+                    )));
+                }
             }
             one_move::OutboundAction::SendSavedReport(report_json) => {
                 self.observed.push(ObservedEvent::RestartObserved {
@@ -283,11 +300,13 @@ impl<'a> BlockRunner<'a> {
             )));
         }
 
+        let effective_where_checked =
+            where_checked_this_session || self.faults.skip_where_check_after_restart;
         let decision = restart_recovery::decide_after_restart(
             self.conn,
             run_id,
             server_caps,
-            where_checked_this_session,
+            effective_where_checked,
             old_ai_confirmed_gone,
         )?;
         if decision != RestartDecision::ContinueRun {
@@ -592,13 +611,36 @@ impl<'a> BlockRunner<'a> {
                             ],
                         )?;
                         let partial_try_key = format!("__partial__:{}", pre_start_input.step_id);
+                        // T6: reset the partial retry counter when the step receives a NEW
+                        // version of its input work (different brief SHA-256), while leaving it
+                        // intact on plain "Try again" with the same input.
+                        let brief_sha = safety::sha256_hex(scrubbed_brief.as_bytes());
+                        let prev_brief_sha: Option<String> =
+                            rusqlite::OptionalExtension::optional(tx.query_row(
+                                "SELECT last_failed_reason FROM blocks_v1_step_tries
+                                 WHERE run_id = ?1 AND step_id = ?2",
+                                params![run_id, partial_try_key],
+                                |r| r.get(0),
+                            ))?
+                            .flatten();
+                        if prev_brief_sha
+                            .as_deref()
+                            .is_some_and(|prev| prev != brief_sha)
+                        {
+                            step_progress::reset_step_tries_in_tx(
+                                &tx,
+                                run_id,
+                                &partial_try_key,
+                                now,
+                            )?;
+                        }
                         let attempt = step_progress::record_step_try_with_reason_in_tx(
                             &tx,
                             run_id,
                             &partial_try_key,
                             None,
                             Some(true),
-                            Some("step made only a part"),
+                            Some(&brief_sha),
                             2,
                             now,
                         )?;
@@ -614,6 +656,9 @@ impl<'a> BlockRunner<'a> {
                     } => (try_count, cap_reached),
                     TryAttemptOutcome::ProgressRecorded { try_count } => (try_count, false),
                 };
+                if self.faults.skip_partial_retry_cap {
+                    return Ok(RunnerStepOutcome::StepSaved { saved });
+                }
                 Ok(RunnerStepOutcome::StepPartialRetryOrCard {
                     saved,
                     try_count,
@@ -871,7 +916,10 @@ impl<'a> BlockRunner<'a> {
             .map(|s| s.step_id)
             .collect();
 
-        if meta.ends_as_done && !open_points::can_report_finished(self.conn, run_id, true) {
+        if !self.faults.skip_open_point_block
+            && meta.ends_as_done
+            && !open_points::can_report_finished(self.conn, run_id, true)
+        {
             let open_point_ids: Vec<String> = open_points::list_points(self.conn, run_id)
                 .unwrap_or_default()
                 .into_iter()
