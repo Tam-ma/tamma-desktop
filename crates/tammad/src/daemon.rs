@@ -944,6 +944,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         let connected = server_state.flow_store_connected.clone();
         hosted.on_online(Arc::new(move || connected.notify_one()));
     }
+    crate::ipc::blocks_v1::spawn_caretaker(server_state.clone());
     // The public device id (no keychain read): an installation that has never made one has
     // none to register yet.
     if let Some(device_id) = server_state.brain.as_ref().and_then(|b| b.device_id()) {

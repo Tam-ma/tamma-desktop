@@ -6,9 +6,11 @@
 //! `UNSUPPORTED_MESSAGE` so no `blocks.v1` flow can start prematurely.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use tamma_brain_client::blocks_v1::{DynamicRequestAuth, RequestAuth};
 use tamma_core::ErrorCode;
 use tamma_workflows::blocks_v1::{
     FORM_NAME, FORM_VERSION, SUPPORTED_BLOCKS_V1_PIECE, UNSUPPORTED_MESSAGE,
@@ -16,6 +18,33 @@ use tamma_workflows::blocks_v1::{
 
 use super::router::ServerState;
 use super::rpc::RpcError;
+
+/// Dynamic per-request auth provider backed by `BrainService` (U7): fetches a fresh seat Bearer
+/// token and signs a fresh `(method, path)`-bound DPoP proof on every HTTP call. Returning `None`
+/// signals signed-out (`ReauthRequired`, waiting, never ending the run).
+struct BrainDynamicAuth(Arc<tamma_brain_client::BrainService>);
+
+impl DynamicRequestAuth for BrainDynamicAuth {
+    fn auth_headers<'a>(
+        &'a self,
+        method: &'a str,
+        path: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<(String, String)>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let bearer = self.0.seat_bearer().await.ok()?;
+            let device = self.0.device().ok()?;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
+                .unwrap_or(0);
+            let proof = device
+                .sign_dpop(method, path, bearer.as_str(), now_ms, None)
+                .ok()?;
+            Some((bearer.as_str().to_owned(), proof))
+        })
+    }
+}
 
 const fn is_piece_enabled(piece: u32) -> bool {
     piece >= 1
@@ -49,15 +78,89 @@ fn shared_run_loop(
     if let Some(existing) = map.get(&base_url) {
         return Ok(existing.clone());
     }
-    let client = tamma_brain_client::blocks_v1::BlocksV1Client::new(
+    let mut client = tamma_brain_client::blocks_v1::BlocksV1Client::new(
         base_url.clone(),
         None,
         SUPPORTED_BLOCKS_V1_PIECE,
     )
     .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+    if let Some(brain) = state.brain.clone() {
+        client = client.with_auth(RequestAuth {
+            bearer_token: None,
+            dpop_signer: None,
+            dynamic_auth: Some(Arc::new(BrainDynamicAuth(brain))),
+        });
+    }
     let run_loop = Arc::new(crate::blocks_v1_loop::BlocksV1RunLoop::new(wf, client));
     map.insert(base_url, run_loop.clone());
     Ok(run_loop)
+}
+
+/// Spawns the daemon-wide `blocks.v1` caretaker task (U3/U6):
+/// - On daemon startup, retries any unresolved sent starts (with the exact same `run_id`) and
+///   drives all open runs (`where` first).
+/// - On `RetryLater` (no network, 429, 503, 426, signed out), retries with growing backoff
+///   (capped at 60s, never ending a run on timeout) OR wakes immediately when
+///   `state.flow_store_connected` fires (sign-in / connection back).
+/// - Exits cleanly on `state.shutdown`.
+pub fn spawn_caretaker(state: Arc<ServerState>) {
+    if !is_piece_enabled(SUPPORTED_BLOCKS_V1_PIECE) {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut backoff_secs: u64 = 1;
+        loop {
+            if state.shutdown.is_cancelled() {
+                break;
+            }
+            let mut any_retry_later = false;
+            if let (Some(wf), Some(base_url)) = (
+                state.workflows.clone(),
+                state
+                    .brain
+                    .as_ref()
+                    .and_then(|b| b.store().settings().ok().map(|s| s.brain_url)),
+            ) {
+                if let Ok(run_loop) = shared_run_loop(&state, wf.clone(), base_url) {
+                    let results = run_loop
+                        .drive_open_runs_once(|run_id| {
+                            let (project_id, run_folder) = resolve_run_folder(&wf, run_id);
+                            let executor = crate::blocks_v1_executor::DaemonStepExecutor::new(
+                                state.providers.clone(),
+                                wf.clone(),
+                                run_id.to_owned(),
+                                project_id,
+                                run_folder,
+                            );
+                            crate::blocks_v1_loop::DaemonDriverPort::new(
+                                wf.blocks_v1_db_path(),
+                                Vec::new(),
+                                Box::new(executor),
+                            )
+                        })
+                        .await;
+                    any_retry_later = results.iter().any(|(_, o)| {
+                        matches!(o, crate::blocks_v1_loop::LoopTickOutcome::RetryLater { .. })
+                    });
+                }
+            }
+            let wait_dur = if any_retry_later {
+                let d = Duration::from_secs(backoff_secs);
+                backoff_secs = (backoff_secs.saturating_mul(2)).min(60);
+                d
+            } else {
+                backoff_secs = 1;
+                Duration::from_secs(30)
+            };
+            tokio::select! {
+                () = state.shutdown.cancelled() => break,
+                () = state.flow_store_connected.notified() => {
+                    backoff_secs = 1;
+                }
+                () = tokio::time::sleep(wait_dur) => {}
+            }
+        }
+    });
 }
 
 fn resolve_run_folder(
@@ -180,7 +283,9 @@ pub async fn dispatch(
         let work_key = params
             .get("work_key")
             .and_then(Value::as_str)
-            .unwrap_or(&flow)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| RpcError::new(ErrorCode::InvalidRequest, "missing `work_key`"))?
             .to_owned();
         let inputs = params.get("inputs").cloned().unwrap_or_else(|| json!({}));
         let base_url = params
@@ -199,9 +304,14 @@ pub async fn dispatch(
                     "Tamma AI server is not configured for blocks.v1",
                 )
             })?;
+        // U6: if an unresolved start already exists for `(work_key, flow)`, reuse its exact
+        // `run_id` rather than failing with a duplicate-start error.
+        let effective_run_id = wf
+            .blocks_v1_record_start_sent_with_request(&work_key, &flow, &run_id, None)
+            .map_err(|e| RpcError::new(e.code, e.message))?;
         let run_loop = shared_run_loop(state, wf.clone(), base_url)?;
         let req = tamma_brain_client::blocks_v1::RunsStartRequest {
-            run_id: run_id.clone(),
+            run_id: effective_run_id.clone(),
             computer,
             flow,
             inputs,
@@ -214,10 +324,10 @@ pub async fn dispatch(
             outcome,
             crate::blocks_v1_loop::LoopTickOutcome::BlockReady { .. }
         ) {
-            spawn_drive_tick(state.clone(), run_loop, wf, run_id.clone());
+            spawn_drive_tick(state.clone(), run_loop, wf, effective_run_id.clone());
         }
         return Ok(json!({
-            "run_id": run_id,
+            "run_id": effective_run_id,
             "outcome": format!("{outcome:?}"),
         }));
     }

@@ -7208,6 +7208,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
+      "site": "let _ = conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
       "function": "handle_server_capability_change",
       "kind": "durable_state",
       "site": "tx.execute("
@@ -7233,6 +7241,14 @@
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
       "function": "record_start_sent",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
+      "function": "record_start_sent_with_request",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7277,7 +7293,7 @@
       "site": "conn.execute("
     },
     {
-      "count": 12,
+      "count": 13,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "blocks_v1_answer",

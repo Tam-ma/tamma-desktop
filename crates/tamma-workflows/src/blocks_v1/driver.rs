@@ -1933,9 +1933,12 @@ impl<'a> BlockDriver<'a> {
             tracked_files,
             private_values,
         )?;
-        let tracked_files_readable = single_snapshot.is_some();
+        let tracked_files_showable = single_snapshot.as_ref().is_some_and(|(_, _, cf)| {
+            !cf.iter()
+                .any(|f| f.get("state").and_then(Value::as_str) == Some("binary"))
+        });
         let work_showable_for_stage = self.faults.skip_unshowable_yes_strip
-            || (port.work_is_showable(&block.run_id, stage) && tracked_files_readable);
+            || (port.work_is_showable(&block.run_id, stage) && tracked_files_showable);
 
         // M5 + Item 11: check for an already-open matching card BEFORE re-asking Level or the
         // Orchestrator, so an open card is returned immediately without re-invoking the AI.

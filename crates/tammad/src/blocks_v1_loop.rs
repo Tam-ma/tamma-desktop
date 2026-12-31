@@ -441,6 +441,7 @@ pub struct BlocksV1RunLoop {
     run_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     where_checked_runs: Mutex<HashSet<String>>,
     active_cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    waiting_reasons: Mutex<HashMap<String, String>>,
 }
 
 struct ActiveCancelGuard {
@@ -497,6 +498,31 @@ impl BlocksV1RunLoop {
             run_locks: Mutex::new(HashMap::new()),
             where_checked_runs: Mutex::new(HashSet::new()),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
+            waiting_reasons: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns the current transient wait reason (e.g. network / sign-in / 429) for `run_id`, if any (U3).
+    pub fn waiting_reason(&self, run_id: &str) -> Option<String> {
+        self.waiting_reasons
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(run_id)
+            .cloned()
+    }
+
+    fn set_waiting_reason(&self, run_id: &str, reason: Option<String>) {
+        let mut map = self
+            .waiting_reasons
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match reason {
+            Some(r) => {
+                map.insert(run_id.to_owned(), r);
+            }
+            None => {
+                map.remove(run_id);
+            }
         }
     }
 
@@ -552,9 +578,22 @@ impl BlocksV1RunLoop {
             .wf
             .blocks_v1_was_start_ever_sent(&req.run_id)
             .map_err(|e| e.message)?;
-        self.wf
-            .blocks_v1_record_start_sent(work_key, &req.flow, &req.run_id)
+        let req_json =
+            serde_json::to_string(req).map_err(|e| format!("serialize start request: {e}"))?;
+        let effective_run_id = self
+            .wf
+            .blocks_v1_record_start_sent_with_request(
+                work_key,
+                &req.flow,
+                &req.run_id,
+                Some(&req_json),
+            )
             .map_err(|e| e.message)?;
+        if effective_run_id != req.run_id {
+            return Ok(LoopTickOutcome::RetryLater {
+                reason: format!("start already pending for run `{effective_run_id}`"),
+            });
+        }
 
         let mut local = LocalRunExpectation::default();
         if let Some(obj) = req.inputs.as_object() {
@@ -596,6 +635,19 @@ impl BlocksV1RunLoop {
                         })
                     }
                     Err((DriverOutcome::ValidationRejected { message, .. }, _)) => {
+                        let _ = self.wf.blocks_v1_mark_broken_form_ended(
+                            &req.run_id,
+                            &req.computer,
+                            &blk.flow,
+                            &blk.version,
+                            &message,
+                        );
+                        let _ = self
+                            .client
+                            .end_run(&RunsEndRequest {
+                                run_id: req.run_id.clone(),
+                            })
+                            .await;
                         Ok(LoopTickOutcome::Refused { reason: message })
                     }
                     Err((
@@ -671,13 +723,22 @@ impl BlocksV1RunLoop {
                         .wf
                         .blocks_v1_clear_sent_start(work_key, &req.flow, &req.run_id);
                 }
-                Ok(LoopTickOutcome::Refused {
-                    reason: "server refused start".to_owned(),
-                })
+                let reason = "server refused start".to_owned();
+                let _ = self.wf.blocks_v1_record_refusal_card(
+                    &req.run_id,
+                    &req.computer,
+                    &req.flow,
+                    "",
+                    &reason,
+                    None,
+                );
+                Ok(LoopTickOutcome::Refused { reason })
             }
-            Err(RunsStartCheckedErr::Start(other)) => Ok(LoopTickOutcome::RetryLater {
-                reason: format!("start deferred: {other:?}"),
-            }),
+            Err(RunsStartCheckedErr::Start(other)) => {
+                let reason = format!("start deferred: {other:?}");
+                self.set_waiting_reason(&req.run_id, Some(reason.clone()));
+                Ok(LoopTickOutcome::RetryLater { reason })
+            }
         }
     }
 
@@ -703,14 +764,28 @@ impl BlocksV1RunLoop {
             .ok_or_else(|| format!("no persisted expectation for run `{run_id}`"))?;
         let mut local = expectation_from_persisted(&persisted_exp);
 
-        // 1. After a restart (fresh `BlocksV1RunLoop` instance), ALWAYS check `where` first.
+        // 1. After a restart (fresh `BlocksV1RunLoop` instance), ALWAYS check `where` first,
+        // passing any saved pending report so counter resets from an already-accepted report are
+        // validated and applied identically to 409 recovery (U5).
         if !self.is_where_checked(run_id) && !self.faults.skip_where_check_after_restart {
             let where_req = RunsWhereRequest {
                 run_id: run_id.to_owned(),
             };
+            let move_before_where = self
+                .wf
+                .blocks_v1_load_move_state(run_id)
+                .map_err(|e| e.message)?;
+            let pending_report_req: Option<RunsReportRequest> = move_before_where
+                .pending_report
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<RunsReportRequest>(raw).ok());
             match self
                 .client
-                .where_is_run_checked(&where_req, &mut local)
+                .where_is_run_checked_with_pending_report(
+                    &where_req,
+                    &mut local,
+                    pending_report_req.as_ref(),
+                )
                 .await
             {
                 CheckedServerOutcome::Accepted {
@@ -1015,6 +1090,14 @@ impl BlocksV1RunLoop {
                         self.wf
                             .blocks_v1_on_report_clearly_refused(run_id)
                             .map_err(|e| e.message)?;
+                        let _ = self.wf.blocks_v1_record_refusal_card(
+                            run_id,
+                            &persisted_exp.computer,
+                            &persisted_exp.flow,
+                            &persisted_exp.version,
+                            &format!("Server refused report: {code}"),
+                            persisted_exp.current_block_json.clone(),
+                        );
                         return Ok(LoopTickOutcome::Refused { reason: code });
                     }
                     CheckedServerOutcome::Call(other) => {
@@ -1224,11 +1307,38 @@ impl BlocksV1RunLoop {
                 ),
             }),
             DriverOutcome::ValidationRejected { message, .. } => {
+                let _ = self.wf.blocks_v1_mark_broken_form_ended(
+                    run_id,
+                    &persisted_exp.computer,
+                    &persisted_exp.flow,
+                    &persisted_exp.version,
+                    &message,
+                );
+                let _ = self
+                    .client
+                    .end_run(&RunsEndRequest {
+                        run_id: run_id.to_owned(),
+                    })
+                    .await;
                 Ok(LoopTickOutcome::Refused { reason: message })
             }
-            DriverOutcome::UnsupportedStepKind { kind } => Ok(LoopTickOutcome::Refused {
-                reason: format!("unsupported step kind `{kind}`"),
-            }),
+            DriverOutcome::UnsupportedStepKind { kind } => {
+                let reason = format!("unsupported step kind `{kind}`");
+                let _ = self.wf.blocks_v1_mark_broken_form_ended(
+                    run_id,
+                    &persisted_exp.computer,
+                    &persisted_exp.flow,
+                    &persisted_exp.version,
+                    &reason,
+                );
+                let _ = self
+                    .client
+                    .end_run(&RunsEndRequest {
+                        run_id: run_id.to_owned(),
+                    })
+                    .await;
+                Ok(LoopTickOutcome::Refused { reason })
+            }
             other => Ok(LoopTickOutcome::RetryLater {
                 reason: format!("step yielded {other:?}"),
             }),
@@ -1249,13 +1359,66 @@ impl BlocksV1RunLoop {
         };
         for _ in 0..max_ticks {
             last = self.tick_run(run_id, port, old_ai_confirmed_gone).await?;
-            match last {
+            match &last {
+                LoopTickOutcome::RetryLater { reason } => {
+                    self.set_waiting_reason(run_id, Some(reason.clone()));
+                    return Ok(last);
+                }
                 LoopTickOutcome::BlockReady { .. }
                 | LoopTickOutcome::Stepped { .. }
-                | LoopTickOutcome::ReportSaved { .. } => continue,
-                _ => return Ok(last),
+                | LoopTickOutcome::ReportSaved { .. } => {
+                    self.set_waiting_reason(run_id, None);
+                    continue;
+                }
+                _ => {
+                    self.set_waiting_reason(run_id, None);
+                    return Ok(last);
+                }
             }
         }
         Ok(last)
+    }
+
+    /// Retries all unresolved sent starts whose HTTP answer was lost using the EXACT SAME saved
+    /// `run_id` and request payload (U6).
+    pub async fn retry_pending_starts(&self) -> Vec<(String, LoopTickOutcome)> {
+        let Ok(pending) = self.wf.blocks_v1_list_pending_sent_starts() else {
+            return Vec::new();
+        };
+        let mut results = Vec::new();
+        for entry in pending {
+            let Some(raw) = entry.request_json.as_deref() else {
+                continue;
+            };
+            let Ok(req) = serde_json::from_str::<RunsStartRequest>(raw) else {
+                continue;
+            };
+            if let Ok(outcome) = self.start_run(&req, &entry.work_key).await {
+                results.push((entry.run_id, outcome));
+            }
+        }
+        results
+    }
+
+    /// Caretaker sweep (U3/U6): retries pending lost starts and drives every open run in
+    /// `blocks_v1_run_recovery` (`where` first on a fresh session).
+    pub async fn drive_open_runs_once<F>(&self, mut make_port: F) -> Vec<(String, LoopTickOutcome)>
+    where
+        F: FnMut(&str) -> DaemonDriverPort,
+    {
+        let mut results = self.retry_pending_starts().await;
+        let Ok(open_ids) = self.wf.blocks_v1_list_open_run_ids() else {
+            return results;
+        };
+        for run_id in open_ids {
+            let mut port = make_port(&run_id);
+            if let Ok(outcome) = self
+                .drive_until_waiting(&run_id, &mut port, false, 32)
+                .await
+            {
+                results.push((run_id, outcome));
+            }
+        }
+        results
     }
 }

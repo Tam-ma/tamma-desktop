@@ -320,6 +320,9 @@ pub fn resolve_app_card_action(card_kind: &str, button_id: &str) -> Option<AppCa
         ("old_ai_running", "end_the_run") => Some(AppCardAction::EndTheRun),
         ("where_block_mismatch", "look_again") => Some(AppCardAction::LookAgain),
         ("where_block_mismatch", "end_the_run") => Some(AppCardAction::EndTheRun),
+        ("run_refused", "try_again") => Some(AppCardAction::TryAgain),
+        ("run_refused", "end_the_run") => Some(AppCardAction::EndTheRun),
+        ("broken_form_ended", "end_the_run") => Some(AppCardAction::EndTheRun),
         ("waiting_for_provider", "choose_another_ai") => Some(AppCardAction::ChooseAnotherAi),
         ("waiting_for_provider", "wait") => Some(AppCardAction::WaitForAi),
         ("waiting_for_provider", "end_the_run") => Some(AppCardAction::EndTheRun),
@@ -1524,7 +1527,15 @@ pub(crate) fn persist_open_card_on_conn_with_faults(
         private_values,
     )?;
     let (shown_version, shown_digest, effective_showable, snap_changed_files) = match live_snap {
-        Some((v, d, cf)) => (v, d, spec.work_showable, cf),
+        Some((v, d, cf)) => {
+            // V4: binary files cannot be shown as text, so they strip `yes` while still being
+            // displayed on the card as `"Binary file (N bytes)"`.
+            let has_binary = cf
+                .iter()
+                .any(|f| f.get("state").and_then(Value::as_str) == Some("binary"));
+            let showable = faults.skip_unshowable_yes_strip || (spec.work_showable && !has_binary);
+            (v, d, showable, cf)
+        }
         None => (
             0,
             String::new(),
@@ -3214,6 +3225,15 @@ impl Workflows {
                                        AND kind IN ('failed', 'not_done')",
                                     params![saved_card.run_id, saved_card.step_id, now],
                                 )?;
+                                // V8: "Go on without it" after a part starts the partial count anew.
+                                tx.execute(
+                                    "DELETE FROM blocks_v1_step_tries
+                                     WHERE run_id = ?1 AND step_id = ?2",
+                                    params![
+                                        saved_card.run_id,
+                                        format!("__partial__:{}", saved_card.step_id)
+                                    ],
+                                )?;
                                 driver::save_driver_state_in_tx(&tx, &next_st, &now)?;
                             }
                             // For `unreadable_message` (CONTRACT line 151): the message stays an
@@ -4204,6 +4224,144 @@ impl Workflows {
                 Ok(())
             })
         })
+    }
+
+    /// Persists a visible `run_refused` card so server/step refusals are never silent (U8).
+    pub fn blocks_v1_record_refusal_card(
+        &self,
+        run_id: &str,
+        computer: &str,
+        flow: &str,
+        version: &str,
+        reason: &str,
+        block_json: Option<String>,
+    ) -> Result<String> {
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            let cleaned_reason = safety::scan_and_clean(reason, &privs)
+                .map(|c| c.text)
+                .unwrap_or_else(|_| "The server refused this step.".to_owned());
+            let card_id = format!("app:{run_id}:run_refused:{}", uuid::Uuid::new_v4());
+            let display = json!({
+                "card_kind": "run_refused",
+                "title": "Run refused",
+                "reason": cleaned_reason,
+                "buttons": [
+                    { "id": "try_again", "label": "Try again", "app_word": "Try again", "is_yes": false, "is_no": false, "takes_words": "none" },
+                    { "id": "end_the_run", "label": "End the run", "app_word": "End the run", "is_yes": false, "is_no": true, "takes_words": "none" }
+                ]
+            });
+            persist_open_card_on_conn(
+                conn,
+                OpenCardSpec {
+                    card_id: card_id.clone(),
+                    run_id: run_id.to_owned(),
+                    card_kind: "run_refused".to_owned(),
+                    question_id: "run_refused".to_owned(),
+                    step_id: "run".to_owned(),
+                    computer: computer.to_owned(),
+                    flow: flow.to_owned(),
+                    version: version.to_owned(),
+                    reads: Vec::new(),
+                    tracked_files: Vec::new(),
+                    work_showable: true,
+                    offers_tick: false,
+                    buttons: Vec::new(),
+                    block_json,
+                    card_display_json: Some(display.to_string()),
+                },
+                &privs,
+                &now,
+            )?;
+            Ok(card_id)
+        })
+    }
+
+    /// Marks a broken-form run for `SendEnd` (so the server is told) and persists a visible
+    /// `broken_form_ended` card (U8).
+    pub fn blocks_v1_mark_broken_form_ended(
+        &self,
+        run_id: &str,
+        computer: &str,
+        flow: &str,
+        version: &str,
+        reason: &str,
+    ) -> Result<String> {
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            let _ = one_move::on_stop_pressed(conn, run_id, &now)?;
+            let cleaned_reason = safety::scan_and_clean(reason, &privs)
+                .map(|c| c.text)
+                .unwrap_or_else(|_| "The flow block could not be read and the run ended.".to_owned());
+            let card_id = format!("app:{run_id}:broken_form_ended:{}", uuid::Uuid::new_v4());
+            let display = json!({
+                "card_kind": "broken_form_ended",
+                "title": "Run stopped (invalid flow block)",
+                "reason": cleaned_reason,
+                "buttons": [
+                    { "id": "end_the_run", "label": "End the run", "app_word": "End the run", "is_yes": false, "is_no": true, "takes_words": "none" }
+                ]
+            });
+            persist_open_card_on_conn(
+                conn,
+                OpenCardSpec {
+                    card_id: card_id.clone(),
+                    run_id: run_id.to_owned(),
+                    card_kind: "broken_form_ended".to_owned(),
+                    question_id: "broken_form_ended".to_owned(),
+                    step_id: "run".to_owned(),
+                    computer: computer.to_owned(),
+                    flow: flow.to_owned(),
+                    version: version.to_owned(),
+                    reads: Vec::new(),
+                    tracked_files: Vec::new(),
+                    work_showable: true,
+                    offers_tick: false,
+                    buttons: Vec::new(),
+                    block_json: None,
+                    card_display_json: Some(display.to_string()),
+                },
+                &privs,
+                &now,
+            )?;
+            Ok(card_id)
+        })
+    }
+
+    /// Durably records a sent start with its serialized request JSON (U6), returning an existing
+    /// unresolved `run_id` if `(work_key, flow)` already has a pending start.
+    pub fn blocks_v1_record_start_sent_with_request(
+        &self,
+        work_key: &str,
+        flow: &str,
+        run_id: &str,
+        request_json: Option<&str>,
+    ) -> Result<String> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            restart_recovery::record_start_sent_with_request(
+                conn,
+                work_key,
+                flow,
+                run_id,
+                request_json,
+                &now,
+            )
+        })
+    }
+
+    /// Lists unresolved sent starts that have not yet reached `blocks_v1_run_recovery` (U6).
+    pub fn blocks_v1_list_pending_sent_starts(
+        &self,
+    ) -> Result<Vec<restart_recovery::PendingSentStart>> {
+        self.read(restart_recovery::list_pending_sent_starts)
+    }
+
+    /// Lists all non-ended `run_id`s in `blocks_v1_run_recovery` for the caretaker (U3).
+    pub fn blocks_v1_list_open_run_ids(&self) -> Result<Vec<String>> {
+        self.read(restart_recovery::list_open_run_ids)
     }
 
     /// Persists a `where_block_mismatch` card without auto-ending the run (R2/R12).
