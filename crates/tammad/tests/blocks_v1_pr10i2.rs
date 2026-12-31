@@ -12,24 +12,53 @@ use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use tamma_brain_client::blocks_v1::BlocksV1Client;
+use tamma_brain_client::blocks_v1::{BlocksV1Client, RunsStartRequest};
 use tamma_brain_client::HttpSettings;
 use tamma_providers::approvals::ReadPolicy;
 use tamma_providers::driver::{ApprovalHandler, ApprovalRequest};
 #[cfg(unix)]
 use tamma_providers::hub::{AmbientEnv, HubConfig, ProviderHub, RegisterSpec};
 use tamma_workflows::blocks_v1::approvals::{CardAnswer, ShownCard};
-use tamma_workflows::blocks_v1::driver::{person_choice_answer, ServerBlock};
+use tamma_workflows::blocks_v1::driver::person_choice_answer;
 #[cfg(unix)]
 use tamma_workflows::blocks_v1::pre_start;
 use tamma_workflows::blocks_v1::pre_start::{PreStartInput, ProgramVerification};
 use tamma_workflows::blocks_v1::runner::AiStepReply;
-use tamma_workflows::blocks_v1::service_ipc::PersistedRunExpectation;
 use tamma_workflows::{Workflows, WorkflowsConfig};
 use tammad::blocks_v1_executor::{
     parse_strict_argv, BlocksV1StepApprovalHandler, DaemonStepExecutor, ResolvedBlocksV1Tools,
 };
 use tammad::blocks_v1_loop::{BlocksV1RunLoop, DaemonDriverPort, LoopTickOutcome, StepExecutor};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+async fn spawn_start_server(start_resp: Value) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 65536];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req_str.lines().next().unwrap_or("");
+            let resp_body = if first_line.contains("/runs/start") || first_line.contains("/where") {
+                serde_json::to_string(&start_resp).unwrap()
+            } else {
+                "{}".to_owned()
+            };
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(http.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    format!("http://{addr}")
+}
 
 fn open_wf(root: &Path) -> Arc<Workflows> {
     let cfg = WorkflowsConfig::new(
@@ -450,23 +479,29 @@ printf '{{"type":"result","subtype":"success","session_id":"sess-10i2","result":
 }
 
 #[cfg(unix)]
-fn make_real_text_flow_block(run_id: &str) -> ServerBlock {
+fn make_real_text_flow_start_response(run_id: &str) -> Value {
     // Mirrors the real text flow structure: `draft` -> `review` check with OMITTED `reads` -> `ask`.
-    let mut texts = serde_json::Map::new();
-    texts.insert(
-        "q_final".to_owned(),
-        json!({
-            "question": "Approve the reviewed draft?",
-            "options": { "approve": "Approve", "revise": "Revise" }
-        }),
-    );
-    ServerBlock {
-        run_id: run_id.to_owned(),
-        computer: "cmp-10i2".to_owned(),
-        flow: "text-flow-10i2".to_owned(),
-        version: "1".to_owned(),
-        number: 1,
-        definition: json!({
+    json!({
+        "form_version": "4.0",
+        "piece": 1,
+        "run_id": run_id,
+        "flow": "text-flow-10i2",
+        "version": "1.0.0",
+        "block": "b1",
+        "number": 1,
+        "ends_as_done": ["done"],
+        "state": {},
+        "at_limit": [],
+        "parts": {},
+        "settings": {},
+        "texts": {
+            "q_final": {
+                "question": "Approve the reviewed draft?",
+                "options": { "approve": "Approve", "revise": "Revise" }
+            }
+        },
+        "app_parts": {},
+        "definition": {
             "stage_id": "b1",
             "state": {},
             "inside": {
@@ -516,14 +551,8 @@ fn make_real_text_flow_block(run_id: &str) -> ServerBlock {
                 "done": { "end": "done" },
                 "stopped": { "end": "stopped" }
             }
-        }),
-        parts: serde_json::Map::new(),
-        settings: serde_json::Map::new(),
-        texts,
-        ends_as_done: vec!["done".to_owned()],
-        inputs: serde_json::Map::new(),
-        initial_state: serde_json::Map::new(),
-    }
+        }
+    })
 }
 
 #[cfg(unix)]
@@ -545,7 +574,6 @@ async fn real_text_flow_omitted_reads_review_and_failed_reply_end_to_end() {
     register_standin_account(&hub, "acct-reviewer", &standin, "claude-sonnet-4-6");
 
     let run_id = "run-10i2-e2e";
-    let blk = make_real_text_flow_block(run_id);
     {
         let conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
         pre_start::record_program_trial(
@@ -566,24 +594,9 @@ async fn real_text_flow_omitted_reads_review_and_failed_reply_end_to_end() {
         .unwrap();
     }
 
-    let exp = PersistedRunExpectation {
-        run_id: run_id.to_owned(),
-        computer: blk.computer.clone(),
-        flow: blk.flow.clone(),
-        version: blk.version.clone(),
-        current_block_json: Some(serde_json::to_string(&blk).unwrap()),
-        reported_block_routes_json: None,
-        run_inputs_json: "{}".to_owned(),
-        reported_state_json: "{}".to_owned(),
-        exhausted_outer_counters_json: "[]".to_owned(),
-        last_server_fingerprint: None,
-    };
-    wf.blocks_v1_save_expectation_and_block(&exp, Some(&blk), 1, false, false)
-        .unwrap()
-        .unwrap();
-
+    let base_url = spawn_start_server(make_real_text_flow_start_response(run_id)).await;
     let client = BlocksV1Client::with_http_settings(
-        "http://127.0.0.1:1",
+        &base_url,
         None,
         1,
         &HttpSettings {
@@ -593,6 +606,20 @@ async fn real_text_flow_omitted_reads_review_and_failed_reply_end_to_end() {
     )
     .unwrap();
     let run_loop = BlocksV1RunLoop::with_piece(wf.clone(), client, 1);
+
+    let start_out = run_loop
+        .start_run(
+            &RunsStartRequest {
+                run_id: run_id.to_owned(),
+                computer: "cmp-10i2".into(),
+                flow: "text-flow-10i2".into(),
+                inputs: json!({}),
+            },
+            "wk-10i2",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(start_out, LoopTickOutcome::BlockReady { .. }));
 
     let exec = DaemonStepExecutor::new(
         Some(hub.clone()),
@@ -750,13 +777,22 @@ async fn reply_normalization_and_save_error_opens_card_without_restarting() {
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
     let run_id = "run-10i2-save-err";
-    let blk = ServerBlock {
-        run_id: run_id.to_owned(),
-        computer: "cmp-10i2".to_owned(),
-        flow: "save-err-flow".to_owned(),
-        version: "1".to_owned(),
-        number: 1,
-        definition: json!({
+    let start_resp = json!({
+        "form_version": "4.0",
+        "piece": 1,
+        "run_id": run_id,
+        "flow": "save-err-flow",
+        "version": "1.0.0",
+        "block": "b1",
+        "number": 1,
+        "ends_as_done": ["done"],
+        "state": {},
+        "at_limit": [],
+        "parts": {},
+        "settings": {},
+        "texts": {},
+        "app_parts": {},
+        "definition": {
             "stage_id": "b1",
             "state": {},
             "inside": {
@@ -777,32 +813,12 @@ async fn reply_normalization_and_save_error_opens_card_without_restarting() {
                 "done": { "end": "done" },
                 "stopped": { "end": "stopped" }
             }
-        }),
-        parts: serde_json::Map::new(),
-        settings: serde_json::Map::new(),
-        texts: serde_json::Map::new(),
-        ends_as_done: vec!["done".to_owned()],
-        inputs: serde_json::Map::new(),
-        initial_state: serde_json::Map::new(),
-    };
-    let exp = PersistedRunExpectation {
-        run_id: run_id.to_owned(),
-        computer: blk.computer.clone(),
-        flow: blk.flow.clone(),
-        version: blk.version.clone(),
-        current_block_json: Some(serde_json::to_string(&blk).unwrap()),
-        reported_block_routes_json: None,
-        run_inputs_json: "{}".to_owned(),
-        reported_state_json: "{}".to_owned(),
-        exhausted_outer_counters_json: "[]".to_owned(),
-        last_server_fingerprint: None,
-    };
-    wf.blocks_v1_save_expectation_and_block(&exp, Some(&blk), 1, false, false)
-        .unwrap()
-        .unwrap();
+        }
+    });
 
+    let base_url = spawn_start_server(start_resp).await;
     let client = BlocksV1Client::with_http_settings(
-        "http://127.0.0.1:1",
+        &base_url,
         None,
         1,
         &HttpSettings {
@@ -812,6 +828,19 @@ async fn reply_normalization_and_save_error_opens_card_without_restarting() {
     )
     .unwrap();
     let run_loop = BlocksV1RunLoop::with_piece(wf.clone(), client, 1);
+    let start_out = run_loop
+        .start_run(
+            &RunsStartRequest {
+                run_id: run_id.to_owned(),
+                computer: "cmp-10i2".into(),
+                flow: "save-err-flow".into(),
+                inputs: json!({}),
+            },
+            "wk-save-err",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(start_out, LoopTickOutcome::BlockReady { .. }));
     let calls = Arc::new(AtomicUsize::new(0));
     let exec = ScriptedExecutor {
         calls: calls.clone(),
