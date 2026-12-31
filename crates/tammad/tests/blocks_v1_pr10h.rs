@@ -8,6 +8,7 @@
 //! - W9: real CLI binary `--version` probing, `blocks_v1_program_trials`, and no `"default"` grant.
 //! - Stand-in AI harness: executable script speaking Claude `stream-json` driven through the real
 //!   `DaemonStepExecutor`, `ProviderHub`, `BlocksV1RunLoop`, and `Workflows`.
+#![allow(clippy::unwrap_used)]
 
 use std::path::Path;
 use std::sync::Arc;
