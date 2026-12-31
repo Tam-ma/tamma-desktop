@@ -1704,6 +1704,9 @@ fn piece1_pr10c_r4_through_r8_end_to_end() {
         let bin_path = tmp.path().join("blob.bin");
         std::fs::write(&mod_path, "hello world").unwrap();
         std::fs::write(&bin_path, [0xffu8, 0x00, 0xfe, 0x01]).unwrap();
+        // T2: record that this run explicitly deleted `del_path` so it counts as `"deleted"`.
+        wf.blocks_v1_record_deleted_file(run_id, "b1/task1", &del_path.to_string_lossy())
+            .unwrap();
         let tracked = vec![
             mod_path.to_string_lossy().into_owned(),
             del_path.to_string_lossy().into_owned(),

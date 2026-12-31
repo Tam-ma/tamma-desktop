@@ -85,6 +85,44 @@
   let blocksV1Feedback = $state<string | null>(null);
   let blocksV1DaemonLoaded = $state(false);
   let blocksV1DaemonCard = $state<import("../../workflows/blocks-v1").BlocksV1CardModel | null>(null);
+  let blocksV1DaemonLastAnswer = $state<import("../../workflows/blocks-v1").LastAnswerButtonState | null>(null);
+
+  function mapDaemonLastAnswer(
+    raw: unknown,
+  ): import("../../workflows/blocks-v1").LastAnswerButtonState | null {
+    if (!raw || typeof raw !== "object") return null;
+    const la = raw as {
+      has_last_answer?: boolean;
+      run_ended?: boolean;
+      ended_from_another_computer?: boolean;
+      stop_pressed_while_report_may_be_out?: boolean;
+      server_answered_end?: boolean;
+      effect?: string;
+      last_answer_summary?: string | null;
+      last_answer_author?: string | null;
+    };
+    if (typeof la.has_last_answer !== "boolean") return null;
+    const effect =
+      la.effect === "end_the_run" ||
+      la.effect === "work_on_it_again" ||
+      la.effect === "ask_me"
+        ? la.effect
+        : "default";
+    return {
+      hasLastAnswer: la.has_last_answer,
+      runEnded: Boolean(la.run_ended),
+      endedFromAnotherComputer: Boolean(la.ended_from_another_computer),
+      stopPressedWhileReportMayBeOut: Boolean(la.stop_pressed_while_report_may_be_out),
+      serverAnsweredEnd: Boolean(la.server_answered_end),
+      effect,
+      ...(typeof la.last_answer_summary === "string" && la.last_answer_summary.length > 0
+        ? { lastAnswerSummary: la.last_answer_summary }
+        : {}),
+      ...(typeof la.last_answer_author === "string" && la.last_answer_author.length > 0
+        ? { lastAnswerAuthor: la.last_answer_author }
+        : {}),
+    };
+  }
 
   function mapDaemonOpenCard(raw: unknown): import("../../workflows/blocks-v1").BlocksV1CardModel | null {
     if (!raw || typeof raw !== "object") return null;
@@ -262,7 +300,13 @@
       const res = (await daemon.call({
         op: "blocks_v1_open_card",
         run_id: runId,
-      })) as { card?: unknown } | undefined;
+      })) as { card?: unknown; last_answer?: unknown } | undefined;
+      if (res && "last_answer" in res) {
+        const mappedLa = mapDaemonLastAnswer(res.last_answer);
+        if (mappedLa !== null) {
+          blocksV1DaemonLastAnswer = mappedLa;
+        }
+      }
       if (res && "card" in res) {
         const mapped = mapDaemonOpenCard(res.card);
         if (mapped !== null || clearIfNull) {
@@ -556,11 +600,12 @@
   <div class="thread-col py-0.5"><InterventionCard card={item} /></div>
 {:else if item.kind === "blocks_v1_card"}
   {@const activeBlocksV1Card = blocksV1DaemonLoaded ? blocksV1DaemonCard : item.card}
+  {@const activeLastAnswerState = blocksV1DaemonLastAnswer ?? item.lastAnswerState}
   {#if activeBlocksV1Card}
     <div class="thread-col py-1.5" data-testid="orc-row-blocks-v1-card">
       <BlocksV1Card
         card={activeBlocksV1Card}
-        {...(activeBlocksV1Card.kind !== "late_no" && item.lastAnswerState ? { lastAnswerState: item.lastAnswerState } : {})}
+        {...(activeBlocksV1Card.kind !== "late_no" && activeLastAnswerState ? { lastAnswerState: activeLastAnswerState } : {})}
         submitting={blocksV1Submitting}
         feedbackMessage={blocksV1Feedback}
         onChoose={(optionId, payload) => {

@@ -148,6 +148,18 @@ pub fn clear_sent_start(
     })
 }
 
+/// Clears any unresolved sent start for `run_id` inside an existing transaction when the run
+/// finishes or ends so subsequent runs of the same `(work_key, flow)` are not blocked.
+pub fn clear_sent_start_by_run_id_in_tx(tx: &Connection, run_id: &str, now: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE blocks_v1_sent_starts
+         SET cleared = 1, sent_at = ?2
+         WHERE run_id = ?1 AND cleared = 0",
+        params![run_id, now],
+    )?;
+    Ok(())
+}
+
 /// Returns `true` if `run_id` has an unresolved sent start persisted on disk.
 pub fn was_start_ever_sent(conn: &Connection, run_id: &str) -> Result<bool> {
     let row: Option<String> = conn
@@ -284,6 +296,26 @@ impl LocalRunState {
     }
 }
 
+/// Registers or updates an open local run in `blocks_v1_run_recovery` inside an existing
+/// transaction.
+pub fn upsert_local_run_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    state: LocalRunState,
+    now: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO blocks_v1_run_recovery (
+            run_id, local_state, pending_report_json, report_status, updated_at
+        ) VALUES (?1, ?2, NULL, 'none', ?3)
+        ON CONFLICT(run_id) DO UPDATE SET
+            local_state = excluded.local_state,
+            updated_at = excluded.updated_at",
+        params![run_id, state.as_str(), now],
+    )?;
+    Ok(())
+}
+
 /// Registers or updates an open local run in `blocks_v1_run_recovery`.
 pub fn upsert_local_run(
     conn: &mut Connection,
@@ -293,15 +325,7 @@ pub fn upsert_local_run(
 ) -> Result<()> {
     global_run_locks().with_lock(run_id, || -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO blocks_v1_run_recovery (
-                run_id, local_state, pending_report_json, report_status, updated_at
-            ) VALUES (?1, ?2, NULL, 'none', ?3)
-            ON CONFLICT(run_id) DO UPDATE SET
-                local_state = excluded.local_state,
-                updated_at = excluded.updated_at",
-            params![run_id, state.as_str(), now],
-        )?;
+        upsert_local_run_in_tx(&tx, run_id, state, now)?;
         tx.commit()?;
         Ok(())
     })

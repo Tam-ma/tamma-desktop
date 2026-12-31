@@ -709,6 +709,33 @@ pub fn mark_report_in_flight(
     })
 }
 
+/// Clears `pending_report` and `report_in_flight` inside an existing transaction after the server
+/// accepts the report so an accepted report is never resent.
+pub fn clear_accepted_report_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    now: &str,
+) -> Result<RunMoveState> {
+    let mut st = load_state(tx, run_id)?;
+    let accepted_was_stopped = st
+        .pending_report
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.get("result").and_then(|r| r.as_str()).map(str::to_owned))
+        .is_some_and(|r| r == "stopped");
+    st.pending_report = None;
+    st.report_in_flight = false;
+    st.report_had_uncertain_send = false;
+    if accepted_was_stopped {
+        st.late_no_stop_pressed = false;
+        st.late_no_hold = false;
+    }
+    // S2: when the accepted report was NOT a `stopped` report, NEVER clear `late_no_hold`
+    // while the person's late-no card is still open!
+    save_state(tx, &st, now)?;
+    Ok(st)
+}
+
 /// Clears `pending_report` and `report_in_flight` after the server accepts the report so an
 /// accepted report is never resent. When `late_no_stop_pressed` was set while an EARLIER
 /// non-`stopped` report was in flight, `late_no_stop_pressed` is KEPT so the app immediately sends
@@ -720,25 +747,46 @@ pub fn clear_accepted_report(
     now: &str,
 ) -> Result<RunMoveState> {
     with_immediate_tx(conn, run_id, |tx| {
-        let mut st = load_state(tx, run_id)?;
-        let accepted_was_stopped = st
-            .pending_report
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .and_then(|v| v.get("result").and_then(|r| r.as_str()).map(str::to_owned))
-            .is_some_and(|r| r == "stopped");
-        st.pending_report = None;
-        st.report_in_flight = false;
-        st.report_had_uncertain_send = false;
-        if accepted_was_stopped {
-            st.late_no_stop_pressed = false;
-            st.late_no_hold = false;
-        }
-        // S2: when the accepted report was NOT a `stopped` report, NEVER clear `late_no_hold`
-        // while the person's late-no card is still open!
-        save_state(tx, &st, now)?;
-        Ok(st)
+        clear_accepted_report_in_tx(tx, run_id, now)
     })
+}
+
+/// Ensures that when `late_no_stop_pressed` is set and `pending_report` is empty inside an
+/// existing transaction, a durable `stopped` report with `"state": {}` is built and persisted for
+/// the open block.
+#[allow(clippy::too_many_arguments)]
+pub fn ensure_stopped_report_for_open_block_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    computer: &str,
+    flow: &str,
+    version: &str,
+    block_id: &str,
+    block_number: u64,
+    now: &str,
+) -> Result<Option<String>> {
+    let mut st = load_state(tx, run_id)?;
+    if !st.late_no_stop_pressed || st.stopped_by_person {
+        return Ok(None);
+    }
+    if let Some(existing) = st.pending_report.clone() {
+        return Ok(Some(existing));
+    }
+    let stopped_report = serde_json::json!({
+        "computer": computer,
+        "run_id": run_id,
+        "flow": flow,
+        "version": version,
+        "block": block_id,
+        "number": block_number,
+        "result": "stopped",
+        "state": {},
+    })
+    .to_string();
+    st.pending_report = Some(stopped_report.clone());
+    st.report_in_flight = false;
+    save_state(tx, &st, now)?;
+    Ok(Some(stopped_report))
 }
 
 /// Ensures that when `late_no_stop_pressed` is set and `pending_report` is empty (for example
@@ -757,28 +805,16 @@ pub fn ensure_stopped_report_for_open_block(
     now: &str,
 ) -> Result<Option<String>> {
     with_immediate_tx(conn, run_id, |tx| {
-        let mut st = load_state(tx, run_id)?;
-        if !st.late_no_stop_pressed || st.stopped_by_person {
-            return Ok(None);
-        }
-        if let Some(existing) = st.pending_report.clone() {
-            return Ok(Some(existing));
-        }
-        let stopped_report = serde_json::json!({
-            "computer": computer,
-            "run_id": run_id,
-            "flow": flow,
-            "version": version,
-            "block": block_id,
-            "number": block_number,
-            "result": "stopped",
-            "state": {},
-        })
-        .to_string();
-        st.pending_report = Some(stopped_report.clone());
-        st.report_in_flight = false;
-        save_state(tx, &st, now)?;
-        Ok(Some(stopped_report))
+        ensure_stopped_report_for_open_block_in_tx(
+            tx,
+            run_id,
+            computer,
+            flow,
+            version,
+            block_id,
+            block_number,
+            now,
+        )
     })
 }
 

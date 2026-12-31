@@ -41,12 +41,15 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             state_json TEXT NOT NULL,
             pending_end_result TEXT,
             last_chosen_option TEXT,
+            last_partial_option TEXT,
+            last_app_action TEXT,
             updated_at TEXT NOT NULL
         );",
     )?;
     let mut has_pending_end = false;
     let mut has_last_choice = false;
     let mut has_last_partial = false;
+    let mut has_last_app_action = false;
     {
         let mut stmt = conn.prepare("PRAGMA table_info(blocks_v1_driver_state)")?;
         let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -55,6 +58,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
                 "pending_end_result" => has_pending_end = true,
                 "last_chosen_option" => has_last_choice = true,
                 "last_partial_option" => has_last_partial = true,
+                "last_app_action" => has_last_app_action = true,
                 _ => {}
             }
         }
@@ -74,6 +78,12 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
     if !has_last_partial {
         conn.execute(
             "ALTER TABLE blocks_v1_driver_state ADD COLUMN last_partial_option TEXT",
+            [],
+        )?;
+    }
+    if !has_last_app_action {
+        conn.execute(
+            "ALTER TABLE blocks_v1_driver_state ADD COLUMN last_app_action TEXT",
             [],
         )?;
     }
@@ -101,13 +111,18 @@ pub struct PersistedDriverState {
     /// final block report so a restart never resets the block back to stage 0.
     #[serde(default)]
     pub pending_end_result: Option<String>,
-    /// Chosen option saved atomically with the most recent step transition.
+    /// Chosen flow option saved atomically with the most recent flow-route transition (R10: holds
+    /// ONLY flow option words, never app-card action words).
     #[serde(default)]
     pub last_chosen_option: Option<String>,
     /// Real partial-result option word produced by the most recent partial step (S9: `TakePart`
     /// reads this exact recorded option and never guesses from `partly[0]`).
     #[serde(default)]
     pub last_partial_option: Option<String>,
+    /// Most recent app-card action applied (`"go_on"`, `"go_on_without_it"`, `"work_on_it_again"`),
+    /// kept separate from `last_chosen_option` so flow option names can never collide with app words.
+    #[serde(default)]
+    pub last_app_action: Option<String>,
 }
 
 /// A block handed out by the server (`start`, `report`, or `where`).
@@ -258,11 +273,12 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
     );
     let row: Option<DriverStateRow> = conn
         .query_row(
             "SELECT block_number, block_id, frames_json, loops_json, state_json,
-                    pending_end_result, last_chosen_option, last_partial_option
+                    pending_end_result, last_chosen_option, last_partial_option, last_app_action
              FROM blocks_v1_driver_state
              WHERE run_id = ?1",
             params![run_id],
@@ -276,6 +292,7 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
+                    r.get(8)?,
                 ))
             },
         )
@@ -289,6 +306,7 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
         pending_end_result,
         last_chosen_option,
         last_partial_option,
+        last_app_action,
     )) = row
     else {
         return Ok(None);
@@ -309,6 +327,7 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
         pending_end_result,
         last_chosen_option,
         last_partial_option,
+        last_app_action,
     }))
 }
 
@@ -328,8 +347,9 @@ pub fn save_driver_state_in_tx(
     tx.execute(
         "INSERT OR REPLACE INTO blocks_v1_driver_state (
             run_id, block_number, block_id, frames_json, loops_json, state_json,
-            pending_end_result, last_chosen_option, last_partial_option, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            pending_end_result, last_chosen_option, last_partial_option, last_app_action,
+            updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             st.run_id,
             i64::try_from(st.block_number).unwrap_or(i64::MAX),
@@ -340,6 +360,7 @@ pub fn save_driver_state_in_tx(
             st.pending_end_result,
             st.last_chosen_option,
             st.last_partial_option,
+            st.last_app_action,
             now,
         ],
     )?;
@@ -402,20 +423,26 @@ impl<'a> BlockDriver<'a> {
     }
 
     /// Initializes durable driver state for `block` (or resumes an existing persisted state for
-    /// the same `(run_id, block_number)` after a restart).
-    pub fn init_or_resume_block(
-        &mut self,
+    /// the same `(run_id, block_number)` after a restart) inside an existing `IMMEDIATE`
+    /// transaction. When `clear_accepted_report` is true, clears the accepted report in the SAME
+    /// transaction right after validating the block-number transition, and if `late_no_stop_pressed`
+    /// was set during that in-flight report, immediately persists the `stopped` report (`state: {}`)
+    /// for `block`.
+    pub fn init_or_resume_block_in_tx(
+        tx: &Connection,
+        supported_piece: u32,
         block: &ServerBlock,
+        clear_accepted_report: bool,
         now: &str,
     ) -> Result<std::result::Result<PersistedDriverState, DriverOutcome>> {
-        // Validate the block definition directly against `self.supported_piece` before starting.
-        if !block.parts.is_empty() && self.supported_piece < 3 {
+        // Validate the block definition directly against `supported_piece` before starting.
+        if !block.parts.is_empty() && supported_piece < 3 {
             return Ok(Err(DriverOutcome::ValidationRejected {
                 code: "not_built_yet",
                 message: super::UNSUPPORTED_MESSAGE.to_owned(),
             }));
         }
-        if self.supported_piece < 2 {
+        if supported_piece < 2 {
             for sdef in block.settings.values() {
                 if let Some(dm) = sdef.as_object() {
                     if dm.get("type").and_then(Value::as_str) == Some("word")
@@ -431,7 +458,7 @@ impl<'a> BlockDriver<'a> {
             }
         }
         if let Err(err) =
-            validator::validate_block_for_piece(&block.definition, "block", self.supported_piece)
+            validator::validate_block_for_piece(&block.definition, "block", supported_piece)
         {
             return Ok(Err(DriverOutcome::ValidationRejected {
                 code: err.code,
@@ -439,18 +466,18 @@ impl<'a> BlockDriver<'a> {
             }));
         }
 
-        if let Some(existing) = load_driver_state(self.conn, &block.run_id)? {
+        if let Some(existing) = load_driver_state(tx, &block.run_id)? {
             let has_unfinished_local_block =
                 !existing.frames.is_empty() || existing.pending_end_result.is_some();
             if existing.block_number == block.number && has_unfinished_local_block {
+                if clear_accepted_report {
+                    super::one_move::clear_accepted_report_in_tx(tx, &block.run_id, now)?;
+                }
                 return Ok(Ok(existing));
             }
             if existing.block_number != block.number {
-                let move_state = super::one_move::load_state(self.conn, &block.run_id)?;
+                let move_state = super::one_move::load_state(tx, &block.run_id)?;
                 if has_unfinished_local_block || move_state.pending_report.is_some() {
-                    // When no report is waiting, ANY different block number is a mismatch.
-                    // When a report IS waiting, ONLY `existing.block_number + 1` can be the
-                    // server's answer to that report; any other number shows the same mismatch card.
                     let is_expected_next_for_waiting_report = move_state.pending_report.is_some()
                         && block.number == existing.block_number.saturating_add(1);
                     if !is_expected_next_for_waiting_report {
@@ -463,6 +490,10 @@ impl<'a> BlockDriver<'a> {
             }
         }
 
+        if clear_accepted_report {
+            super::one_move::clear_accepted_report_in_tx(tx, &block.run_id, now)?;
+        }
+
         let block_id = block
             .definition
             .get("stage_id")
@@ -473,13 +504,13 @@ impl<'a> BlockDriver<'a> {
         // Item 5 (CONTRACT line 98): if "Stop it" was pressed while an earlier report was in
         // flight and that report was accepted, build and persist the `stopped` report (`state: {}`)
         // for the block that is open now so `SendStoppedReport` always has a valid payload.
-        let move_state_after_check = super::one_move::load_state(self.conn, &block.run_id)?;
+        let move_state_after_check = super::one_move::load_state(tx, &block.run_id)?;
         if move_state_after_check.late_no_stop_pressed
             && move_state_after_check.pending_report.is_none()
             && !move_state_after_check.stopped_by_person
         {
-            let _ = super::one_move::ensure_stopped_report_for_open_block(
-                self.conn,
+            let _ = super::one_move::ensure_stopped_report_for_open_block_in_tx(
+                tx,
                 &block.run_id,
                 &block.computer,
                 &block.flow,
@@ -510,9 +541,30 @@ impl<'a> BlockDriver<'a> {
             pending_end_result: None,
             last_chosen_option: None,
             last_partial_option: None,
+            last_app_action: None,
         };
-        save_driver_state(self.conn, &st, now)?;
+        save_driver_state_in_tx(tx, &st, now)?;
         Ok(Ok(st))
+    }
+
+    /// Initializes durable driver state for `block` (or resumes an existing persisted state for
+    /// the same `(run_id, block_number)` after a restart).
+    pub fn init_or_resume_block(
+        &mut self,
+        block: &ServerBlock,
+        now: &str,
+    ) -> Result<std::result::Result<PersistedDriverState, DriverOutcome>> {
+        global_run_locks().with_lock(&block.run_id, || {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let res =
+                Self::init_or_resume_block_in_tx(&tx, self.supported_piece, block, false, now)?;
+            if res.is_ok() {
+                tx.commit()?;
+            }
+            Ok(res)
+        })
     }
 
     /// Returns the canonical step name (`box/step`, or `box/part/step` inside a sub-part) used
@@ -761,8 +813,35 @@ impl<'a> BlockDriver<'a> {
         )
     }
 
-    /// Pure route transition for an explicit route JSON value (e.g. a stage's `without_it` route)
-    /// from the active top frame.
+    /// Pure route transition for an explicit app-card route JSON value (e.g. a stage's
+    /// `without_it` route) from the active top frame. Records `app_action` in `last_app_action`
+    /// without touching `last_chosen_option` (R10).
+    pub fn compute_transition_for_app_route(
+        block: &ServerBlock,
+        st: &PersistedDriverState,
+        route_val: &Value,
+        app_action: &str,
+    ) -> Result<(PersistedDriverState, String, TransitionTarget)> {
+        let top_frame = st
+            .frames
+            .last()
+            .ok_or_else(|| WorkflowError::invalid("driver state has no active frame"))?;
+        let map = Self::current_map(block, &top_frame.map_name)?;
+        let (stage_idx, _stage) = Self::find_stage(map, &top_frame.stage_id)?;
+        let (mut next_st, label, target) = Self::compute_transition_with_route(
+            block,
+            st,
+            map,
+            &top_frame.map_name,
+            stage_idx,
+            route_val,
+            None,
+        )?;
+        next_st.last_app_action = Some(app_action.to_owned());
+        Ok((next_st, label, target))
+    }
+
+    /// Pure route transition for an explicit route JSON value from the active top frame.
     pub fn compute_transition_for_route(
         block: &ServerBlock,
         st: &PersistedDriverState,
@@ -782,7 +861,7 @@ impl<'a> BlockDriver<'a> {
             &top_frame.map_name,
             stage_idx,
             route_val,
-            chosen_option,
+            Some(chosen_option),
         )
     }
 
@@ -1190,8 +1269,9 @@ impl<'a> BlockDriver<'a> {
                 let handled = match (card_kind.as_str(), action.as_str()) {
                     ("circle_limit", "go_on") => {
                         if let Some(mut st) = load_driver_state(&tx, run_id)? {
-                            // CONTRACT line 194: settles only this standstill; never wipes flow counters.
-                            st.last_chosen_option = Some("go_on".to_owned());
+                            // CONTRACT line 194 & R10: settles only this standstill; never wipes
+                            // flow counters and never writes app words into `last_chosen_option`.
+                            st.last_app_action = Some("go_on".to_owned());
                             save_driver_state_in_tx(&tx, &st, now)?;
                         }
                         true
@@ -1595,6 +1675,7 @@ impl<'a> BlockDriver<'a> {
                 block_json: Some(block_json),
                 card_display_json: Some(display_json),
             },
+            private_values,
             now,
         )?;
         Ok(DriverOutcome::WaitingForCard {
@@ -1635,7 +1716,7 @@ impl<'a> BlockDriver<'a> {
             map_name,
             stage_idx,
             route_val,
-            chosen_option,
+            Some(chosen_option),
         )
     }
 
@@ -1646,10 +1727,13 @@ impl<'a> BlockDriver<'a> {
         map_name: &str,
         stage_idx: usize,
         route_val: &Value,
-        chosen_option: &str,
+        chosen_option: Option<&str>,
     ) -> Result<(PersistedDriverState, String, TransitionTarget)> {
         let mut next_st = st.clone();
-        next_st.last_chosen_option = Some(chosen_option.to_owned());
+        if let Some(opt) = chosen_option {
+            next_st.last_chosen_option = Some(opt.to_owned());
+            next_st.last_app_action = None;
+        }
         next_st.last_partial_option = None;
         let mut target =
             Self::resolve_route(route_val, map, map_name, stage_idx, block, &mut next_st)?;

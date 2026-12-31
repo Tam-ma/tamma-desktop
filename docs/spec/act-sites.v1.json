@@ -6869,7 +6869,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 3,
+      "count": 4,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
       "function": "ensure_tables",
@@ -7016,7 +7016,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/orchestrator_boundary.rs",
-      "function": "clear_handover_on_person_answer",
+      "function": "clear_handover_on_person_answer_in_tx",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7168,6 +7168,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
+      "function": "clear_sent_start_by_run_id_in_tx",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
       "function": "confirm_kept_report_sent",
       "kind": "durable_state",
       "site": "tx.execute("
@@ -7216,7 +7224,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
-      "function": "upsert_local_run",
+      "function": "upsert_local_run_in_tx",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7280,6 +7288,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "compute_live_work_snapshot_readonly",
+      "kind": "durable_state",
+      "site": "let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "ensure_tables",
       "kind": "durable_state",
       "site": "conn.execute(ddl, [])?;"
@@ -7301,6 +7317,14 @@
       "site": "tx.execute("
     },
     {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "record_run_deleted_file_in_tx",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
       "count": 2,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
@@ -7313,6 +7337,14 @@
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "revert_last_answered_card_to_no_in_tx",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "save_run_expectation_in_tx",
       "kind": "durable_state",
       "site": "tx.execute("
     },

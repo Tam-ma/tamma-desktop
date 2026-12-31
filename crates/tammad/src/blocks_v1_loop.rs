@@ -1,0 +1,993 @@
+//! Daemon run loop and production `DriverPort` adapter for `blocks.v1` (R1, R2, R11b).
+//!
+//! Responsibilities:
+//! - One run = one serialized loop (`run_locks` per `run_id`).
+//! - Persists `run_id` (`record_start_sent`) BEFORE `POST /v1/runs/start`.
+//! - Persists `LocalRunExpectation` (routes of reported block, inputs, state, exhausted outer
+//!   counters, and raw server fingerprint) in SQLite alongside every accepted block/report.
+//! - On a fresh process session (after restart), queries `POST /v1/runs/where` through
+//!   `where_is_run_checked` FIRST before sending any report or starting any step.
+//! - Routes every HTTP 200 answer through `start_run_checked`, `send_report_checked`, and
+//!   `where_is_run_checked`; semantic contradictions never auto-end the run and instead persist
+//!   the `where_block_mismatch` card while keeping saved work and saved report.
+//! - `DaemonDriverPort::live_work_snapshot` uses `compute_live_work_snapshot_readonly` (the exact
+//!   same digest function over SQLite texts + on-disk tracked files as person cards, R11b).
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Map, Value};
+use tamma_brain_client::blocks_v1::{
+    BlocksV1Client, CheckedServerOutcome, LocalRunExpectation, Runs200Answer, RunsCallOutcome,
+    RunsEndRequest, RunsReportRequest, RunsStartCheckedErr, RunsStartOutcome, RunsStartRequest,
+    RunsWhereRequest,
+};
+use tamma_workflows::blocks_v1::approvals::{CardAnswer, LiveWorkSnapshot, ShownCard};
+use tamma_workflows::blocks_v1::driver::{DriverOutcome, DriverPort, ServerBlock};
+use tamma_workflows::blocks_v1::one_move::{self, OutboundAction};
+use tamma_workflows::blocks_v1::pre_start::PreStartInput;
+use tamma_workflows::blocks_v1::restart_recovery::RestartDecision;
+use tamma_workflows::blocks_v1::runner::AiStepReply;
+use tamma_workflows::blocks_v1::service_ipc::{
+    compute_live_work_snapshot_readonly, PersistedRunExpectation,
+};
+use tamma_workflows::blocks_v1::SUPPORTED_BLOCKS_V1_PIECE;
+use tamma_workflows::Workflows;
+
+/// Execution adapter plugged into [`DaemonDriverPort`] for AI tasks, checks, level/Orchestrator
+/// questions, deterministic looks, and records.
+pub trait StepExecutor: Send + std::fmt::Debug {
+    fn pre_start_input(&mut self, _run_id: &str, _stage: &Value) -> Option<PreStartInput> {
+        None
+    }
+    fn work_is_showable(&mut self, _run_id: &str, _stage: &Value) -> bool {
+        true
+    }
+    fn project_areas_summary(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
+        None
+    }
+    fn changed_files_summary(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
+        None
+    }
+    fn tracked_files(&mut self, _run_id: &str, _stage: &Value) -> Vec<String> {
+        Vec::new()
+    }
+    fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>);
+    fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer;
+    fn run_look_with_text(&mut self, stage: &Value) -> (Option<String>, String);
+    fn run_record(&mut self, stage: &Value) -> (String, String);
+}
+
+/// Fail-closed default executor used when no live AI provider executor is attached yet.
+#[derive(Debug, Default)]
+pub struct UnavailableStepExecutor;
+
+impl StepExecutor for UnavailableStepExecutor {
+    fn run_task(&mut self, _stage: &Value, _brief: &str) -> (AiStepReply, Option<String>) {
+        (
+            AiStepReply::Failed {
+                maybe_text: Some("no AI provider executor is configured for this run".to_owned()),
+            },
+            None,
+        )
+    }
+
+    fn answer_question(&mut self, _stage: &Value, card: &ShownCard) -> CardAnswer {
+        tamma_workflows::blocks_v1::driver::person_choice_answer(&card.question_id, "", false)
+    }
+
+    fn run_look_with_text(&mut self, _stage: &Value) -> (Option<String>, String) {
+        (None, String::new())
+    }
+
+    fn run_record(&mut self, _stage: &Value) -> (String, String) {
+        (String::new(), String::new())
+    }
+}
+
+/// Production `DriverPort` implementation for the daemon run loop (R1, R11b).
+///
+/// Computes `live_work_snapshot` and `work_is_showable` via
+/// [`compute_live_work_snapshot_readonly`] (the exact same digest function over `blocks_v1_texts`
+/// and on-disk `tracked_files` used by person cards) so automation levels and the Orchestrator
+/// hash tracked files identically to person cards.
+#[derive(Debug)]
+pub struct DaemonDriverPort {
+    db_path: PathBuf,
+    default_tracked_files: Vec<String>,
+    executor: Box<dyn StepExecutor>,
+}
+
+impl DaemonDriverPort {
+    pub fn new(
+        db_path: PathBuf,
+        default_tracked_files: Vec<String>,
+        executor: Box<dyn StepExecutor>,
+    ) -> Self {
+        Self {
+            db_path,
+            default_tracked_files,
+            executor,
+        }
+    }
+
+    fn effective_tracked_files(&mut self, run_id: &str, stage: &Value) -> Vec<String> {
+        let stage_files = self.executor.tracked_files(run_id, stage);
+        if stage_files.is_empty() {
+            self.default_tracked_files.clone()
+        } else {
+            stage_files
+        }
+    }
+
+    fn stage_reads(stage: &Value) -> Vec<String> {
+        stage
+            .get("reads")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl DriverPort for DaemonDriverPort {
+    fn pre_start_input(&mut self, run_id: &str, stage: &Value) -> Option<PreStartInput> {
+        self.executor.pre_start_input(run_id, stage)
+    }
+
+    fn live_work_snapshot(&mut self, run_id: &str, stage: &Value) -> Option<LiveWorkSnapshot> {
+        let reads = Self::stage_reads(stage);
+        let files = self.effective_tracked_files(run_id, stage);
+        compute_live_work_snapshot_readonly(&self.db_path, run_id, &reads, &files)
+            .ok()
+            .flatten()
+    }
+
+    fn work_is_showable(&mut self, run_id: &str, stage: &Value) -> bool {
+        if !self.executor.work_is_showable(run_id, stage) {
+            return false;
+        }
+        let reads = Self::stage_reads(stage);
+        let files = self.effective_tracked_files(run_id, stage);
+        compute_live_work_snapshot_readonly(&self.db_path, run_id, &reads, &files)
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    fn project_areas_summary(&mut self, run_id: &str, stage: &Value) -> Option<String> {
+        self.executor.project_areas_summary(run_id, stage)
+    }
+
+    fn changed_files_summary(&mut self, run_id: &str, stage: &Value) -> Option<String> {
+        self.executor.changed_files_summary(run_id, stage)
+    }
+
+    fn tracked_files(&mut self, run_id: &str, stage: &Value) -> Vec<String> {
+        self.effective_tracked_files(run_id, stage)
+    }
+
+    fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>) {
+        self.executor.run_task(stage, brief)
+    }
+
+    fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer {
+        self.executor.answer_question(stage, card)
+    }
+
+    fn run_look(&mut self, stage: &Value) -> String {
+        self.executor.run_look_with_text(stage).1
+    }
+
+    fn run_look_with_text(&mut self, stage: &Value) -> (Option<String>, String) {
+        self.executor.run_look_with_text(stage)
+    }
+
+    fn run_record(&mut self, stage: &Value) -> (String, String) {
+        self.executor.run_record(stage)
+    }
+}
+
+/// Outcome of one tick of [`BlocksV1RunLoop`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoopTickOutcome {
+    /// Server handed out a new or resumed block; ready to step.
+    BlockReady { block_number: u64 },
+    /// One step inside the active block advanced.
+    Stepped { stage_id: String },
+    /// Block reached an exit and durably saved its report; next tick sends it.
+    ReportSaved { result: String },
+    /// Waiting on a persisted open card (flow question, app card, or late-no card).
+    WaitingForCard { card_id: Option<String> },
+    /// Server returned a valid-form answer contradicting local state; `where_block_mismatch` card
+    /// persisted and saved work/report kept.
+    MismatchCard { card_id: String, reason: String },
+    /// Run ended cleanly on the server.
+    RunEnded { ended: String },
+    /// Server or validator clearly refused the request.
+    Refused { reason: String },
+    /// Transient transport/auth/update condition; retry later.
+    RetryLater { reason: String },
+}
+
+/// Converts a validated wire `Runs200Answer::Block(Value)` into a [`ServerBlock`].
+pub fn server_block_from_wire(
+    computer: &str,
+    inputs: &Map<String, Value>,
+    wire: &Value,
+) -> Result<ServerBlock, String> {
+    let run_id = wire
+        .get("run_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "wire block missing run_id".to_owned())?
+        .to_owned();
+    let flow = wire
+        .get("flow")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "wire block missing flow".to_owned())?
+        .to_owned();
+    let version = wire
+        .get("version")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "wire block missing version".to_owned())?
+        .to_owned();
+    let number = wire
+        .get("number")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "wire block missing number".to_owned())?;
+    let definition = wire
+        .get("definition")
+        .cloned()
+        .ok_or_else(|| "wire block missing definition".to_owned())?;
+    let parts = wire
+        .get("parts")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let settings = wire
+        .get("settings")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let texts = wire
+        .get("texts")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let ends_as_done = wire
+        .get("ends_as_done")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let initial_state = wire
+        .get("state")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    Ok(ServerBlock {
+        run_id,
+        computer: computer.to_owned(),
+        flow,
+        version,
+        number,
+        definition,
+        parts,
+        settings,
+        texts,
+        ends_as_done,
+        inputs: inputs.clone(),
+        initial_state,
+    })
+}
+
+fn expectation_from_persisted(p: &PersistedRunExpectation) -> LocalRunExpectation {
+    let reported_block_routes = p
+        .reported_block_routes_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Map<String, Value>>(s).ok());
+    let run_inputs =
+        serde_json::from_str::<Map<String, Value>>(&p.run_inputs_json).unwrap_or_default();
+    let run_input_names: BTreeSet<String> = run_inputs.keys().cloned().collect();
+    let reported_state =
+        serde_json::from_str::<Map<String, Value>>(&p.reported_state_json).unwrap_or_default();
+    let exhausted_outer_counters =
+        serde_json::from_str::<BTreeSet<String>>(&p.exhausted_outer_counters_json)
+            .unwrap_or_default();
+    LocalRunExpectation {
+        reported_result: None,
+        reported_block_routes,
+        run_input_names,
+        run_inputs,
+        reported_state,
+        exhausted_outer_counters,
+        known_outer_counters_in_block: BTreeSet::new(),
+    }
+}
+
+fn expectation_to_persisted(
+    run_id: &str,
+    computer: &str,
+    flow: &str,
+    version: &str,
+    current_block: Option<&ServerBlock>,
+    local: &LocalRunExpectation,
+    last_server_fingerprint: Option<String>,
+) -> Result<PersistedRunExpectation, String> {
+    let current_block_json = current_block
+        .map(|b| serde_json::to_string(b).map_err(|e| format!("serialize block: {e}")))
+        .transpose()?;
+    let reported_block_routes_json = current_block
+        .and_then(|b| b.definition.get("routes").and_then(Value::as_object))
+        .or(local.reported_block_routes.as_ref())
+        .map(|r| serde_json::to_string(r).map_err(|e| format!("serialize routes: {e}")))
+        .transpose()?;
+    let run_inputs_json =
+        serde_json::to_string(&local.run_inputs).map_err(|e| format!("serialize inputs: {e}"))?;
+    let reported_state_json = serde_json::to_string(&local.reported_state)
+        .map_err(|e| format!("serialize state: {e}"))?;
+    let exhausted_outer_counters_json = serde_json::to_string(&local.exhausted_outer_counters)
+        .map_err(|e| format!("serialize exhausted counters: {e}"))?;
+    Ok(PersistedRunExpectation {
+        run_id: run_id.to_owned(),
+        computer: computer.to_owned(),
+        flow: flow.to_owned(),
+        version: version.to_owned(),
+        current_block_json,
+        reported_block_routes_json,
+        run_inputs_json,
+        reported_state_json,
+        exhausted_outer_counters_json,
+        last_server_fingerprint,
+    })
+}
+
+/// Daemon-side `blocks.v1` run loop (R1).
+///
+/// Serializes all work per `run_id` ("one run = one loop"), checks `where` first on a fresh
+/// process session, persists `LocalRunExpectation` alongside every accepted block/report, and
+/// drives `BlockDriver::step_once_interactive` through [`DaemonDriverPort`].
+#[derive(Debug)]
+pub struct BlocksV1RunLoop {
+    wf: Arc<Workflows>,
+    client: BlocksV1Client,
+    supported_piece: u32,
+    run_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    where_checked_runs: Mutex<HashSet<String>>,
+}
+
+impl BlocksV1RunLoop {
+    /// Production constructor using [`SUPPORTED_BLOCKS_V1_PIECE`].
+    pub fn new(wf: Arc<Workflows>, client: BlocksV1Client) -> Self {
+        Self::with_piece(wf, client, SUPPORTED_BLOCKS_V1_PIECE)
+    }
+
+    /// Constructor with explicit `supported_piece` (used by tests while production
+    /// `SUPPORTED_BLOCKS_V1_PIECE` stays `0`).
+    pub fn with_piece(wf: Arc<Workflows>, client: BlocksV1Client, supported_piece: u32) -> Self {
+        Self {
+            wf,
+            client,
+            supported_piece,
+            run_locks: Mutex::new(HashMap::new()),
+            where_checked_runs: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn run_lock(&self, run_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.run_locks.lock().unwrap_or_else(|p| p.into_inner());
+        map.entry(run_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn is_where_checked(&self, run_id: &str) -> bool {
+        self.where_checked_runs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(run_id)
+    }
+
+    fn mark_where_checked(&self, run_id: &str) {
+        self.where_checked_runs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(run_id.to_owned());
+    }
+
+    /// Starts a new `blocks.v1` run:
+    /// 1. Persists `run_id` via `record_start_sent` BEFORE `POST /v1/runs/start`.
+    /// 2. Calls `BlocksV1Client::start_run_checked`.
+    /// 3. Persists the initial `ServerBlock` and `LocalRunExpectation` in SQLite.
+    pub async fn start_run(
+        &self,
+        req: &RunsStartRequest,
+        work_key: &str,
+    ) -> Result<LoopTickOutcome, String> {
+        let lock = self.run_lock(&req.run_id);
+        let _guard = lock.lock().await;
+
+        let was_ever_sent = self
+            .wf
+            .blocks_v1_was_start_ever_sent(&req.run_id)
+            .map_err(|e| e.message)?;
+        self.wf
+            .blocks_v1_record_start_sent(work_key, &req.flow, &req.run_id)
+            .map_err(|e| e.message)?;
+
+        let mut local = LocalRunExpectation::default();
+        if let Some(obj) = req.inputs.as_object() {
+            local.run_inputs = obj.clone();
+            local.run_input_names = obj.keys().cloned().collect();
+        }
+
+        match self
+            .client
+            .start_run_checked(req, was_ever_sent, &mut local)
+            .await
+        {
+            Ok((Runs200Answer::Block(wire), fp)) => {
+                let blk = server_block_from_wire(&req.computer, &local.run_inputs, &wire)?;
+                let exp = expectation_to_persisted(
+                    &req.run_id,
+                    &req.computer,
+                    &blk.flow,
+                    &blk.version,
+                    Some(&blk),
+                    &local,
+                    Some(fp),
+                )?;
+                match self
+                    .wf
+                    .blocks_v1_save_expectation_and_block(
+                        &exp,
+                        Some(&blk),
+                        self.supported_piece,
+                        false,
+                        false,
+                    )
+                    .map_err(|e| e.message)?
+                {
+                    Ok(_) => {
+                        self.mark_where_checked(&req.run_id);
+                        Ok(LoopTickOutcome::BlockReady {
+                            block_number: blk.number,
+                        })
+                    }
+                    Err((DriverOutcome::ValidationRejected { message, .. }, _)) => {
+                        Ok(LoopTickOutcome::Refused { reason: message })
+                    }
+                    Err((
+                        DriverOutcome::WhereBlockNumberMismatch {
+                            saved_number,
+                            server_number,
+                        },
+                        card_id,
+                    )) => Ok(LoopTickOutcome::MismatchCard {
+                        card_id: card_id.unwrap_or_default(),
+                        reason: format!(
+                            "saved block {saved_number}, server reported block {server_number}"
+                        ),
+                    }),
+                    Err((other, _)) => Ok(LoopTickOutcome::Refused {
+                        reason: format!("block initialization blocked: {other:?}"),
+                    }),
+                }
+            }
+            Ok((Runs200Answer::Ended(wire), fp)) => {
+                let ended = wire
+                    .get("ended")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ended")
+                    .to_owned();
+                let exp = expectation_to_persisted(
+                    &req.run_id,
+                    &req.computer,
+                    &req.flow,
+                    wire.get("version").and_then(Value::as_str).unwrap_or(""),
+                    None,
+                    &local,
+                    Some(fp),
+                )?;
+                let _ = self
+                    .wf
+                    .blocks_v1_save_expectation_and_block(
+                        &exp,
+                        None,
+                        self.supported_piece,
+                        false,
+                        true,
+                    )
+                    .map_err(|e| e.message)?;
+                self.mark_where_checked(&req.run_id);
+                Ok(LoopTickOutcome::RunEnded { ended })
+            }
+            Ok(_) => Ok(LoopTickOutcome::Refused {
+                reason: "unexpected answer shape on start".to_owned(),
+            }),
+            Err(RunsStartCheckedErr::MismatchCard { reason, .. }) => {
+                let cid = self
+                    .wf
+                    .blocks_v1_record_where_mismatch(
+                        &req.run_id,
+                        &req.computer,
+                        &req.flow,
+                        "",
+                        &reason,
+                        None,
+                    )
+                    .map_err(|e| e.message)?;
+                Ok(LoopTickOutcome::MismatchCard {
+                    card_id: cid,
+                    reason,
+                })
+            }
+            Err(RunsStartCheckedErr::Start(
+                RunsStartOutcome::FallBackToOldWay | RunsStartOutcome::Refused { .. },
+            )) => {
+                if !was_ever_sent {
+                    let _ = self
+                        .wf
+                        .blocks_v1_clear_sent_start(work_key, &req.flow, &req.run_id);
+                }
+                Ok(LoopTickOutcome::Refused {
+                    reason: "server refused start".to_owned(),
+                })
+            }
+            Err(RunsStartCheckedErr::Start(other)) => Ok(LoopTickOutcome::RetryLater {
+                reason: format!("start deferred: {other:?}"),
+            }),
+        }
+    }
+
+    /// Executes one serialized tick for `run_id`:
+    /// 1. On a fresh session (after restart), queries `where_is_run_checked` FIRST.
+    /// 2. Processes any pending outbound action (`SendEnd`, `HoldForLateNoCard`,
+    ///    `SendSavedReport`, `SendStoppedReport`) through `send_report_checked` / `end_run`.
+    /// 3. Otherwise steps the active block once through `BlockDriver::step_once_interactive` and
+    ///    persists any open flow or app card.
+    pub async fn tick_run(
+        &self,
+        run_id: &str,
+        port: &mut DaemonDriverPort,
+        old_ai_confirmed_gone: bool,
+    ) -> Result<LoopTickOutcome, String> {
+        let lock = self.run_lock(run_id);
+        let _guard = lock.lock().await;
+
+        let mut persisted_exp = self
+            .wf
+            .blocks_v1_load_expectation(run_id)
+            .map_err(|e| e.message)?
+            .ok_or_else(|| format!("no persisted expectation for run `{run_id}`"))?;
+        let mut local = expectation_from_persisted(&persisted_exp);
+
+        // 1. After a restart (fresh `BlocksV1RunLoop` instance), ALWAYS check `where` first.
+        if !self.is_where_checked(run_id) {
+            let where_req = RunsWhereRequest {
+                run_id: run_id.to_owned(),
+            };
+            match self
+                .client
+                .where_is_run_checked(&where_req, &mut local)
+                .await
+            {
+                CheckedServerOutcome::Accepted {
+                    answer: Runs200Answer::Ended(wire),
+                    raw_fingerprint,
+                } => {
+                    let ended = wire
+                        .get("ended")
+                        .and_then(Value::as_str)
+                        .unwrap_or("ended")
+                        .to_owned();
+                    let next_exp = expectation_to_persisted(
+                        run_id,
+                        &persisted_exp.computer,
+                        &persisted_exp.flow,
+                        &persisted_exp.version,
+                        None,
+                        &local,
+                        Some(raw_fingerprint),
+                    )?;
+                    let _ = self
+                        .wf
+                        .blocks_v1_save_expectation_and_block(
+                            &next_exp,
+                            None,
+                            self.supported_piece,
+                            true,
+                            true,
+                        )
+                        .map_err(|e| e.message)?;
+                    self.mark_where_checked(run_id);
+                    return Ok(LoopTickOutcome::RunEnded { ended });
+                }
+                CheckedServerOutcome::Accepted {
+                    answer: Runs200Answer::Block(wire),
+                    raw_fingerprint,
+                } => {
+                    let blk =
+                        server_block_from_wire(&persisted_exp.computer, &local.run_inputs, &wire)?;
+                    let next_exp = expectation_to_persisted(
+                        run_id,
+                        &persisted_exp.computer,
+                        &blk.flow,
+                        &blk.version,
+                        Some(&blk),
+                        &local,
+                        Some(raw_fingerprint),
+                    )?;
+                    // If a saved pending report exists for an earlier block number (`< blk.number`),
+                    // the server already accepted that report before the restart — clear it
+                    // atomically with block initialization so we never resend an accepted report.
+                    let move_before_where = self
+                        .wf
+                        .blocks_v1_load_move_state(run_id)
+                        .map_err(|e| e.message)?;
+                    let where_advanced_past_pending_report = move_before_where
+                        .pending_report
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        .and_then(|v| v.get("number").and_then(Value::as_u64))
+                        .is_some_and(|pending_num| pending_num < blk.number);
+                    match self
+                        .wf
+                        .blocks_v1_save_expectation_and_block(
+                            &next_exp,
+                            Some(&blk),
+                            self.supported_piece,
+                            where_advanced_past_pending_report,
+                            false,
+                        )
+                        .map_err(|e| e.message)?
+                    {
+                        Ok(_) => {
+                            persisted_exp = next_exp;
+                            self.mark_where_checked(run_id);
+                        }
+                        Err((
+                            DriverOutcome::WhereBlockNumberMismatch {
+                                saved_number,
+                                server_number,
+                            },
+                            card_id,
+                        )) => {
+                            return Ok(LoopTickOutcome::MismatchCard {
+                                card_id: card_id.unwrap_or_default(),
+                                reason: format!(
+                                    "saved block {saved_number}, server reported block {server_number}"
+                                ),
+                            });
+                        }
+                        Err((other, _)) => {
+                            return Ok(LoopTickOutcome::Refused {
+                                reason: format!("where block rejected: {other:?}"),
+                            });
+                        }
+                    }
+                }
+                CheckedServerOutcome::MismatchCard { reason, .. } => {
+                    let cid = self
+                        .wf
+                        .blocks_v1_record_where_mismatch(
+                            run_id,
+                            &persisted_exp.computer,
+                            &persisted_exp.flow,
+                            &persisted_exp.version,
+                            &reason,
+                            persisted_exp.current_block_json.clone(),
+                        )
+                        .map_err(|e| e.message)?;
+                    return Ok(LoopTickOutcome::MismatchCard {
+                        card_id: cid,
+                        reason,
+                    });
+                }
+                CheckedServerOutcome::Call(other) => {
+                    return Ok(LoopTickOutcome::RetryLater {
+                        reason: format!("where check deferred: {other:?}"),
+                    });
+                }
+                CheckedServerOutcome::Accepted { .. }
+                | CheckedServerOutcome::RecoveredFromWhere { .. } => {
+                    return Ok(LoopTickOutcome::Refused {
+                        reason: "unexpected answer shape on where".to_owned(),
+                    });
+                }
+            }
+        }
+
+        // 2. Check outbound action (`SendEnd`, `HoldForLateNoCard`, `SendSavedReport`, `SendStoppedReport`).
+        let move_st = self
+            .wf
+            .blocks_v1_load_move_state(run_id)
+            .map_err(|e| e.message)?;
+        match one_move::next_outbound_action(&move_st) {
+            OutboundAction::SendEnd => {
+                let end_req = RunsEndRequest {
+                    run_id: run_id.to_owned(),
+                };
+                match self.client.end_run(&end_req).await {
+                    RunsCallOutcome::Ok(v) => {
+                        self.wf
+                            .blocks_v1_on_end_accepted(run_id)
+                            .map_err(|e| e.message)?;
+                        let ended = v
+                            .get("ended")
+                            .and_then(Value::as_str)
+                            .unwrap_or("cancelled")
+                            .to_owned();
+                        return Ok(LoopTickOutcome::RunEnded { ended });
+                    }
+                    other => {
+                        return Ok(LoopTickOutcome::RetryLater {
+                            reason: format!("end_run deferred: {other:?}"),
+                        });
+                    }
+                }
+            }
+            OutboundAction::HoldForLateNoCard => {
+                return Ok(LoopTickOutcome::WaitingForCard { card_id: None });
+            }
+            OutboundAction::SendSavedReport(_) | OutboundAction::SendStoppedReport => {
+                let block_id = persisted_exp
+                    .current_block_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<ServerBlock>(s).ok())
+                    .and_then(|b| {
+                        b.definition
+                            .get("stage_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "block".to_owned());
+                let Some(report_json) = self
+                    .wf
+                    .blocks_v1_mark_report_in_flight(run_id, &block_id)
+                    .map_err(|e| e.message)?
+                else {
+                    return Ok(LoopTickOutcome::WaitingForCard { card_id: None });
+                };
+                let report_req: RunsReportRequest = serde_json::from_str(&report_json)
+                    .map_err(|e| format!("corrupt saved report JSON: {e}"))?;
+                match self
+                    .client
+                    .send_report_checked(&report_req, &mut local)
+                    .await
+                {
+                    CheckedServerOutcome::Accepted {
+                        answer: Runs200Answer::Block(wire),
+                        raw_fingerprint,
+                    }
+                    | CheckedServerOutcome::RecoveredFromWhere {
+                        answer: Runs200Answer::Block(wire),
+                        raw_fingerprint,
+                        ..
+                    } => {
+                        let next_blk = server_block_from_wire(
+                            &persisted_exp.computer,
+                            &local.run_inputs,
+                            &wire,
+                        )?;
+                        let next_exp = expectation_to_persisted(
+                            run_id,
+                            &persisted_exp.computer,
+                            &next_blk.flow,
+                            &next_blk.version,
+                            Some(&next_blk),
+                            &local,
+                            Some(raw_fingerprint),
+                        )?;
+                        match self
+                            .wf
+                            .blocks_v1_save_expectation_and_block(
+                                &next_exp,
+                                Some(&next_blk),
+                                self.supported_piece,
+                                true,
+                                false,
+                            )
+                            .map_err(|e| e.message)?
+                        {
+                            Ok(_) => {
+                                return Ok(LoopTickOutcome::BlockReady {
+                                    block_number: next_blk.number,
+                                });
+                            }
+                            Err((
+                                DriverOutcome::WhereBlockNumberMismatch {
+                                    saved_number,
+                                    server_number,
+                                },
+                                card_id,
+                            )) => {
+                                return Ok(LoopTickOutcome::MismatchCard {
+                                    card_id: card_id.unwrap_or_default(),
+                                    reason: format!(
+                                        "saved block {saved_number}, server reported block {server_number}"
+                                    ),
+                                });
+                            }
+                            Err((other, _)) => {
+                                return Ok(LoopTickOutcome::Refused {
+                                    reason: format!("next block rejected: {other:?}"),
+                                });
+                            }
+                        }
+                    }
+                    CheckedServerOutcome::Accepted {
+                        answer: Runs200Answer::Ended(wire),
+                        raw_fingerprint,
+                    }
+                    | CheckedServerOutcome::RecoveredFromWhere {
+                        answer: Runs200Answer::Ended(wire),
+                        raw_fingerprint,
+                        ..
+                    } => {
+                        let ended = wire
+                            .get("ended")
+                            .and_then(Value::as_str)
+                            .unwrap_or("completed")
+                            .to_owned();
+                        let next_exp = expectation_to_persisted(
+                            run_id,
+                            &persisted_exp.computer,
+                            &persisted_exp.flow,
+                            &persisted_exp.version,
+                            None,
+                            &local,
+                            Some(raw_fingerprint),
+                        )?;
+                        let _ = self
+                            .wf
+                            .blocks_v1_save_expectation_and_block(
+                                &next_exp,
+                                None,
+                                self.supported_piece,
+                                true,
+                                true,
+                            )
+                            .map_err(|e| e.message)?;
+                        return Ok(LoopTickOutcome::RunEnded { ended });
+                    }
+                    CheckedServerOutcome::MismatchCard { reason, .. } => {
+                        let cid = self
+                            .wf
+                            .blocks_v1_record_where_mismatch(
+                                run_id,
+                                &persisted_exp.computer,
+                                &persisted_exp.flow,
+                                &persisted_exp.version,
+                                &reason,
+                                persisted_exp.current_block_json.clone(),
+                            )
+                            .map_err(|e| e.message)?;
+                        return Ok(LoopTickOutcome::MismatchCard {
+                            card_id: cid,
+                            reason,
+                        });
+                    }
+                    CheckedServerOutcome::Call(RunsCallOutcome::Refused { code, .. }) => {
+                        self.wf
+                            .blocks_v1_on_report_clearly_refused(run_id)
+                            .map_err(|e| e.message)?;
+                        return Ok(LoopTickOutcome::Refused { reason: code });
+                    }
+                    CheckedServerOutcome::Call(other) => {
+                        self.wf
+                            .blocks_v1_on_report_uncertain_reply(run_id)
+                            .map_err(|e| e.message)?;
+                        return Ok(LoopTickOutcome::RetryLater {
+                            reason: format!("report deferred: {other:?}"),
+                        });
+                    }
+                    CheckedServerOutcome::Accepted { .. }
+                    | CheckedServerOutcome::RecoveredFromWhere { .. } => {
+                        return Ok(LoopTickOutcome::Refused {
+                            reason: "unexpected answer shape on report".to_owned(),
+                        });
+                    }
+                }
+            }
+            OutboundAction::None => {}
+        }
+
+        // 3. Step the active block once through `BlockDriver::step_once_interactive`.
+        let Some(raw_blk) = persisted_exp.current_block_json.as_deref() else {
+            return Ok(LoopTickOutcome::Refused {
+                reason: "no active block persisted for run".to_owned(),
+            });
+        };
+        let block: ServerBlock =
+            serde_json::from_str(raw_blk).map_err(|e| format!("corrupt saved block: {e}"))?;
+        let tracked = port.default_tracked_files.clone();
+        let (outcome, persisted_card_id) = self
+            .wf
+            .blocks_v1_step_block(
+                &block,
+                port,
+                &tracked,
+                self.supported_piece,
+                true,
+                old_ai_confirmed_gone,
+            )
+            .map_err(|e| e.message)?;
+
+        match outcome {
+            DriverOutcome::Stepped { next_stage_id } => Ok(LoopTickOutcome::Stepped {
+                stage_id: next_stage_id,
+            }),
+            DriverOutcome::StepRetryScheduled { stage_id, .. } => {
+                Ok(LoopTickOutcome::Stepped { stage_id })
+            }
+            DriverOutcome::WaitingForCard { card_id, .. } => Ok(LoopTickOutcome::WaitingForCard {
+                card_id: Some(card_id),
+            }),
+            DriverOutcome::BlockReportReady { result, .. } => {
+                Ok(LoopTickOutcome::ReportSaved { result })
+            }
+            DriverOutcome::NeedsPointsCard { .. }
+            | DriverOutcome::NeedsFailedStepCard { .. }
+            | DriverOutcome::CircleLimitReached
+            | DriverOutcome::BriefTooLong { .. }
+            | DriverOutcome::PreStartBlocked(_)
+            | DriverOutcome::BlockedByGate(RestartDecision::WaitForOldAiCard { .. }) => {
+                Ok(LoopTickOutcome::WaitingForCard {
+                    card_id: persisted_card_id,
+                })
+            }
+            DriverOutcome::WhereBlockNumberMismatch {
+                saved_number,
+                server_number,
+            } => Ok(LoopTickOutcome::MismatchCard {
+                card_id: persisted_card_id.unwrap_or_default(),
+                reason: format!(
+                    "saved block {saved_number}, server reported block {server_number}"
+                ),
+            }),
+            DriverOutcome::ValidationRejected { message, .. } => {
+                Ok(LoopTickOutcome::Refused { reason: message })
+            }
+            DriverOutcome::UnsupportedStepKind { kind } => Ok(LoopTickOutcome::Refused {
+                reason: format!("unsupported step kind `{kind}`"),
+            }),
+            other => Ok(LoopTickOutcome::RetryLater {
+                reason: format!("step yielded {other:?}"),
+            }),
+        }
+    }
+
+    /// Drives `run_id` through consecutive steps/reports until the run waits for a person card,
+    /// ends, hits a mismatch card, or defers.
+    pub async fn drive_until_waiting(
+        &self,
+        run_id: &str,
+        port: &mut DaemonDriverPort,
+        old_ai_confirmed_gone: bool,
+        max_ticks: usize,
+    ) -> Result<LoopTickOutcome, String> {
+        let mut last = LoopTickOutcome::RetryLater {
+            reason: "no ticks executed".to_owned(),
+        };
+        for _ in 0..max_ticks {
+            last = self.tick_run(run_id, port, old_ai_confirmed_gone).await?;
+            match last {
+                LoopTickOutcome::BlockReady { .. }
+                | LoopTickOutcome::Stepped { .. }
+                | LoopTickOutcome::ReportSaved { .. } => continue,
+                _ => return Ok(last),
+            }
+        }
+        Ok(last)
+    }
+}

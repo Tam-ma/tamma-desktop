@@ -598,4 +598,73 @@ describe('blocks.v1 screens (PR 6)', () => {
       callSpy.mockRestore();
     }
   });
+
+  it('R11 + R9: renders duplicate section headings cleanly and uses daemon last_answer.effect', async () => {
+    const callSpy = vi.spyOn(daemon, 'call').mockResolvedValueOnce({
+      run_id: 'run-r11-r9',
+      last_answer: {
+        has_last_answer: true,
+        run_ended: false,
+        ended_from_another_computer: false,
+        stop_pressed_while_report_may_be_out: false,
+        server_answered_end: false,
+        effect: 'work_on_it_again',
+        last_answer_summary: 'Yes: Approve',
+        last_answer_author: 'person',
+      },
+      card: {
+        card_id: 'card-r11-1',
+        card_kind: 'flow_question',
+        question_id: 'q_dup',
+        step_id: 'b1/ask',
+        work_showable: true,
+        offers_tick: false,
+        buttons: [{ id: 'approve', label: 'Yes: Approve', is_yes: true, takes_words: 'none' }],
+        shown_open_points: [],
+        display: {
+          question: 'Review both sections?',
+          status_line: 'Nothing is open',
+          sections: [
+            { heading: 'Summary', body: 'First section body' },
+            { heading: 'Summary', body: 'Second section body' },
+          ],
+        },
+      },
+    });
+    try {
+      render(OrcRow, {
+        props: {
+          item: {
+            id: 'row-r11',
+            kind: 'blocks_v1_card',
+            at: 1,
+            runId: 'run-r11-r9',
+            card: {
+              cardId: 'placeholder',
+              kind: 'flow_question',
+              question: 'Loading',
+              statusLine: '',
+              sections: [],
+              openPointsUnreadable: false,
+              workShowable: true,
+              openPoints: [],
+              partialSteps: [],
+              offersTick: false,
+              options: [],
+            },
+          },
+        },
+      });
+      await waitFor(() => {
+        expect(screen.getAllByText('Summary')).toHaveLength(2);
+      });
+      expect(screen.getByText('First section body')).toBeTruthy();
+      expect(screen.getByText('Second section body')).toBeTruthy();
+      expect(screen.getByTestId('blocks-v1-last-answer-button').textContent?.trim()).toBe(
+        'No, not this: work on it again',
+      );
+    } finally {
+      callSpy.mockRestore();
+    }
+  });
 });
