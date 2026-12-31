@@ -4084,47 +4084,33 @@ impl Workflows {
     }
 
     /// `blocks_v1.list`: lists local `blocks.v1` runs and their recovery/display status.
-    pub fn blocks_v1_list(&self) -> Result<Value> {
-        self.blocks_v1_list_for_account(None)
-    }
-
-    /// `blocks_v1.list` scoped to `active_account` (CC8): returns runs belonging to the signed-in
-    /// account (never another account's runs) along with each run's `project_id`, active
-    /// `open_card`, and `last_answer` state so the Desktop window renders every open card on
-    /// mount and after reload/restart.
-    pub fn blocks_v1_list_for_account(&self, active_account: Option<&str>) -> Result<Value> {
+    /// `blocks_v1.list` scoped strictly to `active_account` (CC8): fails closed when signed out
+    /// (`None`/blank) or when a run has no recorded account owner, returning only runs owned by
+    /// `active_account` along with each run's `project_id`, active `open_card`, and `last_answer`.
+    pub fn blocks_v1_list(&self, active_account: Option<&str>) -> Result<Value> {
+        let Some(acct) = active_account.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(json!({ "runs": [] }));
+        };
         self.read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT run_id, local_state, updated_at
-                 FROM blocks_v1_run_recovery
-                 ORDER BY updated_at DESC",
+                "SELECT r.run_id, r.local_state, r.updated_at, m.project_id
+                 FROM blocks_v1_run_recovery r
+                 INNER JOIN blocks_v1_run_local_meta m ON m.run_id = r.run_id
+                 WHERE m.account_id = ?1
+                 ORDER BY r.updated_at DESC",
             )?;
             let raw_rows = stmt
-                .query_map([], |r| {
+                .query_map(params![acct], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut rows = Vec::with_capacity(raw_rows.len());
-            for (run_id, state_str, updated_at) in raw_rows {
-                let meta: Option<(Option<String>, Option<String>)> = conn
-                    .query_row(
-                        "SELECT project_id, account_id
-                         FROM blocks_v1_run_local_meta
-                         WHERE run_id = ?1",
-                        params![run_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                let (project_id, owner_account) = meta.unwrap_or((None, None));
-                if let Some(owner) = owner_account.as_deref().filter(|s| !s.trim().is_empty()) {
-                    if active_account != Some(owner) {
-                        continue;
-                    }
-                }
+            for (run_id, state_str, updated_at, project_id) in raw_rows {
                 let st = LocalRunState::from_str_checked(&state_str);
                 let open_card = Self::load_latest_open_card_json(conn, &run_id)?;
                 let last_answer = derive_last_answer_state(conn, &run_id)?;

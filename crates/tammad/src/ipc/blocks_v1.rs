@@ -398,7 +398,7 @@ pub async fn dispatch_with_piece(
         "blocks_v1.answer" => wf.blocks_v1_answer(params),
         "blocks_v1.message" => wf.blocks_v1_message(params),
         "blocks_v1.stop" => wf.blocks_v1_stop(params),
-        "blocks_v1.list" => wf.blocks_v1_list_for_account(signed_in_account.as_deref()),
+        "blocks_v1.list" => wf.blocks_v1_list(signed_in_account.as_deref()),
         "blocks_v1.report" => wf.blocks_v1_report(params),
         "blocks_v1.late_no" => wf.blocks_v1_late_no(params),
         "blocks_v1.check_text" => wf.blocks_v1_check_text(params),

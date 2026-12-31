@@ -106,7 +106,9 @@
         if (mapped !== null || clearIfNull) {
           blocksV1DaemonLoaded = true;
           blocksV1DaemonCard = mapped;
-          blocksV1Cards.applyOpenCardUpdate(runId, res.card, res.last_answer);
+          if (clearIfNull) {
+            blocksV1Cards.applyOpenCardUpdate(runId, res.card, res.last_answer);
+          }
         }
       }
     } catch {
@@ -114,10 +116,16 @@
     }
   }
 
+  let lastBlocksV1RefreshKey: string | null = null;
   $effect(() => {
-    if (item.kind === "blocks_v1_card") {
-      void refreshBlocksV1OpenCard(item.runId);
+    if (item.kind !== "blocks_v1_card") {
+      lastBlocksV1RefreshKey = null;
+      return;
     }
+    const key = `${item.runId}:${item.card.cardId}`;
+    if (key === lastBlocksV1RefreshKey) return;
+    lastBlocksV1RefreshKey = key;
+    void refreshBlocksV1OpenCard(item.runId);
   });
 
   async function handleBlocksV1Choose(

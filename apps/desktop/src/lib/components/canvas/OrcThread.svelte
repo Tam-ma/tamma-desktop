@@ -30,7 +30,7 @@
   );
   const blocksV1Items = $derived(blocksV1Cards.inProject(projectId));
   const items = $derived<ChatRow[]>(
-    placeCards([...daemon.activeThread, ...streamItems, ...blocksV1Items], cards),
+    placeCards([...daemon.activeThread, ...streamItems], [...cards, ...blocksV1Items]),
   );
   // The rows waiting on the person. One that newly waits (a card arrives, or a run stops to
   // ask) is brought into view, whatever its time; a card that stops waiting never moves the view.
@@ -58,16 +58,22 @@
   $effect(() => {
     if (projectId && devruns.instance) void devruns.resume(projectId);
   });
-  // Daemon-persisted `blocks.v1` open cards for the signed-in account (CC8): refreshed on
-  // connect, window reload, project switch, sign-in change, and periodically while connected.
+  // Daemon-persisted `blocks.v1` open cards for the signed-in account (CC8): cleared immediately
+  // on disconnect, sign-out, or account change, and refreshed while connected and signed in.
+  let lastBlocksV1AccountKey: string | null = null;
   $effect(() => {
     void said;
     void projectId;
-    void tammaAi.status?.signedIn;
-    void tammaAi.status?.email;
-    if (daemon.connection.phase !== "connected") {
+    const signedIn = Boolean(tammaAi.status?.signedIn);
+    const accountKey = signedIn ? (tammaAi.status?.email ?? "__signed_in__") : null;
+    if (daemon.connection.phase !== "connected" || !signedIn) {
+      lastBlocksV1AccountKey = null;
       blocksV1Cards.clear();
       return;
+    }
+    if (accountKey !== lastBlocksV1AccountKey) {
+      lastBlocksV1AccountKey = accountKey;
+      blocksV1Cards.clear();
     }
     untrack(() => void blocksV1Cards.refresh());
     const timer = setInterval(() => {
