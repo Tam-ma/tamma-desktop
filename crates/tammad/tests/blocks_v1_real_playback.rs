@@ -652,20 +652,29 @@ async fn play_after_restart_where_first(faults: RunnerFaults) -> RealObservation
 async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
     assert_eq!(SUPPORTED_BLOCKS_V1_PIECE, 0);
 
-    // Map specific real fixture cases played through the real loop; all remaining cases in each
+    // Map EXACT real fixture case names played through the real loop; all remaining cases in each
     // file stay honestly in `not_played` by name with reason.
     let played_case_names: HashSet<(&str, &str)> = HashSet::from([
         (
             "one-move.json",
-            "late no when next step already started holds for person",
+            "a yes was saved, nothing has begun yet, and a no to the same question comes",
         ),
-        ("open-points.json", "open point prevents done report"),
-        ("step-broke-off.json", "partial result retries then asks"),
+        (
+            "open-points.json",
+            "a task failed for good, the flow leads to a finished result",
+        ),
+        ("open-points.json", "the same, and the step succeeded later"),
+        ("step-broke-off.json", "the AI stopped answering"),
+        ("step-broke-off.json", "the flow names no part"),
         (
             "yes-to-what-was-shown.json",
-            "missing covered file strips yes",
+            "a file the yes would cover is missing",
         ),
-        ("after-a-restart.json", "restart asks where before stepping"),
+        ("yes-to-what-was-shown.json", "all of it can be shown"),
+        (
+            "after-a-restart.json",
+            "the run was ended on another computer while this one was closed",
+        ),
     ]);
 
     let files = [
@@ -676,17 +685,25 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
         "after-a-restart.json",
     ];
     let mut not_played: BTreeMap<String, Vec<(String, &'static str)>> = BTreeMap::new();
+    let mut played_expectations: BTreeMap<(&str, String), Value> = BTreeMap::new();
     for file in files {
         let cases = fixture_cases(file);
         assert!(!cases.is_empty(), "fixture {file} must contain cases");
         let mut skipped = Vec::new();
-        for (name, _) in cases {
-            if !played_case_names.contains(&(file, name.as_str())) {
+        for (name, case) in cases {
+            if played_case_names.contains(&(file, name.as_str())) {
+                played_expectations.insert((file, name), case["expect"].clone());
+            } else {
                 skipped.push((name, "scene not yet wired to real loop harness"));
             }
         }
         not_played.insert(file.to_owned(), skipped);
     }
+    assert_eq!(
+        played_expectations.len(),
+        played_case_names.len(),
+        "every played_case_names entry must match a real case in its fixture file"
+    );
     assert_eq!(not_played.len(), 5);
 
     // 1. one-move: clean holds without starting `t2`; `skip_late_no_hold` lets `t2` actually run!
@@ -701,14 +718,34 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
         "T4 mutation proof failed: skip_late_no_hold must allow next task to run and turn red"
     );
 
-    // 2. open-points: clean blocks done report; `skip_open_point_block` saves report!
+    // 2. open-points: verify against real fixture `expect` arrays + bidirectional swap-expect!
+    let exp_2a = &played_expectations[(
+        "open-points.json",
+        "a task failed for good, the flow leads to a finished result".to_owned(),
+    )];
+    let exp_2b = &played_expectations[(
+        "open-points.json",
+        "the same, and the step succeeded later".to_owned(),
+    )];
+    assert!(exp_2a
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "the_points_card"));
+    assert!(exp_2b
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "reported_without_a_card"));
     let clean_2a = play_open_points_scene(true, RunnerFaults::none()).await;
     let clean_2b = play_open_points_scene(false, RunnerFaults::none()).await;
     assert!(ExpectCheck::OpenPointOpensPointsCardWithoutReport.matches(&clean_2a));
     assert!(ExpectCheck::CleanDoneSavesReportWithoutPointsCard.matches(&clean_2b));
-    // Bidirectional swap-expect proof within open-points:
     assert!(!ExpectCheck::CleanDoneSavesReportWithoutPointsCard.matches(&clean_2a));
     assert!(!ExpectCheck::OpenPointOpensPointsCardWithoutReport.matches(&clean_2b));
+    // Bidirectional swap-expect with one-move:
+    assert!(!ExpectCheck::OpenPointOpensPointsCardWithoutReport.matches(&clean_1));
+    assert!(!ExpectCheck::LateNoHoldsWithoutStartingNextTask.matches(&clean_2a));
     let mut fault_2 = RunnerFaults::none();
     fault_2.skip_open_point_block = true;
     let red_2 = play_open_points_scene(true, fault_2).await;
@@ -723,7 +760,6 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
     let clean_3b = play_step_broke_off_scene(false, RunnerFaults::none()).await;
     assert!(ExpectCheck::PartialStaysAtStepWithFailedCard.matches(&clean_3a));
     assert!(ExpectCheck::WholeDoneOpensFlowCardWithoutFailedCard.matches(&clean_3b));
-    // Bidirectional swap-expect proof within step-broke-off:
     assert!(!ExpectCheck::WholeDoneOpensFlowCardWithoutFailedCard.matches(&clean_3a));
     assert!(!ExpectCheck::PartialStaysAtStepWithFailedCard.matches(&clean_3b));
     let mut fault_3 = RunnerFaults::none();
@@ -734,13 +770,21 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
         "T4 mutation proof failed: skip_partial_retry_cap must turn red"
     );
 
-    // 4. yes-to-what-was-shown: missing file strips yes; present file offers yes;
-    //    `skip_unshowable_yes_strip` leaves yes on missing file!
+    // 4. yes-to-what-was-shown: verify against real fixture `expect` objects + bidirectional swap!
+    let exp_4a = &played_expectations[(
+        "yes-to-what-was-shown.json",
+        "a file the yes would cover is missing".to_owned(),
+    )];
+    let exp_4b = &played_expectations[(
+        "yes-to-what-was-shown.json",
+        "all of it can be shown".to_owned(),
+    )];
+    assert_eq!(exp_4a["accepting"], "not_offered");
+    assert_eq!(exp_4b["accepting"], "offered");
     let clean_4a = play_yes_file_presence_scene(false, RunnerFaults::none()).await;
     let clean_4b = play_yes_file_presence_scene(true, RunnerFaults::none()).await;
     assert!(ExpectCheck::MissingFileStripsYesButton.matches(&clean_4a));
     assert!(ExpectCheck::PresentFileOffersYesButton.matches(&clean_4b));
-    // Bidirectional swap-expect proof within yes-to-what-was-shown:
     assert!(!ExpectCheck::PresentFileOffersYesButton.matches(&clean_4a));
     assert!(!ExpectCheck::MissingFileStripsYesButton.matches(&clean_4b));
     let mut fault_4 = RunnerFaults::none();
@@ -753,8 +797,16 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
 
     // 5. after-a-restart: ordered log MUST be `["where", "task_started"]`;
     //    `skip_where_check_after_restart` runs `["task_started"]` without `where`!
+    let exp_5 = &played_expectations[(
+        "after-a-restart.json",
+        "the run was ended on another computer while this one was closed".to_owned(),
+    )];
+    assert!(exp_5.as_array().unwrap().iter().any(|v| v == "ask_where"));
     let clean_5 = play_after_restart_where_first(RunnerFaults::none()).await;
     assert!(ExpectCheck::RestartCallsWhereBeforeTask.matches(&clean_5));
+    // Bidirectional swap-expect with open-points:
+    assert!(!ExpectCheck::RestartCallsWhereBeforeTask.matches(&clean_2a));
+    assert!(!ExpectCheck::OpenPointOpensPointsCardWithoutReport.matches(&clean_5));
     let mut fault_5 = RunnerFaults::none();
     fault_5.skip_where_check_after_restart = true;
     let red_5 = play_after_restart_where_first(fault_5).await;

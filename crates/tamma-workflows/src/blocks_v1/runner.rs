@@ -618,8 +618,8 @@ impl<'a> BlockRunner<'a> {
                         // of the same input hit the retry cap, while a new upstream version or
                         // a new person wish/direction resets the partial count.
                         let mut upstream_fp_input = String::new();
-                        for rstep in &brief_inputs.read_steps {
-                            if rstep == &pre_start_input.step_id {
+                        for rstep in reads_steps {
+                            if *rstep == pre_start_input.step_id {
                                 continue;
                             }
                             if let Some(sv) = safety::latest_version(&tx, run_id, rstep)? {
@@ -646,9 +646,13 @@ impl<'a> BlockRunner<'a> {
                             }
                         }
                         {
+                            // Include ALL pending word IDs (including already-delivered ones) so
+                            // marking words delivered on try 1 never mutates the fingerprint on
+                            // the automatic retry, while a NEW person direction/answer adds a new
+                            // `word_id` and resets the partial counter.
                             let mut stmt = tx.prepare(
                                 "SELECT word_id FROM blocks_v1_pending_words
-                                 WHERE run_id = ?1 AND delivered_to_ai = 0
+                                 WHERE run_id = ?1
                                  ORDER BY word_id ASC",
                             )?;
                             let rows =

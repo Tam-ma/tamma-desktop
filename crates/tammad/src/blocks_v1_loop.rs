@@ -925,7 +925,7 @@ impl BlocksV1RunLoop {
         };
         let block: ServerBlock =
             serde_json::from_str(raw_blk).map_err(|e| format!("corrupt saved block: {e}"))?;
-        let tracked = port.default_tracked_files.clone();
+        let tracked = port.effective_tracked_files(run_id, &block.definition);
         // T5: capture pre-run file baselines once before any step mutates or deletes tracked files.
         self.wf
             .blocks_v1_capture_file_baselines_if_missing(run_id, &tracked)

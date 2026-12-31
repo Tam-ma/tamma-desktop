@@ -739,29 +739,59 @@ pub fn compute_unified_line_diff(before: &str, after: &str) -> String {
         }
         out
     } else {
-        // Fallback for very large files: trim common prefix/suffix.
-        let mut prefix = 0;
-        while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
-            prefix += 1;
+        // Linear-time windowed resync diff for large files (> 250,000 line pairs) so distant
+        // edits in a 500+ line file emit separate compact hunks without duplicating unchanged
+        // intervening lines.
+        let mut out = Vec::with_capacity(a.len().max(b.len()));
+        let (mut i, mut j) = (0usize, 0usize);
+        let window = 64usize;
+        while i < a.len() && j < b.len() {
+            if a[i] == b[j] {
+                out.push(Op::Equal(a[i]));
+                i += 1;
+                j += 1;
+                continue;
+            }
+            // Look ahead for the closest matching pair `(i + di, j + dj)`.
+            let mut best: Option<(usize, usize)> = None;
+            let max_di = (a.len() - i).min(window);
+            let max_dj = (b.len() - j).min(window);
+            'search: for dist in 1..=(max_di + max_dj) {
+                for di in 0..=dist.min(max_di) {
+                    let dj = dist - di;
+                    if dj <= max_dj
+                        && i + di < a.len()
+                        && j + dj < b.len()
+                        && a[i + di] == b[j + dj]
+                    {
+                        best = Some((di, dj));
+                        break 'search;
+                    }
+                }
+            }
+            if let Some((di, dj)) = best {
+                for l in &a[i..i + di] {
+                    out.push(Op::Remove(l));
+                }
+                for l in &b[j..j + dj] {
+                    out.push(Op::Add(l));
+                }
+                i += di;
+                j += dj;
+            } else {
+                out.push(Op::Remove(a[i]));
+                out.push(Op::Add(b[j]));
+                i += 1;
+                j += 1;
+            }
         }
-        let mut a_end = a.len();
-        let mut b_end = b.len();
-        while a_end > prefix && b_end > prefix && a[a_end - 1] == b[b_end - 1] {
-            a_end -= 1;
-            b_end -= 1;
+        while i < a.len() {
+            out.push(Op::Remove(a[i]));
+            i += 1;
         }
-        let mut out = Vec::new();
-        for l in &a[..prefix] {
-            out.push(Op::Equal(l));
-        }
-        for l in &a[prefix..a_end] {
-            out.push(Op::Remove(l));
-        }
-        for l in &b[prefix..b_end] {
-            out.push(Op::Add(l));
-        }
-        for l in &a[a_end..] {
-            out.push(Op::Equal(l));
+        while j < b.len() {
+            out.push(Op::Add(b[j]));
+            j += 1;
         }
         out
     };
