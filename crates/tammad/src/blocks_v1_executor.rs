@@ -778,7 +778,7 @@ fn validate_gh_read_argv(
             // value or secret is detected.
             if matches!(flag, "--search" | "-S") {
                 match tamma_workflows::blocks_v1::safety::scan_and_clean(val, private_values) {
-                    Ok(cleaned) if cleaned.redactions == 0 => {}
+                    Ok(cleaned) if cleaned.redacted_count == 0 => {}
                     _ => return false,
                 }
             }
