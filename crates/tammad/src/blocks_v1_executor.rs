@@ -176,55 +176,69 @@ impl DaemonStepExecutor {
             return (None, None, None, false, false);
         };
         for acc in accounts {
-            let enabled = acc.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-            let status = acc.get("status").and_then(Value::as_str).unwrap_or("ready");
-            if !enabled || matches!(status, "removed" | "disabled") {
+            let enabled = acc.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let state = acc.get("state").and_then(Value::as_str).unwrap_or("active");
+            if !enabled || matches!(state, "removed" | "disabled") {
                 continue;
             }
             let Some(id) = acc
-                .get("id")
-                .or_else(|| acc.get("instance_id"))
+                .get("instance_id")
+                .or_else(|| acc.get("id"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             else {
                 continue;
             };
-            let permission_revoked = matches!(status, "revoked" | "permission_revoked");
-            let over_spending_limit =
-                matches!(status, "over_budget" | "spending_limit" | "budget_exceeded");
+            // Real `ProviderHub::account_status` values:
+            // "cannot_run" | "exhausted" | "cooldown" | "active" | "standby".
+            let status = acc
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("standby");
+            let permission_revoked = status == "cannot_run";
+            let over_spending_limit = status == "exhausted";
             let driver = acc
                 .get("driver")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_owned();
-            let cli_version = acc
-                .get("version")
-                .or_else(|| acc.get("cli_version"))
+            let is_http_api = driver == "httpApi" || driver == "http_api";
+            let discovered = acc
+                .get("discovered_at_ms")
+                .and_then(Value::as_i64)
+                .is_some();
+            let discovery_failed = acc
+                .get("discovery_error")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            let is_http_api = driver == "http_api" || driver == "httpApi";
-            let (version, version_tried) = match cli_version {
-                Some(v) => (v.to_owned(), true),
-                None if is_http_api => ("http_api".to_owned(), true),
-                None => ("unknown".to_owned(), false),
-            };
-            let caps = acc.get("capabilities");
-            let enforces_tools = caps
-                .and_then(|c| c.get("enforces_tools"))
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let disables_builtin_web_tools = caps
-                .and_then(|c| c.get("disables_builtin_web_tools"))
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let has_unseen_egress = caps
-                .and_then(|c| c.get("has_unseen_egress"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let has_unseen_local_reads = caps
-                .and_then(|c| c.get("has_unseen_local_reads"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .is_some_and(|s| !s.is_empty());
+            let version_tried = (discovered || is_http_api) && !discovery_failed;
+            let version = acc
+                .get("config_generation")
+                .and_then(Value::as_u64)
+                .map(|g| format!("gen-{g}"))
+                .unwrap_or_else(|| "unknown".to_owned());
+            // Fail closed on unknown drivers; only drivers whose harness enforces Tamma's tool
+            // allowlist and web-tool disablement pass verification.
+            let enforces_tools = matches!(
+                driver.as_str(),
+                "claudeAgent"
+                    | "codex"
+                    | "httpApi"
+                    | "http_api"
+                    | "cursor"
+                    | "gemini"
+                    | "opencode"
+                    | "acp"
+            );
+            let disables_builtin_web_tools = matches!(
+                driver.as_str(),
+                "claudeAgent" | "codex" | "httpApi" | "http_api"
+            );
+            let has_unseen_egress = !matches!(
+                driver.as_str(),
+                "claudeAgent" | "codex" | "httpApi" | "http_api"
+            );
+            let has_unseen_local_reads = !matches!(driver.as_str(), "httpApi" | "http_api");
             let default_model = acc
                 .get("default_model")
                 .and_then(Value::as_str)
@@ -391,8 +405,13 @@ impl StepExecutor for DaemonStepExecutor {
             _ => Vec::new(),
         };
         // Keep files recorded as deleted by earlier steps of this run in `tracked_files` so
-        // subsequent cards continue to show `"deleted"` with a `yes` button (U1/T2).
-        if let Ok(deleted) = self.workflows.blocks_v1_list_deleted_files(run_id) {
+        // subsequent cards continue to show `"deleted"` with a `yes` button (U1/T2). Uses a
+        // separate read-only SQLite connection so calling `tracked_files` from inside
+        // `Workflows::with_conn_mut` never deadlocks on the write connection mutex.
+        if let Ok(deleted) = tamma_workflows::blocks_v1::service_ipc::list_deleted_files_readonly(
+            &self.workflows.blocks_v1_db_path(),
+            run_id,
+        ) {
             for p in deleted {
                 if !files.contains(&p) {
                     files.push(p);

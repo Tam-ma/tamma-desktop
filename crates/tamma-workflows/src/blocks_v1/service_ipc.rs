@@ -1369,6 +1369,25 @@ pub fn compute_live_work_from_store_and_disk(
     )
 }
 
+/// Lists file paths recorded as deleted by steps of `run_id` over a separate read-only SQLite
+/// connection to `db_path` (safe to call from `DriverPort::tracked_files` while `BlockDriver`
+/// holds `&mut Connection` without deadlocking on the workflow connection mutex).
+pub fn list_deleted_files_readonly(db_path: &Path, run_id: &str) -> Result<Vec<String>> {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    let mut stmt = conn.prepare(
+        "SELECT file_path FROM blocks_v1_deleted_files
+         WHERE run_id = ?1
+         ORDER BY file_path ASC",
+    )?;
+    let rows = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 /// Computes a full [`LiveWorkSnapshot`] (version sum, digest over SQLite step texts + on-disk
 /// tracked files, and live open points) over a separate read-only SQLite connection to `db_path`
 /// (R11b). Safe to call from `DaemonDriverPort` while `BlockDriver` holds `&mut Connection`.
@@ -4311,7 +4330,9 @@ impl Workflows {
                                 &tx, run_id, file_path, false, None, None, &privs, &now,
                             )?;
                         }
-                        Err(_) => {}
+                        Err(_) => {
+                            folder_scanned = false;
+                        }
                     }
                 }
                 tx.execute(

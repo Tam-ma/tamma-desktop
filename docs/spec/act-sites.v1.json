@@ -7333,6 +7333,14 @@
       "site": "conn.execute_batch("
     },
     {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "list_deleted_files_readonly",
+      "kind": "durable_state",
+      "site": "let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;"
+    },
+    {
       "count": 2,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
