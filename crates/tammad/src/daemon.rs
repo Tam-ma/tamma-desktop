@@ -944,7 +944,6 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         let connected = server_state.flow_store_connected.clone();
         hosted.on_online(Arc::new(move || connected.notify_waiters()));
     }
-    crate::ipc::blocks_v1::spawn_caretaker(server_state.clone());
     // The public device id (no keychain read): an installation that has never made one has
     // none to register yet.
     if let Some(device_id) = server_state.brain.as_ref().and_then(|b| b.device_id()) {
@@ -1041,6 +1040,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     // Storage sizes need the workspace and workflows to tell an active run from a finished one.
     server_state.storage = crate::storage::Storage::for_state(&server_state);
     let state = Arc::new(server_state);
+    crate::ipc::blocks_v1::spawn_caretaker(state.clone());
     // Bind and publish only once every subsystem is initialized, right before the accept loop
     // starts, so probing clients never connect into a listen backlog before `serve()` runs.
     let listener = match Listener::bind(&root) {
