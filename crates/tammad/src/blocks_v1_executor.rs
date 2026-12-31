@@ -1308,15 +1308,18 @@ impl DaemonStepExecutor {
             service_ipc::WhoChecksReadonlySnapshot::default()
         };
 
-        // Y6: respect the person's saved account ranking order for `developer` / `reviewer`,
-        // falling back to remaining enabled accounts in listing order.
+        // Y6 & BB3: respect the person's saved account/model ranking for `developer` / `reviewer`.
+        // When a ranking is saved (`saved == true`), ONLY accounts and models present in that
+        // saved ranking are used (never falling back to accounts/models the person took out).
+        // When no ranking is saved, fall back to `suggested_by_role` and then listing order.
         let role_key = if is_check { "reviewer" } else { "developer" };
         let roles_val = hub.roles(RolesGetSpec {
             project_id: self.project_id.clone(),
             visible: None,
         });
-        let mut ranked_ids: Vec<String> = Vec::new();
-        let push_entries = |entries: &[Value], out: &mut Vec<String>| {
+        let mut ranked_entries: Vec<(String, Option<String>)> = Vec::new();
+        let mut has_saved_ranking = false;
+        let push_entries = |entries: &[Value], out: &mut Vec<(String, Option<String>)>| {
             for entry in entries {
                 if let Some(id) = entry
                     .get("instance_id")
@@ -1324,8 +1327,15 @@ impl DaemonStepExecutor {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    if !out.iter().any(|x| x == id) {
-                        out.push(id.to_owned());
+                    let m = entry
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let pair = (id.to_owned(), m);
+                    if !out.iter().any(|x| x == &pair) {
+                        out.push(pair);
                     }
                 }
             }
@@ -1335,38 +1345,47 @@ impl DaemonStepExecutor {
                 .iter()
                 .find(|r| r.get("id").and_then(Value::as_str) == Some(role_key))
             {
-                if let Some(entries) = role_obj.get("entries").and_then(Value::as_array) {
-                    push_entries(entries, &mut ranked_ids);
+                if role_obj
+                    .get("saved")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    has_saved_ranking = true;
+                    if let Some(entries) = role_obj.get("entries").and_then(Value::as_array) {
+                        push_entries(entries, &mut ranked_entries);
+                    }
                 }
             }
         }
-        if ranked_ids.is_empty() {
+        if !has_saved_ranking {
             if let Some(entries) = roles_val
                 .pointer(&format!("/suggested_by_role/{role_key}/entries"))
                 .and_then(Value::as_array)
             {
-                push_entries(entries, &mut ranked_ids);
+                push_entries(entries, &mut ranked_entries);
             }
         }
-        let mut ordered_accounts: Vec<&Value> = Vec::with_capacity(accounts.len());
-        for rid in &ranked_ids {
+        let mut ordered_candidates: Vec<(&Value, Option<String>)> = Vec::new();
+        for (rid, rmodel) in &ranked_entries {
             if let Some(acc) = accounts.iter().find(|a| {
                 a.get("instance_id")
                     .or_else(|| a.get("id"))
                     .and_then(Value::as_str)
                     == Some(rid.as_str())
             }) {
-                ordered_accounts.push(acc);
+                ordered_candidates.push((acc, rmodel.clone()));
             }
         }
-        for acc in accounts {
-            let id = acc
-                .get("instance_id")
-                .or_else(|| acc.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !ranked_ids.iter().any(|x| x == id) {
-                ordered_accounts.push(acc);
+        if !has_saved_ranking {
+            for acc in accounts {
+                let id = acc
+                    .get("instance_id")
+                    .or_else(|| acc.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !ranked_entries.iter().any(|(x, _)| x == id) {
+                    ordered_candidates.push((acc, None));
+                }
             }
         }
 
@@ -1446,10 +1465,10 @@ impl DaemonStepExecutor {
         let choose_skips =
             service_ipc::count_choose_another_ai_readonly(&db_path, &self.run_id).unwrap_or(0);
         let mut runnable: Vec<SelectedAccount> = Vec::new();
-        let mut author_only: Vec<(&Value, String)> = Vec::new();
+        let mut author_only: Vec<(&Value, String, Option<String>)> = Vec::new();
         let mut waiting_reasons: Vec<String> = Vec::new();
 
-        for acc in ordered_accounts {
+        for (acc, ranked_model) in ordered_candidates {
             let enabled = acc.get("enabled").and_then(Value::as_bool).unwrap_or(false);
             let state = acc.get("state").and_then(Value::as_str).unwrap_or("active");
             if !enabled || matches!(state, "removed" | "disabled") {
@@ -1493,43 +1512,46 @@ impl DaemonStepExecutor {
                 _ => {}
             }
             if excluded_authors.iter().any(|a| a == id) {
-                author_only.push((acc, id.to_owned()));
+                author_only.push((acc, id.to_owned(), ranked_model));
                 continue;
             }
             if is_check && !who_checks_snap.author_models.is_empty() {
-                let default_model = acc
-                    .get("default_model")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        acc.get("models")
-                            .and_then(Value::as_array)
-                            .and_then(|a| a.first())
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                    })
-                    .unwrap_or("");
+                let candidate_model = ranked_model.as_deref().unwrap_or_else(|| {
+                    acc.get("default_model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            acc.get("models")
+                                .and_then(Value::as_array)
+                                .and_then(|a| a.first())
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or("")
+                });
                 if who_checks_snap
                     .author_models
                     .iter()
-                    .any(|am| am == default_model)
+                    .any(|am| am == candidate_model)
                 {
-                    if let Some(other_model) =
-                        acc.get("models").and_then(Value::as_array).and_then(|arr| {
-                            arr.iter().filter_map(Value::as_str).find(|m| {
-                                !m.is_empty()
-                                    && !who_checks_snap.author_models.iter().any(|am| am == m)
+                    if !has_saved_ranking {
+                        if let Some(other_model) =
+                            acc.get("models").and_then(Value::as_array).and_then(|arr| {
+                                arr.iter().filter_map(Value::as_str).find(|m| {
+                                    !m.is_empty()
+                                        && !who_checks_snap.author_models.iter().any(|am| am == m)
+                                })
                             })
-                        })
-                    {
-                        runnable.push(build_selected(acc, id, Some(other_model.to_owned())));
-                    } else {
-                        author_only.push((acc, id.to_owned()));
+                        {
+                            runnable.push(build_selected(acc, id, Some(other_model.to_owned())));
+                            continue;
+                        }
                     }
+                    author_only.push((acc, id.to_owned(), ranked_model));
                     continue;
                 }
             }
-            runnable.push(build_selected(acc, id, None));
+            runnable.push(build_selected(acc, id, ranked_model));
         }
 
         if !runnable.is_empty() {
@@ -1540,8 +1562,9 @@ impl DaemonStepExecutor {
         // AA3: when only the author's own connected account(s)/model(s) exist for a check step:
         // 1. If the person chose `"i_check_myself"`, present the check stage directly to the
         //    person instead of reopening `"who_checks"`.
-        // 2. Another model on the same account (distinct from ALL recorded author models and
-        //    current default) IS another model -> select it automatically in a fresh start.
+        // 2. Another model on the same account (from the person's ranked models if saved, or
+        //    configured models if unranked) distinct from ALL recorded author models IS another
+        //    model -> select it automatically in a fresh start.
         // 3. Otherwise, if the person explicitly granted `"use_same_model_fresh"` /
         //    `"always_in_project"`, run in a fresh start; else open the `"who_checks"` card.
         if is_check && !author_only.is_empty() {
@@ -1554,7 +1577,7 @@ impl DaemonStepExecutor {
                 ));
             }
 
-            for (acc, id) in &author_only {
+            for (acc, id, ranked_model) in &author_only {
                 let default_model = acc
                     .get("default_model")
                     .and_then(Value::as_str)
@@ -1567,21 +1590,36 @@ impl DaemonStepExecutor {
                             .filter(|s| !s.is_empty())
                     })
                     .unwrap_or("");
-                if let Some(other_model) =
-                    acc.get("models").and_then(Value::as_array).and_then(|arr| {
-                        arr.iter().filter_map(Value::as_str).find(|m| {
-                            !m.is_empty()
-                                && *m != default_model
-                                && !who_checks_snap.author_models.iter().any(|am| am == m)
+                if let Some(rm) = ranked_model.as_deref() {
+                    if !rm.is_empty() && !who_checks_snap.author_models.iter().any(|am| am == rm) {
+                        return Ok((
+                            build_selected(acc, id, Some(rm.to_owned())),
+                            None,
+                            None,
+                            true,
+                        ));
+                    }
+                    if has_saved_ranking {
+                        continue;
+                    }
+                }
+                if !has_saved_ranking {
+                    if let Some(other_model) =
+                        acc.get("models").and_then(Value::as_array).and_then(|arr| {
+                            arr.iter().filter_map(Value::as_str).find(|m| {
+                                !m.is_empty()
+                                    && *m != default_model
+                                    && !who_checks_snap.author_models.iter().any(|am| am == m)
+                            })
                         })
-                    })
-                {
-                    return Ok((
-                        build_selected(acc, id, Some(other_model.to_owned())),
-                        None,
-                        None,
-                        true,
-                    ));
+                    {
+                        return Ok((
+                            build_selected(acc, id, Some(other_model.to_owned())),
+                            None,
+                            None,
+                            true,
+                        ));
+                    }
                 }
             }
 
@@ -1589,8 +1627,13 @@ impl DaemonStepExecutor {
                 who_checks_snap.grant_action.as_deref(),
                 Some("use_same_model_fresh" | "let_same_ai_check" | "always_in_project")
             ) {
-                let (acc, id) = &author_only[0];
-                return Ok((build_selected(acc, id, None), None, None, true));
+                let (acc, id, ranked_model) = &author_only[0];
+                return Ok((
+                    build_selected(acc, id, ranked_model.clone()),
+                    None,
+                    None,
+                    true,
+                ));
             }
 
             return Ok((

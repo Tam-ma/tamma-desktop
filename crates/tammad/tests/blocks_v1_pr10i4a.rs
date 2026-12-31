@@ -17,7 +17,11 @@ use serde_json::{json, Value};
 use tamma_brain_client::blocks_v1::{BlocksV1Client, RunsStartRequest};
 use tamma_brain_client::HttpSettings;
 #[cfg(unix)]
-use tamma_providers::hub::{AmbientEnv, HubConfig, ProviderHub, RegisterSpec};
+use tamma_providers::chains::ChainEntry;
+#[cfg(unix)]
+use tamma_providers::hub::{
+    AmbientEnv, HubConfig, ProviderHub, RegisterSpec, RoleRanking, RolesSetSpec,
+};
 use tamma_workflows::blocks_v1::approvals::{CardAnswer, ShownCard};
 use tamma_workflows::blocks_v1::driver::person_choice_answer;
 #[cfg(unix)]
@@ -255,13 +259,37 @@ async fn single_connected_ai_opens_who_checks_card_and_completes_flow() {
 
     let wf = open_wf(tmp.path());
     let hub = open_test_hub(tmp.path(), &home_dir);
-    // Register ONLY ONE AI account with ONLY ONE model.
+    // Register ONLY ONE AI account and save a 1-model ranking (`claude-opus-4-6`) for both
+    // `developer` and `reviewer` so no unranked built-in catalog model is substituted.
     register_standin_account(
         &hub,
         "acct-only",
         &standin,
         vec!["claude-opus-4-6".to_owned()],
     );
+    let single_entry = ChainEntry {
+        instance_id: "acct-only".to_owned(),
+        model: "claude-opus-4-6".to_owned(),
+        tier: None,
+        allow_roles: Vec::new(),
+        deny_roles: Vec::new(),
+    };
+    hub.set_roles(RolesSetSpec {
+        roles: vec![
+            RoleRanking {
+                role: "developer".to_owned(),
+                entries: vec![single_entry.clone()],
+                rules: None,
+            },
+            RoleRanking {
+                role: "reviewer".to_owned(),
+                entries: vec![single_entry],
+                rules: None,
+            },
+        ],
+        expected_revision: None,
+    })
+    .unwrap();
 
     let run_id = "run-10i4a-one-ai";
     {
