@@ -111,6 +111,9 @@ pub enum AiStepReply {
         maybe_text: Option<String>,
         reason: String,
     },
+    /// Transient provider/network/quota/sign-out condition: waits without burning a failed try
+    /// (W11).
+    Waiting { reason: String },
 }
 
 /// Outcome of a single runner tick through the unified pre-step gate.
@@ -121,6 +124,8 @@ pub enum RunnerStepOutcome {
     BlockedByGate(RestartDecision),
     /// Pre-start check refused launching the AI and produced a card (or handover).
     PreStartBlocked(PreStartDecision),
+    /// Transient provider/network/quota/sign-out condition: wait without counting a failed try (W11).
+    WaitingForProvider { reason: String },
     /// Step brief exceeded AI context window without silent truncation.
     BriefTooLong {
         total_bytes: usize,
@@ -860,6 +865,13 @@ impl<'a> BlockRunner<'a> {
                     try_count,
                     cap_reached,
                 })
+            }
+            AiStepReply::Waiting { reason } => {
+                // W11: transient provider/network/quota/sign-out conditions never burn a try.
+                let cleaned = safety::scan_and_clean(&reason, private_values)
+                    .map(|c| c.text)
+                    .unwrap_or_else(|_| "AI provider is temporarily unavailable".to_owned());
+                Ok(RunnerStepOutcome::WaitingForProvider { reason: cleaned })
             }
         }
     }

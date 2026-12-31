@@ -39,7 +39,7 @@ export interface BlocksV1WorkItem {
 
 export interface BlocksV1ChangedFile {
   path: string;
-  state: 'new' | 'changed' | 'modified' | 'deleted' | 'binary';
+  state: 'new' | 'changed' | 'modified' | 'deleted' | 'binary' | 'earlier_state_unknown';
   diff?: string;
   content?: string;
   summary?: string;

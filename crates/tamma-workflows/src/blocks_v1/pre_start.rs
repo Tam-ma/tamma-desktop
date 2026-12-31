@@ -336,6 +336,22 @@ fn check_and_record_ai_start_inner(
             });
         }
 
+        // 1b. X1: an unanswered open card means waiting — never start any AI while a person
+        // card is open and unanswered.
+        let has_open_card: bool = tx
+            .query_row(
+                "SELECT 1 FROM blocks_v1_open_cards WHERE run_id = ?1 AND answered = 0 LIMIT 1",
+                params![&input.run_id],
+                |_| Ok(true),
+            )
+            .ok()
+            .unwrap_or(false);
+        if has_open_card {
+            return Ok(PreStartDecision::DeferredToEvent {
+                reason: "unanswered_open_card",
+            });
+        }
+
         // Helper: for Orchestrator, any unmet prerequisite takes its `handover`.
         let block = |reason: String, buttons: Vec<StartCardButton>, cannot_be_allowed: bool| {
             if input.is_orchestrator {

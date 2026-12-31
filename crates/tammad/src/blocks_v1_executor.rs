@@ -1259,12 +1259,37 @@ impl StepExecutor for DaemonStepExecutor {
                     .unwrap_or("");
                 Self::parse_ai_reply(output, &valid_options, &partly_options)
             }
-            Err(err) => (
-                AiStepReply::Failed {
-                    maybe_text: Some(err.to_string()),
-                },
-                None,
-            ),
+            Err(err) => {
+                let msg = err.to_string();
+                let lower = msg.to_ascii_lowercase();
+                // W11: no network, account exhausted/cooldown, or signed out waits without
+                // burning a failed try.
+                let is_transient_wait = lower.contains("network")
+                    || lower.contains("offline")
+                    || lower.contains("timed out")
+                    || lower.contains("timeout")
+                    || lower.contains("connection refused")
+                    || lower.contains("dns")
+                    || lower.contains("exhausted")
+                    || lower.contains("cooldown")
+                    || lower.contains("rate limit")
+                    || lower.contains("429")
+                    || lower.contains("503")
+                    || lower.contains("401")
+                    || lower.contains("unauthorized")
+                    || lower.contains("signed out")
+                    || lower.contains("temporarily unavailable");
+                if is_transient_wait {
+                    (AiStepReply::Waiting { reason: msg }, None)
+                } else {
+                    (
+                        AiStepReply::Failed {
+                            maybe_text: Some(msg),
+                        },
+                        None,
+                    )
+                }
+            }
         }
     }
 

@@ -482,6 +482,9 @@ pub struct BlocksV1RunLoop {
     where_checked_runs: Mutex<HashSet<String>>,
     active_cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
     waiting_reasons: Mutex<HashMap<String, String>>,
+    /// Active signed-in Brain account ID (X4). When set, starts are tagged with this account and
+    /// caretaker sweeps skip runs owned by another account; changing accounts clears `where` cache.
+    active_account_id: Mutex<Option<String>>,
 }
 
 struct ActiveCancelGuard {
@@ -539,7 +542,41 @@ impl BlocksV1RunLoop {
             where_checked_runs: Mutex::new(HashSet::new()),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
             waiting_reasons: Mutex::new(HashMap::new()),
+            active_account_id: Mutex::new(None),
         }
+    }
+
+    /// Sets the active Brain account ID for this run loop (X4). When the account changes, clears
+    /// the session `where`-checked set so `where` is queried again under the new account.
+    pub fn set_active_account_id(&self, account_id: Option<String>) {
+        let mut cur = self
+            .active_account_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if *cur != account_id {
+            *cur = account_id;
+            self.where_checked_runs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+        }
+    }
+
+    fn current_account_id(&self) -> Option<String> {
+        self.active_account_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn is_owned_by_other_account(&self, run_id: &str) -> bool {
+        let Some(active) = self.current_account_id() else {
+            return false;
+        };
+        matches!(
+            self.wf.blocks_v1_load_run_account(run_id).ok().flatten(),
+            Some(owner) if owner != active
+        )
     }
 
     /// Returns the current transient wait reason (e.g. network / sign-in / 429) for `run_id`, if any (U3).
@@ -653,6 +690,9 @@ impl BlocksV1RunLoop {
             .map_err(|e| e.message)?;
         let req_json =
             serde_json::to_string(req).map_err(|e| format!("serialize start request: {e}"))?;
+        if let Some(acc) = self.current_account_id() {
+            let _ = self.wf.blocks_v1_save_run_account(&req.run_id, &acc);
+        }
         let effective_run_id = self
             .wf
             .blocks_v1_record_start_sent_with_request(
@@ -781,15 +821,29 @@ impl BlocksV1RunLoop {
                     reason,
                 })
             }
-            Err(RunsStartCheckedErr::Start(
-                RunsStartOutcome::FallBackToOldWay | RunsStartOutcome::Refused { .. },
-            )) => {
-                if !was_ever_sent {
-                    let _ = self
-                        .wf
-                        .blocks_v1_clear_sent_start(work_key, &req.flow, &req.run_id);
-                }
-                let reason = "server refused start".to_owned();
+            Err(RunsStartCheckedErr::Start(RunsStartOutcome::FallBackToOldWay)) => {
+                // X3: final refusal frees the work slot so the caretaker does not resend.
+                let _ = self
+                    .wf
+                    .blocks_v1_clear_sent_start(work_key, &req.flow, &req.run_id);
+                let reason = "server fell back to legacy flow form".to_owned();
+                let _ = self.wf.blocks_v1_record_refusal_card(
+                    &req.run_id,
+                    &req.computer,
+                    &req.flow,
+                    "",
+                    &reason,
+                    None,
+                );
+                Ok(LoopTickOutcome::Refused { reason })
+            }
+            Err(RunsStartCheckedErr::Start(RunsStartOutcome::Refused { code, .. })) => {
+                // X3 / X10: final refusal frees the work slot and preserves the server's refusal
+                // code on the visible refusal card.
+                let _ = self
+                    .wf
+                    .blocks_v1_clear_sent_start(work_key, &req.flow, &req.run_id);
+                let reason = format!("Server refused start: {code}");
                 let _ = self.wf.blocks_v1_record_refusal_card(
                     &req.run_id,
                     &req.computer,
@@ -996,7 +1050,24 @@ impl BlocksV1RunLoop {
             .wf
             .blocks_v1_load_move_state(run_id)
             .map_err(|e| e.message)?;
-        match one_move::next_outbound_action(&move_st) {
+        let outbound = one_move::next_outbound_action(&move_st);
+
+        // X1 & X2: an unanswered open card means waiting — unless the person explicitly pressed
+        // Stop (`SendEnd`), do NOT replace the open card, do NOT resend a refused report, and do
+        // NOT start another AI turn!
+        if !matches!(outbound, OutboundAction::SendEnd) {
+            if let Some(open_cid) = self
+                .wf
+                .blocks_v1_unanswered_open_card_id(run_id)
+                .map_err(|e| e.message)?
+            {
+                return Ok(LoopTickOutcome::WaitingForCard {
+                    card_id: Some(open_cid),
+                });
+            }
+        }
+
+        match outbound {
             OutboundAction::SendEnd => {
                 let end_req = RunsEndRequest {
                     run_id: run_id.to_owned(),
@@ -1188,6 +1259,18 @@ impl BlocksV1RunLoop {
                         );
                         return Ok(LoopTickOutcome::Refused { reason: code });
                     }
+                    CheckedServerOutcome::Call(
+                        other @ (RunsCallOutcome::UpgradeRequired426
+                        | RunsCallOutcome::ReauthRequired
+                        | RunsCallOutcome::SubscriptionRequired),
+                    ) => {
+                        // X7: 426, signed-out/401, and 403 mean the report was SURELY NOT taken;
+                        // do NOT mark `report_may_be_out`, so a late-no returns directly to the
+                        // question without an untrue "report may be out" card.
+                        return Ok(LoopTickOutcome::RetryLater {
+                            reason: format!("report not sent ({other:?})"),
+                        });
+                    }
                     CheckedServerOutcome::Call(other) => {
                         self.wf
                             .blocks_v1_on_report_uncertain_reply(run_id)
@@ -1269,13 +1352,15 @@ impl BlocksV1RunLoop {
                     .cloned()
                     .collect();
 
-                // Re-check cancellation & persisted stop before launching Phase 2.
+                // W7: re-check cancellation, persisted stop, AND persisted late-no hold right
+                // before launching Phase 2 AI.
+                let move_before_launch = self
+                    .wf
+                    .blocks_v1_load_move_state(run_id)
+                    .map_err(|e| e.message)?;
                 let stopped_before_launch = cancel.is_cancelled()
-                    || self
-                        .wf
-                        .blocks_v1_load_move_state(run_id)
-                        .map_err(|e| e.message)?
-                        .stopped_by_person;
+                    || move_before_launch.stopped_by_person
+                    || move_before_launch.late_no_hold;
 
                 let (reply, chosen_opt) = if stopped_before_launch {
                     (
@@ -1415,6 +1500,9 @@ impl BlocksV1RunLoop {
                     )
                     .await)
             }
+            DriverOutcome::WaitingForProvider { reason } => {
+                Ok(LoopTickOutcome::RetryLater { reason })
+            }
             other => Ok(LoopTickOutcome::RetryLater {
                 reason: format!("step yielded {other:?}"),
             }),
@@ -1463,6 +1551,9 @@ impl BlocksV1RunLoop {
         };
         let mut results = Vec::new();
         for entry in pending {
+            if self.is_owned_by_other_account(&entry.run_id) {
+                continue;
+            }
             let Some(raw) = entry.request_json.as_deref() else {
                 continue;
             };
@@ -1487,6 +1578,9 @@ impl BlocksV1RunLoop {
             return results;
         };
         for run_id in open_ids {
+            if self.is_owned_by_other_account(&run_id) {
+                continue;
+            }
             let mut port = make_port(&run_id);
             if let Ok(outcome) = self
                 .drive_until_waiting(&run_id, &mut port, false, 32)
