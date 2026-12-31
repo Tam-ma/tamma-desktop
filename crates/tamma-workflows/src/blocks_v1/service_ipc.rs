@@ -2628,6 +2628,11 @@ pub enum PreparedBlockStep {
 }
 
 impl Workflows {
+    /// Returns the daemon's current list of private values for outbound redaction checks.
+    pub fn blocks_v1_private_values(&self) -> Vec<String> {
+        self.daemon_private_values()
+    }
+
     fn daemon_private_values(&self) -> Vec<String> {
         self.blocks_v1_private_values
             .lock()
@@ -4793,9 +4798,58 @@ impl Workflows {
         let now = now_iso();
         let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
+            let reply_text_fallback = match &reply {
+                super::runner::AiStepReply::Done { text, .. }
+                | super::runner::AiStepReply::OnlyAPart { text }
+                | super::runner::AiStepReply::Blocked { explanation: text } => Some(text.clone()),
+                super::runner::AiStepReply::Failed { maybe_text }
+                | super::runner::AiStepReply::Unusable { maybe_text, .. } => maybe_text.clone(),
+                super::runner::AiStepReply::Waiting { reason } => Some(reason.clone()),
+            };
             let mut drv = BlockDriver::with_piece_and_faults(conn, supported_piece, faults);
-            let outcome =
-                drv.finish_ai_step_interactive(block, prepared, reply, chosen_opt, &privs, &now)?;
+            let outcome = match drv
+                .finish_ai_step_interactive(block, prepared, reply, chosen_opt, &privs, &now)
+            {
+                Ok(out) => out,
+                Err(err) if !faults.split_driver_state_write => {
+                    // Never allow a save error on any AI reply to restart the AI on the next
+                    // sweep: mark the start finished, keep the cleaned text/reason, and persist
+                    // a failed-step card so the open-card gate holds the run for the person.
+                    let _ = pre_start::mark_ai_start_finished(conn, &prepared.start_id, &now);
+                    let detail = match reply_text_fallback
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty())
+                        .and_then(|t| safety::scan_and_clean(t, &privs).ok())
+                    {
+                        Some(cleaned) => {
+                            format!(
+                                "Could not save step result ({}): {}",
+                                err.message, cleaned.text
+                            )
+                        }
+                        None => format!("Could not save step result: {}", err.message),
+                    };
+                    if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                        let _ = step_progress::record_step_try_with_reason_in_tx(
+                            &tx,
+                            &block.run_id,
+                            &prepared.canonical_step,
+                            None,
+                            None,
+                            Some(&detail),
+                            prepared.total_starts,
+                            &now,
+                        );
+                        let _ = tx.commit();
+                    }
+                    DriverOutcome::NeedsFailedStepCard {
+                        stage_id: prepared.canonical_step.clone(),
+                        try_count: prepared.total_starts,
+                        last_reason: Some(detail),
+                    }
+                }
+                Err(err) => return Err(err),
+            };
             let work_showable = match &outcome {
                 DriverOutcome::NeedsFailedStepCard { .. } => {
                     compute_live_work_from_store_and_disk(conn, &block.run_id, &[], tracked_files)?

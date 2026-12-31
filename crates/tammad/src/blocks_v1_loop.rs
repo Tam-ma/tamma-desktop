@@ -43,6 +43,14 @@ pub trait StepExecutor: Send + std::fmt::Debug {
     fn pre_start_input(&mut self, _run_id: &str, _stage: &Value) -> Option<PreStartInput> {
         None
     }
+    fn pre_start_input_with_reads(
+        &mut self,
+        run_id: &str,
+        stage: &Value,
+        _resolved_reads: &[String],
+    ) -> Option<PreStartInput> {
+        self.pre_start_input(run_id, stage)
+    }
     fn work_is_showable(&mut self, _run_id: &str, _stage: &Value) -> bool {
         true
     }
@@ -219,6 +227,18 @@ impl DriverPort for DaemonDriverPort {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .pre_start_input(run_id, stage)
+    }
+
+    fn pre_start_input_with_reads(
+        &mut self,
+        run_id: &str,
+        stage: &Value,
+        resolved_reads: &[String],
+    ) -> Option<PreStartInput> {
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pre_start_input_with_reads(run_id, stage, resolved_reads)
     }
 
     fn live_work_snapshot(&mut self, run_id: &str, stage: &Value) -> Option<LiveWorkSnapshot> {
@@ -1380,7 +1400,7 @@ impl BlocksV1RunLoop {
                     let start_id_for_pid = prepared.start_id.clone();
                     let stage_for_ai = prepared.cleaned_stage.clone();
                     let brief_for_ai = prepared.scrubbed_brief.clone();
-                    let reads_for_ai = prepared.reads_owned.clone();
+                    let reads_for_ai = prepared.review_reads.clone();
                     let cancel_for_ai = cancel.clone();
                     tokio::task::spawn_blocking(move || {
                         let on_pid: Arc<dyn Fn(u32, u64) + Send + Sync> =

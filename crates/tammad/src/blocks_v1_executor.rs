@@ -201,11 +201,795 @@ impl ResolvedBlocksV1Tools {
     }
 }
 
+/// Parses a command string into one argument vector without shell interpretation.
+/// Rejects empty strings, unclosed quotes, backslash escapes outside quotes, and shell
+/// control/chaining/expansion/glob characters.
+pub fn parse_strict_argv(command: &str) -> Option<Vec<String>> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    const FORBIDDEN_ANYWHERE: &[char] = &[
+        ';', '&', '|', '`', '$', '>', '<', '(', ')', '{', '}', '\n', '\r', '\0',
+    ];
+    if trimmed.chars().any(|c| FORBIDDEN_ANYWHERE.contains(&c)) {
+        return None;
+    }
+    let mut argv = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+
+    for ch in trimmed.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if q == '"' && ch == '\\' {
+                    return None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                c if c.is_ascii_whitespace() => {
+                    if in_token {
+                        argv.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                '\\' | '*' | '?' | '[' | ']' | '~' | '!' => return None,
+                c => {
+                    current.push(c);
+                    in_token = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
+        argv.push(current);
+    }
+    if argv.is_empty() {
+        None
+    } else {
+        Some(argv)
+    }
+}
+
+fn is_secret_component(comp: &str) -> bool {
+    let lower = comp.to_ascii_lowercase();
+    lower == ".env"
+        || lower.starts_with(".env.")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".jks")
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_ed25519")
+        || lower.starts_with("id_ecdsa")
+        || lower.starts_with("id_dsa")
+        || matches!(
+            lower.as_str(),
+            ".npmrc"
+                | ".netrc"
+                | ".pypirc"
+                | ".dockercfg"
+                | ".htpasswd"
+                | ".git-credentials"
+                | "credentials.json"
+                | "secrets.json"
+                | "secrets.yaml"
+                | "secrets.yml"
+                | ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".kube"
+                | ".git"
+        )
+}
+
+fn is_secret_path(path: &Path, canonical_root: Option<&Path>) -> bool {
+    for comp in path.components() {
+        if let std::path::Component::Normal(os) = comp {
+            if is_secret_component(&os.to_string_lossy()) {
+                return true;
+            }
+        }
+    }
+    tamma_decide::matrix::is_sensitive_path_below(path, canonical_root)
+}
+
+fn pattern_targets_secret(pattern: &str) -> bool {
+    let lower = pattern.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        ".env",
+        ".pem",
+        ".key",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".npmrc",
+        ".netrc",
+        ".pypirc",
+        ".git/config",
+        ".git-credentials",
+        "credentials.json",
+        "secrets.json",
+        "secrets.yaml",
+        "secrets.yml",
+        "begin private key",
+        "begin rsa private key",
+    ];
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Resolves `raw_path` (following symlinks) and verifies it stays strictly inside
+/// `canonical_root` and does not reference a secret file or directory. Unresolvable paths are
+/// always rejected.
+fn resolve_and_verify_inside_run_folder(
+    canonical_root: &Path,
+    raw_path: &str,
+    allow_missing_leaf: bool,
+) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.starts_with('~') {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        canonical_root.join(path)
+    };
+
+    if is_secret_path(path, Some(canonical_root))
+        || is_secret_path(&candidate, Some(canonical_root))
+    {
+        return false;
+    }
+
+    if std::fs::symlink_metadata(&candidate).is_ok() {
+        let Ok(resolved) = std::fs::canonicalize(&candidate) else {
+            return false;
+        };
+        return resolved.starts_with(canonical_root)
+            && !is_secret_path(&resolved, Some(canonical_root));
+    }
+
+    if !allow_missing_leaf {
+        return false;
+    }
+
+    // For a new write target that does not exist yet, walk up to the nearest existing ancestor,
+    // verify no non-existent tail component uses `..` or names a secret entry, and canonicalize
+    // the existing ancestor inside `canonical_root`.
+    let mut cur = candidate.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while std::fs::symlink_metadata(cur).is_err() {
+        let Some(name) = cur.file_name() else {
+            return false;
+        };
+        let name_str = name.to_string_lossy();
+        if name_str == ".." || is_secret_component(&name_str) {
+            return false;
+        }
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return false;
+        };
+        cur = parent;
+    }
+    let Ok(canonical_ancestor) = std::fs::canonicalize(cur) else {
+        return false;
+    };
+    if !canonical_ancestor.starts_with(canonical_root)
+        || is_secret_path(&canonical_ancestor, Some(canonical_root))
+    {
+        return false;
+    }
+    let mut full = canonical_ancestor;
+    for comp in tail.into_iter().rev() {
+        full.push(comp);
+    }
+    full.starts_with(canonical_root) && !is_secret_path(&full, Some(canonical_root))
+}
+
+fn extract_apply_patch_paths(patch_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in patch_text.lines() {
+        let t = line.trim();
+        for prefix in [
+            "*** Add File:",
+            "*** Update File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ] {
+            if let Some(rest) = t.strip_prefix(prefix) {
+                let p = rest.trim();
+                if !p.is_empty() {
+                    out.push(p.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_github_repo_slug_from_remote(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let after = if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("http://github.com/") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("ssh://git@github.com/") {
+        rest
+    } else {
+        return None;
+    };
+    let mut parts = after.split('/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim();
+    if owner.is_empty() || repo.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+fn detect_repo_slug(run_folder: Option<&Path>) -> Option<String> {
+    let root = run_folder?;
+    let git = tamma_git::Git::system().ok()?;
+    let guarded = tamma_git::repo_guard::for_checks(&git, root, false).ok()?;
+    let out = guarded.run(&["remote", "get-url", "origin"]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let url = String::from_utf8_lossy(&out.stdout);
+    parse_github_repo_slug_from_remote(&url)
+}
+
+fn validate_git_read_argv(argv: &[String], canonical_root: Option<&Path>) -> bool {
+    let Some(root) = canonical_root else {
+        return false;
+    };
+    if argv.len() < 2 || argv[0] != "git" {
+        return false;
+    }
+    let sub = argv[1].as_str();
+    let args = &argv[2..];
+
+    let allowed_flags: &[&str] = match sub {
+        "status" => &[
+            "-s",
+            "--short",
+            "--porcelain",
+            "-b",
+            "--branch",
+            "-u",
+            "--untracked-files=all",
+            "--untracked-files=no",
+            "--untracked-files=normal",
+        ],
+        "diff" => &[
+            "--stat",
+            "--name-only",
+            "--name-status",
+            "--cached",
+            "--staged",
+            "--no-color",
+            "--unified=0",
+            "--unified=3",
+            "-U0",
+            "-U3",
+            "-w",
+            "--ignore-all-space",
+        ],
+        "log" => &[
+            "--oneline",
+            "--stat",
+            "--name-only",
+            "--name-status",
+            "--no-merges",
+            "--graph",
+            "--decorate",
+            "-n",
+            "--no-color",
+        ],
+        "show" => &[
+            "--stat",
+            "--name-only",
+            "--name-status",
+            "--no-patch",
+            "-s",
+            "--no-color",
+        ],
+        "rev-parse" => &[
+            "--short",
+            "--abbrev-ref",
+            "--show-toplevel",
+            "--is-inside-work-tree",
+            "--verify",
+        ],
+        "ls-files" => &[
+            "-c",
+            "--cached",
+            "-o",
+            "--others",
+            "--exclude-standard",
+            "-m",
+            "--modified",
+            "-d",
+            "--deleted",
+        ],
+        "describe" => &["--tags", "--always", "--abbrev=0", "--dirty", "--long"],
+        "branch" => &[
+            "--list",
+            "-l",
+            "-a",
+            "--all",
+            "-r",
+            "--remotes",
+            "--show-current",
+            "-v",
+            "-vv",
+        ],
+        "tag" => &["--list", "-l", "-n"],
+        _ => return false,
+    };
+    let allow_positionals = !matches!(sub, "branch" | "tag");
+    let mut after_double_dash = false;
+    let mut expect_log_count = false;
+
+    for arg in args {
+        let a = arg.as_str();
+        if expect_log_count {
+            if a.is_empty() || !a.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            expect_log_count = false;
+            continue;
+        }
+        if !after_double_dash && a == "--" {
+            if !allow_positionals {
+                return false;
+            }
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && a.starts_with('-') {
+            if a == "-n" && sub == "log" {
+                expect_log_count = true;
+                continue;
+            }
+            if allowed_flags.contains(&a) {
+                continue;
+            }
+            if allowed_flags.contains(&"-n")
+                && a.strip_prefix("-n")
+                    .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+            {
+                continue;
+            }
+            return false;
+        }
+        if !allow_positionals || a.is_empty() {
+            return false;
+        }
+        // Inspect `rev:path` object specifiers (e.g. `HEAD:.env`, `main:../outside`).
+        if let Some((_, path_part)) = a.split_once(':') {
+            if path_part.is_empty()
+                || path_part.starts_with('/')
+                || path_part.starts_with('~')
+                || path_part.contains("..")
+                || is_secret_path(Path::new(path_part), Some(root))
+            {
+                return false;
+            }
+            let joined = root.join(path_part);
+            if std::fs::symlink_metadata(&joined).is_ok()
+                && !resolve_and_verify_inside_run_folder(root, path_part, false)
+            {
+                return false;
+            }
+            continue;
+        }
+        // For commands that accept filesystem paths, enforce canonical containment inside
+        // `run_folder` and secret-file exclusion whenever a positional looks like a path or
+        // follows `--` or exists on disk.
+        let looks_like_path = after_double_dash
+            || a.contains('/')
+            || a.contains('\\')
+            || a.starts_with('.')
+            || is_secret_component(a)
+            || std::fs::symlink_metadata(root.join(a)).is_ok()
+            || std::fs::symlink_metadata(Path::new(a)).is_ok();
+        if looks_like_path && !resolve_and_verify_inside_run_folder(root, a, false) {
+            return false;
+        }
+    }
+    !expect_log_count
+}
+
+fn validate_gh_read_argv(
+    argv: &[String],
+    allow_forge: bool,
+    allow_tracker: bool,
+    repo_slug: Option<&str>,
+    private_values: &[String],
+) -> bool {
+    if argv.len() < 3 || argv[0] != "gh" {
+        return false;
+    }
+    let group = argv[1].as_str();
+    let sub = argv[2].as_str();
+    let allowed = (allow_forge
+        && group == "pr"
+        && matches!(sub, "list" | "view" | "status" | "checks" | "diff"))
+        || (allow_tracker && group == "issue" && matches!(sub, "list" | "view" | "status"));
+    if !allowed {
+        return false;
+    }
+
+    let (value_flags, bool_flags, max_positionals, numeric_positional_only): (
+        &[&str],
+        &[&str],
+        usize,
+        bool,
+    ) = match (group, sub) {
+        ("pr", "list") => (
+            &[
+                "--state",
+                "-s",
+                "--limit",
+                "-L",
+                "--author",
+                "-A",
+                "--assignee",
+                "-a",
+                "--label",
+                "-l",
+                "--base",
+                "-B",
+                "--head",
+                "-H",
+                "--search",
+                "-S",
+                "--json",
+                "--repo",
+                "-R",
+            ],
+            &["--draft"],
+            0,
+            false,
+        ),
+        ("pr", "view") => (&["--json", "--repo", "-R"], &["--comments", "-c"], 1, false),
+        ("pr", "status") => (
+            &["--json", "--repo", "-R"],
+            &["--conflict-status"],
+            0,
+            false,
+        ),
+        ("pr", "checks") => (
+            &["--json", "--repo", "-R"],
+            &["--required", "--fail-fast"],
+            1,
+            false,
+        ),
+        ("pr", "diff") => (
+            &["--color", "--repo", "-R"],
+            &["--name-only", "--patch"],
+            1,
+            false,
+        ),
+        ("issue", "list") => (
+            &[
+                "--state",
+                "-s",
+                "--limit",
+                "-L",
+                "--author",
+                "-A",
+                "--assignee",
+                "-a",
+                "--label",
+                "-l",
+                "--milestone",
+                "-m",
+                "--mention",
+                "--search",
+                "-S",
+                "--json",
+                "--repo",
+                "-R",
+            ],
+            &[],
+            0,
+            false,
+        ),
+        ("issue", "view") => (&["--json", "--repo", "-R"], &["--comments", "-c"], 1, true),
+        ("issue", "status") => (&["--json", "--repo", "-R"], &[], 0, false),
+        _ => return false,
+    };
+
+    let mut positionals = 0usize;
+    let mut i = 3usize;
+    while i < argv.len() {
+        let tok = argv[i].as_str();
+        if tok.starts_with('-') {
+            let (flag, inline_val) = match tok.split_once('=') {
+                Some((f, v)) => (f, Some(v)),
+                None => (tok, None),
+            };
+            if bool_flags.contains(&flag) {
+                if inline_val.is_some() {
+                    return false;
+                }
+                i += 1;
+                continue;
+            }
+            if !value_flags.contains(&flag) {
+                return false;
+            }
+            let val = match inline_val {
+                Some(v) => {
+                    i += 1;
+                    v
+                }
+                None => {
+                    i += 1;
+                    let Some(next) = argv.get(i) else {
+                        return false;
+                    };
+                    i += 1;
+                    next.as_str()
+                }
+            };
+            if val.is_empty() {
+                return false;
+            }
+            // Scope `--repo` / `-R` strictly to this project's repository slug.
+            if matches!(flag, "--repo" | "-R") {
+                let Some(expected) = repo_slug else {
+                    return false;
+                };
+                if !val.eq_ignore_ascii_case(expected) {
+                    return false;
+                }
+            }
+            // Run outbound private-value cleaning on `--search` / `-S`; reject if any private
+            // value or secret is detected.
+            if matches!(flag, "--search" | "-S") {
+                match tamma_workflows::blocks_v1::safety::scan_and_clean(val, private_values) {
+                    Ok(cleaned) if cleaned.redactions == 0 => {}
+                    _ => return false,
+                }
+            }
+            continue;
+        }
+        positionals += 1;
+        if positionals > max_positionals {
+            return false;
+        }
+        if tok.contains("://") || tok.contains("..") {
+            return false;
+        }
+        if numeric_positional_only && !tok.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Single validation entry point for every `blocks.v1` tool request.
+pub fn validate_blocks_v1_tool_request(
+    resolved: &ResolvedBlocksV1Tools,
+    run_folder: Option<&Path>,
+    repo_slug: Option<&str>,
+    private_values: &[String],
+    policy: &ReadPolicy,
+    req: &ApprovalRequest,
+) -> ApprovalDecision {
+    if tamma_providers::approvals::reads_secret_file_in(run_folder, req, &policy.shell_env()) {
+        return ApprovalDecision::deny(
+            "Refused: this targets a secret file. Continue without reading or writing secrets.",
+        );
+    }
+
+    let canonical = tamma_providers::tool_actions::canonical(req);
+    let name = canonical.tool_name.as_str();
+    let canonical_root = run_folder.and_then(|r| std::fs::canonicalize(r).ok());
+
+    let extract_path_field = |input: &Value| -> Option<&str> {
+        ["file_path", "path", "file", "dir", "directory", "cwd"]
+            .iter()
+            .find_map(|k| input.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+
+    match name {
+        "Read" => {
+            if !resolved.allow_read {
+                return ApprovalDecision::deny("Refused: `read` is not allowed for this step.");
+            }
+            let Some(root) = canonical_root.as_deref() else {
+                return ApprovalDecision::deny("Refused: run folder cannot be resolved.");
+            };
+            let Some(target) = extract_path_field(&canonical.input) else {
+                return ApprovalDecision::deny("Refused: missing target path for `read`.");
+            };
+            if resolve_and_verify_inside_run_folder(root, target, false) {
+                ApprovalDecision::AllowOnce
+            } else {
+                ApprovalDecision::deny(
+                    "Refused: target path is outside the run folder, unresolvable, or protected.",
+                )
+            }
+        }
+        "Grep" | "Glob" => {
+            let allowed = if name == "Grep" {
+                resolved.allow_grep
+            } else {
+                resolved.allow_glob
+            };
+            if !allowed {
+                return ApprovalDecision::deny(format!(
+                    "Refused: `{}` is not allowed for this step.",
+                    name.to_ascii_lowercase()
+                ));
+            }
+            let Some(root) = canonical_root.as_deref() else {
+                return ApprovalDecision::deny("Refused: run folder cannot be resolved.");
+            };
+            if let Some(target) = extract_path_field(&canonical.input) {
+                if !resolve_and_verify_inside_run_folder(root, target, false) {
+                    return ApprovalDecision::deny(
+                        "Refused: search path is outside the run folder, unresolvable, or protected.",
+                    );
+                }
+            }
+            for key in ["pattern", "glob", "include"] {
+                if let Some(val) = canonical.input.get(key).and_then(Value::as_str) {
+                    if pattern_targets_secret(val)
+                        || val.contains("..")
+                        || val.starts_with('/')
+                        || val.starts_with('~')
+                    {
+                        return ApprovalDecision::deny(
+                            "Refused: search pattern targets a protected or out-of-folder path.",
+                        );
+                    }
+                }
+            }
+            ApprovalDecision::AllowOnce
+        }
+        "Edit" | "Write" | "MultiEdit" => {
+            if resolved.is_check {
+                return ApprovalDecision::deny("Refused: check steps are strictly read-only.");
+            }
+            if !resolved.allow_edits {
+                return ApprovalDecision::deny(
+                    "Refused: file edits are not allowed for this step.",
+                );
+            }
+            let Some(root) = canonical_root.as_deref() else {
+                return ApprovalDecision::deny("Refused: run folder cannot be resolved.");
+            };
+            let Some(target) = extract_path_field(&canonical.input) else {
+                return ApprovalDecision::deny("Refused: missing target path for edit.");
+            };
+            if resolve_and_verify_inside_run_folder(root, target, true) {
+                ApprovalDecision::AllowOnce
+            } else {
+                ApprovalDecision::deny(
+                    "Refused: write target is outside the run folder, unresolvable, or protected.",
+                )
+            }
+        }
+        "apply_patch" => {
+            if resolved.is_check {
+                return ApprovalDecision::deny("Refused: check steps are strictly read-only.");
+            }
+            if !resolved.allow_edits {
+                return ApprovalDecision::deny(
+                    "Refused: file edits are not allowed for this step.",
+                );
+            }
+            let Some(root) = canonical_root.as_deref() else {
+                return ApprovalDecision::deny("Refused: run folder cannot be resolved.");
+            };
+            let patch_text = canonical
+                .input
+                .get("patch")
+                .or_else(|| canonical.input.get("input"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let paths = extract_apply_patch_paths(patch_text);
+            if paths.is_empty() {
+                return ApprovalDecision::deny("Refused: patch has no resolvable target files.");
+            }
+            if paths
+                .iter()
+                .all(|p| resolve_and_verify_inside_run_folder(root, p, true))
+            {
+                ApprovalDecision::AllowOnce
+            } else {
+                ApprovalDecision::deny(
+                    "Refused: patch targets a path outside the run folder or a protected file.",
+                )
+            }
+        }
+        "WebSearch" | "WebFetch" => {
+            if resolved.allow_web {
+                ApprovalDecision::AllowOnce
+            } else {
+                ApprovalDecision::deny("Refused: web tools are not allowed for this step.")
+            }
+        }
+        "Bash" | "shell" => {
+            let cmd = canonical
+                .input
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if resolved.allow_full_shell && !resolved.is_check {
+                return ApprovalDecision::AllowOnce;
+            }
+            let Some(argv) = parse_strict_argv(cmd) else {
+                return ApprovalDecision::deny(
+                    "Refused: command uses disallowed shell syntax or cannot be parsed safely.",
+                );
+            };
+            let ok = if resolved.allow_git_read && argv[0] == "git" {
+                validate_git_read_argv(&argv, canonical_root.as_deref())
+            } else if (resolved.allow_forge_read || resolved.allow_tracker_read) && argv[0] == "gh"
+            {
+                validate_gh_read_argv(
+                    &argv,
+                    resolved.allow_forge_read,
+                    resolved.allow_tracker_read,
+                    repo_slug,
+                    private_values,
+                )
+            } else {
+                false
+            };
+            if ok {
+                ApprovalDecision::AllowOnce
+            } else {
+                ApprovalDecision::deny(
+                    "Refused: command is outside this step's allowed read-only tools.",
+                )
+            }
+        }
+        other => ApprovalDecision::deny(format!(
+            "Refused: tool `{other}` is not allowed for this step."
+        )),
+    }
+}
+
 /// Step-scoped [`ApprovalHandler`] attached to every `blocks.v1` AI turn (W1b, section K).
 #[derive(Debug)]
 pub struct BlocksV1StepApprovalHandler {
     resolved: ResolvedBlocksV1Tools,
     run_folder: Option<PathBuf>,
+    repo_slug: Option<String>,
+    private_values: Vec<String>,
     policy: ReadPolicy,
 }
 
@@ -215,280 +999,43 @@ impl BlocksV1StepApprovalHandler {
         run_folder: Option<PathBuf>,
         policy: ReadPolicy,
     ) -> Self {
+        let repo_slug = detect_repo_slug(run_folder.as_deref());
         Self {
             resolved,
             run_folder,
+            repo_slug,
+            private_values: Vec::new(),
             policy,
         }
     }
 
-    fn is_scoped_readonly_command(&self, command: &str) -> bool {
-        let trimmed = command.trim();
-        if trimmed.is_empty() {
-            return false;
+    pub fn with_scope(
+        resolved: ResolvedBlocksV1Tools,
+        run_folder: Option<PathBuf>,
+        repo_slug: Option<String>,
+        private_values: Vec<String>,
+        policy: ReadPolicy,
+    ) -> Self {
+        Self {
+            resolved,
+            run_folder,
+            repo_slug,
+            private_values,
+            policy,
         }
-        // Reject shell chaining, subshells, pipes, and redirections on scoped read-only channels.
-        const FORBIDDEN_METACHARS: &[&str] = &[";", "&&", "||", "|", "`", "$(", ">", "<", "\n"];
-        if FORBIDDEN_METACHARS.iter().any(|m| trimmed.contains(m)) {
-            return false;
-        }
-        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        if tokens.is_empty() {
-            return false;
-        }
-        // Never allow interactive browser/watch flags on forge/tracker reads.
-        if tokens
-            .iter()
-            .any(|t| matches!(*t, "--web" | "-w" | "--watch"))
-        {
-            return false;
-        }
-        if self.resolved.allow_git_read && tokens[0] == "git" {
-            let sub = match tokens.get(1).copied() {
-                Some(s) => s,
-                None => return false,
-            };
-            let args = &tokens[2..];
-            // Strict per-subcommand flag allowlist: reject any unknown `-*` option so mutating or
-            // file-writing flags (`-c`, `--output`, `--ext-diff`, `--no-index`, etc.) can never pass.
-            let is_safe_arg = |a: &str, allowed_flags: &[&str], allow_positionals: bool| -> bool {
-                if a == "--" {
-                    return allow_positionals;
-                }
-                if a.starts_with('-') {
-                    if allowed_flags.contains(&a) {
-                        return true;
-                    }
-                    if allowed_flags.contains(&"-n")
-                        && a.strip_prefix("-n")
-                            .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
-                    {
-                        return true;
-                    }
-                    return false;
-                }
-                allow_positionals && !a.is_empty()
-            };
-            return match sub {
-                "status" => args.iter().all(|a| {
-                    is_safe_arg(
-                        a,
-                        &[
-                            "-s",
-                            "--short",
-                            "--porcelain",
-                            "-b",
-                            "--branch",
-                            "-u",
-                            "--untracked-files=all",
-                            "--untracked-files=no",
-                            "--untracked-files=normal",
-                        ],
-                        true,
-                    )
-                }),
-                "diff" => args.iter().all(|a| {
-                    is_safe_arg(
-                        a,
-                        &[
-                            "--stat",
-                            "--name-only",
-                            "--name-status",
-                            "--cached",
-                            "--staged",
-                            "--no-color",
-                            "--unified=0",
-                            "--unified=3",
-                            "-U0",
-                            "-U3",
-                            "-w",
-                            "--ignore-all-space",
-                        ],
-                        true,
-                    )
-                }),
-                "log" => args.iter().all(|a| {
-                    is_safe_arg(
-                        a,
-                        &[
-                            "--oneline",
-                            "--stat",
-                            "--name-only",
-                            "--name-status",
-                            "--no-merges",
-                            "--graph",
-                            "--decorate",
-                            "-n",
-                            "--no-color",
-                        ],
-                        true,
-                    )
-                }),
-                "show" => args.iter().all(|a| {
-                    is_safe_arg(
-                        a,
-                        &[
-                            "--stat",
-                            "--name-only",
-                            "--name-status",
-                            "--no-patch",
-                            "-s",
-                            "--no-color",
-                        ],
-                        true,
-                    )
-                }),
-                "rev-parse" => args.iter().all(|a| {
-                    is_safe_arg(
-                        a,
-                        &[
-                            "--short",
-                            "--abbrev-ref",
-                            "--show-toplevel",
-                            "--is-inside-work-tree",
-                            "--verify",
-                        ],
-                        true,
-                    )
-                }),
-                "ls-files" => args.iter().all(|a| {
-                    is_safe_arg(
-                        a,
-                        &[
-                            "-c",
-                            "--cached",
-                            "-o",
-                            "--others",
-                            "--exclude-standard",
-                            "-m",
-                            "--modified",
-                            "-d",
-                            "--deleted",
-                        ],
-                        true,
-                    )
-                }),
-                "describe" => args.iter().all(|a| {
-                    is_safe_arg(
-                        a,
-                        &["--tags", "--always", "--abbrev=0", "--dirty", "--long"],
-                        true,
-                    )
-                }),
-                "branch" => args.iter().all(|a| {
-                    is_safe_arg(
-                        a,
-                        &[
-                            "--list",
-                            "-l",
-                            "-a",
-                            "--all",
-                            "-r",
-                            "--remotes",
-                            "--show-current",
-                            "-v",
-                            "-vv",
-                        ],
-                        false,
-                    )
-                }),
-                "tag" => args
-                    .iter()
-                    .all(|a| is_safe_arg(a, &["--list", "-l", "-n"], false)),
-                _ => false,
-            };
-        }
-        if self.resolved.allow_forge_read
-            && tokens.len() >= 3
-            && tokens[0] == "gh"
-            && tokens[1] == "pr"
-        {
-            return matches!(tokens[2], "list" | "view" | "status" | "checks" | "diff");
-        }
-        if self.resolved.allow_tracker_read
-            && tokens.len() >= 3
-            && tokens[0] == "gh"
-            && tokens[1] == "issue"
-        {
-            return matches!(tokens[2], "list" | "view" | "status");
-        }
-        false
     }
 }
 
 impl ApprovalHandler for BlocksV1StepApprovalHandler {
     fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
-        if tamma_providers::approvals::reads_secret_file_in(
+        validate_blocks_v1_tool_request(
+            &self.resolved,
             self.run_folder.as_deref(),
+            self.repo_slug.as_deref(),
+            &self.private_values,
+            &self.policy,
             req,
-            &self.policy.shell_env(),
-        ) {
-            return ApprovalDecision::deny(
-                "Refused: this targets a secret file. Continue without reading or writing secrets.",
-            );
-        }
-
-        let canonical = tamma_providers::tool_actions::canonical(req);
-        let name = canonical.tool_name.as_str();
-
-        match name {
-            "Read" => {
-                if self.resolved.allow_read {
-                    ApprovalDecision::AllowOnce
-                } else {
-                    ApprovalDecision::deny("Refused: `read` is not allowed for this step.")
-                }
-            }
-            "Grep" => {
-                if self.resolved.allow_grep {
-                    ApprovalDecision::AllowOnce
-                } else {
-                    ApprovalDecision::deny("Refused: `grep` is not allowed for this step.")
-                }
-            }
-            "Glob" => {
-                if self.resolved.allow_glob {
-                    ApprovalDecision::AllowOnce
-                } else {
-                    ApprovalDecision::deny("Refused: `glob` is not allowed for this step.")
-                }
-            }
-            "Edit" | "Write" | "MultiEdit" | "apply_patch" => {
-                if self.resolved.is_check {
-                    ApprovalDecision::deny("Refused: check steps are strictly read-only.")
-                } else if self.resolved.allow_edits {
-                    ApprovalDecision::AllowOnce
-                } else {
-                    ApprovalDecision::deny("Refused: file edits are not allowed for this step.")
-                }
-            }
-            "WebSearch" | "WebFetch" => {
-                if self.resolved.allow_web {
-                    ApprovalDecision::AllowOnce
-                } else {
-                    ApprovalDecision::deny("Refused: web tools are not allowed for this step.")
-                }
-            }
-            "Bash" | "shell" => {
-                let cmd = canonical
-                    .input
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if (self.resolved.allow_full_shell && !self.resolved.is_check)
-                    || self.is_scoped_readonly_command(cmd)
-                {
-                    ApprovalDecision::AllowOnce
-                } else {
-                    ApprovalDecision::deny(
-                        "Refused: shell command is outside this step's allowed read-only tools.",
-                    )
-                }
-            }
-            other => ApprovalDecision::deny(format!(
-                "Refused: tool `{other}` is not allowed for this step."
-            )),
-        }
+        )
     }
 }
 
@@ -859,8 +1406,34 @@ impl DaemonStepExecutor {
                     .unwrap_or(trimmed)
                     .to_owned();
                 let is_partial_flag = obj.get("partial").and_then(Value::as_bool).unwrap_or(false);
+                if opt.as_deref() == Some("not_allowed") {
+                    return (
+                        AiStepReply::Unusable {
+                            maybe_text: Some(text),
+                            reason: "AI may not return reserved option `not_allowed`".to_owned(),
+                        },
+                        None,
+                    );
+                }
+                if opt.as_deref() == Some("failed") {
+                    return (
+                        AiStepReply::Failed {
+                            maybe_text: Some(text),
+                        },
+                        opt,
+                    );
+                }
                 if opt.as_deref() == Some("blocked") {
                     return (AiStepReply::Blocked { explanation: text }, opt);
+                }
+                if opt.as_deref() == Some("cannot") && !valid_options.iter().any(|o| o == "cannot")
+                {
+                    return (
+                        AiStepReply::Failed {
+                            maybe_text: Some(text),
+                        },
+                        opt,
+                    );
                 }
                 if let Some(word) = opt {
                     if !valid_options.is_empty() && !valid_options.iter().any(|o| o == &word) {
@@ -909,10 +1482,38 @@ impl DaemonStepExecutor {
             parsed_opt = Some(valid_options[0].clone());
         }
 
+        if parsed_opt.as_deref() == Some("not_allowed") {
+            return (
+                AiStepReply::Unusable {
+                    maybe_text: Some(trimmed.to_owned()),
+                    reason: "AI may not return reserved option `not_allowed`".to_owned(),
+                },
+                None,
+            );
+        }
+
+        if parsed_opt.as_deref() == Some("failed") {
+            return (
+                AiStepReply::Failed {
+                    maybe_text: Some(trimmed.to_owned()),
+                },
+                parsed_opt,
+            );
+        }
+
         if parsed_opt.as_deref() == Some("blocked") {
             return (
                 AiStepReply::Blocked {
                     explanation: trimmed.to_owned(),
+                },
+                parsed_opt,
+            );
+        }
+
+        if parsed_opt.as_deref() == Some("cannot") && !valid_options.iter().any(|o| o == "cannot") {
+            return (
+                AiStepReply::Failed {
+                    maybe_text: Some(trimmed.to_owned()),
                 },
                 parsed_opt,
             );
@@ -955,10 +1556,12 @@ impl DaemonStepExecutor {
             Some(word),
         )
     }
-}
-
-impl StepExecutor for DaemonStepExecutor {
-    fn pre_start_input(&mut self, run_id: &str, stage: &Value) -> Option<PreStartInput> {
+    fn pre_start_input_inner(
+        &mut self,
+        run_id: &str,
+        stage: &Value,
+        resolved_reads: &[String],
+    ) -> Option<PreStartInput> {
         let raw_tools = Self::stage_tools(stage);
         let is_check = Self::is_review_stage(stage);
         let (resolved_opt, unsupported_tools) =
@@ -984,10 +1587,11 @@ impl StepExecutor for DaemonStepExecutor {
             .unwrap_or("task")
             .to_owned();
 
-        let excluded_authors = match self.resolve_review_authors_readonly(run_id, stage, &[]) {
-            Ok(a) => a,
-            Err(_) => return None,
-        };
+        let excluded_authors =
+            match self.resolve_review_authors_readonly(run_id, stage, resolved_reads) {
+                Ok(a) => a,
+                Err(_) => return None,
+            };
         self.selected_excluded_authors = excluded_authors.clone();
 
         let selected =
@@ -1012,6 +1616,21 @@ impl StepExecutor for DaemonStepExecutor {
             has_other_ai_with_larger_window: false,
             program: selected.program,
         })
+    }
+}
+
+impl StepExecutor for DaemonStepExecutor {
+    fn pre_start_input(&mut self, run_id: &str, stage: &Value) -> Option<PreStartInput> {
+        self.pre_start_input_inner(run_id, stage, &[])
+    }
+
+    fn pre_start_input_with_reads(
+        &mut self,
+        run_id: &str,
+        stage: &Value,
+        resolved_reads: &[String],
+    ) -> Option<PreStartInput> {
+        self.pre_start_input_inner(run_id, stage, resolved_reads)
     }
 
     fn run_folder(&mut self, _run_id: &str) -> Option<PathBuf> {
@@ -1145,9 +1764,13 @@ impl StepExecutor for DaemonStepExecutor {
             worktree_edits: resolved_tools.allow_edits,
             ..Default::default()
         };
-        let approval_handler = BlocksV1StepApprovalHandler::new(
+        let repo_slug = detect_repo_slug(self.run_folder.as_deref());
+        let private_values = self.workflows.blocks_v1_private_values();
+        let approval_handler = BlocksV1StepApprovalHandler::with_scope(
             resolved_tools.clone(),
             self.run_folder.clone(),
+            repo_slug,
+            private_values,
             approval_policy.clone(),
         );
 
