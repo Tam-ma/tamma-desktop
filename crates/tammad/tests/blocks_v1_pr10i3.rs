@@ -445,7 +445,7 @@ async fn message_during_report_becomes_open_wish_and_unblocks_next_block() {
                 }]
             },
             "options": ["done", "stopped"],
-            "routes": { "done": { "end": "done" }, "stopped": { "end": "stopped" } }
+            "routes": { "done": { "goto": "b2" }, "stopped": { "end": "stopped" } }
         }
     });
     let b2 = make_single_task_start_resp(run_id, "msg-flow", 2);
@@ -563,7 +563,7 @@ async fn account_ownership_write_once_and_refused_start_end_stays_ended() {
     let hits_srv = server_hits.clone();
     let base_url = spawn_scripted_server(Arc::new(move |_, _| {
         hits_srv.fetch_add(1, Ordering::SeqCst);
-        (409, json!({ "error": "not_built_yet" }))
+        (409, json!({ "code": "not_built_yet" }))
     }))
     .await;
     let client = BlocksV1Client::with_http_settings(
