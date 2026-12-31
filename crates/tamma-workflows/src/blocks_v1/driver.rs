@@ -23,7 +23,10 @@ use super::one_move::global_run_locks;
 use super::open_points;
 use super::pre_start::{PreStartDecision, PreStartInput, StartCard, StartCardButton};
 use super::restart_recovery::{RestartDecision, ServerCapabilitiesState};
-use super::runner::{AiStepReply, BlockReportMeta, BlockRunner, RunnerFaults, RunnerStepOutcome};
+use super::runner::{
+    AiStepReply, BlockReportMeta, BlockRunner, PreparedAiRunnerStep, RunnerFaults,
+    RunnerStepOutcome,
+};
 use super::step_progress;
 use super::validator;
 use super::SUPPORTED_BLOCKS_V1_PIECE;
@@ -378,6 +381,38 @@ pub fn save_driver_state(
         tx.commit()?;
         Ok(())
     })
+}
+
+/// Prepared AI `task`/`check` step returned by [`BlockDriver::prepare_step_interactive`]
+/// AFTER Phase 1 durably persisted `blocks_v1_ai_starts` + `BegunState::AiStartWritten` and
+/// scrubbed the outbound brief. The caller releases the SQLite lock, executes the AI on its own
+/// thread, and then commits the reply via [`BlockDriver::finish_ai_step_interactive`] (U2).
+#[derive(Debug, Clone)]
+pub struct PreparedAiStep {
+    pub run_id: String,
+    pub block_number: u64,
+    pub map_name: String,
+    pub stage_id: String,
+    pub stage_idx: usize,
+    pub canonical_step: String,
+    pub start_id: String,
+    pub cleaned_stage: Value,
+    pub scrubbed_brief: String,
+    pub valid_options: Vec<String>,
+    pub reads_owned: Vec<String>,
+    pub done_when_doc: bool,
+    pub total_starts: u32,
+    pub pending_word_ids: Vec<String>,
+    pub open_wish_count_at_start: usize,
+}
+
+/// Outcome of [`BlockDriver::prepare_step_interactive`] (U2).
+#[derive(Debug, Clone)]
+pub enum PreparedStepOutcome {
+    /// Non-AI step (or early gate/card stop) completed immediately under the short lock.
+    Completed(DriverOutcome),
+    /// AI step is prepared and durably marked begun; release SQLite lock and run the AI now.
+    RunAi(PreparedAiStep),
 }
 
 /// Full piece-1 block driver walking a [`ServerBlock`] through [`BlockRunner`].
@@ -1297,6 +1332,537 @@ impl<'a> BlockDriver<'a> {
     /// `previous_driver_state_json`, `card_display_json`, and real `tracked_files`) in
     /// `blocks_v1_open_cards` and returns [`DriverOutcome::WaitingForCard`] so the real window or
     /// caller answers exclusively through `blocks_v1.answer`.
+    /// Phase 1 of an interactive step (U2):
+    /// - For non-AI steps (`ask`, `look`, `record`, `set`, `part`, or block end), executes the step
+    ///   immediately under the short lock and returns [`PreparedStepOutcome::Completed`].
+    /// - For AI `task` / `check` steps, runs the pre-step gate, assembles & scrubs the brief, and
+    ///   durably writes `blocks_v1_ai_starts` + `BegunState::AiStartWritten`, then returns
+    ///   [`PreparedStepOutcome::RunAi`] so the caller can release the SQLite lock while the AI
+    ///   executes on its own thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_step_interactive<P: DriverPort>(
+        &mut self,
+        block: &ServerBlock,
+        st: &mut PersistedDriverState,
+        port: &mut P,
+        tracked_files: &[String],
+        private_values: &[String],
+        server_caps: ServerCapabilitiesState,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+        now: &str,
+    ) -> Result<PreparedStepOutcome> {
+        let applied_actions = self.apply_pending_card_actions(&block.run_id, now)?;
+        if !applied_actions.is_empty() {
+            if let Some(fresh_st) = load_driver_state(self.conn, &block.run_id)? {
+                *st = fresh_st;
+            }
+        }
+        if st.pending_end_result.is_some() {
+            return Ok(PreparedStepOutcome::Completed(self.step_once_interactive(
+                block,
+                st,
+                port,
+                tracked_files,
+                private_values,
+                server_caps,
+                where_checked_this_session,
+                old_ai_confirmed_gone,
+                now,
+            )?));
+        }
+        let Some(top_frame) = st.frames.last().cloned() else {
+            return Err(WorkflowError::invalid(
+                "driver state has no active frame and no pending end result",
+            ));
+        };
+        let map = Self::current_map(block, &top_frame.map_name)?;
+        let (stage_idx, stage) = Self::find_stage(map, &top_frame.stage_id)?;
+        let kind = stage
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if stage.get("part").is_some() || !matches!(kind, "task" | "check") {
+            return Ok(PreparedStepOutcome::Completed(self.step_once_interactive(
+                block,
+                st,
+                port,
+                tracked_files,
+                private_values,
+                server_caps,
+                where_checked_this_session,
+                old_ai_confirmed_gone,
+                now,
+            )?));
+        }
+
+        let canonical_step = Self::canonical_step_name(st, &top_frame);
+        let is_check = kind == "check" || stage.get("check").is_some();
+        self.start_seq += 1;
+        let start_id = format!(
+            "{}:b{}:s{}:{}",
+            block.run_id,
+            block.number,
+            self.start_seq,
+            uuid::Uuid::new_v4()
+        );
+        let reads_owned = Self::resolve_read_step_names(
+            self.conn,
+            &block.run_id,
+            &st.block_id,
+            &top_frame.map_name,
+            stage,
+            &canonical_step,
+        )?;
+        let reads_refs: Vec<&str> = reads_owned.iter().map(String::as_str).collect();
+        let done_when_str = stage.get("done_when").and_then(Value::as_str);
+        let done_when_doc = done_when_str == Some("document");
+        let total_starts = port.max_retries_after_first().saturating_add(1).max(1);
+        let stage_brief = stage.get("brief").and_then(Value::as_str);
+        let role = stage.get("role").and_then(Value::as_str);
+        let uses_skills: Vec<String> = stage
+            .get("uses")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let acceptance_checks: Vec<String> = stage
+            .get("acceptance_checks")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let request_text = block
+            .inputs
+            .get("request")
+            .and_then(Value::as_str)
+            .or_else(|| block.inputs.get("prompt").and_then(Value::as_str));
+        let own_last_result = if is_check {
+            None
+        } else {
+            super::safety::latest_version(self.conn, &block.run_id, &canonical_step)?
+                .map(|v| v.text)
+        };
+        let may_read_project = stage
+            .get("allowed_tools")
+            .or_else(|| stage.get("tools"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| {
+                a.iter().filter_map(Value::as_str).any(|t| {
+                    matches!(
+                        t,
+                        "read"
+                            | "edit"
+                            | "run"
+                            | "read_files"
+                            | "edit_files"
+                            | "run_commands"
+                            | "git"
+                    )
+                })
+            });
+        let valid_options: Vec<String> = stage
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cleaned_stage = super::safety::clean_json_value_everywhere(stage, private_values)?;
+        let Some(mut pre) = port.pre_start_input(&block.run_id, &cleaned_stage) else {
+            return Ok(PreparedStepOutcome::Completed(
+                DriverOutcome::PreStartBlocked(PreStartDecision::ShowStartCard(StartCard {
+                    reason: "pre-start facts are unavailable for this AI step".to_owned(),
+                    buttons: vec![StartCardButton::ChooseAnotherAi, StartCardButton::EndTheRun],
+                    cannot_be_allowed: true,
+                })),
+            ));
+        };
+        pre.step_id = canonical_step.clone();
+
+        let all_words =
+            super::choice_with_words::list_all_person_words_newest_first(self.conn, &block.run_id)?;
+        let person_words_newest_first: Vec<String> = all_words
+            .into_iter()
+            .map(|(qid, choice, w)| format!("[question {qid}, choice {choice}] {w}"))
+            .collect();
+        let pending_word_ids: Vec<String> =
+            super::choice_with_words::undelivered_words(self.conn, &block.run_id)?
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+        let project_areas = port.project_areas_summary(&block.run_id, &cleaned_stage);
+        let changed_files = if is_check {
+            port.changed_files_summary(&block.run_id, &cleaned_stage)
+        } else {
+            None
+        };
+        let extra_brief = step_progress::ExtraBriefInputs {
+            stage_brief,
+            role,
+            uses_skills: &uses_skills,
+            done_when: done_when_str,
+            acceptance_checks: &acceptance_checks,
+            request_text,
+            own_last_result: own_last_result.as_deref(),
+            is_check,
+            changed_files_summary: changed_files.as_deref(),
+            may_read_project,
+        };
+
+        let prep = {
+            let mut runner =
+                BlockRunner::with_piece_and_faults(self.conn, self.supported_piece, self.faults);
+            let out = runner.prepare_ai_task_step(
+                &block.run_id,
+                &start_id,
+                &pre,
+                &extra_brief,
+                &reads_refs,
+                &person_words_newest_first,
+                project_areas.as_deref(),
+                private_values,
+                server_caps,
+                where_checked_this_session,
+                old_ai_confirmed_gone,
+                now,
+            )?;
+            self.observed
+                .extend(runner.observed_events().iter().cloned());
+            out
+        };
+
+        match prep {
+            PreparedAiRunnerStep::Early(RunnerStepOutcome::BlockedByGate(dec)) => Ok(
+                PreparedStepOutcome::Completed(DriverOutcome::BlockedByGate(dec)),
+            ),
+            PreparedAiRunnerStep::Early(RunnerStepOutcome::PreStartBlocked(dec)) => Ok(
+                PreparedStepOutcome::Completed(DriverOutcome::PreStartBlocked(dec)),
+            ),
+            PreparedAiRunnerStep::Early(RunnerStepOutcome::BriefTooLong {
+                total_bytes,
+                max_bytes,
+            }) => Ok(PreparedStepOutcome::Completed(
+                DriverOutcome::BriefTooLong {
+                    total_bytes,
+                    max_bytes,
+                },
+            )),
+            PreparedAiRunnerStep::Early(other) => Err(WorkflowError::invalid(format!(
+                "unexpected early prepare outcome: {other:?}"
+            ))),
+            PreparedAiRunnerStep::Ready { scrubbed_brief } => {
+                let open_wish_count_at_start: usize = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM blocks_v1_wishes
+                         WHERE run_id = ?1 AND task_settled = 0",
+                        params![&block.run_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                Ok(PreparedStepOutcome::RunAi(PreparedAiStep {
+                    run_id: block.run_id.clone(),
+                    block_number: block.number,
+                    map_name: top_frame.map_name,
+                    stage_id: top_frame.stage_id,
+                    stage_idx,
+                    canonical_step,
+                    start_id,
+                    cleaned_stage,
+                    scrubbed_brief,
+                    valid_options,
+                    reads_owned,
+                    done_when_doc,
+                    total_starts,
+                    pending_word_ids,
+                    open_wish_count_at_start,
+                }))
+            }
+        }
+    }
+
+    /// Phase 3 of an AI step (U2): re-verifies that the run was not stopped, held by late-no,
+    /// given a waiting message, or moved to another block/stage while the AI ran, and then
+    /// atomically commits the AI reply + driver transition in ONE `IMMEDIATE` transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_ai_step_interactive(
+        &mut self,
+        block: &ServerBlock,
+        prepared: &PreparedAiStep,
+        reply: AiStepReply,
+        chosen_opt: Option<String>,
+        private_values: &[String],
+        now: &str,
+    ) -> Result<DriverOutcome> {
+        let move_st = super::one_move::load_state(self.conn, &prepared.run_id)?;
+        let current_open_wishes: usize = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM blocks_v1_wishes
+                 WHERE run_id = ?1 AND task_settled = 0",
+                params![&prepared.run_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+        if move_st.stopped_by_person
+            || move_st.late_no_hold
+            || move_st.pending_message.is_some()
+            || current_open_wishes > prepared.open_wish_count_at_start
+            || matches!(
+                move_st.begun,
+                super::one_move::BegunState::RunAlreadyFinished
+            )
+        {
+            let _ = super::pre_start::mark_ai_start_finished(self.conn, &prepared.start_id, now);
+            return Ok(DriverOutcome::ResultIgnoredAfterWithdrawal {
+                saved_artifacts_summary: Some(
+                    "run was stopped or received a person event while the AI was running"
+                        .to_owned(),
+                ),
+            });
+        }
+        let Some(mut st) = load_driver_state(self.conn, &prepared.run_id)? else {
+            let _ = super::pre_start::mark_ai_start_finished(self.conn, &prepared.start_id, now);
+            return Ok(DriverOutcome::ResultIgnoredAfterWithdrawal {
+                saved_artifacts_summary: Some("driver state no longer present".to_owned()),
+            });
+        };
+        let same_spot = st.block_number == prepared.block_number
+            && st.frames.last().is_some_and(|f| {
+                f.map_name == prepared.map_name && f.stage_id == prepared.stage_id
+            });
+        if !same_spot {
+            let _ = super::pre_start::mark_ai_start_finished(self.conn, &prepared.start_id, now);
+            return Ok(DriverOutcome::ResultIgnoredAfterWithdrawal {
+                saved_artifacts_summary: Some(
+                    "run moved to another block or step while AI was running".to_owned(),
+                ),
+            });
+        }
+
+        let map = Self::current_map(block, &prepared.map_name)?;
+        let (stage_idx, stage) = Self::find_stage(map, &prepared.stage_id)?;
+        let mut chosen_override: Option<String> = None;
+        let normalized_reply = match reply {
+            AiStepReply::Done { text, has_document } => match chosen_opt {
+                None => AiStepReply::Unusable {
+                    maybe_text: Some(text),
+                    reason: "AI reply did not include an option word".to_owned(),
+                },
+                Some(ref w)
+                    if !prepared.valid_options.is_empty()
+                        && !prepared.valid_options.iter().any(|v| v == w) =>
+                {
+                    AiStepReply::Unusable {
+                        maybe_text: Some(text),
+                        reason: format!("AI reply used unknown option word `{w}`"),
+                    }
+                }
+                Some(w) => {
+                    chosen_override = Some(w);
+                    AiStepReply::Done { text, has_document }
+                }
+            },
+            AiStepReply::OnlyAPart { text } => match chosen_opt {
+                None => AiStepReply::Unusable {
+                    maybe_text: Some(text),
+                    reason: "AI reply did not include an option word".to_owned(),
+                },
+                Some(ref w)
+                    if !prepared.valid_options.is_empty()
+                        && !prepared.valid_options.iter().any(|v| v == w) =>
+                {
+                    AiStepReply::Unusable {
+                        maybe_text: Some(text),
+                        reason: format!("AI reply used unknown option word `{w}`"),
+                    }
+                }
+                Some(w) => {
+                    chosen_override = Some(w);
+                    AiStepReply::OnlyAPart { text }
+                }
+            },
+            other => {
+                chosen_override = chosen_opt;
+                other
+            }
+        };
+
+        let reads_refs: Vec<&str> = prepared.reads_owned.iter().map(String::as_str).collect();
+        let split_fault = self.faults.split_driver_state_write;
+        let mut committed_transition: Option<(PersistedDriverState, TransitionTarget)> = None;
+        let mut partial_st_saved: Option<PersistedDriverState> = None;
+
+        let step_out = {
+            let mut runner =
+                BlockRunner::with_piece_and_faults(self.conn, self.supported_piece, self.faults);
+            let out = runner.commit_ai_task_reply(
+                &prepared.run_id,
+                &prepared.start_id,
+                &prepared.canonical_step,
+                &reads_refs,
+                prepared.done_when_doc,
+                prepared.total_starts,
+                private_values,
+                now,
+                normalized_reply,
+                |tx, default_route_key| {
+                    let opt = if matches!(default_route_key, "done" | "a_part") {
+                        chosen_override.as_deref().unwrap_or(default_route_key)
+                    } else {
+                        default_route_key
+                    };
+                    if default_route_key == "a_part" {
+                        let mut stayed_st = st.clone();
+                        stayed_st.last_partial_option =
+                            Some(format!("{}::{opt}", prepared.canonical_step));
+                        if !split_fault {
+                            save_driver_state_in_tx(tx, &stayed_st, now)?;
+                        }
+                        partial_st_saved = Some(stayed_st);
+                        return Ok(());
+                    }
+                    let (mut next_st, _label, target) = Self::compute_transition(
+                        block,
+                        &st,
+                        map,
+                        &prepared.map_name,
+                        stage_idx,
+                        stage,
+                        opt,
+                    )?;
+                    next_st.last_partial_option = None;
+                    if !split_fault {
+                        save_driver_state_in_tx(tx, &next_st, now)?;
+                    }
+                    committed_transition = Some((next_st, target));
+                    Ok(())
+                },
+            )?;
+            self.observed
+                .extend(runner.observed_events().iter().cloned());
+            out
+        };
+
+        if !prepared.pending_word_ids.is_empty()
+            && matches!(
+                step_out,
+                RunnerStepOutcome::StepSaved { .. }
+                    | RunnerStepOutcome::StepPartialRetryOrCard { .. }
+                    | RunnerStepOutcome::StepBlocked { .. }
+                    | RunnerStepOutcome::StepRetryOrFailedCard { .. }
+            )
+        {
+            let _ = super::choice_with_words::mark_words_delivered_to_ai(
+                self.conn,
+                &prepared.run_id,
+                &prepared.pending_word_ids,
+            );
+        }
+
+        match step_out {
+            RunnerStepOutcome::BlockedByGate(dec) => Ok(DriverOutcome::BlockedByGate(dec)),
+            RunnerStepOutcome::PreStartBlocked(dec) => Ok(DriverOutcome::PreStartBlocked(dec)),
+            RunnerStepOutcome::BriefTooLong {
+                total_bytes,
+                max_bytes,
+            } => Ok(DriverOutcome::BriefTooLong {
+                total_bytes,
+                max_bytes,
+            }),
+            RunnerStepOutcome::ResultIgnoredAfterWithdrawal {
+                saved_artifacts_summary,
+            } => Ok(DriverOutcome::ResultIgnoredAfterWithdrawal {
+                saved_artifacts_summary,
+            }),
+            RunnerStepOutcome::StepPartialRetryOrCard {
+                try_count,
+                cap_reached,
+                ..
+            } => {
+                if split_fault {
+                    return Err(WorkflowError::invalid(
+                        "simulated crash between partial result write and driver state write",
+                    ));
+                }
+                if let Some(stayed) = partial_st_saved {
+                    st = stayed;
+                }
+                let _ = st;
+                if cap_reached {
+                    Ok(DriverOutcome::NeedsFailedStepCard {
+                        stage_id: prepared.canonical_step.clone(),
+                        try_count,
+                        last_reason: Some("step made only a part".to_owned()),
+                    })
+                } else {
+                    Ok(DriverOutcome::StepRetryScheduled {
+                        stage_id: prepared.canonical_step.clone(),
+                        try_count,
+                    })
+                }
+            }
+            RunnerStepOutcome::StepRetryOrFailedCard {
+                try_count,
+                cap_reached,
+            } => {
+                if cap_reached {
+                    let last_reason = step_progress::get_step_try_state(
+                        self.conn,
+                        &prepared.run_id,
+                        &prepared.canonical_step,
+                    )?
+                    .last_failed_reason;
+                    Ok(DriverOutcome::NeedsFailedStepCard {
+                        stage_id: prepared.canonical_step.clone(),
+                        try_count,
+                        last_reason,
+                    })
+                } else {
+                    Ok(DriverOutcome::StepRetryScheduled {
+                        stage_id: prepared.canonical_step.clone(),
+                        try_count,
+                    })
+                }
+            }
+            RunnerStepOutcome::StepSaved { .. } | RunnerStepOutcome::StepBlocked { .. } => {
+                if split_fault {
+                    return Err(WorkflowError::invalid(
+                        "simulated crash between task result write and driver state write",
+                    ));
+                }
+                let (next_st, target) = committed_transition
+                    .ok_or_else(|| WorkflowError::invalid("missing committed task transition"))?;
+                st = next_st;
+                match target {
+                    TransitionTarget::NextStage(next_id) => Ok(DriverOutcome::Stepped {
+                        next_stage_id: next_id,
+                    }),
+                    TransitionTarget::EndBlock(res) => {
+                        self.finish_block_with_result(block, &mut st, &res, private_values, now)
+                    }
+                }
+            }
+            other => Err(WorkflowError::invalid(format!(
+                "unexpected task step outcome: {other:?}"
+            ))),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn step_once_interactive<P: DriverPort>(
         &mut self,

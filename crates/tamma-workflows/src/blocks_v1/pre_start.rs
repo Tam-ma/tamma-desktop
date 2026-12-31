@@ -32,7 +32,9 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             account_id TEXT NOT NULL,
             work_kind TEXT NOT NULL,
             started_at TEXT NOT NULL,
-            finished_at TEXT
+            finished_at TEXT,
+            process_pid INTEGER,
+            process_start_time INTEGER
         );
         CREATE TABLE IF NOT EXISTS blocks_v1_local_read_grants (
             project_id TEXT NOT NULL,
@@ -42,6 +44,27 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             PRIMARY KEY (project_id, program, program_version)
         );",
     )?;
+    // Idempotent migration for existing databases created before process tracking columns.
+    let mut existing_cols = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(blocks_v1_ai_starts)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in rows {
+            existing_cols.insert(col?);
+        }
+    }
+    if !existing_cols.contains("process_pid") {
+        let _ = conn.execute(
+            "ALTER TABLE blocks_v1_ai_starts ADD COLUMN process_pid INTEGER",
+            [],
+        );
+    }
+    if !existing_cols.contains("process_start_time") {
+        let _ = conn.execute(
+            "ALTER TABLE blocks_v1_ai_starts ADD COLUMN process_start_time INTEGER",
+            [],
+        );
+    }
     Ok(())
 }
 
@@ -387,4 +410,114 @@ pub fn mark_ai_start_finished(conn: &Connection, start_id: &str, now: &str) -> R
         params![start_id, now],
     )?;
     Ok(())
+}
+
+/// Persists the OS process ID and start time for an active `blocks_v1_ai_starts` row so a
+/// restart can verify whether the exact earlier process is still running or gone (U4).
+pub fn record_ai_start_process(
+    conn: &Connection,
+    start_id: &str,
+    pid: u32,
+    start_time: u64,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE blocks_v1_ai_starts
+         SET process_pid = ?2, process_start_time = ?3
+         WHERE start_id = ?1",
+        params![start_id, i64::from(pid), start_time as i64],
+    )?;
+    Ok(())
+}
+
+/// One unfinished AI start row recorded in `blocks_v1_ai_starts` (U4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedAiStart {
+    pub start_id: String,
+    pub process_pid: Option<u32>,
+    pub process_start_time: Option<u64>,
+}
+
+/// Returns all unfinished AI starts for `run_id`.
+pub fn list_unfinished_ai_starts(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Vec<UnfinishedAiStart>> {
+    let mut stmt = conn.prepare(
+        "SELECT start_id, process_pid, process_start_time
+         FROM blocks_v1_ai_starts
+         WHERE run_id = ?1 AND finished_at IS NULL
+         ORDER BY started_at ASC",
+    )?;
+    let rows = stmt.query_map(params![run_id], |r| {
+        let start_id: String = r.get(0)?;
+        let pid: Option<i64> = r.get(1)?;
+        let st: Option<i64> = r.get(2)?;
+        Ok(UnfinishedAiStart {
+            start_id,
+            process_pid: pid.and_then(|v| u32::try_from(v).ok()),
+            process_start_time: st.map(|v| v as u64),
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Checks every unfinished AI start row for `run_id` against `control` using BOTH saved PID and
+/// start time (U4).
+///
+/// Fail-closed rules:
+/// - If any unfinished row has no saved PID or start time -> returns `Ok(false)`.
+/// - If `control.seen(pid).gone_for(start_time)` is `false` (still alive with matching start time,
+///   or `Seen::Unknown`) -> returns `Ok(false)`.
+/// - If every unfinished row is confirmed gone (process missing or PID reused with a different
+///   start time) -> marks those rows finished at `now` and returns `Ok(true)`.
+pub fn check_unfinished_ai_starts_gone(
+    conn: &Connection,
+    run_id: &str,
+    control: &dyn crate::processes::ProcessControl,
+    now: &str,
+) -> Result<bool> {
+    let unfinished = list_unfinished_ai_starts(conn, run_id)?;
+    if unfinished.is_empty() {
+        return Ok(true);
+    }
+    for row in &unfinished {
+        let (Some(pid), Some(start_time)) = (row.process_pid, row.process_start_time) else {
+            return Ok(false);
+        };
+        if !control.seen(pid).gone_for(start_time) {
+            return Ok(false);
+        }
+    }
+    for row in &unfinished {
+        mark_ai_start_finished(conn, &row.start_id, now)?;
+    }
+    Ok(true)
+}
+
+/// Lists distinct account IDs that previously authored `step_id` in `run_id`, so a subsequent
+/// `check` step can request an independent reviewer account/model.
+pub fn list_step_author_accounts(
+    conn: &Connection,
+    run_id: &str,
+    step_id: &str,
+) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT account_id
+         FROM blocks_v1_ai_starts
+         WHERE run_id = ?1 AND step_id = ?2 AND is_orchestrator = 0
+         ORDER BY started_at ASC",
+    )?;
+    let rows = stmt.query_map(params![run_id, step_id], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let acc = row?;
+        if !acc.is_empty() {
+            out.push(acc);
+        }
+    }
+    Ok(out)
 }

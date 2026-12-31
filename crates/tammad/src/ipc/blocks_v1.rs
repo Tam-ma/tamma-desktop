@@ -60,20 +60,52 @@ fn shared_run_loop(
     Ok(run_loop)
 }
 
+fn resolve_run_folder(
+    wf: &tamma_workflows::Workflows,
+    run_id: &str,
+) -> (Option<String>, Option<std::path::PathBuf>) {
+    let Ok(Some(exp)) = wf.blocks_v1_load_expectation(run_id) else {
+        return (None, None);
+    };
+    let inputs: Value = serde_json::from_str(&exp.run_inputs_json).unwrap_or(Value::Null);
+    let project_id = inputs
+        .get("project_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let folder = inputs
+        .get("workspace_path")
+        .or_else(|| inputs.get("repo_path"))
+        .or_else(|| inputs.get("folder"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    (project_id, folder)
+}
+
 fn spawn_drive_tick(
+    state: Arc<ServerState>,
     run_loop: Arc<crate::blocks_v1_loop::BlocksV1RunLoop>,
     wf: Arc<tamma_workflows::Workflows>,
     run_id: String,
 ) {
     tokio::spawn(async move {
+        let (project_id, run_folder) = resolve_run_folder(&wf, &run_id);
+        let executor = crate::blocks_v1_executor::DaemonStepExecutor::new(
+            state.providers.clone(),
+            wf.clone(),
+            run_id.clone(),
+            project_id,
+            run_folder,
+        );
         let mut port = crate::blocks_v1_loop::DaemonDriverPort::new(
             wf.blocks_v1_db_path(),
             Vec::new(),
-            Box::new(crate::blocks_v1_loop::UnavailableStepExecutor),
+            Box::new(executor),
         );
-        // Fail closed (`old_ai_confirmed_gone = false`) so the unfinished-AI restart gate is
-        // never bypassed without an explicit process check; keep yielding and continuing until
-        // the run reaches a card wait, end, mismatch, or refusal.
+        // U4: `old_ai_confirmed_gone = false` triggers `BlocksV1RunLoop`'s real OS PID + start-time
+        // verification (`blocks_v1_confirm_old_ai_gone`). Keep yielding and continuing until the
+        // run reaches a card wait, end, mismatch, or refusal.
         while let Ok(
             crate::blocks_v1_loop::LoopTickOutcome::BlockReady { .. }
             | crate::blocks_v1_loop::LoopTickOutcome::Stepped { .. }
@@ -85,6 +117,19 @@ fn spawn_drive_tick(
             tokio::task::yield_now().await;
         }
     });
+}
+
+fn cancel_active_run_on_all_loops(state: &Arc<ServerState>, run_id: &str) {
+    let loops: Vec<Arc<crate::blocks_v1_loop::BlocksV1RunLoop>> = state
+        .blocks_v1_loops
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for rl in loops {
+        rl.cancel_run(run_id);
+    }
 }
 
 pub async fn dispatch(
@@ -169,7 +214,7 @@ pub async fn dispatch(
             outcome,
             crate::blocks_v1_loop::LoopTickOutcome::BlockReady { .. }
         ) {
-            spawn_drive_tick(run_loop, wf, run_id.clone());
+            spawn_drive_tick(state.clone(), run_loop, wf, run_id.clone());
         }
         return Ok(json!({
             "run_id": run_id,
@@ -178,6 +223,12 @@ pub async fn dispatch(
     }
     let method_owned = method.to_owned();
     let params = raw.unwrap_or_else(|| json!({}));
+    // U2: on Stop, cancel any live AI step IMMEDIATELY without waiting on SQLite or the run lock.
+    if method == "blocks_v1.stop" {
+        if let Some(run_id) = params.get("run_id").and_then(Value::as_str) {
+            cancel_active_run_on_all_loops(state, run_id);
+        }
+    }
     let wf_for_drive = wf.clone();
     let res = tokio::task::spawn_blocking(move || match method_owned.as_str() {
         "blocks_v1.start" => wf.blocks_v1_start(params),
@@ -212,7 +263,7 @@ pub async fn dispatch(
                 .and_then(|b| b.store().settings().ok().map(|s| s.brain_url))
             {
                 if let Ok(run_loop) = shared_run_loop(state, wf_for_drive.clone(), base_url) {
-                    spawn_drive_tick(run_loop, wf_for_drive, run_id.to_owned());
+                    spawn_drive_tick(state.clone(), run_loop, wf_for_drive, run_id.to_owned());
                 }
             }
         }

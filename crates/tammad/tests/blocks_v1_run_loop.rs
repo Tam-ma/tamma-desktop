@@ -503,7 +503,7 @@ fn r2_r9_r10_r11b_t1_t2_t3_authoritative_daemon_rules() {
     );
     assert_eq!(
         oc_t1["card"]["display"]["changed_files"][0]["state"],
-        "changed"
+        "earlier_state_unknown"
     );
 
     // --- T2: missing file counts as deleted ONLY when parent folder exists AND run recorded deletion ---
