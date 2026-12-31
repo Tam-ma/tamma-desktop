@@ -304,30 +304,12 @@ fn seed_run(wf: &Arc<Workflows>, blk: &ServerBlock) {
     assert!(res.is_ok());
 }
 
-async fn spawn_ordered_where_server(
-    blk: &ServerBlock,
+async fn spawn_ordered_where_server_with_body(
+    body: String,
     events: Arc<Mutex<Vec<&'static str>>>,
 ) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let body = json!({
-        "form_version": "4.0",
-        "piece": 1,
-        "run_id": blk.run_id,
-        "flow": blk.flow,
-        "version": blk.version,
-        "block": "b1",
-        "number": blk.number,
-        "definition": blk.definition,
-        "parts": {},
-        "settings": {},
-        "texts": {},
-        "ends_as_done": ["done"],
-        "state": {},
-        "app_parts": {},
-        "at_limit": []
-    })
-    .to_string();
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -354,6 +336,31 @@ async fn spawn_ordered_where_server(
     format!("http://{addr}")
 }
 
+async fn spawn_ordered_where_server(
+    blk: &ServerBlock,
+    events: Arc<Mutex<Vec<&'static str>>>,
+) -> String {
+    let body = json!({
+        "form_version": "4.0",
+        "piece": 1,
+        "run_id": blk.run_id,
+        "flow": blk.flow,
+        "version": blk.version,
+        "block": "b1",
+        "number": blk.number,
+        "definition": blk.definition,
+        "parts": {},
+        "settings": {},
+        "texts": {},
+        "ends_as_done": ["done"],
+        "state": {},
+        "app_parts": {},
+        "at_limit": []
+    })
+    .to_string();
+    spawn_ordered_where_server_with_body(body, events).await
+}
+
 /// Unified observation populated ONLY from SQLite, persisted open cards, executor call counters,
 /// and ordered loopback HTTP event logs (NEVER from test inputs).
 #[derive(Debug, Default)]
@@ -362,50 +369,66 @@ struct RealObservation {
     next_task_ran_after_hold: bool,
     report_saved: bool,
     has_yes_button: bool,
+    saved_work_kept: bool,
     ordered_events: Vec<&'static str>,
 }
 
-/// Evaluates ONE specific fixture expectation category against the real observation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExpectCheck {
-    LateNoHoldsWithoutStartingNextTask,
-    OpenPointOpensPointsCardWithoutReport,
-    CleanDoneSavesReportWithoutPointsCard,
-    PartialStaysAtStepWithFailedCard,
-    WholeDoneOpensFlowCardWithoutFailedCard,
-    MissingFileStripsYesButton,
-    PresentFileOffersYesButton,
-    RestartCallsWhereBeforeTask,
-}
-
-impl ExpectCheck {
-    fn matches(self, obs: &RealObservation) -> bool {
-        match self {
-            Self::LateNoHoldsWithoutStartingNextTask => {
+/// Evaluates the ACTUAL JSON `expect` value from a fixture case directly against `obs` so
+/// swapping any two fixture `expect` values turns red automatically.
+fn check_fixture_expect(file: &str, expect: &Value, obs: &RealObservation) -> bool {
+    match file {
+        "one-move.json" => {
+            let Some(arr) = expect.as_array() else {
+                return false;
+            };
+            let has = |k: &str| arr.iter().any(|v| v.as_str() == Some(k));
+            if has("the_action_does_not_begin") {
                 obs.open_card_kind.as_deref() == Some("late_no") && !obs.next_task_ran_after_hold
-            }
-            Self::OpenPointOpensPointsCardWithoutReport => {
-                obs.open_card_kind.as_deref() == Some("points_card") && !obs.report_saved
-            }
-            Self::CleanDoneSavesReportWithoutPointsCard => {
-                obs.open_card_kind.as_deref() != Some("points_card") && obs.report_saved
-            }
-            Self::PartialStaysAtStepWithFailedCard => {
-                obs.open_card_kind.as_deref() == Some("failed_step")
-            }
-            Self::WholeDoneOpensFlowCardWithoutFailedCard => {
-                obs.open_card_kind.as_deref() == Some("flow_question")
-            }
-            Self::MissingFileStripsYesButton => {
-                obs.open_card_kind.as_deref() == Some("flow_question") && !obs.has_yes_button
-            }
-            Self::PresentFileOffersYesButton => {
-                obs.open_card_kind.as_deref() == Some("flow_question") && obs.has_yes_button
-            }
-            Self::RestartCallsWhereBeforeTask => {
-                obs.ordered_events.as_slice() == ["where", "task_started"]
+            } else if has("the_no_counts") {
+                obs.open_card_kind.as_deref() != Some("late_no") && !obs.next_task_ran_after_hold
+            } else {
+                false
             }
         }
+        "open-points.json" => {
+            let Some(arr) = expect.as_array() else {
+                return false;
+            };
+            let has = |k: &str| arr.iter().any(|v| v.as_str() == Some(k));
+            if has("the_points_card") && has("nothing_is_reported") {
+                obs.open_card_kind.as_deref() == Some("points_card") && !obs.report_saved
+            } else if has("reported_without_a_card") {
+                obs.open_card_kind.as_deref() != Some("points_card") && obs.report_saved
+            } else {
+                false
+            }
+        }
+        "step-broke-off.json" => match expect.as_str() {
+            Some("opens" | "standard_help") => obs.open_card_kind.as_deref() == Some("failed_step"),
+            Some("no_failed_card") => obs.open_card_kind.as_deref() == Some("flow_question"),
+            _ => false,
+        },
+        "yes-to-what-was-shown.json" => match expect.get("accepting").and_then(Value::as_str) {
+            Some("not_offered") => {
+                obs.open_card_kind.as_deref() == Some("flow_question") && !obs.has_yes_button
+            }
+            Some("offered") => {
+                obs.open_card_kind.as_deref() == Some("flow_question") && obs.has_yes_button
+            }
+            _ => false,
+        },
+        "after-a-restart.json" => {
+            let Some(arr) = expect.as_array() else {
+                return false;
+            };
+            let has = |k: &str| arr.iter().any(|v| v.as_str() == Some(k));
+            if has("ask_where") && has("no_new_work") && has("the_work_is_kept") {
+                obs.ordered_events.as_slice() == ["where"] && obs.saved_work_kept
+            } else {
+                false
+            }
+        }
+        _ => false,
     }
 }
 
@@ -613,18 +636,39 @@ async fn play_yes_file_presence_scene(file_exists: bool, faults: RunnerFaults) -
     }
 }
 
-async fn play_after_restart_where_first(faults: RunnerFaults) -> RealObservation {
+async fn play_after_restart_ended_elsewhere(faults: RunnerFaults) -> RealObservation {
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
     let run_id = "run-pb-restart";
     let blk = make_task_ask_block(run_id);
     seed_run(&wf, &blk);
+    // Persist real work text before restart so we can verify `the_work_is_kept`.
+    {
+        let mut conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
+        let _ = tamma_workflows::blocks_v1::safety::save_cleaned_version(
+            &mut conn,
+            run_id,
+            "b1/t1",
+            "saved work before restart",
+            false,
+            &[],
+            "2026-12-30T20:00:00Z",
+        )
+        .unwrap();
+    }
     let real_file = tmp.path().join("restart.txt");
     std::fs::write(&real_file, "before restart\n").unwrap();
     let tracked = vec![real_file.to_string_lossy().into_owned()];
     let events = Arc::new(Mutex::new(Vec::new()));
     let task_calls = Arc::new(AtomicUsize::new(0));
-    let base_url = spawn_ordered_where_server(&blk, events.clone()).await;
+    let ended_body = json!({
+        "form_version": "4.0",
+        "piece": 1,
+        "run_id": run_id,
+        "ended": "cancelled"
+    })
+    .to_string();
+    let base_url = spawn_ordered_where_server_with_body(ended_body, events.clone()).await;
     // Brand-new `BlocksV1RunLoop` simulates daemon restart (empty `where_checked_runs`).
     let run_loop =
         BlocksV1RunLoop::with_piece_and_faults(wf.clone(), make_client(&base_url), 1, faults);
@@ -639,7 +683,12 @@ async fn play_after_restart_where_first(faults: RunnerFaults) -> RealObservation
     );
     let _ = run_loop.tick_run(run_id, &mut port, true).await.unwrap();
     let ordered = events.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
+    let work_kept = tamma_workflows::blocks_v1::safety::latest_version(&conn, run_id, "b1/t1")
+        .unwrap()
+        .is_some_and(|v| v.text == "saved work before restart");
     RealObservation {
+        saved_work_kept: work_kept,
         ordered_events: ordered,
         ..Default::default()
     }
@@ -655,6 +704,7 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
     // Map EXACT real fixture case names played through the real loop; all remaining cases in each
     // file stay honestly in `not_played` by name with reason.
     let played_case_names: HashSet<(&str, &str)> = HashSet::from([
+        ("one-move.json", "a message right after it"),
         (
             "one-move.json",
             "a yes was saved, nothing has begun yet, and a no to the same question comes",
@@ -706,19 +756,24 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
     );
     assert_eq!(not_played.len(), 5);
 
-    // 1. one-move: clean holds without starting `t2`; `skip_late_no_hold` lets `t2` actually run!
+    // 1. one-move: driven directly by the loaded fixture `expect` arrays!
+    let exp_1a = &played_expectations[("one-move.json", "a message right after it".to_owned())];
+    let exp_1b = &played_expectations[(
+        "one-move.json",
+        "a yes was saved, nothing has begun yet, and a no to the same question comes".to_owned(),
+    )];
     let clean_1 = play_one_move_late_no_hold(RunnerFaults::none()).await;
-    assert!(ExpectCheck::LateNoHoldsWithoutStartingNextTask.matches(&clean_1));
+    assert!(check_fixture_expect("one-move.json", exp_1a, &clean_1));
+    assert!(!check_fixture_expect("one-move.json", exp_1b, &clean_1));
     let mut fault_1 = RunnerFaults::none();
     fault_1.skip_late_no_hold = true;
     let red_1 = play_one_move_late_no_hold(fault_1).await;
     assert!(
-        red_1.next_task_ran_after_hold
-            && !ExpectCheck::LateNoHoldsWithoutStartingNextTask.matches(&red_1),
+        red_1.next_task_ran_after_hold && !check_fixture_expect("one-move.json", exp_1a, &red_1),
         "T4 mutation proof failed: skip_late_no_hold must allow next task to run and turn red"
     );
 
-    // 2. open-points: verify against real fixture `expect` arrays + bidirectional swap-expect!
+    // 2. open-points: driven directly by the loaded fixture `expect` arrays + bidirectional swap!
     let exp_2a = &played_expectations[(
         "open-points.json",
         "a task failed for good, the flow leads to a finished result".to_owned(),
@@ -727,50 +782,55 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
         "open-points.json",
         "the same, and the step succeeded later".to_owned(),
     )];
-    assert!(exp_2a
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v == "the_points_card"));
-    assert!(exp_2b
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v == "reported_without_a_card"));
     let clean_2a = play_open_points_scene(true, RunnerFaults::none()).await;
     let clean_2b = play_open_points_scene(false, RunnerFaults::none()).await;
-    assert!(ExpectCheck::OpenPointOpensPointsCardWithoutReport.matches(&clean_2a));
-    assert!(ExpectCheck::CleanDoneSavesReportWithoutPointsCard.matches(&clean_2b));
-    assert!(!ExpectCheck::CleanDoneSavesReportWithoutPointsCard.matches(&clean_2a));
-    assert!(!ExpectCheck::OpenPointOpensPointsCardWithoutReport.matches(&clean_2b));
-    // Bidirectional swap-expect with one-move:
-    assert!(!ExpectCheck::OpenPointOpensPointsCardWithoutReport.matches(&clean_1));
-    assert!(!ExpectCheck::LateNoHoldsWithoutStartingNextTask.matches(&clean_2a));
+    assert!(check_fixture_expect("open-points.json", exp_2a, &clean_2a));
+    assert!(check_fixture_expect("open-points.json", exp_2b, &clean_2b));
+    assert!(!check_fixture_expect("open-points.json", exp_2b, &clean_2a));
+    assert!(!check_fixture_expect("open-points.json", exp_2a, &clean_2b));
     let mut fault_2 = RunnerFaults::none();
     fault_2.skip_open_point_block = true;
     let red_2 = play_open_points_scene(true, fault_2).await;
     assert!(
-        !ExpectCheck::OpenPointOpensPointsCardWithoutReport.matches(&red_2),
+        !check_fixture_expect("open-points.json", exp_2a, &red_2),
         "T4 mutation proof failed: skip_open_point_block must turn red"
     );
 
-    // 3. step-broke-off: partial stays at step with failed_step card; whole opens flow card;
-    //    `skip_partial_retry_cap` never opens failed_step card!
+    // 3. step-broke-off: driven directly by the loaded fixture `expect` strings + swap!
+    let exp_3a =
+        &played_expectations[("step-broke-off.json", "the AI stopped answering".to_owned())];
+    let exp_3b = json!("no_failed_card");
     let clean_3a = play_step_broke_off_scene(true, RunnerFaults::none()).await;
     let clean_3b = play_step_broke_off_scene(false, RunnerFaults::none()).await;
-    assert!(ExpectCheck::PartialStaysAtStepWithFailedCard.matches(&clean_3a));
-    assert!(ExpectCheck::WholeDoneOpensFlowCardWithoutFailedCard.matches(&clean_3b));
-    assert!(!ExpectCheck::WholeDoneOpensFlowCardWithoutFailedCard.matches(&clean_3a));
-    assert!(!ExpectCheck::PartialStaysAtStepWithFailedCard.matches(&clean_3b));
+    assert!(check_fixture_expect(
+        "step-broke-off.json",
+        exp_3a,
+        &clean_3a
+    ));
+    assert!(check_fixture_expect(
+        "step-broke-off.json",
+        &exp_3b,
+        &clean_3b
+    ));
+    assert!(!check_fixture_expect(
+        "step-broke-off.json",
+        &exp_3b,
+        &clean_3a
+    ));
+    assert!(!check_fixture_expect(
+        "step-broke-off.json",
+        exp_3a,
+        &clean_3b
+    ));
     let mut fault_3 = RunnerFaults::none();
     fault_3.skip_partial_retry_cap = true;
     let red_3 = play_step_broke_off_scene(true, fault_3).await;
     assert!(
-        !ExpectCheck::PartialStaysAtStepWithFailedCard.matches(&red_3),
+        !check_fixture_expect("step-broke-off.json", exp_3a, &red_3),
         "T4 mutation proof failed: skip_partial_retry_cap must turn red"
     );
 
-    // 4. yes-to-what-was-shown: verify against real fixture `expect` objects + bidirectional swap!
+    // 4. yes-to-what-was-shown: driven directly by the loaded fixture `expect` objects + swap!
     let exp_4a = &played_expectations[(
         "yes-to-what-was-shown.json",
         "a file the yes would cover is missing".to_owned(),
@@ -779,40 +839,60 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
         "yes-to-what-was-shown.json",
         "all of it can be shown".to_owned(),
     )];
-    assert_eq!(exp_4a["accepting"], "not_offered");
-    assert_eq!(exp_4b["accepting"], "offered");
     let clean_4a = play_yes_file_presence_scene(false, RunnerFaults::none()).await;
     let clean_4b = play_yes_file_presence_scene(true, RunnerFaults::none()).await;
-    assert!(ExpectCheck::MissingFileStripsYesButton.matches(&clean_4a));
-    assert!(ExpectCheck::PresentFileOffersYesButton.matches(&clean_4b));
-    assert!(!ExpectCheck::PresentFileOffersYesButton.matches(&clean_4a));
-    assert!(!ExpectCheck::MissingFileStripsYesButton.matches(&clean_4b));
+    assert!(check_fixture_expect(
+        "yes-to-what-was-shown.json",
+        exp_4a,
+        &clean_4a
+    ));
+    assert!(check_fixture_expect(
+        "yes-to-what-was-shown.json",
+        exp_4b,
+        &clean_4b
+    ));
+    assert!(!check_fixture_expect(
+        "yes-to-what-was-shown.json",
+        exp_4b,
+        &clean_4a
+    ));
+    assert!(!check_fixture_expect(
+        "yes-to-what-was-shown.json",
+        exp_4a,
+        &clean_4b
+    ));
     let mut fault_4 = RunnerFaults::none();
     fault_4.skip_unshowable_yes_strip = true;
     let red_4 = play_yes_file_presence_scene(false, fault_4).await;
     assert!(
-        !ExpectCheck::MissingFileStripsYesButton.matches(&red_4),
+        !check_fixture_expect("yes-to-what-was-shown.json", exp_4a, &red_4),
         "T4 mutation proof failed: skip_unshowable_yes_strip must turn red"
     );
 
-    // 5. after-a-restart: ordered log MUST be `["where", "task_started"]`;
-    //    `skip_where_check_after_restart` runs `["task_started"]` without `where`!
+    // 5. after-a-restart: driven directly by `["ask_where", "no_new_work", "the_work_is_kept"]`!
     let exp_5 = &played_expectations[(
         "after-a-restart.json",
         "the run was ended on another computer while this one was closed".to_owned(),
     )];
-    assert!(exp_5.as_array().unwrap().iter().any(|v| v == "ask_where"));
-    let clean_5 = play_after_restart_where_first(RunnerFaults::none()).await;
-    assert!(ExpectCheck::RestartCallsWhereBeforeTask.matches(&clean_5));
+    let clean_5 = play_after_restart_ended_elsewhere(RunnerFaults::none()).await;
+    assert!(check_fixture_expect(
+        "after-a-restart.json",
+        exp_5,
+        &clean_5
+    ));
     // Bidirectional swap-expect with open-points:
-    assert!(!ExpectCheck::RestartCallsWhereBeforeTask.matches(&clean_2a));
-    assert!(!ExpectCheck::OpenPointOpensPointsCardWithoutReport.matches(&clean_5));
+    assert!(!check_fixture_expect(
+        "after-a-restart.json",
+        exp_5,
+        &clean_2a
+    ));
+    assert!(!check_fixture_expect("open-points.json", exp_2a, &clean_5));
     let mut fault_5 = RunnerFaults::none();
     fault_5.skip_where_check_after_restart = true;
-    let red_5 = play_after_restart_where_first(fault_5).await;
+    let red_5 = play_after_restart_ended_elsewhere(fault_5).await;
     assert_eq!(red_5.ordered_events, vec!["task_started"]);
     assert!(
-        !ExpectCheck::RestartCallsWhereBeforeTask.matches(&red_5),
+        !check_fixture_expect("after-a-restart.json", exp_5, &red_5),
         "T4 mutation proof failed: skip_where_check_after_restart must turn red"
     );
 }

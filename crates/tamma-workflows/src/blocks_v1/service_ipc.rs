@@ -739,12 +739,16 @@ pub fn compute_unified_line_diff(before: &str, after: &str) -> String {
         }
         out
     } else {
-        // Linear-time windowed resync diff for large files (> 250,000 line pairs) so distant
-        // edits in a 500+ line file emit separate compact hunks without duplicating unchanged
-        // intervening lines.
+        // O(N) hash-anchored resync diff for large files (> 250,000 line pairs) so even a large
+        // multi-hundred-line insertion/deletion resyncs immediately at the next matching anchor
+        // line without duplicating unchanged intervening lines.
+        let mut b_positions: std::collections::HashMap<&str, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (idx, line) in b.iter().enumerate() {
+            b_positions.entry(*line).or_default().push(idx);
+        }
         let mut out = Vec::with_capacity(a.len().max(b.len()));
         let (mut i, mut j) = (0usize, 0usize);
-        let window = 64usize;
         while i < a.len() && j < b.len() {
             if a[i] == b[j] {
                 out.push(Op::Equal(a[i]));
@@ -752,37 +756,22 @@ pub fn compute_unified_line_diff(before: &str, after: &str) -> String {
                 j += 1;
                 continue;
             }
-            // Look ahead for the closest matching pair `(i + di, j + dj)`.
-            let mut best: Option<(usize, usize)> = None;
-            let max_di = (a.len() - i).min(window);
-            let max_dj = (b.len() - j).min(window);
-            'search: for dist in 1..=(max_di + max_dj) {
-                for di in 0..=dist.min(max_di) {
-                    let dj = dist - di;
-                    if dj <= max_dj
-                        && i + di < a.len()
-                        && j + dj < b.len()
-                        && a[i + di] == b[j + dj]
-                    {
-                        best = Some((di, dj));
-                        break 'search;
-                    }
-                }
-            }
-            if let Some((di, dj)) = best {
-                for l in &a[i..i + di] {
-                    out.push(Op::Remove(l));
-                }
-                for l in &b[j..j + dj] {
+            // Find the next occurrence of `a[i]` in `b[j..]` (if any) using binary search.
+            let next_j_for_ai = b_positions.get(a[i]).and_then(|pos| {
+                let p = pos.partition_point(|&idx| idx < j);
+                pos.get(p).copied()
+            });
+            if let Some(j_match) = next_j_for_ai {
+                for l in &b[j..j_match] {
                     out.push(Op::Add(l));
                 }
-                i += di;
-                j += dj;
-            } else {
-                out.push(Op::Remove(a[i]));
-                out.push(Op::Add(b[j]));
+                j = j_match;
+                out.push(Op::Equal(a[i]));
                 i += 1;
                 j += 1;
+            } else {
+                out.push(Op::Remove(a[i]));
+                i += 1;
             }
         }
         while i < a.len() {
