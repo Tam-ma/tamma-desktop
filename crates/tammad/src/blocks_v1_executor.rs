@@ -1277,20 +1277,36 @@ impl DaemonStepExecutor {
         excluded_authors: &[String],
         reviewed_steps: &[String],
         unsupported_tools: &[String],
-    ) -> (
-        SelectedAccount,
-        Option<String>,
-        Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest>,
-        bool,
-    ) {
+    ) -> Result<
+        (
+            SelectedAccount,
+            Option<String>,
+            Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest>,
+            bool,
+        ),
+        String,
+    > {
         let Some(hub) = self.providers.as_ref() else {
-            return (SelectedAccount::default(), None, None, false);
+            return Ok((SelectedAccount::default(), None, None, false));
         };
         let listing = hub.list(false);
         let Some(accounts) = listing.get("accounts").and_then(Value::as_array) else {
-            return (SelectedAccount::default(), None, None, false);
+            return Ok((SelectedAccount::default(), None, None, false));
         };
         let db_path = self.workflows.blocks_v1_db_path();
+        // AA3/Y7: load recorded author models and any person `who_checks` grant BEFORE selecting
+        // any reviewer account; fail closed on lookup error.
+        let who_checks_snap = if is_check {
+            service_ipc::load_who_checks_grant_readonly(
+                &db_path,
+                &self.run_id,
+                self.project_id.as_deref(),
+                reviewed_steps,
+            )
+            .map_err(|e| format!("cannot load reviewer eligibility: {}", e.message))?
+        } else {
+            service_ipc::WhoChecksReadonlySnapshot::default()
+        };
 
         // Y6: respect the person's saved account ranking order for `developer` / `reviewer`,
         // falling back to remaining enabled accounts in listing order.
@@ -1472,38 +1488,54 @@ impl DaemonStepExecutor {
                 author_only.push((acc, id.to_owned()));
                 continue;
             }
+            if is_check && !who_checks_snap.author_models.is_empty() {
+                let default_model = acc
+                    .get("default_model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if who_checks_snap
+                    .author_models
+                    .iter()
+                    .any(|am| am == default_model)
+                {
+                    if let Some(other_model) =
+                        acc.get("models").and_then(Value::as_array).and_then(|arr| {
+                            arr.iter().filter_map(Value::as_str).find(|m| {
+                                !m.is_empty()
+                                    && !who_checks_snap.author_models.iter().any(|am| am == m)
+                            })
+                        })
+                    {
+                        runnable.push(build_selected(acc, id, Some(other_model.to_owned())));
+                    } else {
+                        author_only.push((acc, id.to_owned()));
+                    }
+                    continue;
+                }
+            }
             runnable.push(build_selected(acc, id, None));
         }
 
         if !runnable.is_empty() {
             let idx = choose_skips % runnable.len();
-            return (runnable.swap_remove(idx), None, None, false);
+            return Ok((runnable.swap_remove(idx), None, None, false));
         }
 
-        // AA3: when only the author's own connected account(s) exist for a check step:
-        // 1. Load recorded author models (from `blocks_v1_work_authors`) + any person grant.
-        // 2. If the person chose `"i_check_myself"`, present the check stage directly to the
+        // AA3: when only the author's own connected account(s)/model(s) exist for a check step:
+        // 1. If the person chose `"i_check_myself"`, present the check stage directly to the
         //    person instead of reopening `"who_checks"`.
-        // 3. Another model on the same account (distinct from ALL recorded author models and
+        // 2. Another model on the same account (distinct from ALL recorded author models and
         //    current default) IS another model -> select it automatically in a fresh start.
-        // 4. Otherwise, if the person explicitly granted `"use_same_model_fresh"` /
+        // 3. Otherwise, if the person explicitly granted `"use_same_model_fresh"` /
         //    `"always_in_project"`, run in a fresh start; else open the `"who_checks"` card.
         if is_check && !author_only.is_empty() {
-            let snap = service_ipc::load_who_checks_grant_readonly(
-                &db_path,
-                &self.run_id,
-                self.project_id.as_deref(),
-                reviewed_steps,
-            )
-            .unwrap_or_default();
-
-            if snap.grant_action.as_deref() == Some("i_check_myself") {
-                return (
+            if who_checks_snap.grant_action.as_deref() == Some("i_check_myself") {
+                return Ok((
                     SelectedAccount::default(),
                     None,
                     Some(tamma_workflows::blocks_v1::driver::WhoChecksCardRequest::PersonChecks),
                     false,
-                );
+                ));
             }
 
             for (acc, id) in &author_only {
@@ -1516,28 +1548,28 @@ impl DaemonStepExecutor {
                         arr.iter().filter_map(Value::as_str).find(|m| {
                             !m.is_empty()
                                 && *m != default_model
-                                && !snap.author_models.iter().any(|am| am == m)
+                                && !who_checks_snap.author_models.iter().any(|am| am == m)
                         })
                     })
                 {
-                    return (
+                    return Ok((
                         build_selected(acc, id, Some(other_model.to_owned())),
                         None,
                         None,
                         true,
-                    );
+                    ));
                 }
             }
 
             if matches!(
-                snap.grant_action.as_deref(),
+                who_checks_snap.grant_action.as_deref(),
                 Some("use_same_model_fresh" | "let_same_ai_check" | "always_in_project")
             ) {
                 let (acc, id) = &author_only[0];
-                return (build_selected(acc, id, None), None, None, true);
+                return Ok((build_selected(acc, id, None), None, None, true));
             }
 
-            return (
+            return Ok((
                 SelectedAccount::default(),
                 None,
                 Some(
@@ -1549,7 +1581,7 @@ impl DaemonStepExecutor {
                     },
                 ),
                 false,
-            );
+            ));
         }
 
         let wait = if !waiting_reasons.is_empty() {
@@ -1557,7 +1589,7 @@ impl DaemonStepExecutor {
         } else {
             None
         };
-        (SelectedAccount::default(), wait, None, false)
+        Ok((SelectedAccount::default(), wait, None, false))
     }
 
     /// Interprets the JSON value returned by `ProviderHub::run_turn_streaming` structurally (Z1).
@@ -1887,7 +1919,7 @@ impl DaemonStepExecutor {
         self.selected_excluded_authors = excluded_authors.clone();
 
         let has_check_field = stage.get("check").is_some();
-        let (selected, waiting_reason, who_checks_card, allow_same_fresh) = self
+        let (selected, waiting_reason, who_checks_card, allow_same_fresh) = match self
             .select_account_and_program(
                 is_check,
                 has_check_field,
@@ -1895,7 +1927,10 @@ impl DaemonStepExecutor {
                 &excluded_authors,
                 resolved_reads,
                 &unsupported_tools,
-            );
+            ) {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
         self.pending_waiting_reason = waiting_reason;
         self.pending_who_checks_card = who_checks_card;
         self.allow_same_account_fresh = allow_same_fresh;
@@ -2202,13 +2237,23 @@ impl StepExecutor for DaemonStepExecutor {
                             .pointer("/selected/driver")
                             .and_then(Value::as_str)
                             .unwrap_or("unknown");
-                        let _ = self.workflows.blocks_v1_record_work_author(
+                        if let Err(err) = self.workflows.blocks_v1_record_work_author(
                             &self.run_id,
                             &stage_id,
                             &pin.instance_id,
                             used_model,
                             used_provider,
-                        );
+                        ) {
+                            return (
+                                AiStepReply::Failed {
+                                    maybe_text: Some(format!(
+                                        "failed to record work author: {}",
+                                        err.message
+                                    )),
+                                },
+                                None,
+                            );
+                        }
                     }
                 }
                 parsed
