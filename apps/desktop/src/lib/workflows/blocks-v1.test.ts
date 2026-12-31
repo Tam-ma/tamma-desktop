@@ -534,4 +534,68 @@ describe('blocks.v1 screens (PR 6)', () => {
       callSpy.mockRestore();
     }
   });
+
+  it('R7: renders modified, deleted, and binary changed_files from daemon open card', async () => {
+    const callSpy = vi.spyOn(daemon, 'call').mockResolvedValueOnce({
+      run_id: 'run-r7-files',
+      card: {
+        card_id: 'card-r7-1',
+        card_kind: 'flow_question',
+        question_id: 'q_review',
+        step_id: 'b1/ask',
+        work_showable: true,
+        offers_tick: false,
+        buttons: [{ id: 'approve', label: 'Yes: Approve', is_yes: true, takes_words: 'none' }],
+        shown_open_points: [],
+        display: {
+          question: 'Approve these file changes?',
+          status_line: 'Nothing is open',
+          changed_files: [
+            { path: 'src/app.ts', state: 'modified', content: 'export const x = 1;' },
+            { path: 'src/old.ts', state: 'deleted', summary: 'Deleted' },
+            { path: 'assets/logo.bin', state: 'binary', size_bytes: 128, summary: 'Binary file (128 bytes)' },
+          ],
+        },
+      },
+    });
+    try {
+      render(OrcRow, {
+        props: {
+          item: {
+            id: 'row-r7',
+            kind: 'blocks_v1_card',
+            at: 1,
+            runId: 'run-r7-files',
+            card: {
+              cardId: 'placeholder',
+              kind: 'flow_question',
+              question: 'Loading',
+              statusLine: '',
+              sections: [],
+              openPointsUnreadable: false,
+              workShowable: true,
+              openPoints: [],
+              partialSteps: [],
+              offersTick: false,
+              options: [],
+            },
+          },
+        },
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('blocks-v1-changed-files')).toBeTruthy();
+      });
+      const files = screen.getAllByTestId('blocks-v1-changed-file');
+      expect(files).toHaveLength(3);
+      expect(screen.getByTestId('blocks-v1-changed-file-content').textContent).toContain(
+        'export const x = 1;',
+      );
+      expect(screen.getByTestId('blocks-v1-changed-file-deleted').textContent).toBe('Deleted');
+      expect(screen.getByTestId('blocks-v1-changed-file-binary').textContent).toContain(
+        'Binary file (128 bytes)',
+      );
+    } finally {
+      callSpy.mockRestore();
+    }
+  });
 });

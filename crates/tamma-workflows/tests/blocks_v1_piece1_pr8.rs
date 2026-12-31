@@ -1534,8 +1534,9 @@ fn points_card_persists_pending_end_result_and_resumes_directly_to_same_report_w
     let mut port = PartialOncePort { task_calls: 0 };
     let open_point_ids: Vec<String>;
 
-    // Session 1: task produces `OnlyAPart` -> opens `part:b1/s_partial` -> block reaches exit `done`
-    // -> returns `NeedsPointsCard` and persists `pending_end_result = Some("done")`.
+    // Session 1: task produces `OnlyAPart` -> retries once by itself for what is missing
+    // (CONTRACT lines 180–182) -> still a part -> stays at `s_partial` with `last_partial_option`
+    // saved and returns `NeedsFailedStepCard` (never advances on its own!).
     {
         let mut conn = Connection::open(&db_path).unwrap();
         init_tables(&conn);
@@ -1555,6 +1556,48 @@ fn points_card_persists_pending_end_result_and_resumes_directly_to_same_report_w
             )
             .unwrap();
         match out {
+            DriverOutcome::NeedsFailedStepCard {
+                stage_id,
+                try_count,
+                ..
+            } => {
+                assert_eq!(stage_id, "b1/s_partial");
+                assert_eq!(try_count, 2);
+            }
+            other => panic!("expected NeedsFailedStepCard after 2 partial tries, got {other:?}"),
+        }
+        assert_eq!(port.task_calls, 2);
+        drop(drv);
+        let persisted = driver::load_driver_state(&conn, "run-pts")
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.frames.last().unwrap().stage_id, "s_partial");
+        assert_eq!(
+            persisted.last_partial_option.as_deref(),
+            Some("b1/s_partial::a_part")
+        );
+        // Simulate person choosing "Take the part" on the failed-step card: advances to
+        // `pending_end_result = Some("done")`, where the open `part:b1/s_partial` point still
+        // triggers `NeedsPointsCard`.
+        let mut taken = persisted;
+        taken.pending_end_result = Some("done".into());
+        taken.last_partial_option = None;
+        driver::save_driver_state(&mut conn, &taken, "t1b").unwrap();
+
+        let mut drv = BlockDriver::with_piece_and_faults(&mut conn, 1, RunnerFaults::none());
+        let out2 = drv
+            .drive_block_to_report(
+                &block,
+                &mut port,
+                &[],
+                ServerCapabilitiesState::KnownWithBlocksV1,
+                true,
+                true,
+                16,
+                "t1c",
+            )
+            .unwrap();
+        match out2 {
             DriverOutcome::NeedsPointsCard {
                 open_point_ids: ids,
                 partial_steps,
@@ -1565,7 +1608,7 @@ fn points_card_persists_pending_end_result_and_resumes_directly_to_same_report_w
             }
             other => panic!("expected NeedsPointsCard, got {other:?}"),
         }
-        assert_eq!(port.task_calls, 1);
+        assert_eq!(port.task_calls, 2);
     }
 
     // Session 2 (after restart): person settles the open point on the points card, then driver
@@ -1605,7 +1648,7 @@ fn points_card_persists_pending_end_result_and_resumes_directly_to_same_report_w
             other => panic!("expected BlockReportReady after points card, got {other:?}"),
         }
         assert_eq!(
-            port.task_calls, 1,
+            port.task_calls, 2,
             "resuming after points card must NOT re-run any stage"
         );
         assert!(observer::audit_transcript(drv.observed_events(), &[]).is_empty());

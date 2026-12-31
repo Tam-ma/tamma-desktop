@@ -120,6 +120,14 @@ pub enum RunnerStepOutcome {
         saved: SavedTextVersion,
         next_route_key: String,
     },
+    /// Step produced only a part (`a_part`, CONTRACT lines 180–182): saved `is_only_a_part = true`
+    /// and `part:<step>` open point, stayed at the same step (never advances on its own), and
+    /// retries once by itself before showing the failed-step card with `"Take the part"`.
+    StepPartialRetryOrCard {
+        saved: SavedTextVersion,
+        try_count: u32,
+        cap_reached: bool,
+    },
     /// Step produced a `blocked` reply (shown on next card, handed to next try, never a result).
     StepBlocked { cleaned_explanation: String },
     /// Step failed or lacked required `done_when: document`; try counter updated (`077-failure-back`
@@ -524,6 +532,11 @@ impl<'a> BlockRunner<'a> {
                          WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
                             params![run_id, format!("part:{}", pre_start_input.step_id)],
                         )?;
+                        tx.execute(
+                            "DELETE FROM blocks_v1_step_tries
+                             WHERE run_id = ?1 AND step_id = ?2",
+                            params![run_id, format!("__partial__:{}", pre_start_input.step_id)],
+                        )?;
                         let _ = step_progress::record_step_try_in_tx(
                             &tx,
                             run_id,
@@ -544,10 +557,14 @@ impl<'a> BlockRunner<'a> {
                 })
             }
             AiStepReply::OnlyAPart { text } => {
-                // Atomically save partial result (`is_only_a_part = true`), its blocking `Part`
-                // open point, AND driver state hook in ONE immediate transaction.
-                let saved =
-                    global_run_locks().with_lock(run_id, || -> Result<SavedTextVersion> {
+                // R4 (CONTRACT lines 180–182): atomically save partial result
+                // (`is_only_a_part = true`), its blocking `Part` open point, partial-try count
+                // (1 auto-retry for what is missing, then failed-step card with "Take the part"),
+                // AND `after_save_in_tx` hook (which records `last_partial_option` while staying
+                // at the same step).
+                let (saved, attempt) = global_run_locks().with_lock(
+                    run_id,
+                    || -> Result<(SavedTextVersion, TryAttemptOutcome)> {
                         let tx = self
                             .conn
                             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -574,13 +591,33 @@ impl<'a> BlockRunner<'a> {
                                 now,
                             ],
                         )?;
+                        let partial_try_key = format!("__partial__:{}", pre_start_input.step_id);
+                        let attempt = step_progress::record_step_try_with_reason_in_tx(
+                            &tx,
+                            run_id,
+                            &partial_try_key,
+                            None,
+                            Some(true),
+                            Some("step made only a part"),
+                            2,
+                            now,
+                        )?;
                         after_save_in_tx(&tx, "a_part")?;
                         tx.commit()?;
-                        Ok(saved)
-                    })?;
-                Ok(RunnerStepOutcome::StepSaved {
+                        Ok((saved, attempt))
+                    },
+                )?;
+                let (try_count, cap_reached) = match attempt {
+                    TryAttemptOutcome::NoProgress {
+                        try_count,
+                        cap_reached,
+                    } => (try_count, cap_reached),
+                    TryAttemptOutcome::ProgressRecorded { try_count } => (try_count, false),
+                };
+                Ok(RunnerStepOutcome::StepPartialRetryOrCard {
                     saved,
-                    next_route_key: "a_part".to_owned(),
+                    try_count,
+                    cap_reached,
                 })
             }
             AiStepReply::Blocked { explanation } => {

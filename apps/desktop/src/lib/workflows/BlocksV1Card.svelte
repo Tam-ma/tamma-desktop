@@ -99,6 +99,32 @@
     </div>
   {/if}
 
+  {#if card.workShowable && card.changedFiles && card.changedFiles.length > 0}
+    <div class="blocks-v1-changed-files" data-testid="blocks-v1-changed-files">
+      {#each card.changedFiles as file, idx (`${file.path}-${file.state}-${idx}`)}
+        <article
+          class="blocks-v1-changed-file"
+          data-testid="blocks-v1-changed-file"
+          data-file-state={file.state}
+        >
+          <h4>
+            {file.path}
+            {#if file.state === 'deleted'}
+              <span data-testid="blocks-v1-changed-file-deleted">Deleted</span>
+            {:else if file.state === 'binary'}
+              <span data-testid="blocks-v1-changed-file-binary">
+                {file.summary ?? 'Binary file'}
+              </span>
+            {/if}
+          </h4>
+          {#if file.state === 'modified' && file.content !== undefined}
+            <pre data-testid="blocks-v1-changed-file-content">{file.content}</pre>
+          {/if}
+        </article>
+      {/each}
+    </div>
+  {/if}
+
   {#if card.sections.length > 0}
     <div class="blocks-v1-sections" data-testid="blocks-v1-sections">
       {#each card.sections as sec, idx (`${sec.heading}-${sec.sourceStep}-${idx}`)}

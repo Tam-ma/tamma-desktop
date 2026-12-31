@@ -106,6 +106,14 @@
         sections?: { heading: string; body: string }[];
         buttons?: { id: string; label: string; is_yes?: boolean; takes_words?: string }[];
         work_items?: { step_id: string; title?: string; content: string; version: number; is_only_a_part?: boolean }[];
+        changed_files?: {
+          path: string;
+          state?: string;
+          content?: string;
+          summary?: string;
+          size_bytes?: number;
+          diff_link?: string;
+        }[];
         not_made_steps?: string[];
         open_points?: { point_id: string; kind: string; reason?: string; showable?: boolean }[];
         partial_steps?: string[];
@@ -196,6 +204,23 @@
           }))
         : []),
     ];
+    const mappedChangedFiles: import("../../workflows/blocks-v1").BlocksV1ChangedFile[] =
+      Array.isArray(display.changed_files)
+        ? display.changed_files
+            .filter((f) => typeof f?.path === "string" && f.path.length > 0)
+            .map((f) => {
+              const state =
+                f.state === "deleted" || f.state === "binary" ? f.state : "modified";
+              return {
+                path: f.path,
+                state,
+                ...(typeof f.content === "string" ? { content: f.content } : {}),
+                ...(typeof f.summary === "string" ? { summary: f.summary } : {}),
+                ...(typeof f.size_bytes === "number" ? { sizeBytes: f.size_bytes } : {}),
+                ...(typeof f.diff_link === "string" ? { diffLink: f.diff_link } : {}),
+              };
+            })
+        : [];
     return {
       cardId: c.card_id,
       kind: (c.card_kind as import("../../workflows/blocks-v1").BlocksV1CardKind) ?? "flow_question",
@@ -207,6 +232,7 @@
       statusLine: typeof display.status_line === "string" ? display.status_line : "",
       ...(typeof display.more === "string" ? { more: display.more } : {}),
       ...(mappedWorkItems.length > 0 ? { workItems: mappedWorkItems } : {}),
+      ...(mappedChangedFiles.length > 0 ? { changedFiles: mappedChangedFiles } : {}),
       sections: Array.isArray(display.sections)
         ? display.sections.map((s) => ({ heading: s.heading, body: s.body, sourceStep: c.step_id ?? "" }))
         : [],

@@ -37,6 +37,15 @@ export interface BlocksV1WorkItem {
   isOnlyAPart?: boolean;
 }
 
+export interface BlocksV1ChangedFile {
+  path: string;
+  state: 'modified' | 'deleted' | 'binary';
+  content?: string;
+  summary?: string;
+  sizeBytes?: number;
+  diffLink?: string;
+}
+
 export interface BlocksV1CardOption {
   id: string;
   label: string;
@@ -69,6 +78,8 @@ export interface BlocksV1CardModel {
   more?: string;
   /** The work itself shown on this card so a `yes` always covers shown work. */
   workItems?: BlocksV1WorkItem[];
+  /** Changed files covered by a `yes` (including deleted and binary/non-text file states). */
+  changedFiles?: BlocksV1ChangedFile[];
   /** Headings extracted from shown texts (duplicate headings from two texts are both listed). */
   sections: BlocksV1RenderedSection[];
   /** True when open points could not be read: no tick, only "Try again" and "End the run". */

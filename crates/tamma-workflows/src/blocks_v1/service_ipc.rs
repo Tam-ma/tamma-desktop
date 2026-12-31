@@ -532,16 +532,20 @@ fn load_last_answered_flow_card(
 }
 
 /// Computes a live `(version_sum, digest)` directly from SQLite step texts AND real on-disk
-/// `tracked_files`. If any tracked file cannot be read on disk, returns `Ok(None)` (fail closed).
-/// A step in `reads` that made nothing yet in this run is hashed as `step:<step>:not_made\n`
-/// (CONTRACT line 171: `"not made"` alone does NOT block answers, and a later first version
-/// changes the digest).
-pub(crate) fn compute_live_work_from_store_and_disk(
+/// Single-snapshot helper (R7): reads `blocks_v1_texts` and each tracked file ONCE, deriving
+/// BOTH the live `(version_sum, digest)` AND the cleaned `changed_files` display array from the
+/// exact same bytes so the card can never show different bytes than the digest authorizes.
+/// - Deleted tracked files (`ErrorKind::NotFound`) get their own `"deleted"` digest + display state.
+/// - Non-UTF-8 tracked files get their own `"binary"` digest + display state.
+/// - Any other I/O error fails closed (`Ok(None)`), stripping `yes` and never emitting an empty
+///   list for an unreadable file.
+pub(crate) fn compute_live_work_and_changed_files_snapshot(
     conn: &Connection,
     run_id: &str,
     reads: &[String],
     tracked_files: &[String],
-) -> Result<Option<(u32, String)>> {
+    private_values: &[String],
+) -> Result<Option<(u32, String, Vec<Value>)>> {
     let mut ver_sum = 0u32;
     let mut digest_input = String::new();
     if reads.is_empty() {
@@ -567,31 +571,92 @@ pub(crate) fn compute_live_work_from_store_and_disk(
                 digest_input.push_str(&saved.sha256);
                 digest_input.push('\n');
             } else {
-                // Item 0 (CONTRACT line 171): step in `reads` that made nothing yet is
-                // recorded as `not_made` in the digest without blocking.
                 digest_input.push_str("step:");
                 digest_input.push_str(step);
                 digest_input.push_str(":not_made\n");
             }
         }
     }
+
+    let mut changed_files = Vec::with_capacity(tracked_files.len());
     for file_path in tracked_files {
-        let Ok(bytes) = std::fs::read(Path::new(file_path)) else {
-            return Ok(None);
-        };
-        ver_sum = ver_sum.saturating_add(1);
-        digest_input.push_str("file:");
-        digest_input.push_str(file_path);
-        digest_input.push(':');
-        digest_input.push_str(&safety::sha256_hex(&bytes));
-        digest_input.push('\n');
+        let cleaned_path = safety::scan_and_clean(file_path, private_values)
+            .map_err(|e| WorkflowError::invalid(e.reason))?
+            .text;
+        match std::fs::read(Path::new(file_path)) {
+            Ok(bytes) => {
+                ver_sum = ver_sum.saturating_add(1);
+                let sha = safety::sha256_hex(&bytes);
+                match std::str::from_utf8(&bytes) {
+                    Ok(text) => {
+                        let cleaned_text = safety::scan_and_clean(text, private_values)
+                            .map_err(|e| WorkflowError::invalid(e.reason))?
+                            .text;
+                        digest_input.push_str("file:");
+                        digest_input.push_str(file_path);
+                        digest_input.push_str(":text:");
+                        digest_input.push_str(&sha);
+                        digest_input.push('\n');
+                        changed_files.push(json!({
+                            "path": cleaned_path,
+                            "state": "modified",
+                            "content": cleaned_text,
+                            "sha256": sha,
+                            "diff_link": format!("diff://{cleaned_path}"),
+                        }));
+                    }
+                    Err(_) => {
+                        digest_input.push_str("file:");
+                        digest_input.push_str(file_path);
+                        digest_input.push_str(":binary:");
+                        digest_input.push_str(&sha);
+                        digest_input.push('\n');
+                        changed_files.push(json!({
+                            "path": cleaned_path,
+                            "state": "binary",
+                            "size_bytes": bytes.len(),
+                            "sha256": sha,
+                            "summary": format!("Binary file ({} bytes)", bytes.len()),
+                            "diff_link": format!("diff://{cleaned_path}"),
+                        }));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ver_sum = ver_sum.saturating_add(1);
+                digest_input.push_str("file:");
+                digest_input.push_str(file_path);
+                digest_input.push_str(":deleted\n");
+                changed_files.push(json!({
+                    "path": cleaned_path,
+                    "state": "deleted",
+                    "summary": "Deleted",
+                    "diff_link": format!("diff://{cleaned_path}"),
+                }));
+            }
+            Err(_) => return Ok(None),
+        }
     }
     let dig = if digest_input.is_empty() {
         String::new()
     } else {
         safety::sha256_hex(digest_input.as_bytes())
     };
-    Ok(Some((ver_sum, dig)))
+    Ok(Some((ver_sum, dig, changed_files)))
+}
+
+/// Computes live `(version_sum, digest)` directly from `blocks_v1_texts` and on-disk
+/// `tracked_files` (delegating to [`compute_live_work_and_changed_files_snapshot`]).
+pub(crate) fn compute_live_work_from_store_and_disk(
+    conn: &Connection,
+    run_id: &str,
+    reads: &[String],
+    tracked_files: &[String],
+) -> Result<Option<(u32, String)>> {
+    Ok(
+        compute_live_work_and_changed_files_snapshot(conn, run_id, reads, tracked_files, &[])?
+            .map(|(v, d, _)| (v, d)),
+    )
 }
 
 /// Item 11: checks whether an unanswered (`answered = 0`) `flow_question` card is already open
@@ -670,15 +735,16 @@ pub fn persist_open_card_on_conn(
                 version: pt.subject_version,
             })
             .collect();
-    let live_snap = compute_live_work_from_store_and_disk(
+    let live_snap = compute_live_work_and_changed_files_snapshot(
         conn,
         &spec.run_id,
         &spec.reads,
         &spec.tracked_files,
+        &[],
     )?;
-    let (shown_version, shown_digest, effective_showable) = match live_snap {
-        Some((v, d)) => (v, d, spec.work_showable),
-        None => (0, String::new(), false),
+    let (shown_version, shown_digest, effective_showable, snap_changed_files) = match live_snap {
+        Some((v, d, cf)) => (v, d, spec.work_showable, cf),
+        None => (0, String::new(), false, Vec::new()),
     };
     let prev_drv_opt = driver::load_driver_state(conn, &spec.run_id)?;
     let card_block_number = prev_drv_opt.as_ref().map(|s| s.block_number).unwrap_or(0);
@@ -707,7 +773,29 @@ pub fn persist_open_card_on_conn(
     };
     let buttons_json = serde_json::to_string(&effective_buttons)
         .map_err(|e| WorkflowError::invalid(format!("serialize buttons: {e}")))?;
-    let display_json = spec.card_display_json.unwrap_or_else(|| "{}".to_owned());
+    let display_json = {
+        let mut disp_val = spec
+            .card_display_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or_else(|| json!({}));
+        if let Some(obj) = disp_val.as_object_mut() {
+            if !spec.tracked_files.is_empty() {
+                // R7: overwrite `changed_files` from the EXACT same single disk read that
+                // produced `shown_digest` so the window can never display different bytes than
+                // the digest authorizes.
+                obj.insert(
+                    "changed_files".into(),
+                    Value::Array(if effective_showable {
+                        snap_changed_files
+                    } else {
+                        Vec::new()
+                    }),
+                );
+            }
+        }
+        disp_val.to_string()
+    };
 
     global_run_locks().with_lock(&spec.run_id, || -> Result<String> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -779,9 +867,19 @@ fn reopen_card_with_fresh_snapshot_in_tx(
     now: &str,
 ) -> Result<String> {
     let new_card_id = format!("{}:reask:{}", old.card_id, uuid::Uuid::new_v4());
-    let (shown_ver, shown_dig, effective_showable) = match live_snap {
-        Some((v, d)) => (v, d, old.work_showable),
-        None => (0, String::new(), false),
+    let (shown_ver, shown_dig, effective_showable, changed_files_json) = if live_snap.is_some() {
+        match compute_live_work_and_changed_files_snapshot(
+            tx,
+            &old.run_id,
+            &old.reads,
+            &old.tracked_files,
+            private_values,
+        )? {
+            Some((v, d, cf)) => (v, d, old.work_showable, cf),
+            None => (0, String::new(), false, Vec::new()),
+        }
+    } else {
+        (0, String::new(), false, Vec::new())
     };
     let stored_pts: Vec<StoredOpenPointSnapshot> = live_points
         .iter()
@@ -881,11 +979,6 @@ fn reopen_card_with_fresh_snapshot_in_tx(
             }
         }
     }
-    let changed_files_json: Vec<Value> = old
-        .tracked_files
-        .iter()
-        .map(|p| json!({ "path": p, "diff_link": format!("diff://{p}") }))
-        .collect();
     let mut display_val: Value =
         serde_json::from_str(&old.card_display_json).unwrap_or_else(|_| json!({}));
     if let Some(obj) = display_val.as_object_mut() {

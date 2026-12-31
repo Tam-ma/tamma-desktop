@@ -215,7 +215,12 @@ pub fn validate_and_record_answer(
                 reason: "run_handed_over_to_person",
             });
         }
-        if !live.open_points.is_empty() || answer.tick_checked {
+        // R8: Level cannot act while any point is open (nor set the tick). The Orchestrator
+        // cannot accept (`is_yes`) or set the tick while any point is open; non-yes going-back
+        // choices are gated by the driver's R8 route check before reaching `validate_and_record_answer`.
+        let blocked_by_open_points = !live.open_points.is_empty()
+            && (answer.answered_by == Answerer::Level || answer.is_yes);
+        if blocked_by_open_points || answer.tick_checked {
             return Ok(AnswerOutcome::RefusedNeedsPerson {
                 reason: "open_points_require_person",
             });
