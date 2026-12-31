@@ -59,20 +59,20 @@
     if (projectId && devruns.instance) void devruns.resume(projectId);
   });
   // Daemon-persisted `blocks.v1` open cards for the signed-in account (CC8): cleared immediately
-  // on disconnect, sign-out, or account change, and refreshed while connected and signed in.
+  // on disconnect, sign-out, missing stable account id, or account switch.
   let lastBlocksV1AccountKey: string | null = null;
   $effect(() => {
     void said;
     void projectId;
     const signedIn = Boolean(tammaAi.status?.signedIn);
-    const accountKey = signedIn ? (tammaAi.status?.email ?? "__signed_in__") : null;
-    if (daemon.connection.phase !== "connected" || !signedIn) {
+    const accountId = signedIn ? (tammaAi.status?.accountId ?? null) : null;
+    if (daemon.connection.phase !== "connected" || !signedIn || !accountId) {
       lastBlocksV1AccountKey = null;
       blocksV1Cards.clear();
       return;
     }
-    if (accountKey !== lastBlocksV1AccountKey) {
-      lastBlocksV1AccountKey = accountKey;
+    if (accountId !== lastBlocksV1AccountKey) {
+      lastBlocksV1AccountKey = accountId;
       blocksV1Cards.clear();
     }
     untrack(() => void blocksV1Cards.refresh());

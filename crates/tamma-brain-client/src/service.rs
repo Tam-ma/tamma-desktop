@@ -798,6 +798,7 @@ impl BrainService {
             // it whatever engine new runs use.
             "full_registered": s.registered_on(Engine::Full),
             "signed_in": signed_in,
+            "account_id": if signed_in { self.signed_in_identity() } else { None },
             "email": email,
             "seat_tier": s.seat_tier,
             // The engine new runs use, the paid-seat choice, and whether the choice applies
