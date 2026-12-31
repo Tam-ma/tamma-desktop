@@ -299,11 +299,7 @@ pub async fn dispatch(
         // U6 & Z5: read-only lookup for an existing pending start for `(work_key, flow)` scoped
         // to the active signed-in account so a second account never adopts the first account's
         // pending `run_id` and `inputs`.
-        let signed_in_account = state
-            .brain
-            .as_ref()
-            .and_then(|b| b.store().signed_in_identity().ok().flatten())
-            .map(|id| id.user_id);
+        let signed_in_account = state.brain.as_ref().and_then(|b| b.signed_in_identity());
         let existing_pending = wf
             .blocks_v1_find_pending_sent_start_for_account(
                 &work_key,
@@ -400,7 +396,7 @@ pub async fn dispatch(
         // or "End the run" on any app card.
         if matches!(
             res.get("action").and_then(Value::as_str),
-            Some("late_no_stop_it" | "end_the_run")
+            Some("stop_it" | "end_the_run")
         ) {
             if let Some(run_id) = res.get("run_id").and_then(Value::as_str) {
                 cancel_active_run_on_all_loops(state, run_id);

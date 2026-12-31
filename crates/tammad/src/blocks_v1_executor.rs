@@ -1288,11 +1288,7 @@ impl DaemonStepExecutor {
             visible: None,
         });
         let mut ranked_ids: Vec<String> = Vec::new();
-        if let Some(entries) = roles_val
-            .pointer(&format!("/roles/{role_key}/chain"))
-            .or_else(|| roles_val.pointer(&format!("/roles/{role_key}/entries")))
-            .and_then(Value::as_array)
-        {
+        let push_entries = |entries: &[Value], out: &mut Vec<String>| {
             for entry in entries {
                 if let Some(id) = entry
                     .get("instance_id")
@@ -1300,10 +1296,28 @@ impl DaemonStepExecutor {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    if !ranked_ids.iter().any(|x| x == id) {
-                        ranked_ids.push(id.to_owned());
+                    if !out.iter().any(|x| x == id) {
+                        out.push(id.to_owned());
                     }
                 }
+            }
+        };
+        if let Some(roles_arr) = roles_val.get("roles").and_then(Value::as_array) {
+            if let Some(role_obj) = roles_arr
+                .iter()
+                .find(|r| r.get("id").and_then(Value::as_str) == Some(role_key))
+            {
+                if let Some(entries) = role_obj.get("entries").and_then(Value::as_array) {
+                    push_entries(entries, &mut ranked_ids);
+                }
+            }
+        }
+        if ranked_ids.is_empty() {
+            if let Some(entries) = roles_val
+                .pointer(&format!("/suggested_by_role/{role_key}/entries"))
+                .and_then(Value::as_array)
+            {
+                push_entries(entries, &mut ranked_ids);
             }
         }
         let mut ordered_accounts: Vec<&Value> = Vec::with_capacity(accounts.len());
@@ -1487,6 +1501,14 @@ impl DaemonStepExecutor {
                 .pointer("/error/code")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let uncertain = val
+                .get("reconcile_required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || val
+                    .pointer("/error/outcome_uncertain")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             let timed_out = val
                 .pointer("/error/timed_out")
                 .and_then(Value::as_bool)
@@ -1517,12 +1539,16 @@ impl DaemonStepExecutor {
                     },
                     None,
                 ),
-                "unavailable" if !timed_out => (
-                    AiStepReply::Waiting {
-                        reason: format!("Waiting: AI provider unavailable ({msg})"),
-                    },
-                    None,
-                ),
+                "unavailable"
+                    if !uncertain && !timed_out && !msg.eq_ignore_ascii_case("turn timed out") =>
+                {
+                    (
+                        AiStepReply::Waiting {
+                            reason: format!("Waiting: AI provider unavailable ({msg})"),
+                        },
+                        None,
+                    )
+                }
                 _ => (
                     AiStepReply::Failed {
                         maybe_text: Some(msg.to_owned()),

@@ -173,11 +173,13 @@ fn hub_turn_result_structural_waiting_vs_failure_classification() {
         );
     }
 
-    // Turn timeout (30 min limit) is NOT waiting -> Failed.
+    // Turn timeout (30 min limit — real Claude/Codex shape: `Unavailable` + `outcome_uncertain`
+    // + `reconcile_required: true`) is NOT waiting -> Failed.
     let (r_to, _) = DaemonStepExecutor::interpret_hub_turn_result(
         &json!({
             "status": "failed",
-            "error": { "kind": "unavailable", "code": "turn_timeout", "timed_out": true, "message": "turn hit 30 minute limit" }
+            "reconcile_required": true,
+            "error": { "kind": "unavailable", "outcome_uncertain": true, "message": "turn timed out" }
         }),
         &opts,
         &[],
@@ -394,7 +396,7 @@ async fn late_no_let_it_finish_commits_held_ai_result_without_restarting() {
     let let_res = wf
         .blocks_v1_answer(json!({ "card_id": ln_cid, "button_id": "let_it_finish" }))
         .unwrap();
-    assert_eq!(let_res["action"], "late_no_let_it_finish");
+    assert_eq!(let_res["action"], "let_it_finish");
 
     let t4 = run_loop.tick_run(run_id, &mut port, false).await.unwrap();
     assert!(

@@ -1227,7 +1227,9 @@ impl BlocksV1RunLoop {
                     .map_err(|e| format!("corrupt saved report JSON: {e}"))?;
                 match self
                     .client
-                    .send_report_checked(&report_req, &mut local)
+                    .send_report_checked_guarded(&report_req, &mut local, || {
+                        !self.is_owned_by_other_account(run_id)
+                    })
                     .await
                 {
                     CheckedServerOutcome::Accepted {
