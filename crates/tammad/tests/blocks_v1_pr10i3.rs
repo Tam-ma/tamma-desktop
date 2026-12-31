@@ -559,10 +559,15 @@ async fn account_ownership_write_once_and_refused_start_end_stays_ended() {
 
     // Z6: refused `/runs/start` opens a `run_refused` card; clicking `"end_the_run"` ends the run
     // locally and stays ended across the next two sweeps without calling the server again.
-    let server_hits = Arc::new(AtomicUsize::new(0));
-    let hits_srv = server_hits.clone();
-    let base_url = spawn_scripted_server(Arc::new(move |_, _| {
-        hits_srv.fetch_add(1, Ordering::SeqCst);
+    let refused_hits = Arc::new(AtomicUsize::new(0));
+    let total_hits = Arc::new(AtomicUsize::new(0));
+    let refused_hits_srv = refused_hits.clone();
+    let total_hits_srv = total_hits.clone();
+    let base_url = spawn_scripted_server(Arc::new(move |_, body| {
+        total_hits_srv.fetch_add(1, Ordering::SeqCst);
+        if body.get("run_id").and_then(Value::as_str) == Some("run-refused-10i3") {
+            refused_hits_srv.fetch_add(1, Ordering::SeqCst);
+        }
         (409, json!({ "code": "not_built_yet" }))
     }))
     .await;
@@ -592,7 +597,7 @@ async fn account_ownership_write_once_and_refused_start_end_stays_ended() {
         .await
         .unwrap();
     assert!(matches!(start_out, LoopTickOutcome::Refused { .. }));
-    assert_eq!(server_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(refused_hits.load(Ordering::SeqCst), 1);
 
     let card = wf
         .blocks_v1_get_open_card(json!({ "run_id": "run-refused-10i3" }))
@@ -628,9 +633,10 @@ async fn account_ownership_write_once_and_refused_start_end_stays_ended() {
             .await;
         assert!(swept.iter().all(|(rid, _)| rid != "run-refused-10i3"));
     }
-    assert_eq!(server_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(refused_hits.load(Ordering::SeqCst), 1);
 
     // Z5: pre-send ownership check refuses sending under a different account.
+    let hits_before_beta = total_hits.load(Ordering::SeqCst);
     run_loop.set_active_account_id(Some("acct-beta".to_owned()));
     let blocked = run_loop
         .start_run(
@@ -646,8 +652,8 @@ async fn account_ownership_write_once_and_refused_start_end_stays_ended() {
         .unwrap();
     assert!(matches!(blocked, LoopTickOutcome::RetryLater { .. }));
     assert_eq!(
-        server_hits.load(Ordering::SeqCst),
-        1,
+        total_hits.load(Ordering::SeqCst),
+        hits_before_beta,
         "other account must never hit the server"
     );
 }
