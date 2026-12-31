@@ -1275,6 +1275,7 @@ impl DaemonStepExecutor {
         has_check_field: bool,
         needs_tools: bool,
         excluded_authors: &[String],
+        reviewed_steps: &[String],
         unsupported_tools: &[String],
     ) -> (
         SelectedAccount,
@@ -1480,22 +1481,43 @@ impl DaemonStepExecutor {
         }
 
         // AA3: when only the author's own connected account(s) exist for a check step:
-        // 1. Another model on the same account IS another model -> select it automatically in a
-        //    fresh start.
-        // 2. Otherwise, check whether the person explicitly allowed `"use_same_model_fresh"` /
-        //    `"always_in_project"` on a `"who_checks"` card; if not, open the `"who_checks"` card
-        //    instead of reporting "no connected AI account is available".
+        // 1. Load recorded author models (from `blocks_v1_work_authors`) + any person grant.
+        // 2. If the person chose `"i_check_myself"`, present the check stage directly to the
+        //    person instead of reopening `"who_checks"`.
+        // 3. Another model on the same account (distinct from ALL recorded author models and
+        //    current default) IS another model -> select it automatically in a fresh start.
+        // 4. Otherwise, if the person explicitly granted `"use_same_model_fresh"` /
+        //    `"always_in_project"`, run in a fresh start; else open the `"who_checks"` card.
         if is_check && !author_only.is_empty() {
+            let snap = service_ipc::load_who_checks_grant_readonly(
+                &db_path,
+                &self.run_id,
+                self.project_id.as_deref(),
+                reviewed_steps,
+            )
+            .unwrap_or_default();
+
+            if snap.grant_action.as_deref() == Some("i_check_myself") {
+                return (
+                    SelectedAccount::default(),
+                    None,
+                    Some(tamma_workflows::blocks_v1::driver::WhoChecksCardRequest::PersonChecks),
+                    false,
+                );
+            }
+
             for (acc, id) in &author_only {
-                let author_model = acc
+                let default_model = acc
                     .get("default_model")
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 if let Some(other_model) =
                     acc.get("models").and_then(Value::as_array).and_then(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .find(|m| !m.is_empty() && *m != author_model)
+                        arr.iter().filter_map(Value::as_str).find(|m| {
+                            !m.is_empty()
+                                && *m != default_model
+                                && !snap.author_models.iter().any(|am| am == m)
+                        })
                     })
                 {
                     return (
@@ -1507,15 +1529,8 @@ impl DaemonStepExecutor {
                 }
             }
 
-            let grant = service_ipc::load_who_checks_grant_readonly(
-                &db_path,
-                &self.run_id,
-                self.project_id.as_deref(),
-            )
-            .ok()
-            .flatten();
             if matches!(
-                grant.as_deref(),
+                snap.grant_action.as_deref(),
                 Some("use_same_model_fresh" | "let_same_ai_check" | "always_in_project")
             ) {
                 let (acc, id) = &author_only[0];
@@ -1525,12 +1540,14 @@ impl DaemonStepExecutor {
             return (
                 SelectedAccount::default(),
                 None,
-                Some(tamma_workflows::blocks_v1::driver::WhoChecksCardRequest {
-                    reason: "No other AI model is connected to check this work. Choose who may check it."
-                        .to_owned(),
-                    is_check_step: has_check_field,
-                    project_id: self.project_id.clone(),
-                }),
+                Some(
+                    tamma_workflows::blocks_v1::driver::WhoChecksCardRequest::ShowCard {
+                        reason: "No other AI model is connected to check this work. Choose who may check it."
+                            .to_owned(),
+                        is_check_step: has_check_field,
+                        project_id: self.project_id.clone(),
+                    },
+                ),
                 false,
             );
         }
@@ -1876,6 +1893,7 @@ impl DaemonStepExecutor {
                 has_check_field,
                 needs_tools,
                 &excluded_authors,
+                resolved_reads,
                 &unsupported_tools,
             );
         self.pending_waiting_reason = waiting_reason;
@@ -2169,7 +2187,32 @@ impl StepExecutor for DaemonStepExecutor {
         }
 
         match result {
-            Ok(val) => Self::interpret_hub_turn_result(&val, &valid_options, &partly_options),
+            Ok(val) => {
+                let parsed = Self::interpret_hub_turn_result(&val, &valid_options, &partly_options);
+                // AA3: record the actual author model used on non-check tasks so later checks
+                // compare against recorded authorship even if the account's default model changes.
+                if !is_check && matches!(parsed.0, AiStepReply::Done { .. }) {
+                    if let Some(ref pin) = self.selected_pin {
+                        let used_model = val
+                            .pointer("/selected/model")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&pin.model);
+                        let used_provider = val
+                            .pointer("/selected/driver")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let _ = self.workflows.blocks_v1_record_work_author(
+                            &self.run_id,
+                            &stage_id,
+                            &pin.instance_id,
+                            used_model,
+                            used_provider,
+                        );
+                    }
+                }
+                parsed
+            }
             Err(err) => (
                 AiStepReply::Failed {
                     maybe_text: Some(err.to_string()),

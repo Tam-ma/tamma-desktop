@@ -1755,6 +1755,101 @@ pub fn persist_app_card_for_outcome(
                 .to_owned()
         });
 
+    if let DriverOutcome::PreStartBlocked(PreStartDecision::PersonChecks { stage_id }) = outcome {
+        // AA3: person chose `"I check it myself"` — present the active check stage's own options
+        // directly as a `flow_question` card so the person can answer and advance the flow.
+        let active_stage = drv_st
+            .as_ref()
+            .and_then(|st| st.frames.last())
+            .and_then(|top| {
+                let stages = if top.map_name == "inside" {
+                    block.definition.pointer("/inside/stages")
+                } else {
+                    block.parts.get(&top.map_name).and_then(|m| m.get("stages"))
+                }
+                .and_then(Value::as_array)?;
+                stages.iter().find(|s| {
+                    s.get("stage_id").and_then(Value::as_str) == Some(top.stage_id.as_str())
+                })
+            });
+        let good_opt = active_stage
+            .and_then(|s| s.pointer("/check/good"))
+            .and_then(Value::as_str);
+        let options: Vec<String> = active_stage
+            .and_then(|s| s.get("options"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let saved_buttons: Vec<SavedCardButton> = options
+            .iter()
+            .map(|opt| {
+                let is_good = good_opt == Some(opt.as_str());
+                SavedCardButton {
+                    id: opt.clone(),
+                    is_yes: is_good,
+                    is_no: !is_good,
+                    is_handover: false,
+                    takes_words: "may_stay_empty".to_owned(),
+                    next_step: String::new(),
+                }
+            })
+            .collect();
+        let buttons_disp: Vec<Value> = saved_buttons
+            .iter()
+            .map(|b| {
+                json!({
+                    "id": b.id,
+                    "label": b.id,
+                    "is_yes": b.is_yes,
+                    "is_no": b.is_no,
+                    "takes_words": b.takes_words,
+                })
+            })
+            .collect();
+        let display = safety::clean_json_value_everywhere(
+            &json!({
+                "card_kind": "flow_question",
+                "checked_by": "person",
+                "question": active_stage
+                    .and_then(|s| s.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Check this work yourself"),
+                "status_line": "You chose to check this work yourself.",
+                "buttons": buttons_disp,
+            }),
+            private_values,
+        )?;
+        let card_id = format!("person_check:{}:{}", block.run_id, uuid::Uuid::new_v4());
+        persist_open_card_on_conn(
+            conn,
+            OpenCardSpec {
+                card_id: card_id.clone(),
+                run_id: block.run_id.clone(),
+                card_kind: "flow_question".to_owned(),
+                question_id: stage_id.clone(),
+                step_id: stage_id.clone(),
+                computer: block.computer.clone(),
+                flow: block.flow.clone(),
+                version: block.version.clone(),
+                reads: Vec::new(),
+                tracked_files: tracked_files.to_vec(),
+                work_showable,
+                offers_tick: false,
+                buttons: saved_buttons,
+                block_json: Some(block_json),
+                card_display_json: Some(display.to_string()),
+            },
+            private_values,
+            now,
+        )?;
+        return Ok(Some(card_id));
+    }
+
     let (card_kind, question_id, card_step_id, reads, card_showable, buttons_disp, extra_display) =
         match outcome {
             DriverOutcome::NeedsPointsCard {
@@ -5270,6 +5365,37 @@ impl Workflows {
         })
     }
 
+    /// Records the author `(account_id, model, provider)` of a completed task step in
+    /// `blocks_v1_work_authors` so later checks compare against the actual recorded author model
+    /// rather than a mutable account default (AA3).
+    pub fn blocks_v1_record_work_author(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        account_id: &str,
+        model: &str,
+        provider: &str,
+    ) -> Result<()> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            let ver = safety::latest_version(conn, run_id, step_id)?
+                .map(|v| v.version)
+                .unwrap_or(1);
+            who_checks::record_work_author(
+                conn,
+                run_id,
+                step_id,
+                ver,
+                &who_checks::AuthorRecord {
+                    conversation_id: account_id.to_owned(),
+                    model: model.to_owned(),
+                    provider: provider.to_owned(),
+                },
+                &now,
+            )
+        })
+    }
+
     /// Returns whether `(program, program_version)` has a passing contract trial on record (W9).
     pub fn blocks_v1_has_passed_program_trial(
         &self,
@@ -5299,15 +5425,43 @@ pub fn count_choose_another_ai_readonly(db_path: &Path, run_id: &str) -> Result<
     Ok(count.max(0) as usize)
 }
 
+/// Read-only snapshot of `"who_checks"` grants and recorded author models for `reviewed_steps`
+/// on a single independent read-only connection (AA3).
+#[derive(Debug, Clone, Default)]
+pub struct WhoChecksReadonlySnapshot {
+    pub grant_action: Option<String>,
+    pub author_models: Vec<String>,
+}
+
 /// Checks whether the person has explicitly granted `"use_same_model_fresh"` / `"always_in_project"`
-/// / `"i_check_myself"` on a `"who_checks"` card for this run (or for `project_id` across runs)
-/// using an independent read-only connection (AA3).
+/// / `"i_check_myself"` on a `"who_checks"` card for this run (or for `project_id` across runs),
+/// and collects the recorded author models for `reviewed_steps` using ONE independent read-only
+/// connection (AA3).
 pub fn load_who_checks_grant_readonly(
     db_path: &Path,
     run_id: &str,
     project_id: Option<&str>,
-) -> Result<Option<String>> {
+    reviewed_steps: &[String],
+) -> Result<WhoChecksReadonlySnapshot> {
     let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut snap = WhoChecksReadonlySnapshot::default();
+    for step_id in reviewed_steps {
+        let bare = step_id.rsplit('/').next().unwrap_or(step_id.as_str());
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT DISTINCT model FROM blocks_v1_work_authors
+             WHERE run_id = ?1 AND (item_key = ?2 OR item_key = ?3) AND model != ''",
+        ) {
+            if let Ok(rows) =
+                stmt.query_map(params![run_id, step_id, bare], |r| r.get::<_, String>(0))
+            {
+                for m in rows.flatten() {
+                    if !snap.author_models.contains(&m) {
+                        snap.author_models.push(m);
+                    }
+                }
+            }
+        }
+    }
     let run_choice: Option<String> = conn
         .query_row(
             "SELECT action FROM blocks_v1_card_actions
@@ -5320,26 +5474,27 @@ pub fn load_who_checks_grant_readonly(
         )
         .optional()?;
     if run_choice.is_some() {
-        return Ok(run_choice);
+        snap.grant_action = run_choice;
+        return Ok(snap);
     }
     if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut stmt = conn.prepare(
-            "SELECT oc.card_display_json
-             FROM blocks_v1_card_actions ca
-             JOIN blocks_v1_open_cards oc ON oc.card_id = ca.card_id
-             WHERE ca.card_kind = 'who_checks' AND ca.action = 'always_in_project'
-             ORDER BY ca.rowid DESC LIMIT 64",
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        for row in rows {
-            if let Ok(raw) = row {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if v.get("project_id").and_then(Value::as_str) == Some(pid) {
-                        return Ok(Some("always_in_project".to_owned()));
-                    }
-                }
-            }
+        let project_granted: bool = conn
+            .query_row(
+                "SELECT 1
+                 FROM blocks_v1_card_actions ca
+                 JOIN blocks_v1_open_cards oc ON oc.card_id = ca.card_id
+                 WHERE ca.card_kind = 'who_checks'
+                   AND ca.action = 'always_in_project'
+                   AND json_extract(oc.card_display_json, '$.project_id') = ?1
+                 LIMIT 1",
+                params![pid],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if project_granted {
+            snap.grant_action = Some("always_in_project".to_owned());
         }
     }
-    Ok(None)
+    Ok(snap)
 }

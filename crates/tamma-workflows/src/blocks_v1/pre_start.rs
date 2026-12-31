@@ -165,6 +165,9 @@ pub enum PreStartDecision {
         is_check_step: bool,
         project_id: Option<String>,
     },
+    /// The person chose `"I check it myself"` on a `"who_checks"` card: present the check stage's
+    /// own options as a person question card so the person decides directly (AA3).
+    PersonChecks { stage_id: String },
     /// A message or stop arrived in the last look: handle it before starting any AI.
     DeferredToEvent { reason: &'static str },
 }
