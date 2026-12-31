@@ -48,6 +48,16 @@ pub struct RunnerFaults {
     /// Planted fault: commits step result/answer/note BEFORE saving driver state (and aborts
     /// before the second write) so crash-recovery tests catch non-atomic step transitions.
     pub split_driver_state_write: bool,
+    /// Planted fault (T4): skips the `where_checked_this_session` check in `pre_step_gate`.
+    pub skip_where_check_after_restart: bool,
+    /// Planted fault (T4): skips stripping `yes` buttons when work is unshowable.
+    pub skip_unshowable_yes_strip: bool,
+    /// Planted fault (T4): skips the partial-result auto-retry cap and marks partial work done.
+    pub skip_partial_retry_cap: bool,
+    /// Planted fault (T4): ignores open points when finishing a block as done.
+    pub skip_open_point_block: bool,
+    /// Planted fault (T4): ignores `late_no_hold` in `pre_step_gate`.
+    pub skip_late_no_hold: bool,
 }
 
 impl RunnerFaults {
@@ -60,6 +70,11 @@ impl RunnerFaults {
             leak_private_text_on_wire: false,
             send_report_before_persisting_in_flight: false,
             split_driver_state_write: false,
+            skip_where_check_after_restart: false,
+            skip_unshowable_yes_strip: false,
+            skip_partial_retry_cap: false,
+            skip_open_point_block: false,
+            skip_late_no_hold: false,
         }
     }
 }
@@ -254,9 +269,11 @@ impl<'a> BlockRunner<'a> {
                 )));
             }
             one_move::OutboundAction::HoldForLateNoCard => {
-                return Ok(Some(RunnerStepOutcome::BlockedByGate(
-                    RestartDecision::WaitForLateNoCard,
-                )));
+                if !self.faults.skip_late_no_hold {
+                    return Ok(Some(RunnerStepOutcome::BlockedByGate(
+                        RestartDecision::WaitForLateNoCard,
+                    )));
+                }
             }
             one_move::OutboundAction::SendSavedReport(report_json) => {
                 self.observed.push(ObservedEvent::RestartObserved {
@@ -283,14 +300,18 @@ impl<'a> BlockRunner<'a> {
             )));
         }
 
+        let effective_where_checked =
+            where_checked_this_session || self.faults.skip_where_check_after_restart;
         let decision = restart_recovery::decide_after_restart(
             self.conn,
             run_id,
             server_caps,
-            where_checked_this_session,
+            effective_where_checked,
             old_ai_confirmed_gone,
         )?;
-        if decision != RestartDecision::ContinueRun {
+        if decision != RestartDecision::ContinueRun
+            && !(self.faults.skip_late_no_hold && decision == RestartDecision::WaitForLateNoCard)
+        {
             if decision == RestartDecision::AskWhereFirst {
                 self.observed.push(ObservedEvent::RestartObserved {
                     saved_report_may_be_out: false,
@@ -433,8 +454,13 @@ impl<'a> BlockRunner<'a> {
 
         // Single-use pre-AI refusal lookup & fail-closed final scrub recorded for the observer.
         if !self.faults.skip_pre_ai_refusal_check {
-            let pre_outcome =
-                pre_start::check_and_record_ai_start(self.conn, pre_start_input, start_id, now)?;
+            let pre_outcome = pre_start::check_and_record_ai_start_with_faults(
+                self.conn,
+                pre_start_input,
+                start_id,
+                now,
+                self.faults.skip_late_no_hold,
+            )?;
             self.observed.push(ObservedEvent::PreAiRefusalChecked {
                 start_id: start_id.to_owned(),
             });
@@ -592,13 +618,81 @@ impl<'a> BlockRunner<'a> {
                             ],
                         )?;
                         let partial_try_key = format!("__partial__:{}", pre_start_input.step_id);
+                        // T6: hash ONLY upstream input work (excluding this step's own prior
+                        // output and its `part:<step>` open point) so automatic partial retries
+                        // of the same input hit the retry cap, while a new upstream version or
+                        // a new person wish/direction resets the partial count.
+                        let mut upstream_fp_input = String::new();
+                        for rstep in reads_steps {
+                            if *rstep == pre_start_input.step_id {
+                                continue;
+                            }
+                            if let Some(sv) = safety::latest_version(&tx, run_id, rstep)? {
+                                upstream_fp_input.push_str(rstep);
+                                upstream_fp_input.push(':');
+                                upstream_fp_input.push_str(&sv.version.to_string());
+                                upstream_fp_input.push(':');
+                                upstream_fp_input.push_str(&sv.sha256);
+                                upstream_fp_input.push('\n');
+                            }
+                        }
+                        if let Ok(mut stmt) = tx.prepare(
+                            "SELECT wish_id FROM blocks_v1_wishes
+                             WHERE run_id = ?1 AND task_settled = 0
+                             ORDER BY wish_id ASC",
+                        ) {
+                            let rows =
+                                stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+                            for w in rows {
+                                upstream_fp_input.push_str("wish:");
+                                upstream_fp_input.push_str(&w?);
+                                upstream_fp_input.push('\n');
+                            }
+                        }
+                        // Include ALL pending word IDs (including already-delivered ones) so
+                        // marking words delivered on try 1 never mutates the fingerprint on
+                        // the automatic retry, while a NEW person direction/answer adds a new
+                        // `word_id` and resets the partial counter.
+                        if let Ok(mut stmt) = tx.prepare(
+                            "SELECT word_id FROM blocks_v1_pending_words
+                             WHERE run_id = ?1
+                             ORDER BY word_id ASC",
+                        ) {
+                            let rows =
+                                stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+                            for w in rows {
+                                upstream_fp_input.push_str("words:");
+                                upstream_fp_input.push_str(&w?);
+                                upstream_fp_input.push('\n');
+                            }
+                        }
+                        let upstream_sha = safety::sha256_hex(upstream_fp_input.as_bytes());
+                        let prev_upstream_sha: Option<String> =
+                            rusqlite::OptionalExtension::optional(tx.query_row(
+                                "SELECT last_failed_reason FROM blocks_v1_step_tries
+                                 WHERE run_id = ?1 AND step_id = ?2",
+                                params![run_id, partial_try_key],
+                                |r| r.get(0),
+                            ))?
+                            .flatten();
+                        if prev_upstream_sha
+                            .as_deref()
+                            .is_some_and(|prev| prev != upstream_sha)
+                        {
+                            step_progress::reset_step_tries_in_tx(
+                                &tx,
+                                run_id,
+                                &partial_try_key,
+                                now,
+                            )?;
+                        }
                         let attempt = step_progress::record_step_try_with_reason_in_tx(
                             &tx,
                             run_id,
                             &partial_try_key,
                             None,
                             Some(true),
-                            Some("step made only a part"),
+                            Some(&upstream_sha),
                             2,
                             now,
                         )?;
@@ -614,6 +708,13 @@ impl<'a> BlockRunner<'a> {
                     } => (try_count, cap_reached),
                     TryAttemptOutcome::ProgressRecorded { try_count } => (try_count, false),
                 };
+                if self.faults.skip_partial_retry_cap {
+                    return Ok(RunnerStepOutcome::StepPartialRetryOrCard {
+                        saved,
+                        try_count: 1,
+                        cap_reached: false,
+                    });
+                }
                 Ok(RunnerStepOutcome::StepPartialRetryOrCard {
                     saved,
                     try_count,
@@ -871,7 +972,10 @@ impl<'a> BlockRunner<'a> {
             .map(|s| s.step_id)
             .collect();
 
-        if meta.ends_as_done && !open_points::can_report_finished(self.conn, run_id, true) {
+        if !self.faults.skip_open_point_block
+            && meta.ends_as_done
+            && !open_points::can_report_finished(self.conn, run_id, true)
+        {
             let open_point_ids: Vec<String> = open_points::list_points(self.conn, run_id)
                 .unwrap_or_default()
                 .into_iter()

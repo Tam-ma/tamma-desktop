@@ -109,6 +109,14 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             deleted_at TEXT NOT NULL,
             PRIMARY KEY (run_id, file_path)
         );
+        CREATE TABLE IF NOT EXISTS blocks_v1_file_baselines (
+            run_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            existed INTEGER NOT NULL,
+            baseline_text TEXT,
+            recorded_at TEXT NOT NULL,
+            PRIMARY KEY (run_id, file_path)
+        );
         CREATE TABLE IF NOT EXISTS blocks_v1_run_expectations (
             run_id TEXT PRIMARY KEY,
             computer TEXT NOT NULL,
@@ -607,6 +615,255 @@ pub fn is_file_recorded_deleted_by_run(
     Ok(found.is_some())
 }
 
+/// Records the pre-run baseline state of `file_path` for `run_id` ONCE (`INSERT OR IGNORE`, never
+/// overwriting an earlier pre-run baseline) and scrubs `baseline_text` with `private_values`
+/// before persisting (T5).
+pub fn record_file_baseline_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    file_path: &str,
+    existed: bool,
+    baseline_text: Option<&str>,
+    private_values: &[String],
+    now: &str,
+) -> Result<()> {
+    let cleaned_baseline = baseline_text
+        .map(|raw| {
+            safety::scan_and_clean(raw, private_values)
+                .map(|c| c.text)
+                .map_err(|e| WorkflowError::invalid(e.reason))
+        })
+        .transpose()?;
+    tx.execute(
+        "INSERT OR IGNORE INTO blocks_v1_file_baselines (
+            run_id, file_path, existed, baseline_text, recorded_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![run_id, file_path, i64::from(existed), cleaned_baseline, now],
+    )?;
+    Ok(())
+}
+
+/// Records the pre-run baseline state of `file_path` for `run_id` under the per-run lock.
+pub fn record_file_baseline(
+    conn: &mut Connection,
+    run_id: &str,
+    file_path: &str,
+    existed: bool,
+    baseline_text: Option<&str>,
+    private_values: &[String],
+    now: &str,
+) -> Result<()> {
+    global_run_locks().with_lock(run_id, || -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        record_file_baseline_in_tx(
+            &tx,
+            run_id,
+            file_path,
+            existed,
+            baseline_text,
+            private_values,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+fn load_file_baseline(
+    conn: &Connection,
+    run_id: &str,
+    file_path: &str,
+) -> Result<Option<(bool, Option<String>)>> {
+    let row: Option<(i64, Option<String>)> = conn
+        .query_row(
+            "SELECT existed, baseline_text FROM blocks_v1_file_baselines
+             WHERE run_id = ?1 AND file_path = ?2",
+            params![run_id, file_path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(ex, txt)| (ex != 0, txt)))
+}
+
+/// Computes a compact multi-hunk unified line diff between `before` and `after` (T5) using an
+/// LCS edit script with 1 line of context around each changed hunk, so distant edits in a long
+/// file never duplicate unchanged intervening lines.
+pub fn compute_unified_line_diff(before: &str, after: &str) -> String {
+    let a: Vec<&str> = before.lines().collect();
+    let b: Vec<&str> = after.lines().collect();
+    if a == b {
+        return String::new();
+    }
+    #[derive(Clone, Copy)]
+    enum Op<'a> {
+        Equal(&'a str),
+        Remove(&'a str),
+        Add(&'a str),
+    }
+    // Bound DP table for huge files to stay fast and memory-safe.
+    let ops: Vec<Op<'_>> = if a.len().saturating_mul(b.len()) <= 250_000 {
+        let m = a.len();
+        let n = b.len();
+        let mut dp = vec![vec![0u32; n + 1]; m + 1];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i][j] = if a[i] == b[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let mut out = Vec::with_capacity(m + n);
+        let (mut i, mut j) = (0, 0);
+        while i < m && j < n {
+            if a[i] == b[j] {
+                out.push(Op::Equal(a[i]));
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                out.push(Op::Remove(a[i]));
+                i += 1;
+            } else {
+                out.push(Op::Add(b[j]));
+                j += 1;
+            }
+        }
+        while i < m {
+            out.push(Op::Remove(a[i]));
+            i += 1;
+        }
+        while j < n {
+            out.push(Op::Add(b[j]));
+            j += 1;
+        }
+        out
+    } else {
+        // O(N log N) Patience-style unique-anchor diff for large files (> 250,000 line pairs):
+        // find lines that appear EXACTLY ONCE in both `a` and `b`, take their Longest Increasing
+        // Subsequence (LIS) of `b` indices as invariant anchors, and diff only the gaps between
+        // anchors. Even deleting a repeated line before 600+ unique lines matches all 600 unique
+        // anchors without duplicating unchanged intervening lines.
+        let mut a_counts: std::collections::HashMap<&str, (usize, usize)> =
+            std::collections::HashMap::new();
+        for (idx, line) in a.iter().enumerate() {
+            let entry = a_counts.entry(*line).or_insert((0, idx));
+            entry.0 += 1;
+            entry.1 = idx;
+        }
+        let mut b_counts: std::collections::HashMap<&str, (usize, usize)> =
+            std::collections::HashMap::new();
+        for (idx, line) in b.iter().enumerate() {
+            let entry = b_counts.entry(*line).or_insert((0, idx));
+            entry.0 += 1;
+            entry.1 = idx;
+        }
+        // Pairs `(a_idx, b_idx)` for lines unique in both `a` and `b`, sorted by `a_idx`.
+        let mut unique_pairs: Vec<(usize, usize)> = Vec::new();
+        for (a_idx, line) in a.iter().enumerate() {
+            if a_counts.get(line).is_some_and(|&(c, _)| c == 1) {
+                if let Some(&(1, b_idx)) = b_counts.get(line) {
+                    unique_pairs.push((a_idx, b_idx));
+                }
+            }
+        }
+        // Compute LIS over `b_idx` in `unique_pairs` in O(K log K).
+        let mut tails: Vec<usize> = Vec::new();
+        let mut tail_pair_idx: Vec<usize> = Vec::new();
+        let mut prev_pair: Vec<Option<usize>> = vec![None; unique_pairs.len()];
+        for (pi, &(_, b_idx)) in unique_pairs.iter().enumerate() {
+            let pos = tails.partition_point(|&v| v < b_idx);
+            if pos == tails.len() {
+                tails.push(b_idx);
+                tail_pair_idx.push(pi);
+            } else {
+                tails[pos] = b_idx;
+                tail_pair_idx[pos] = pi;
+            }
+            if pos > 0 {
+                prev_pair[pi] = Some(tail_pair_idx[pos - 1]);
+            }
+        }
+        let mut anchors: Vec<(usize, usize)> = Vec::with_capacity(tails.len());
+        if let Some(&last_pi) = tail_pair_idx.last() {
+            let mut cur = Some(last_pi);
+            while let Some(pi) = cur {
+                anchors.push(unique_pairs[pi]);
+                cur = prev_pair[pi];
+            }
+            anchors.reverse();
+        }
+
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        let (mut ai, mut bi) = (0usize, 0usize);
+        for (ax, bx) in anchors
+            .into_iter()
+            .chain(std::iter::once((a.len(), b.len())))
+        {
+            // Trim matching prefix/suffix inside each small gap between anchors.
+            let mut gp = 0usize;
+            while ai + gp < ax && bi + gp < bx && a[ai + gp] == b[bi + gp] {
+                out.push(Op::Equal(a[ai + gp]));
+                gp += 1;
+            }
+            let (ga_start, gb_start) = (ai + gp, bi + gp);
+            let mut gs = 0usize;
+            while ga_start < ax - gs && gb_start < bx - gs && a[ax - 1 - gs] == b[bx - 1 - gs] {
+                gs += 1;
+            }
+            for l in &a[ga_start..(ax - gs)] {
+                out.push(Op::Remove(l));
+            }
+            for l in &b[gb_start..(bx - gs)] {
+                out.push(Op::Add(l));
+            }
+            for l in &a[(ax - gs)..ax] {
+                out.push(Op::Equal(l));
+            }
+            if ax < a.len() {
+                out.push(Op::Equal(a[ax]));
+                ai = ax + 1;
+                bi = bx + 1;
+            }
+        }
+        out
+    };
+
+    // Group non-Equal ops into hunks with 1 line of surrounding context.
+    let mut keep = vec![false; ops.len()];
+    for (idx, op) in ops.iter().enumerate() {
+        if !matches!(op, Op::Equal(_)) {
+            if idx > 0 {
+                keep[idx - 1] = true;
+            }
+            keep[idx] = true;
+            if idx + 1 < ops.len() {
+                keep[idx + 1] = true;
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    let mut in_hunk = false;
+    let mut had_hunk = false;
+    for (idx, op) in ops.iter().enumerate() {
+        if keep[idx] {
+            if !in_hunk && had_hunk {
+                lines.push("@@ ... @@".to_owned());
+            }
+            in_hunk = true;
+            had_hunk = true;
+            match op {
+                Op::Equal(s) => lines.push(format!(" {s}")),
+                Op::Remove(s) => lines.push(format!("-{s}")),
+                Op::Add(s) => lines.push(format!("+{s}")),
+            }
+        } else {
+            in_hunk = false;
+        }
+    }
+    lines.join("\n")
+}
+
 /// Durable server-answer expectation record persisted alongside each accepted block/report (R1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedRunExpectation {
@@ -801,6 +1058,7 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
         let cleaned_path = safety::scan_and_clean(file_path, private_values)
             .map_err(|e| WorkflowError::invalid(e.reason))?
             .text;
+        let baseline = load_file_baseline(conn, run_id, file_path)?;
         match std::fs::read(Path::new(file_path)) {
             Ok(bytes) => {
                 ver_sum = ver_sum.saturating_add(1);
@@ -810,6 +1068,21 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                         let cleaned_text = safety::scan_and_clean(text, private_values)
                             .map_err(|e| WorkflowError::invalid(e.reason))?
                             .text;
+                        let (file_state, diff_text) = match &baseline {
+                            Some((false, _)) => {
+                                ("new", compute_unified_line_diff("", &cleaned_text))
+                            }
+                            Some((true, Some(base_raw))) => {
+                                let cleaned_base = safety::scan_and_clean(base_raw, private_values)
+                                    .map_err(|e| WorkflowError::invalid(e.reason))?
+                                    .text;
+                                (
+                                    "changed",
+                                    compute_unified_line_diff(&cleaned_base, &cleaned_text),
+                                )
+                            }
+                            _ => ("changed", compute_unified_line_diff("", &cleaned_text)),
+                        };
                         digest_input.push_str("file:");
                         digest_input.push_str(file_path);
                         digest_input.push_str(":text:");
@@ -817,10 +1090,10 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                         digest_input.push('\n');
                         changed_files.push(json!({
                             "path": cleaned_path,
-                            "state": "modified",
+                            "state": file_state,
+                            "diff": diff_text,
                             "content": cleaned_text,
                             "sha256": sha,
-                            "diff_link": format!("diff://{cleaned_path}"),
                         }));
                     }
                     Err(_) => {
@@ -835,7 +1108,6 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                             "size_bytes": bytes.len(),
                             "sha256": sha,
                             "summary": format!("Binary file ({} bytes)", bytes.len()),
-                            "diff_link": format!("diff://{cleaned_path}"),
                         }));
                     }
                 }
@@ -852,6 +1124,15 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                 if !parent_exists || !deleted_by_run {
                     return Ok(None);
                 }
+                let deleted_diff = match &baseline {
+                    Some((true, Some(base_raw))) => {
+                        let cleaned_base = safety::scan_and_clean(base_raw, private_values)
+                            .map_err(|e| WorkflowError::invalid(e.reason))?
+                            .text;
+                        compute_unified_line_diff(&cleaned_base, "")
+                    }
+                    _ => String::new(),
+                };
                 ver_sum = ver_sum.saturating_add(1);
                 digest_input.push_str("file:");
                 digest_input.push_str(file_path);
@@ -859,8 +1140,8 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                 changed_files.push(json!({
                     "path": cleaned_path,
                     "state": "deleted",
+                    "diff": deleted_diff,
                     "summary": "Deleted",
-                    "diff_link": format!("diff://{cleaned_path}"),
                 }));
             }
             Err(_) => return Ok(None),
@@ -990,6 +1271,24 @@ pub fn persist_open_card_on_conn(
     private_values: &[String],
     now: &str,
 ) -> Result<String> {
+    persist_open_card_on_conn_with_faults(
+        conn,
+        spec,
+        private_values,
+        super::runner::RunnerFaults::none(),
+        now,
+    )
+}
+
+/// Internal variant supporting test-only [`super::runner::RunnerFaults`] for rule-removal
+/// mutation proofs (T4). Production paths always use [`persist_open_card_on_conn`].
+pub(crate) fn persist_open_card_on_conn_with_faults(
+    conn: &mut Connection,
+    spec: OpenCardSpec,
+    private_values: &[String],
+    faults: super::runner::RunnerFaults,
+    now: &str,
+) -> Result<String> {
     let live_open_points: Vec<StoredOpenPointSnapshot> =
         open_points::list_points(conn, &spec.run_id)?
             .into_iter()
@@ -1009,7 +1308,12 @@ pub fn persist_open_card_on_conn(
     )?;
     let (shown_version, shown_digest, effective_showable, snap_changed_files) = match live_snap {
         Some((v, d, cf)) => (v, d, spec.work_showable, cf),
-        None => (0, String::new(), false, Vec::new()),
+        None => (
+            0,
+            String::new(),
+            faults.skip_unshowable_yes_strip,
+            Vec::new(),
+        ),
     };
     let prev_drv_opt = driver::load_driver_state(conn, &spec.run_id)?;
     let card_block_number = prev_drv_opt.as_ref().map(|s| s.block_number).unwrap_or(0);
@@ -2811,6 +3115,14 @@ impl Workflows {
                                  WHERE run_id = ?1 AND subject_key = ?2 AND kind = 'part'",
                                 params![saved_card.run_id, saved_card.step_id, now],
                             )?;
+                            // T6: reset `__partial__:<step>` when the part is taken so a future
+                            // revisit to this step gets its fresh automatic retry.
+                            step_progress::reset_step_tries_in_tx(
+                                &tx,
+                                &saved_card.run_id,
+                                &format!("__partial__:{}", saved_card.step_id),
+                                &now,
+                            )?;
                             driver::save_driver_state_in_tx(&tx, &next_st, &now)?;
                             ("action_applied", 1)
                         }
@@ -3700,6 +4012,70 @@ impl Workflows {
         self.with_conn_mut(|conn| record_run_deleted_file(conn, run_id, step_id, file_path, &now))
     }
 
+    /// Records the pre-run baseline state of `file_path` for `run_id` ONCE (T5).
+    pub fn blocks_v1_record_file_baseline(
+        &self,
+        run_id: &str,
+        file_path: &str,
+        existed: bool,
+        baseline_text: Option<&str>,
+    ) -> Result<()> {
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            record_file_baseline(
+                conn,
+                run_id,
+                file_path,
+                existed,
+                baseline_text,
+                &privs,
+                &now,
+            )
+        })
+    }
+
+    /// Captures pre-run baselines from disk for any tracked files of `run_id` that do not yet
+    /// have a baseline row (T5: called by `BlocksV1RunLoop` before stepping a block so normal
+    /// production runs record pre-run file state automatically).
+    pub fn blocks_v1_capture_file_baselines_if_missing(
+        &self,
+        run_id: &str,
+        tracked_files: &[String],
+    ) -> Result<()> {
+        if tracked_files.is_empty() {
+            return Ok(());
+        }
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            global_run_locks().with_lock(run_id, || -> Result<()> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                for file_path in tracked_files {
+                    if load_file_baseline(&tx, run_id, file_path)?.is_some() {
+                        continue;
+                    }
+                    match std::fs::read(Path::new(file_path)) {
+                        Ok(bytes) => {
+                            let text_opt = std::str::from_utf8(&bytes).ok();
+                            record_file_baseline_in_tx(
+                                &tx, run_id, file_path, true, text_opt, &privs, &now,
+                            )?;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            record_file_baseline_in_tx(
+                                &tx, run_id, file_path, false, None, &privs, &now,
+                            )?;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })
+        })
+    }
+
     /// Executes one interactive step of `block` through `BlockDriver::step_once_interactive` and
     /// persists any authoritative app card (R2) if the step stops on a person decision. Returns
     /// `(outcome, persisted_app_card_id)`.
@@ -3713,14 +4089,34 @@ impl Workflows {
         where_checked_this_session: bool,
         old_ai_confirmed_gone: bool,
     ) -> Result<(DriverOutcome, Option<String>)> {
+        self.blocks_v1_step_block_with_faults(
+            block,
+            port,
+            tracked_files,
+            supported_piece,
+            super::runner::RunnerFaults::none(),
+            where_checked_this_session,
+            old_ai_confirmed_gone,
+        )
+    }
+
+    /// Variant accepting test-only [`super::runner::RunnerFaults`] for rule-removal mutation
+    /// verification (T4). Production callers always use [`Self::blocks_v1_step_block`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn blocks_v1_step_block_with_faults<P: driver::DriverPort>(
+        &self,
+        block: &ServerBlock,
+        port: &mut P,
+        tracked_files: &[String],
+        supported_piece: u32,
+        faults: super::runner::RunnerFaults,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+    ) -> Result<(DriverOutcome, Option<String>)> {
         let now = now_iso();
         let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
-            let mut drv = BlockDriver::with_piece_and_faults(
-                conn,
-                supported_piece,
-                super::runner::RunnerFaults::none(),
-            );
+            let mut drv = BlockDriver::with_piece_and_faults(conn, supported_piece, faults);
             let mut st = match drv.init_or_resume_block(block, &now)? {
                 Ok(s) => s,
                 Err(outcome) => {

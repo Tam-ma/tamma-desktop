@@ -147,10 +147,10 @@
         changed_files?: {
           path: string;
           state?: string;
+          diff?: string;
           content?: string;
           summary?: string;
           size_bytes?: number;
-          diff_link?: string;
         }[];
         not_made_steps?: string[];
         open_points?: { point_id: string; kind: string; reason?: string; showable?: boolean }[];
@@ -248,14 +248,19 @@
             .filter((f) => typeof f?.path === "string" && f.path.length > 0)
             .map((f) => {
               const state =
-                f.state === "deleted" || f.state === "binary" ? f.state : "modified";
+                f.state === "new" ||
+                f.state === "changed" ||
+                f.state === "deleted" ||
+                f.state === "binary"
+                  ? f.state
+                  : "changed";
               return {
                 path: f.path,
                 state,
+                ...(typeof f.diff === "string" ? { diff: f.diff } : {}),
                 ...(typeof f.content === "string" ? { content: f.content } : {}),
                 ...(typeof f.summary === "string" ? { summary: f.summary } : {}),
                 ...(typeof f.size_bytes === "number" ? { sizeBytes: f.size_bytes } : {}),
-                ...(typeof f.diff_link === "string" ? { diffLink: f.diff_link } : {}),
               };
             })
         : [];

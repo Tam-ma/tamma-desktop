@@ -158,6 +158,29 @@ pub fn check_and_record_ai_start(
     start_id: &str,
     now: &str,
 ) -> Result<PreStartDecision> {
+    check_and_record_ai_start_inner(conn, input, start_id, now, false)
+}
+
+/// Internal entry point used by [`super::runner::BlockRunner`] so test-only fault injection
+/// (`RunnerFaults::skip_late_no_hold`) can verify that removing the late-no hold turns playback
+/// tests red. Production callers always pass `skip_late_no_hold = false`.
+pub(crate) fn check_and_record_ai_start_with_faults(
+    conn: &mut Connection,
+    input: &PreStartInput,
+    start_id: &str,
+    now: &str,
+    skip_late_no_hold: bool,
+) -> Result<PreStartDecision> {
+    check_and_record_ai_start_inner(conn, input, start_id, now, skip_late_no_hold)
+}
+
+fn check_and_record_ai_start_inner(
+    conn: &mut Connection,
+    input: &PreStartInput,
+    start_id: &str,
+    now: &str,
+    skip_late_no_hold: bool,
+) -> Result<PreStartDecision> {
     global_run_locks().with_lock(&input.run_id, || {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -168,7 +191,7 @@ pub fn check_and_record_ai_start(
                 reason: "stopped_by_person",
             });
         }
-        if move_state.late_no_hold {
+        if move_state.late_no_hold && !skip_late_no_hold {
             return Ok(PreStartDecision::DeferredToEvent {
                 reason: "late_no_hold",
             });

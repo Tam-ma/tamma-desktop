@@ -109,7 +109,11 @@
         >
           <h4>
             {file.path}
-            {#if file.state === 'deleted'}
+            {#if file.state === 'new'}
+              <span data-testid="blocks-v1-changed-file-new">New</span>
+            {:else if file.state === 'changed' || file.state === 'modified'}
+              <span data-testid="blocks-v1-changed-file-changed">Changed</span>
+            {:else if file.state === 'deleted'}
               <span data-testid="blocks-v1-changed-file-deleted">Deleted</span>
             {:else if file.state === 'binary'}
               <span data-testid="blocks-v1-changed-file-binary">
@@ -117,8 +121,14 @@
               </span>
             {/if}
           </h4>
-          {#if file.state === 'modified' && file.content !== undefined}
-            <pre data-testid="blocks-v1-changed-file-content">{file.content}</pre>
+          {#if file.diff && file.diff.length > 0}
+            <pre data-testid="blocks-v1-changed-file-diff">{file.diff}</pre>
+          {/if}
+          {#if (file.state === 'new' || file.state === 'changed' || file.state === 'modified') && file.content !== undefined}
+            <details class="blocks-v1-changed-file-full" data-testid="blocks-v1-changed-file-full">
+              <summary>Show full file</summary>
+              <pre data-testid="blocks-v1-changed-file-content">{file.content}</pre>
+            </details>
           {/if}
         </article>
       {/each}

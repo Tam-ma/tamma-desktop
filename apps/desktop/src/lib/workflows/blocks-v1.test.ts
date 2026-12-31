@@ -667,4 +667,88 @@ describe('blocks.v1 screens (PR 6)', () => {
       callSpy.mockRestore();
     }
   });
+
+  it('T5: renders new/changed/deleted file diffs inline with full file folded behind details', async () => {
+    const callSpy = vi.spyOn(daemon, 'call').mockResolvedValueOnce({
+      run_id: 'run-t5-diffs',
+      card: {
+        card_id: 'card-t5-1',
+        card_kind: 'flow_question',
+        question_id: 'q_diff',
+        step_id: 'b1/ask',
+        work_showable: true,
+        offers_tick: false,
+        buttons: [{ id: 'approve', label: 'Yes: Approve', is_yes: true, takes_words: 'none' }],
+        shown_open_points: [],
+        display: {
+          question: 'Approve file diffs?',
+          status_line: 'Nothing is open',
+          changed_files: [
+            {
+              path: 'src/new.ts',
+              state: 'new',
+              diff: '+export const brandNew = 1;',
+              content: 'export const brandNew = 1;',
+            },
+            {
+              path: 'src/edit.ts',
+              state: 'changed',
+              diff: ' line1\n-const x = 1;\n+const x = 2;\n line3',
+              content: 'line1\nconst x = 2;\nline3',
+            },
+            {
+              path: 'src/gone.ts',
+              state: 'deleted',
+              diff: '-old line A\n-old line B',
+              summary: 'Deleted',
+            },
+          ],
+        },
+      },
+    });
+    try {
+      render(OrcRow, {
+        props: {
+          item: {
+            id: 'row-t5',
+            kind: 'blocks_v1_card',
+            at: 1,
+            runId: 'run-t5-diffs',
+            card: {
+              cardId: 'placeholder',
+              kind: 'flow_question',
+              question: 'Loading',
+              statusLine: '',
+              sections: [],
+              openPointsUnreadable: false,
+              workShowable: true,
+              openPoints: [],
+              partialSteps: [],
+              offersTick: false,
+              options: [],
+            },
+          },
+        },
+      });
+      await waitFor(() => {
+        expect(screen.getAllByTestId('blocks-v1-changed-file-diff')).toHaveLength(3);
+      });
+      expect(screen.getByTestId('blocks-v1-changed-file-new').textContent).toBe('New');
+      expect(screen.getByTestId('blocks-v1-changed-file-changed').textContent).toBe('Changed');
+      expect(screen.getByTestId('blocks-v1-changed-file-deleted').textContent).toBe('Deleted');
+      const diffs = screen.getAllByTestId('blocks-v1-changed-file-diff').map((el) => el.textContent);
+      expect(diffs[0]).toContain('+export const brandNew = 1;');
+      expect(diffs[1]).toContain('-const x = 1;');
+      expect(diffs[1]).toContain('+const x = 2;');
+      expect(diffs[2]).toContain('-old line A');
+      // Full file content is folded inside closed <details> elements (behind a click).
+      const details = screen.getAllByTestId('blocks-v1-changed-file-full');
+      expect(details).toHaveLength(2);
+      for (const d of details) {
+        expect((d as HTMLDetailsElement).open).toBe(false);
+      }
+    } finally {
+      callSpy.mockRestore();
+    }
+  });
 });

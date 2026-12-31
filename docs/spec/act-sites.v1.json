@@ -7048,7 +7048,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/pre_start.rs",
-      "function": "check_and_record_ai_start",
+      "function": "check_and_record_ai_start_inner",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7312,7 +7312,15 @@
       "count": 2,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
-      "function": "persist_open_card_on_conn",
+      "function": "persist_open_card_on_conn_with_faults",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "record_file_baseline_in_tx",
       "kind": "durable_state",
       "site": "tx.execute("
     },
