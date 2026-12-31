@@ -628,40 +628,47 @@ async fn u1_daemon_step_executor_and_deleted_file_recording() {
         .unwrap();
     assert!(pre.account_id.is_none());
 
-    // 3. Deterministic `look` and `record` return ONLY options declared on the stage.
-    let (_txt, look_opt) = exec.run_look_with_text(&json!({
-        "stage_id": "l1",
-        "kind": "look",
-        "path": "notes.txt",
-        "options": ["found", "missing"]
-    }));
-    assert_eq!(look_opt, "found");
+    // 3. Deterministic `look` and `record`: unbuilt looks are refused plainly before running,
+    //    looks declaring `cannot_tell` return `cannot_tell`, and `record` saves its real content.
+    assert!(
+        exec.check_look_supported(&json!({
+            "stage_id": "l1",
+            "kind": "look",
+            "options": ["found", "missing"]
+        }))
+        .is_err(),
+        "W3: unbuilt look without cannot_tell must be refused plainly"
+    );
     let (_txt2, look_opt2) = exec.run_look_with_text(&json!({
         "stage_id": "l2",
         "kind": "look",
-        "path": "does-not-exist.txt",
-        "options": ["found", "missing"]
+        "options": ["found", "cannot_tell"]
     }));
-    assert_eq!(look_opt2, "missing");
-    let (_rtxt, rec_opt) = exec.run_record(&json!({
+    assert_eq!(look_opt2, "cannot_tell");
+    let (rtxt, rec_opt) = exec.run_record(&json!({
         "stage_id": "r1",
         "kind": "record",
+        "title": "Decision",
+        "note": "Keep existing API",
         "options": ["recorded", "other"]
     }));
     assert_eq!(rec_opt, "recorded");
+    assert!(rtxt.contains("Keep existing API"));
 
-    // 4. Reply parsing.
+    // 4. Reply parsing (including `partly` -> `OnlyAPart`).
     let (r1, o1) = DaemonStepExecutor::parse_ai_reply(
         r#"{"option":"done","text":"finished"}"#,
         &["done".to_owned()],
+        &[],
     );
     assert!(matches!(r1, AiStepReply::Done { .. }));
     assert_eq!(o1.as_deref(), Some("done"));
     let (r2, o2) = DaemonStepExecutor::parse_ai_reply(
         "Did partial work\nOPTION: a_part",
         &["done".to_owned(), "a_part".to_owned()],
+        &["a_part".to_owned()],
     );
-    assert!(matches!(r2, AiStepReply::Done { .. }));
+    assert!(matches!(r2, AiStepReply::OnlyAPart { .. }));
     assert_eq!(o2.as_deref(), Some("a_part"));
 
     // 5. Real deletion during an AI step inside `BlocksV1RunLoop` automatically calls

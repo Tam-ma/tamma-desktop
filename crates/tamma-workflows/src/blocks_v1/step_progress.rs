@@ -560,6 +560,10 @@ pub struct ExtraBriefInputs<'a> {
     pub is_check: bool,
     pub changed_files_summary: Option<&'a str>,
     pub may_read_project: bool,
+    /// Allowed result option words declared by the stage (`stage["options"]`, W1c).
+    pub stage_options: &'a [String],
+    /// Subset of `stage_options` that represent a partial result (`stage["partly"]`, W1c/W3).
+    pub partly_options: &'a [String],
 }
 
 /// Assembles a step's full context (`what-a-step-gets`, CONTRACT lines 294–310) including stage
@@ -716,6 +720,28 @@ pub fn assemble_full_step_brief(
         } else {
             parts.push(format!("[program output]\n{cleaned}"));
         }
+    }
+
+    // 9. Reply format & allowed result words (W1c): tell the AI the exact option words declared
+    //    by this stage, which words mean only a partial result, and how to report the chosen word.
+    if !extra.stage_options.is_empty() {
+        let mut fmt_lines = Vec::new();
+        fmt_lines.push(format!(
+            "Allowed result words: {}",
+            extra.stage_options.join(", ")
+        ));
+        if !extra.partly_options.is_empty() {
+            fmt_lines.push(format!(
+                "Partial-result words (only a part completed): {}",
+                extra.partly_options.join(", ")
+            ));
+        }
+        fmt_lines.push(
+            "End your reply with a final line `RESULT: <word>` using exactly one of the allowed \
+             result words above (or reply with JSON `{\"result\": \"<word>\", \"text\": \"...\"}`)."
+                .to_owned(),
+        );
+        parts.push(format!("[reply_format]\n{}", fmt_lines.join("\n")));
     }
 
     let joined = parts.join("\n\n");

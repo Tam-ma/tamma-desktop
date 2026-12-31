@@ -105,6 +105,14 @@ fn scan_and_clean_inner(
         }
     }
 
+    // 1a. Daemon-wide registered private values (`tamma_secrets::guard`) so every secret stored
+    //     in Tamma is scrubbed automatically at every `blocks.v1` boundary (W8).
+    let guard_scrubbed = tamma_secrets::guard::scrub(&out);
+    if guard_scrubbed.as_ref() != out.as_str() {
+        out = guard_scrubbed.into_owned();
+        redacted_count += 1;
+    }
+
     // 1b. JSON-written string literals embedded anywhere inside `out` (e.g. `["my\u002dvalue"]`,
     //     `\/`, `\"`, `\n`). Unwraps nested JSON string encoding up to 64 levels; only spans whose
     //     decoded content actually triggers redaction are rewritten so untouched text stays

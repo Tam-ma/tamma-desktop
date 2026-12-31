@@ -159,27 +159,49 @@ pub fn spawn_caretaker(state: Arc<ServerState>) {
     });
 }
 
+/// Extracts local-only `(project_id, run_folder)` from `params` (or legacy keys in `inputs`) and
+/// strips all local filesystem path keys (`workspace_path`, `repo_path`, `folder`, `run_folder`)
+/// from `inputs` so the server never receives local folder paths (W8).
+pub fn extract_and_strip_local_meta(
+    params: &Value,
+    inputs: &mut Value,
+) -> (Option<String>, Option<String>) {
+    let pick_str = |v: &Value, keys: &[&str]| -> Option<String> {
+        for k in keys {
+            if let Some(s) = v.get(*k).and_then(Value::as_str) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t.to_owned());
+                }
+            }
+        }
+        None
+    };
+    let project_id =
+        pick_str(params, &["project_id"]).or_else(|| pick_str(inputs, &["project_id"]));
+    let folder_keys = ["run_folder", "workspace_path", "repo_path", "folder"];
+    let run_folder = pick_str(params, &folder_keys).or_else(|| pick_str(inputs, &folder_keys));
+    if let Some(obj) = inputs.as_object_mut() {
+        for k in folder_keys {
+            obj.remove(k);
+        }
+    }
+    (project_id, run_folder)
+}
+
 fn resolve_run_folder(
     wf: &tamma_workflows::Workflows,
     run_id: &str,
 ) -> (Option<String>, Option<std::path::PathBuf>) {
-    let Ok(Some(exp)) = wf.blocks_v1_load_expectation(run_id) else {
-        return (None, None);
-    };
-    let inputs: Value = serde_json::from_str(&exp.run_inputs_json).unwrap_or(Value::Null);
-    let project_id = inputs
-        .get("project_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let folder = inputs
-        .get("workspace_path")
-        .or_else(|| inputs.get("repo_path"))
-        .or_else(|| inputs.get("folder"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from);
-    (project_id, folder)
+    if let Ok(Some((project_id, folder))) = wf.blocks_v1_load_run_local_meta(run_id) {
+        return (
+            project_id.filter(|s| !s.trim().is_empty()),
+            folder
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from),
+        );
+    }
+    (None, None)
 }
 
 fn spawn_drive_tick(
@@ -283,7 +305,9 @@ pub async fn dispatch(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| RpcError::new(ErrorCode::InvalidRequest, "missing `work_key`"))?
             .to_owned();
-        let inputs = params.get("inputs").cloned().unwrap_or_else(|| json!({}));
+        let mut inputs = params.get("inputs").cloned().unwrap_or_else(|| json!({}));
+        let (local_project_id, local_run_folder) =
+            extract_and_strip_local_meta(&params, &mut inputs);
         let base_url = params
             .get("server_url")
             .and_then(Value::as_str)
@@ -322,6 +346,15 @@ pub async fn dispatch(
                 inputs,
             });
         let effective_run_id = req.run_id.clone();
+        // W8: persist local-only `project_id` and `run_folder` outside server-bound `inputs`.
+        if local_project_id.is_some() || local_run_folder.is_some() {
+            wf.blocks_v1_save_run_local_meta(
+                &effective_run_id,
+                local_project_id.as_deref(),
+                local_run_folder.as_deref(),
+            )
+            .map_err(|e| RpcError::new(e.code, e.message))?;
+        }
         let run_loop = shared_run_loop(state, wf.clone(), base_url)?;
         let outcome = run_loop
             .start_run(&req, &work_key)

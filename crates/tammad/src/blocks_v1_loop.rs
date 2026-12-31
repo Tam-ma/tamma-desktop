@@ -73,6 +73,9 @@ pub trait StepExecutor: Send + std::fmt::Debug {
         self.run_task(stage, brief)
     }
     fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer;
+    fn check_look_supported(&mut self, _stage: &Value) -> std::result::Result<(), String> {
+        Ok(())
+    }
     fn run_look_with_text(&mut self, stage: &Value) -> (Option<String>, String);
     fn run_record(&mut self, stage: &Value) -> (String, String);
 }
@@ -243,6 +246,13 @@ impl DriverPort for DaemonDriverPort {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .answer_question(stage, card)
+    }
+
+    fn check_look_supported(&mut self, stage: &Value) -> std::result::Result<(), String> {
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .check_look_supported(stage)
     }
 
     fn run_look(&mut self, stage: &Value) -> String {

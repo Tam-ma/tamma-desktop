@@ -7095,6 +7095,14 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/pre_start.rs",
+      "function": "record_program_trial",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/refusals.rs",
       "function": "clear_text_refusal_by_person_yes",
       "kind": "durable_state",
@@ -7328,6 +7336,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_save_run_local_meta",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "compute_live_work_snapshot_readonly",
       "kind": "durable_state",
       "site": "let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;"
@@ -7352,7 +7368,23 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "has_passed_program_trial_readonly",
+      "kind": "durable_state",
+      "site": "let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "list_deleted_files_readonly",
+      "kind": "durable_state",
+      "site": "let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "list_step_authors_readonly",
       "kind": "durable_state",
       "site": "let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;"
     },
@@ -11467,6 +11499,22 @@
       "function": "watch_recover",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/blocks_v1_executor.rs",
+      "function": "probe_binary_version",
+      "kind": "spawn",
+      "site": "let detected = std::process::Command::new(key)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/blocks_v1_executor.rs",
+      "function": "run_look_with_text",
+      "kind": "spawn",
+      "site": "if let Ok(out) = std::process::Command::new(\"git\")"
     },
     {
       "count": 1,
