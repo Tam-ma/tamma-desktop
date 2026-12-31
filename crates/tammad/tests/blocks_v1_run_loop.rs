@@ -15,9 +15,7 @@ use serde_json::{json, Map, Value};
 use tamma_brain_client::blocks_v1::{BlocksV1Client, RunsStartRequest};
 use tamma_brain_client::HttpSettings;
 use tamma_workflows::blocks_v1::approvals::{Answerer, CardAnswer, ShownCard};
-use tamma_workflows::blocks_v1::driver::{
-    self, BlockDriver, DriverOutcome, DriverPort, ServerBlock,
-};
+use tamma_workflows::blocks_v1::driver::{BlockDriver, DriverOutcome, DriverPort, ServerBlock};
 use tamma_workflows::blocks_v1::one_move;
 use tamma_workflows::blocks_v1::open_points;
 use tamma_workflows::blocks_v1::orchestrator_boundary;
@@ -188,9 +186,7 @@ impl StepExecutor for FakeLoopExecutor {
             is_yes: true,
             tick_checked: false,
             words: None,
-            answered_by: Answerer::Level {
-                level_name: "auto_approve".into(),
-            },
+            answered_by: Answerer::Level,
             opens_new_point: false,
         }
     }
@@ -224,7 +220,7 @@ async fn r1_full_multi_block_run_loop_with_restart_against_reference_server() {
     let start_req = RunsStartRequest {
         run_id: run_id.into(),
         computer: "comp-loop".into(),
-        flow: "two-steps-of-one-name".into(),
+        flow: "two-lists".into(),
         inputs: json!({}),
     };
     let start_out = loop1.start_run(&start_req, "work-r1").await.unwrap();
@@ -320,17 +316,17 @@ async fn r12_where_returning_block_further_on_than_next_shows_mismatch_card() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let body_json = json!({
-        "form": "blocks.v1",
         "form_version": "4.0",
         "piece": 1,
         "run_id": run_id,
         "flow": "demo",
         "version": "1",
+        "block": "b3",
         "number": 3,
         "definition": {
             "stage_id": "b3",
-            "kind": "block",
             "title": "Block 3",
+            "options": ["done"],
             "inside": {
                 "stages": [{
                     "stage_id": "t1",
@@ -376,8 +372,8 @@ async fn r12_where_returning_block_further_on_than_next_shows_mismatch_card() {
         number: 1,
         definition: json!({
             "stage_id": "b1",
-            "kind": "block",
             "title": "Block 1",
+            "options": ["done"],
             "inside": {
                 "stages": [{
                     "stage_id": "t1",
@@ -424,10 +420,15 @@ async fn r12_where_returning_block_further_on_than_next_shows_mismatch_card() {
         Box::new(FakeLoopExecutor::default()),
     );
     let out = run_loop.tick_run(run_id, &mut port, true).await.unwrap();
-    assert!(
-        matches!(out, LoopTickOutcome::MismatchCard { .. }),
-        "expected MismatchCard for where block 3 vs saved 1, got {out:?}"
-    );
+    match out {
+        LoopTickOutcome::MismatchCard { card_id, .. } => {
+            assert!(
+                !card_id.is_empty(),
+                "MismatchCard must return the persisted card_id"
+            );
+        }
+        other => panic!("expected MismatchCard for where block 3 vs saved 1, got {other:?}"),
+    }
     let oc = wf
         .blocks_v1_get_open_card(json!({ "run_id": run_id }))
         .unwrap();
@@ -860,8 +861,8 @@ fn r2_r9_r10_r11b_t1_t2_t3_authoritative_daemon_rules() {
         number: 1,
         definition: json!({
             "stage_id": "b1",
-            "kind": "block",
             "title": "App Words Block",
+            "options": ["done"],
             "inside": {
                 "stages": [
                     {
@@ -898,8 +899,12 @@ fn r2_r9_r10_r11b_t1_t2_t3_authoritative_daemon_rules() {
         .unwrap()
         .unwrap();
     let (after_flow_opt, _, _) =
-        BlockDriver::compute_transition_for_state(&app_word_blk, &st_r10, "go_on").unwrap();
-    assert_eq!(after_flow_opt.last_chosen_option.as_deref(), Some("go_on"));
+        BlockDriver::compute_transition_for_state(&app_word_blk, &st_r10, "work_on_it_again")
+            .unwrap();
+    assert_eq!(
+        after_flow_opt.last_chosen_option.as_deref(),
+        Some("work_on_it_again")
+    );
     assert_eq!(after_flow_opt.last_app_action, None);
     let (after_app_route, _, _) = BlockDriver::compute_transition_for_app_route(
         &app_word_blk,
@@ -909,7 +914,10 @@ fn r2_r9_r10_r11b_t1_t2_t3_authoritative_daemon_rules() {
     )
     .unwrap();
     // Flow option stays untouched while app action is recorded separately!
-    assert_eq!(after_app_route.last_chosen_option.as_deref(), Some("go_on"));
+    assert_eq!(
+        after_app_route.last_chosen_option.as_deref(),
+        Some("work_on_it_again")
+    );
     assert_eq!(
         after_app_route.last_app_action.as_deref(),
         Some("go_on_without_it")
@@ -940,7 +948,7 @@ fn r2_r9_r10_r11b_t1_t2_t3_authoritative_daemon_rules() {
             buttons: vec![StartCardButton::AllowOnce, StartCardButton::EndTheRun],
             cannot_be_allowed: false,
         })),
-        DriverOutcome::BlockedByGate(RestartDecision::WaitForOldAiCard),
+        DriverOutcome::BlockedByGate(RestartDecision::WaitForOldAiCard { buttons: vec![] }),
     ] {
         let cid = service_ipc::persist_app_card_for_outcome(
             &mut conn,

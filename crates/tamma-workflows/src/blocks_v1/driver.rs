@@ -423,20 +423,26 @@ impl<'a> BlockDriver<'a> {
     }
 
     /// Initializes durable driver state for `block` (or resumes an existing persisted state for
-    /// the same `(run_id, block_number)` after a restart).
-    pub fn init_or_resume_block(
-        &mut self,
+    /// the same `(run_id, block_number)` after a restart) inside an existing `IMMEDIATE`
+    /// transaction. When `clear_accepted_report` is true, clears the accepted report in the SAME
+    /// transaction right after validating the block-number transition, and if `late_no_stop_pressed`
+    /// was set during that in-flight report, immediately persists the `stopped` report (`state: {}`)
+    /// for `block`.
+    pub fn init_or_resume_block_in_tx(
+        tx: &Connection,
+        supported_piece: u32,
         block: &ServerBlock,
+        clear_accepted_report: bool,
         now: &str,
     ) -> Result<std::result::Result<PersistedDriverState, DriverOutcome>> {
-        // Validate the block definition directly against `self.supported_piece` before starting.
-        if !block.parts.is_empty() && self.supported_piece < 3 {
+        // Validate the block definition directly against `supported_piece` before starting.
+        if !block.parts.is_empty() && supported_piece < 3 {
             return Ok(Err(DriverOutcome::ValidationRejected {
                 code: "not_built_yet",
                 message: super::UNSUPPORTED_MESSAGE.to_owned(),
             }));
         }
-        if self.supported_piece < 2 {
+        if supported_piece < 2 {
             for sdef in block.settings.values() {
                 if let Some(dm) = sdef.as_object() {
                     if dm.get("type").and_then(Value::as_str) == Some("word")
@@ -452,7 +458,7 @@ impl<'a> BlockDriver<'a> {
             }
         }
         if let Err(err) =
-            validator::validate_block_for_piece(&block.definition, "block", self.supported_piece)
+            validator::validate_block_for_piece(&block.definition, "block", supported_piece)
         {
             return Ok(Err(DriverOutcome::ValidationRejected {
                 code: err.code,
@@ -460,18 +466,18 @@ impl<'a> BlockDriver<'a> {
             }));
         }
 
-        if let Some(existing) = load_driver_state(self.conn, &block.run_id)? {
+        if let Some(existing) = load_driver_state(tx, &block.run_id)? {
             let has_unfinished_local_block =
                 !existing.frames.is_empty() || existing.pending_end_result.is_some();
             if existing.block_number == block.number && has_unfinished_local_block {
+                if clear_accepted_report {
+                    super::one_move::clear_accepted_report_in_tx(tx, &block.run_id, now)?;
+                }
                 return Ok(Ok(existing));
             }
             if existing.block_number != block.number {
-                let move_state = super::one_move::load_state(self.conn, &block.run_id)?;
+                let move_state = super::one_move::load_state(tx, &block.run_id)?;
                 if has_unfinished_local_block || move_state.pending_report.is_some() {
-                    // When no report is waiting, ANY different block number is a mismatch.
-                    // When a report IS waiting, ONLY `existing.block_number + 1` can be the
-                    // server's answer to that report; any other number shows the same mismatch card.
                     let is_expected_next_for_waiting_report = move_state.pending_report.is_some()
                         && block.number == existing.block_number.saturating_add(1);
                     if !is_expected_next_for_waiting_report {
@@ -484,6 +490,10 @@ impl<'a> BlockDriver<'a> {
             }
         }
 
+        if clear_accepted_report {
+            super::one_move::clear_accepted_report_in_tx(tx, &block.run_id, now)?;
+        }
+
         let block_id = block
             .definition
             .get("stage_id")
@@ -494,13 +504,13 @@ impl<'a> BlockDriver<'a> {
         // Item 5 (CONTRACT line 98): if "Stop it" was pressed while an earlier report was in
         // flight and that report was accepted, build and persist the `stopped` report (`state: {}`)
         // for the block that is open now so `SendStoppedReport` always has a valid payload.
-        let move_state_after_check = super::one_move::load_state(self.conn, &block.run_id)?;
+        let move_state_after_check = super::one_move::load_state(tx, &block.run_id)?;
         if move_state_after_check.late_no_stop_pressed
             && move_state_after_check.pending_report.is_none()
             && !move_state_after_check.stopped_by_person
         {
-            let _ = super::one_move::ensure_stopped_report_for_open_block(
-                self.conn,
+            let _ = super::one_move::ensure_stopped_report_for_open_block_in_tx(
+                tx,
                 &block.run_id,
                 &block.computer,
                 &block.flow,
@@ -533,8 +543,28 @@ impl<'a> BlockDriver<'a> {
             last_partial_option: None,
             last_app_action: None,
         };
-        save_driver_state(self.conn, &st, now)?;
+        save_driver_state_in_tx(tx, &st, now)?;
         Ok(Ok(st))
+    }
+
+    /// Initializes durable driver state for `block` (or resumes an existing persisted state for
+    /// the same `(run_id, block_number)` after a restart).
+    pub fn init_or_resume_block(
+        &mut self,
+        block: &ServerBlock,
+        now: &str,
+    ) -> Result<std::result::Result<PersistedDriverState, DriverOutcome>> {
+        global_run_locks().with_lock(&block.run_id, || {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let res =
+                Self::init_or_resume_block_in_tx(&tx, self.supported_piece, block, false, now)?;
+            if res.is_ok() {
+                tx.commit()?;
+            }
+            Ok(res)
+        })
     }
 
     /// Returns the canonical step name (`box/step`, or `box/part/step` inside a sub-part) used

@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 569 | 452 |
 | network | 130 | 117 |
-| durable_state | 942 | 460 |
-| **all** | **1644** | **1029** |
+| durable_state | 943 | 461 |
+| **all** | **1645** | **1030** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -220,7 +220,7 @@ acts **Tamma itself** performs outside a turn.
 | `blocks_v1/orchestrator_boundary.rs` | `clear_handover_on_person_answer_in_tx`: 1 durable_state; `ensure_tables`: 1 durable_state; `evaluate_orchestrator_choice`: 6 durable_state; `record_handover`: 1 durable_state | none |
 | `blocks_v1/pre_start.rs` | `check_and_record_ai_start`: 1 durable_state; `ensure_tables`: 1 durable_state; `grant_local_reads`: 1 durable_state; `mark_ai_start_finished`: 1 durable_state | none |
 | `blocks_v1/refusals.rs` | `clear_text_refusal_by_person_yes`: 1 durable_state; `consume_single_start_yes`: 1 durable_state; `ensure_tables`: 1 durable_state; `grant_single_start_yes`: 1 durable_state; `record_no_to_action`: 1 durable_state; `record_no_to_ai_start`: 1 durable_state; `record_no_to_text`: 1 durable_state; `restore_settings_for_work_kind`: 1 durable_state; `void_unused_yes`: 1 durable_state | none |
-| `blocks_v1/restart_recovery.rs` | `claim_kept_report_once`: 1 durable_state; `clear_sent_start`: 1 durable_state; `confirm_kept_report_sent`: 1 durable_state; `ensure_tables`: 2 durable_state; `handle_server_capability_change`: 1 durable_state; `invalidate_stale_checks_after_restart`: 2 durable_state; `keep_report_after_426`: 1 durable_state; `record_start_sent`: 1 durable_state; `upsert_local_run`: 1 durable_state | none |
+| `blocks_v1/restart_recovery.rs` | `claim_kept_report_once`: 1 durable_state; `clear_sent_start`: 1 durable_state; `clear_sent_start_by_run_id_in_tx`: 1 durable_state; `confirm_kept_report_sent`: 1 durable_state; `ensure_tables`: 2 durable_state; `handle_server_capability_change`: 1 durable_state; `invalidate_stale_checks_after_restart`: 2 durable_state; `keep_report_after_426`: 1 durable_state; `record_start_sent`: 1 durable_state; `upsert_local_run_in_tx`: 1 durable_state | none |
 | `blocks_v1/runner.rs` | `run_ai_task_step_with_tx_hook`: 3 durable_state | none |
 | `blocks_v1/safety.rs` | `ensure_tables`: 2 durable_state; `save_cleaned_version_with_part_flag`: 1 durable_state | none |
 | `blocks_v1/service_ipc.rs` | `blocks_v1_answer`: 12 durable_state; `blocks_v1_consume_card_action`: 1 durable_state; `blocks_v1_late_no`: 2 durable_state; `ensure_tables`: 2 durable_state; `persist_open_card_on_conn`: 2 durable_state; `record_run_deleted_file_in_tx`: 1 durable_state; `reopen_card_with_fresh_snapshot_in_tx`: 2 durable_state; `revert_last_answered_card_to_no_in_tx`: 8 durable_state; `save_run_expectation_in_tx`: 1 durable_state | none |

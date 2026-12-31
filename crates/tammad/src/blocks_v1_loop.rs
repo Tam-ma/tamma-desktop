@@ -67,7 +67,7 @@ impl StepExecutor for UnavailableStepExecutor {
     fn run_task(&mut self, _stage: &Value, _brief: &str) -> (AiStepReply, Option<String>) {
         (
             AiStepReply::Failed {
-                reason: "no AI provider executor is configured for this run".to_owned(),
+                maybe_text: Some("no AI provider executor is configured for this run".to_owned()),
             },
             None,
         )
@@ -463,19 +463,22 @@ impl BlocksV1RunLoop {
                             block_number: blk.number,
                         })
                     }
-                    Err(DriverOutcome::ValidationRejected { message, .. }) => {
+                    Err((DriverOutcome::ValidationRejected { message, .. }, _)) => {
                         Ok(LoopTickOutcome::Refused { reason: message })
                     }
-                    Err(DriverOutcome::WhereBlockNumberMismatch {
-                        saved_number,
-                        server_number,
-                    }) => Ok(LoopTickOutcome::MismatchCard {
-                        card_id: String::new(),
+                    Err((
+                        DriverOutcome::WhereBlockNumberMismatch {
+                            saved_number,
+                            server_number,
+                        },
+                        card_id,
+                    )) => Ok(LoopTickOutcome::MismatchCard {
+                        card_id: card_id.unwrap_or_default(),
                         reason: format!(
                             "saved block {saved_number}, server reported block {server_number}"
                         ),
                     }),
-                    Err(other) => Ok(LoopTickOutcome::Refused {
+                    Err((other, _)) => Ok(LoopTickOutcome::Refused {
                         reason: format!("block initialization blocked: {other:?}"),
                     }),
                 }
@@ -529,7 +532,7 @@ impl BlocksV1RunLoop {
                 })
             }
             Err(RunsStartCheckedErr::Start(
-                RunsStartOutcome::NotSupported | RunsStartOutcome::ClientRefused { .. },
+                RunsStartOutcome::FallBackToOldWay | RunsStartOutcome::Refused { .. },
             )) => {
                 if !was_ever_sent {
                     let _ = self
@@ -624,13 +627,26 @@ impl BlocksV1RunLoop {
                         &local,
                         Some(raw_fingerprint),
                     )?;
+                    // If a saved pending report exists for an earlier block number (`< blk.number`),
+                    // the server already accepted that report before the restart — clear it
+                    // atomically with block initialization so we never resend an accepted report.
+                    let move_before_where = self
+                        .wf
+                        .blocks_v1_load_move_state(run_id)
+                        .map_err(|e| e.message)?;
+                    let where_advanced_past_pending_report = move_before_where
+                        .pending_report
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        .and_then(|v| v.get("number").and_then(Value::as_u64))
+                        .is_some_and(|pending_num| pending_num < blk.number);
                     match self
                         .wf
                         .blocks_v1_save_expectation_and_block(
                             &next_exp,
                             Some(&blk),
                             self.supported_piece,
-                            false,
+                            where_advanced_past_pending_report,
                             false,
                         )
                         .map_err(|e| e.message)?
@@ -639,18 +655,21 @@ impl BlocksV1RunLoop {
                             persisted_exp = next_exp;
                             self.mark_where_checked(run_id);
                         }
-                        Err(DriverOutcome::WhereBlockNumberMismatch {
-                            saved_number,
-                            server_number,
-                        }) => {
+                        Err((
+                            DriverOutcome::WhereBlockNumberMismatch {
+                                saved_number,
+                                server_number,
+                            },
+                            card_id,
+                        )) => {
                             return Ok(LoopTickOutcome::MismatchCard {
-                                card_id: String::new(),
+                                card_id: card_id.unwrap_or_default(),
                                 reason: format!(
                                     "saved block {saved_number}, server reported block {server_number}"
                                 ),
                             });
                         }
-                        Err(other) => {
+                        Err((other, _)) => {
                             return Ok(LoopTickOutcome::Refused {
                                 reason: format!("where block rejected: {other:?}"),
                             });
@@ -785,18 +804,21 @@ impl BlocksV1RunLoop {
                                     block_number: next_blk.number,
                                 });
                             }
-                            Err(DriverOutcome::WhereBlockNumberMismatch {
-                                saved_number,
-                                server_number,
-                            }) => {
+                            Err((
+                                DriverOutcome::WhereBlockNumberMismatch {
+                                    saved_number,
+                                    server_number,
+                                },
+                                card_id,
+                            )) => {
                                 return Ok(LoopTickOutcome::MismatchCard {
-                                    card_id: String::new(),
+                                    card_id: card_id.unwrap_or_default(),
                                     reason: format!(
                                         "saved block {saved_number}, server reported block {server_number}"
                                     ),
                                 });
                             }
-                            Err(other) => {
+                            Err((other, _)) => {
                                 return Ok(LoopTickOutcome::Refused {
                                     reason: format!("next block rejected: {other:?}"),
                                 });
@@ -855,7 +877,7 @@ impl BlocksV1RunLoop {
                             reason,
                         });
                     }
-                    CheckedServerOutcome::Call(RunsCallOutcome::ClientRefused { code }) => {
+                    CheckedServerOutcome::Call(RunsCallOutcome::Refused { code, .. }) => {
                         self.wf
                             .blocks_v1_on_report_clearly_refused(run_id)
                             .map_err(|e| e.message)?;
@@ -889,7 +911,7 @@ impl BlocksV1RunLoop {
         let block: ServerBlock =
             serde_json::from_str(raw_blk).map_err(|e| format!("corrupt saved block: {e}"))?;
         let tracked = port.default_tracked_files.clone();
-        let outcome = self
+        let (outcome, persisted_card_id) = self
             .wf
             .blocks_v1_step_block(
                 &block,
@@ -919,14 +941,16 @@ impl BlocksV1RunLoop {
             | DriverOutcome::CircleLimitReached
             | DriverOutcome::BriefTooLong { .. }
             | DriverOutcome::PreStartBlocked(_)
-            | DriverOutcome::BlockedByGate(RestartDecision::WaitForOldAiCard) => {
-                Ok(LoopTickOutcome::WaitingForCard { card_id: None })
+            | DriverOutcome::BlockedByGate(RestartDecision::WaitForOldAiCard { .. }) => {
+                Ok(LoopTickOutcome::WaitingForCard {
+                    card_id: persisted_card_id,
+                })
             }
             DriverOutcome::WhereBlockNumberMismatch {
                 saved_number,
                 server_number,
             } => Ok(LoopTickOutcome::MismatchCard {
-                card_id: String::new(),
+                card_id: persisted_card_id.unwrap_or_default(),
                 reason: format!(
                     "saved block {saved_number}, server reported block {server_number}"
                 ),

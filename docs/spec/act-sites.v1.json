@@ -7168,6 +7168,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
+      "function": "clear_sent_start_by_run_id_in_tx",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
       "function": "confirm_kept_report_sent",
       "kind": "durable_state",
       "site": "tx.execute("
@@ -7216,7 +7224,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
-      "function": "upsert_local_run",
+      "function": "upsert_local_run_in_tx",
       "kind": "durable_state",
       "site": "tx.execute("
     },

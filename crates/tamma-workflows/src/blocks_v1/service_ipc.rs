@@ -1437,10 +1437,34 @@ pub fn persist_app_card_for_outcome(
                         }),
                     })
                     .collect();
+                let active_work_kind = drv_st
+                    .as_ref()
+                    .and_then(|st| st.frames.last())
+                    .and_then(|top| {
+                        let stages = if top.map_name == "inside" {
+                            block.definition.pointer("/inside/stages")
+                        } else {
+                            block.parts.get(&top.map_name).and_then(|m| m.get("stages"))
+                        }
+                        .and_then(Value::as_array)?;
+                        stages
+                            .iter()
+                            .find(|s| {
+                                s.get("stage_id").and_then(Value::as_str)
+                                    == Some(top.stage_id.as_str())
+                            })
+                            .and_then(|s| {
+                                s.get("work")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| s.get("stage_id").and_then(Value::as_str))
+                            })
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| step_id.clone());
                 (
                     "before_ai_start",
                     "before_ai_start".to_owned(),
-                    step_id.clone(),
+                    step_id,
                     Vec::new(),
                     true,
                     btns,
@@ -1448,11 +1472,11 @@ pub fn persist_app_card_for_outcome(
                         "card_kind": "before_ai_start",
                         "question": "Before this AI starts",
                         "status_line": card.reason,
-                        "work_kind": step_id,
+                        "work_kind": active_work_kind,
                     }),
                 )
             }
-            DriverOutcome::BlockedByGate(RestartDecision::WaitForOldAiCard) => (
+            DriverOutcome::BlockedByGate(RestartDecision::WaitForOldAiCard { .. }) => (
                 "old_ai_running",
                 "old_ai_running".to_owned(),
                 step_id,
@@ -3509,61 +3533,69 @@ impl Workflows {
         supported_piece: u32,
         clear_accepted_report: bool,
         ended: bool,
-    ) -> Result<std::result::Result<Option<PersistedDriverState>, DriverOutcome>> {
+    ) -> Result<std::result::Result<Option<PersistedDriverState>, (DriverOutcome, Option<String>)>>
+    {
         let now = now_iso();
+        let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
-            if ended {
-                if clear_accepted_report {
-                    one_move::clear_accepted_report(conn, &exp.run_id, &now)?;
+            let tx_result = global_run_locks().with_lock(&exp.run_id, || {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if ended {
+                    if clear_accepted_report {
+                        one_move::clear_accepted_report_in_tx(&tx, &exp.run_id, &now)?;
+                    }
+                    let mut move_st = one_move::load_state(&tx, &exp.run_id)?;
+                    move_st.begun = BegunState::RunAlreadyFinished;
+                    move_st.pending_report = None;
+                    move_st.report_in_flight = false;
+                    move_st.late_no_hold = false;
+                    move_st.late_no_stop_pressed = false;
+                    one_move::save_state(&tx, &move_st, &now)?;
+                    restart_recovery::upsert_local_run_in_tx(
+                        &tx,
+                        &exp.run_id,
+                        LocalRunState::Ended,
+                        &now,
+                    )?;
+                    restart_recovery::clear_sent_start_by_run_id_in_tx(&tx, &exp.run_id, &now)?;
+                    save_run_expectation_in_tx(&tx, exp, &now)?;
+                    tx.commit()?;
+                    return Ok(Ok(None));
                 }
-                let mut move_st = one_move::load_state(conn, &exp.run_id)?;
-                move_st.begun = BegunState::RunAlreadyFinished;
-                move_st.pending_report = None;
-                move_st.report_in_flight = false;
-                move_st.late_no_hold = false;
-                move_st.late_no_stop_pressed = false;
-                one_move::save_state(conn, &move_st, &now)?;
-                restart_recovery::upsert_local_run(conn, &exp.run_id, LocalRunState::Ended, &now)?;
-                save_run_expectation(conn, exp, &now)?;
-                return Ok(Ok(None));
-            }
-            if let Some(blk) = block {
-                let init_res = {
-                    let mut drv = BlockDriver::with_piece_and_faults(
-                        conn,
+                if let Some(blk) = block {
+                    match BlockDriver::init_or_resume_block_in_tx(
+                        &tx,
                         supported_piece,
-                        super::runner::RunnerFaults::none(),
-                    );
-                    drv.init_or_resume_block(blk, &now)?
-                };
-                match init_res {
-                    Ok(st) => {
-                        if clear_accepted_report {
-                            one_move::clear_accepted_report(conn, &exp.run_id, &now)?;
+                        blk,
+                        clear_accepted_report,
+                        &now,
+                    )? {
+                        Ok(st) => {
+                            save_run_expectation_in_tx(&tx, exp, &now)?;
+                            tx.commit()?;
+                            Ok(Ok(Some(st)))
                         }
-                        save_run_expectation(conn, exp, &now)?;
-                        Ok(Ok(Some(st)))
+                        Err(outcome) => Ok(Err(outcome)),
                     }
-                    Err(outcome) => {
-                        let privs = self.daemon_private_values();
-                        let _ = persist_app_card_for_outcome(
-                            conn,
-                            blk,
-                            &outcome,
-                            &[],
-                            &privs,
-                            true,
-                            &now,
-                        )?;
-                        Ok(Err(outcome))
+                } else {
+                    if clear_accepted_report {
+                        one_move::clear_accepted_report_in_tx(&tx, &exp.run_id, &now)?;
                     }
+                    save_run_expectation_in_tx(&tx, exp, &now)?;
+                    tx.commit()?;
+                    Ok(Ok(None))
                 }
-            } else {
-                if clear_accepted_report {
-                    one_move::clear_accepted_report(conn, &exp.run_id, &now)?;
+            })?;
+            match tx_result {
+                Ok(st_opt) => Ok(Ok(st_opt)),
+                Err(outcome) => {
+                    let card_id = if let Some(blk) = block {
+                        persist_app_card_for_outcome(conn, blk, &outcome, &[], &privs, true, &now)?
+                    } else {
+                        None
+                    };
+                    Ok(Err((outcome, card_id)))
                 }
-                save_run_expectation(conn, exp, &now)?;
-                Ok(Ok(None))
             }
         })
     }
@@ -3614,15 +3646,20 @@ impl Workflows {
     pub fn blocks_v1_on_end_accepted(&self, run_id: &str) -> Result<()> {
         let now = now_iso();
         self.with_conn_mut(|conn| {
-            let mut move_st = one_move::load_state(conn, run_id)?;
-            move_st.begun = BegunState::RunAlreadyFinished;
-            move_st.pending_report = None;
-            move_st.report_in_flight = false;
-            move_st.late_no_hold = false;
-            move_st.late_no_stop_pressed = false;
-            one_move::save_state(conn, &move_st, &now)?;
-            restart_recovery::upsert_local_run(conn, run_id, LocalRunState::Ended, &now)?;
-            Ok(())
+            global_run_locks().with_lock(run_id, || {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut move_st = one_move::load_state(&tx, run_id)?;
+                move_st.begun = BegunState::RunAlreadyFinished;
+                move_st.pending_report = None;
+                move_st.report_in_flight = false;
+                move_st.late_no_hold = false;
+                move_st.late_no_stop_pressed = false;
+                one_move::save_state(&tx, &move_st, &now)?;
+                restart_recovery::upsert_local_run_in_tx(&tx, run_id, LocalRunState::Ended, &now)?;
+                restart_recovery::clear_sent_start_by_run_id_in_tx(&tx, run_id, &now)?;
+                tx.commit()?;
+                Ok(())
+            })
         })
     }
 
@@ -3657,7 +3694,8 @@ impl Workflows {
     }
 
     /// Executes one interactive step of `block` through `BlockDriver::step_once_interactive` and
-    /// persists any authoritative app card (R2) if the step stops on a person decision.
+    /// persists any authoritative app card (R2) if the step stops on a person decision. Returns
+    /// `(outcome, persisted_app_card_id)`.
     #[allow(clippy::too_many_arguments)]
     pub fn blocks_v1_step_block<P: driver::DriverPort>(
         &self,
@@ -3667,7 +3705,7 @@ impl Workflows {
         supported_piece: u32,
         where_checked_this_session: bool,
         old_ai_confirmed_gone: bool,
-    ) -> Result<DriverOutcome> {
+    ) -> Result<(DriverOutcome, Option<String>)> {
         let now = now_iso();
         let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
@@ -3679,7 +3717,7 @@ impl Workflows {
             let mut st = match drv.init_or_resume_block(block, &now)? {
                 Ok(s) => s,
                 Err(outcome) => {
-                    let _ = persist_app_card_for_outcome(
+                    let cid = persist_app_card_for_outcome(
                         conn,
                         block,
                         &outcome,
@@ -3688,7 +3726,7 @@ impl Workflows {
                         true,
                         &now,
                     )?;
-                    return Ok(outcome);
+                    return Ok((outcome, cid));
                 }
             };
             let outcome = drv.step_once_interactive(
@@ -3697,7 +3735,7 @@ impl Workflows {
                 port,
                 tracked_files,
                 &privs,
-                restart_recovery::ServerCapabilitiesState::SupportsBlocksV1,
+                restart_recovery::ServerCapabilitiesState::KnownWithBlocksV1,
                 where_checked_this_session,
                 old_ai_confirmed_gone,
                 &now,
@@ -3709,7 +3747,7 @@ impl Workflows {
                 }
                 _ => true,
             };
-            let _ = persist_app_card_for_outcome(
+            let cid = persist_app_card_for_outcome(
                 conn,
                 block,
                 &outcome,
@@ -3718,7 +3756,7 @@ impl Workflows {
                 work_showable,
                 &now,
             )?;
-            Ok(outcome)
+            Ok((outcome, cid))
         })
     }
 }

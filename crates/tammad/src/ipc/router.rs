@@ -163,6 +163,9 @@ pub struct ServerState {
     pub secret_registry: Arc<tamma_secrets::SecretRegistry>,
     /// Startup-verified OS command sandbox (`#316`); `None` on unsupported OSes or failed self-test.
     pub sandbox: Option<Arc<tamma_providers::sandbox::CommandSandbox>>,
+    /// Cached per-server-URL `blocks.v1` run loops so every IPC request for the same run shares
+    /// ONE per-run lock and ONE session `where`-checked registry ("one run = one loop").
+    pub(crate) blocks_v1_loops: Mutex<HashMap<String, Arc<crate::blocks_v1_loop::BlocksV1RunLoop>>>,
     /// What Tamma keeps on this computer and how big each part is (`storage.*`). Rebuilt by
     /// the daemon once the workspace and workflows are open.
     pub(crate) storage: Arc<crate::storage::Storage>,
@@ -199,6 +202,7 @@ impl ServerState {
         tamma_decide::env_floor::set_state_root(state_root.path());
         let mut state = ServerState {
             storage: Arc::default(),
+            blocks_v1_loops: Mutex::new(HashMap::new()),
             notice_cache: Default::default(),
             decisions: None,
             store,
