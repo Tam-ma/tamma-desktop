@@ -1796,6 +1796,12 @@ pub fn persist_app_card_for_outcome(
                     is_handover: false,
                     takes_words: "may_stay_empty".to_owned(),
                     next_step: String::new(),
+                    app_word: if is_good {
+                        "Yes".to_owned()
+                    } else {
+                        "No".to_owned()
+                    },
+                    label: opt.clone(),
                 }
             })
             .collect();
@@ -5381,12 +5387,12 @@ impl Workflows {
             let ver = safety::latest_version(conn, run_id, step_id)?
                 .map(|v| v.version)
                 .unwrap_or(1);
-            who_checks::record_work_author(
+            super::who_checks::record_work_author(
                 conn,
                 run_id,
                 step_id,
                 ver,
-                &who_checks::AuthorRecord {
+                &super::who_checks::AuthorRecord {
                     conversation_id: account_id.to_owned(),
                     model: model.to_owned(),
                     provider: provider.to_owned(),
