@@ -202,7 +202,11 @@ impl DaemonStepExecutor {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_owned();
-            let is_http_api = driver == "httpApi" || driver == "http_api";
+            // Canonical `DriverKind::wire()` HTTP API drivers (no local shell/FS access of their own).
+            let is_http_api = matches!(
+                driver.as_str(),
+                "anthropicApi" | "openaiApi" | "openrouter" | "ollama" | "lmstudio"
+            );
             let discovered = acc
                 .get("discovered_at_ms")
                 .and_then(Value::as_i64)
@@ -217,28 +221,16 @@ impl DaemonStepExecutor {
                 .and_then(Value::as_u64)
                 .map(|g| format!("gen-{g}"))
                 .unwrap_or_else(|| "unknown".to_owned());
-            // Fail closed on unknown drivers; only drivers whose harness enforces Tamma's tool
-            // allowlist and web-tool disablement pass verification.
-            let enforces_tools = matches!(
-                driver.as_str(),
-                "claudeAgent"
-                    | "codex"
-                    | "httpApi"
-                    | "http_api"
-                    | "cursor"
-                    | "gemini"
-                    | "opencode"
-                    | "acp"
-            );
-            let disables_builtin_web_tools = matches!(
-                driver.as_str(),
-                "claudeAgent" | "codex" | "httpApi" | "http_api"
-            );
-            let has_unseen_egress = !matches!(
-                driver.as_str(),
-                "claudeAgent" | "codex" | "httpApi" | "http_api"
-            );
-            let has_unseen_local_reads = !matches!(driver.as_str(), "httpApi" | "http_api");
+            // Fail closed on unknown drivers; only verified canonical drivers whose harness
+            // enforces Tamma's tool allowlist and web-tool disablement pass verification.
+            let is_verified_cli = matches!(driver.as_str(), "claudeAgent" | "codex");
+            let enforces_tools = is_http_api
+                || is_verified_cli
+                || matches!(driver.as_str(), "cursor" | "gemini" | "opencode" | "pi")
+                || driver.starts_with("acpRegistry:");
+            let disables_builtin_web_tools = is_http_api || is_verified_cli;
+            let has_unseen_egress = !(is_http_api || is_verified_cli);
+            let has_unseen_local_reads = !is_http_api;
             let default_model = acc
                 .get("default_model")
                 .and_then(Value::as_str)
