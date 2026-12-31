@@ -58,6 +58,8 @@ pub fn handles(method: &str) -> bool {
             | "blocks_v1.late_no"
             | "blocks_v1.check_text"
             | "blocks_v1.open_card"
+            | "blocks_v1.project_who_checks_get"
+            | "blocks_v1.project_who_checks_set"
     )
 }
 
@@ -403,6 +405,8 @@ pub async fn dispatch_with_piece(
         "blocks_v1.late_no" => wf.blocks_v1_late_no(params),
         "blocks_v1.check_text" => wf.blocks_v1_check_text(params),
         "blocks_v1.open_card" => wf.blocks_v1_get_open_card(params),
+        "blocks_v1.project_who_checks_get" => wf.blocks_v1_project_who_checks_get(params),
+        "blocks_v1.project_who_checks_set" => wf.blocks_v1_project_who_checks_set(params),
         _ => Err(tamma_workflows::WorkflowError::invalid(
             "unknown blocks_v1 method",
         )),

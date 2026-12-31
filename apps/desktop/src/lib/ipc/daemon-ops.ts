@@ -142,6 +142,12 @@ export type DaemonOp =
   | { op: "blocks_v1_check_text"; run_id: string; step_id: string; version: number }
   | { op: "blocks_v1_open_card"; run_id: string }
   | { op: "blocks_v1_list" }
+  | { op: "blocks_v1_project_who_checks_get"; project_id: string }
+  | {
+      op: "blocks_v1_project_who_checks_set";
+      project_id: string;
+      allow_same_model_fresh: boolean;
+    }
   | { op: "thread_send"; thread_id: string; text: string }
   | { op: "orc_steer_mirror"; project_id: string; sub_thread_id: string; text: string; source_message_id?: string }
   | { op: "provider_turn_list" }

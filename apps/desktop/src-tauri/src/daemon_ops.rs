@@ -336,6 +336,17 @@ pub enum DaemonOp {
     },
     /// Lists `blocks.v1` runs and open cards belonging to the signed-in account (`blocks_v1.list`).
     BlocksV1List {},
+    /// Reads the explicit project-level setting for letting the same model check in a fresh start
+    /// (`blocks_v1.project_who_checks_get`).
+    BlocksV1ProjectWhoChecksGet {
+        project_id: String,
+    },
+    /// Sets or revokes the explicit project-level setting for letting the same model check in a
+    /// fresh start (`blocks_v1.project_who_checks_set`).
+    BlocksV1ProjectWhoChecksSet {
+        project_id: String,
+        allow_same_model_fresh: bool,
+    },
     WorkflowResume {
         workflow_id: String,
         #[serde(default)]
@@ -2751,6 +2762,21 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "blocks_v1.open_card"
         }
         DaemonOp::BlocksV1List {} => "blocks_v1.list",
+        DaemonOp::BlocksV1ProjectWhoChecksGet { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "blocks_v1.project_who_checks_get"
+        }
+        DaemonOp::BlocksV1ProjectWhoChecksSet {
+            project_id,
+            allow_same_model_fresh,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert(
+                "allow_same_model_fresh".into(),
+                json!(*allow_same_model_fresh),
+            );
+            "blocks_v1.project_who_checks_set"
+        }
         DaemonOp::WorkflowResume {
             workflow_id,
             force_retest,

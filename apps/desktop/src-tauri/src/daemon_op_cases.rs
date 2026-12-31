@@ -143,6 +143,8 @@ cases! {
     BlocksV1CheckText "blocks_v1_check_text" => "blocks_v1.check_text", r#"{"run_id":"r-1","step_id":"b1/check","version":2}"#;
     BlocksV1OpenCard "blocks_v1_open_card" => "blocks_v1.open_card", r#"{"run_id":"r-1"}"#;
     BlocksV1List "blocks_v1_list" => "blocks_v1.list", r#"{}"#;
+    BlocksV1ProjectWhoChecksGet "blocks_v1_project_who_checks_get" => "blocks_v1.project_who_checks_get", r#"{"project_id":"p1"}"#;
+    BlocksV1ProjectWhoChecksSet "blocks_v1_project_who_checks_set" => "blocks_v1.project_who_checks_set", r#"{"project_id":"p1","allow_same_model_fresh":false}"#;
     WorkflowResume "workflow_resume" => "workflow.resume", r#"{"workflow_id":"wf-1","force_retest":true,"wait":false}"#;
     OrcChat "orc_chat" => "orc.chat", r#"{"project_id":"p","text":"message","command_id":"web-id"}"#;
     OrcQueueEnqueue "orc_queue_enqueue" => "orc.queue.enqueue", r#"{"project_id":"p","text":" message ","model":{"instance_id":"claude-1","model":"opus"}}"#

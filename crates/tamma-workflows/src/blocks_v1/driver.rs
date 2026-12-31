@@ -153,6 +153,7 @@ pub enum WhoChecksCardRequest {
         reason: String,
         is_check_step: bool,
         project_id: Option<String>,
+        subject_version_key: String,
     },
     PersonChecks,
 }
@@ -189,6 +190,15 @@ pub trait DriverPort {
         _run_id: &str,
         _stage: &Value,
     ) -> Option<WhoChecksCardRequest> {
+        None
+    }
+    /// Returns `(checker_model, checker_provider, checked_by_kind)` for the AI selected on a
+    /// check step so `BlockDriver` records durable check provenance atomically with the result (CC3).
+    fn selected_checker_info(
+        &mut self,
+        _run_id: &str,
+        _stage: &Value,
+    ) -> Option<(String, String, super::who_checks::CheckedByKind)> {
         None
     }
     /// Supplies the live work snapshot right after `answer_question` returns (to detect unshown
@@ -451,6 +461,8 @@ pub struct PreparedAiStep {
     pub total_starts: u32,
     pub pending_word_ids: Vec<String>,
     pub open_wish_count_at_start: usize,
+    pub checker_info: Option<(String, String, super::who_checks::CheckedByKind)>,
+    pub check_started_subjects: Vec<(String, u32, String)>,
 }
 
 /// Outcome of [`BlockDriver::prepare_step_interactive`] (U2).
@@ -1742,10 +1754,12 @@ impl<'a> BlockDriver<'a> {
                         reason,
                         is_check_step,
                         project_id,
+                        subject_version_key,
                     } => PreStartDecision::ShowWhoChecksCard {
                         reason,
                         is_check_step,
                         project_id,
+                        subject_version_key,
                     },
                     WhoChecksCardRequest::PersonChecks => PreStartDecision::PersonChecks {
                         stage_id: canonical_step.clone(),
@@ -1867,6 +1881,46 @@ impl<'a> BlockDriver<'a> {
                     )
                     .unwrap_or(0)
                     .max(0) as usize;
+                let checker_info = if stage.get("check").is_some() {
+                    port.selected_checker_info(&block.run_id, &cleaned_stage)
+                } else {
+                    None
+                };
+                let mut check_started_subjects: Vec<(String, u32, String)> = Vec::new();
+                if stage.get("check").is_some() {
+                    if review_reads.is_empty() {
+                        if let Ok(all) =
+                            safety::list_all_latest_versions_oldest_first(self.conn, &block.run_id)
+                        {
+                            for saved in all {
+                                check_started_subjects.push((
+                                    saved.step_id,
+                                    saved.version,
+                                    saved.digest,
+                                ));
+                            }
+                        }
+                    } else {
+                        for step in &review_reads {
+                            let bare = step.rsplit('/').next().unwrap_or(step.as_str());
+                            let found = safety::latest_version(self.conn, &block.run_id, step)
+                                .ok()
+                                .flatten()
+                                .or_else(|| {
+                                    safety::latest_version(self.conn, &block.run_id, bare)
+                                        .ok()
+                                        .flatten()
+                                });
+                            if let Some(saved) = found {
+                                check_started_subjects.push((
+                                    saved.step_id,
+                                    saved.version,
+                                    saved.digest,
+                                ));
+                            }
+                        }
+                    }
+                }
                 Ok(PreparedStepOutcome::RunAi(PreparedAiStep {
                     run_id: block.run_id.clone(),
                     block_number: block.number,
@@ -1884,6 +1938,8 @@ impl<'a> BlockDriver<'a> {
                     total_starts,
                     pending_word_ids,
                     open_wish_count_at_start,
+                    checker_info,
+                    check_started_subjects,
                 }))
             }
         }
@@ -1987,6 +2043,87 @@ impl<'a> BlockDriver<'a> {
                         stage,
                         opt,
                     )?;
+                    // CC3: record check provenance and result atomically inside the same
+                    // transaction as the AI step result and driver state transition.
+                    if let Some(check_obj) = stage.get("check") {
+                        let good_word = check_obj
+                            .get("good")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ok");
+                        let (model, provider, checked_by_kind) =
+                            prepared.checker_info.clone().unwrap_or_else(|| {
+                                (
+                                    "unknown".to_owned(),
+                                    "unknown".to_owned(),
+                                    super::who_checks::CheckedByKind::NotCheckedBySecondAi,
+                                )
+                            });
+                        let policy = match checked_by_kind {
+                            super::who_checks::CheckedByKind::AnotherModel => {
+                                super::who_checks::WhoMayCheck::OtherModel
+                            }
+                            super::who_checks::CheckedByKind::SameModelFreshStart => {
+                                super::who_checks::WhoMayCheck::AnyFreshStart
+                            }
+                            super::who_checks::CheckedByKind::NotCheckedBySecondAi => {
+                                super::who_checks::WhoMayCheck::AnyFreshStart
+                            }
+                        };
+                        let checker = super::who_checks::CheckerIdentity {
+                            conversation_id: format!(
+                                "check:{}:{}",
+                                prepared.run_id, prepared.start_id
+                            ),
+                            model,
+                            provider,
+                            is_fresh_start: true,
+                        };
+                        if prepared.check_started_subjects.is_empty() {
+                            let _ = super::who_checks::record_check_result_in_tx(
+                                tx,
+                                &prepared.run_id,
+                                &prepared.canonical_step,
+                                &prepared.canonical_step,
+                                policy,
+                                Some(&checker),
+                                checked_by_kind,
+                                true,
+                                1,
+                                "no-prior-text",
+                                1,
+                                "no-prior-text",
+                                opt,
+                                good_word,
+                                now,
+                            )?;
+                        } else {
+                            for (item_key, started_ver, started_digest) in
+                                &prepared.check_started_subjects
+                            {
+                                let live = safety::latest_version(tx, &prepared.run_id, item_key)?;
+                                let (live_ver, live_digest) = live
+                                    .map(|s| (s.version, s.digest))
+                                    .unwrap_or((*started_ver, started_digest.clone()));
+                                let _ = super::who_checks::record_check_result_in_tx(
+                                    tx,
+                                    &prepared.run_id,
+                                    item_key,
+                                    &prepared.canonical_step,
+                                    policy,
+                                    Some(&checker),
+                                    checked_by_kind,
+                                    true,
+                                    *started_ver,
+                                    started_digest,
+                                    live_ver,
+                                    &live_digest,
+                                    opt,
+                                    good_word,
+                                    now,
+                                )?;
+                            }
+                        }
+                    }
                     next_st.last_partial_option = None;
                     if !split_fault {
                         save_driver_state_in_tx(tx, &next_st, now)?;
@@ -2914,10 +3051,12 @@ impl<'a> BlockDriver<'a> {
                                 reason,
                                 is_check_step,
                                 project_id,
+                                subject_version_key,
                             } => PreStartDecision::ShowWhoChecksCard {
                                 reason,
                                 is_check_step,
                                 project_id,
+                                subject_version_key,
                             },
                             WhoChecksCardRequest::PersonChecks => PreStartDecision::PersonChecks {
                                 stage_id: canonical_step.clone(),

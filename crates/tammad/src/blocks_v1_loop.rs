@@ -61,6 +61,17 @@ pub trait StepExecutor: Send + std::fmt::Debug {
     ) -> Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest> {
         None
     }
+    fn selected_checker_info(
+        &mut self,
+        _run_id: &str,
+        _stage: &Value,
+    ) -> Option<(
+        String,
+        String,
+        tamma_workflows::blocks_v1::who_checks::CheckedByKind,
+    )> {
+        None
+    }
     fn work_is_showable(&mut self, _run_id: &str, _stage: &Value) -> bool {
         true
     }
@@ -267,6 +278,21 @@ impl DriverPort for DaemonDriverPort {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .who_checks_card_request(run_id, stage)
+    }
+
+    fn selected_checker_info(
+        &mut self,
+        run_id: &str,
+        stage: &Value,
+    ) -> Option<(
+        String,
+        String,
+        tamma_workflows::blocks_v1::who_checks::CheckedByKind,
+    )> {
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .selected_checker_info(run_id, stage)
     }
 
     fn live_work_snapshot(&mut self, run_id: &str, stage: &Value) -> Option<LiveWorkSnapshot> {

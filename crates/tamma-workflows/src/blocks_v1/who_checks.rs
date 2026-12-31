@@ -18,6 +18,7 @@
 use std::collections::HashSet;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde_json::{json, Value};
 
 use crate::error::{Result, WorkflowError};
 
@@ -53,11 +54,234 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             checked_version INTEGER NOT NULL,
             status TEXT NOT NULL,
             checker_conversation_id TEXT,
+            checked_by_kind TEXT NOT NULL DEFAULT 'not checked by a second AI',
             recorded_at TEXT NOT NULL,
             PRIMARY KEY (run_id, item_key, check_step_id)
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_project_who_checks (
+            project_id TEXT PRIMARY KEY,
+            allow_same_model_fresh INTEGER NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_who_checks_once (
+            run_id TEXT NOT NULL,
+            step_id TEXT NOT NULL,
+            subject_version_key TEXT NOT NULL,
+            action TEXT NOT NULL,
+            recorded_at TEXT NOT NULL,
+            PRIMARY KEY (run_id, step_id, subject_version_key)
         );",
     )?;
+    // Upgrade older databases that created `blocks_v1_check_results` before `checked_by_kind`.
+    let has_checked_by: bool = {
+        let mut stmt = conn.prepare("PRAGMA table_info(blocks_v1_check_results)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        cols.iter().any(|c| c == "checked_by_kind")
+    };
+    if !has_checked_by {
+        conn.execute(
+            "ALTER TABLE blocks_v1_check_results
+             ADD COLUMN checked_by_kind TEXT NOT NULL DEFAULT 'not checked by a second AI'",
+            [],
+        )?;
+    }
     Ok(())
+}
+
+/// One of the three user-visible check-provenance labels (CONTRACT "Who may check" / CC3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckedByKind {
+    AnotherModel,
+    SameModelFreshStart,
+    NotCheckedBySecondAi,
+}
+
+impl CheckedByKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AnotherModel => "another model",
+            Self::SameModelFreshStart => "the same model, fresh start",
+            Self::NotCheckedBySecondAi => "not checked by a second AI",
+        }
+    }
+}
+
+/// Computes a deterministic version/digest key for the texts checked by a check step (CC1).
+/// A retry of the same check on the same text versions keeps the same key; a different step,
+/// a new round, or a revised text produces a different key.
+pub fn compute_subject_version_key(
+    conn: &Connection,
+    run_id: &str,
+    reviewed_steps: &[String],
+) -> Result<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if reviewed_steps.is_empty() {
+        for saved in safety::list_all_latest_versions_oldest_first(conn, run_id)? {
+            parts.push(format!(
+                "{}:v{}:{}",
+                saved.step_id, saved.version, saved.digest
+            ));
+        }
+    } else {
+        let mut sorted: Vec<String> = reviewed_steps.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        for step in sorted {
+            let bare = step.rsplit('/').next().unwrap_or(step.as_str());
+            let found = safety::latest_version(conn, run_id, &step)?
+                .or(safety::latest_version(conn, run_id, bare)?);
+            if let Some(saved) = found {
+                parts.push(format!("{step}:v{}:{}", saved.version, saved.digest));
+            } else {
+                parts.push(format!("{step}:v0"));
+            }
+        }
+    }
+    Ok(parts.join(";"))
+}
+
+/// Records a one-check grant (`use_same_model_fresh` or `i_check_myself`) scoped strictly to
+/// `(run_id, step_id, subject_version_key)` inside an active transaction (CC1).
+pub fn record_who_checks_once_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    step_id: &str,
+    subject_version_key: &str,
+    action: &str,
+    now: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO blocks_v1_who_checks_once (
+            run_id, step_id, subject_version_key, action, recorded_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![run_id, step_id, subject_version_key, action, now],
+    )?;
+    Ok(())
+}
+
+/// Looks up a scoped one-check grant for `(run_id, step_id, subject_version_key)` (CC1).
+pub fn lookup_who_checks_once(
+    conn: &Connection,
+    run_id: &str,
+    step_id: &str,
+    subject_version_key: &str,
+) -> Result<Option<String>> {
+    let bare = step_id.rsplit('/').next().unwrap_or(step_id);
+    let action: Option<String> = conn
+        .query_row(
+            "SELECT action FROM blocks_v1_who_checks_once
+             WHERE run_id = ?1
+               AND (step_id = ?2 OR step_id = ?3 OR step_id LIKE '%/' || ?3)
+               AND subject_version_key = ?4
+             LIMIT 1",
+            params![run_id, step_id, bare, subject_version_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(action)
+}
+
+/// Reads the explicit project-level "Always let the same model check in a fresh start" setting (CC11).
+pub fn get_project_allow_same_model_fresh(conn: &Connection, project_id: &str) -> Result<bool> {
+    let pid = project_id.trim();
+    if pid.is_empty() {
+        return Ok(false);
+    }
+    let val: Option<i64> = conn
+        .query_row(
+            "SELECT allow_same_model_fresh FROM blocks_v1_project_who_checks WHERE project_id = ?1",
+            params![pid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(val.unwrap_or(0) != 0)
+}
+
+/// Updates (or revokes when `allow == false`) the explicit project-level "Always let the same
+/// model check in a fresh start" setting (CC11).
+pub fn set_project_allow_same_model_fresh(
+    conn: &Connection,
+    project_id: &str,
+    allow: bool,
+    now: &str,
+) -> Result<()> {
+    let pid = project_id.trim();
+    if pid.is_empty() {
+        return Err(WorkflowError::invalid(
+            "project_id is required for project who_checks setting",
+        ));
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO blocks_v1_project_who_checks (
+            project_id, allow_same_model_fresh, updated_at
+        ) VALUES (?1, ?2, ?3)",
+        params![pid, i64::from(allow), now],
+    )?;
+    Ok(())
+}
+
+/// Summarizes all recorded checks for `run_id` and derives the overall 3-way provenance label
+/// (`"another model"`, `"the same model, fresh start"`, or `"not checked by a second AI"`) (CC3).
+pub fn summarize_run_checks(conn: &Connection, run_id: &str) -> Result<(Vec<Value>, &'static str)> {
+    let mut stmt = conn.prepare(
+        "SELECT item_key, check_step_id, checked_version, status, checked_by_kind, recorded_at
+         FROM blocks_v1_check_results
+         WHERE run_id = ?1
+         ORDER BY recorded_at ASC, check_step_id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![run_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut checks = Vec::with_capacity(rows.len());
+    let mut any_passed_another = false;
+    let mut any_passed_same = false;
+    let mut any_not_second_ai = false;
+    for (item_key, check_step_id, checked_version, status, checked_by_kind, recorded_at) in rows {
+        let normalized_by = match checked_by_kind.as_str() {
+            "another model" => CheckedByKind::AnotherModel.as_str(),
+            "the same model, fresh start" => CheckedByKind::SameModelFreshStart.as_str(),
+            _ => CheckedByKind::NotCheckedBySecondAi.as_str(),
+        };
+        if status == "passed" {
+            match normalized_by {
+                "another model" => any_passed_another = true,
+                "the same model, fresh start" => any_passed_same = true,
+                _ => any_not_second_ai = true,
+            }
+        } else {
+            any_not_second_ai = true;
+        }
+        checks.push(json!({
+            "item_key": item_key,
+            "check_step_id": check_step_id,
+            "checked_version": checked_version,
+            "status": status,
+            "checked_by": normalized_by,
+            "recorded_at": recorded_at,
+        }));
+    }
+    let overall = if checks.is_empty() || any_not_second_ai {
+        CheckedByKind::NotCheckedBySecondAi.as_str()
+    } else if any_passed_same {
+        CheckedByKind::SameModelFreshStart.as_str()
+    } else if any_passed_another {
+        CheckedByKind::AnotherModel.as_str()
+    } else {
+        CheckedByKind::NotCheckedBySecondAi.as_str()
+    };
+    Ok((checks, overall))
 }
 
 /// The person's "Who may check" setting.
@@ -312,6 +536,141 @@ pub enum CheckOutcome {
 ///   `not_allowed` or `left_out` (a failed check stays failed even if later disallowed).
 /// - Synchronizes a durable `OpenPointKind::Check` in `blocks_v1_open_points`: opens it on any
 ///   non-passing status and settles it for `started_version` only when `passed`.
+/// Records a check's result inside an existing transaction (CC3).
+///
+/// Called by both [`record_check_result`] and the production commit paths (`BlockDriver` for AI
+/// checks and `service_ipc` for the person's own `"I check it myself"` checks) so check results
+/// and open points are committed atomically with the step result.
+#[allow(clippy::too_many_arguments)]
+pub fn record_check_result_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    item_key: &str,
+    check_step_id: &str,
+    policy: WhoMayCheck,
+    checker: Option<&CheckerIdentity>,
+    checked_by_kind: CheckedByKind,
+    diff_available: bool,
+    started_version: u32,
+    started_digest: &str,
+    live_version: u32,
+    live_digest: &str,
+    verdict: &str,
+    good_word: &str,
+    now: &str,
+) -> Result<CheckOutcome> {
+    let wants_pass = verdict == good_word;
+    let is_person_check = checked_by_kind == CheckedByKind::NotCheckedBySecondAi
+        && policy == WhoMayCheck::PersonOnly
+        && checker.is_none();
+    if wants_pass {
+        if !diff_available || started_digest.trim().is_empty() || live_digest.trim().is_empty() {
+            return Ok(CheckOutcome::VoidedMissingEvidence);
+        }
+        if live_version != started_version || live_digest != started_digest {
+            return Ok(CheckOutcome::VoidedContentChanged);
+        }
+        if !is_person_check {
+            let Some(cand) = checker else {
+                return Ok(CheckOutcome::RefusedIneligibleChecker {
+                    reason: "missing checker identity",
+                });
+            };
+            if let CheckerEligibility::Refused { reason } =
+                evaluate_checker(tx, run_id, item_key, started_version, policy, cand)?
+            {
+                return Ok(CheckOutcome::RefusedIneligibleChecker { reason });
+            }
+        }
+    } else if live_version != started_version
+        || (!started_digest.trim().is_empty()
+            && !live_digest.trim().is_empty()
+            && live_digest != started_digest)
+    {
+        return Ok(CheckOutcome::VoidedContentChanged);
+    }
+
+    let (mut status, mut outcome) = if wants_pass {
+        ("passed", CheckOutcome::RecordedPassed)
+    } else if verdict == "not_allowed" || verdict == "left_out" {
+        ("not_done", CheckOutcome::RecordedLeftOutOrNotAllowed)
+    } else {
+        ("not_good", CheckOutcome::RecordedNotGood)
+    };
+
+    // Preserve a previous failed (`not_good`) verdict on the same version when a later try is
+    // `not_allowed` or `left_out`: a failed check stays failed even if later disallowed.
+    let existing: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT checked_version, status FROM blocks_v1_check_results
+             WHERE run_id = ?1 AND item_key = ?2 AND check_step_id = ?3",
+            params![run_id, item_key, check_step_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((prev_ver, prev_status)) = existing {
+        if i64::from(started_version) < prev_ver {
+            return Ok(CheckOutcome::VoidedContentChanged);
+        }
+        if prev_ver == i64::from(started_version)
+            && prev_status == "not_good"
+            && status == "not_done"
+        {
+            status = "not_good";
+            outcome = CheckOutcome::RecordedNotGood;
+        }
+    }
+
+    tx.execute(
+        "INSERT OR REPLACE INTO blocks_v1_check_results (
+            run_id, item_key, check_step_id, checked_version, status,
+            checker_conversation_id, checked_by_kind, recorded_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            run_id,
+            item_key,
+            check_step_id,
+            i64::from(started_version),
+            status,
+            checker.map(|c| c.conversation_id.as_str()),
+            checked_by_kind.as_str(),
+            now,
+        ],
+    )?;
+
+    let point_id = format!("check:{item_key}:{check_step_id}");
+    if status == "passed" {
+        tx.execute(
+            "UPDATE blocks_v1_open_points
+             SET subject_version = ?3, settled_for_version = ?3
+             WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
+            params![run_id, point_id, i64::from(started_version)],
+        )?;
+    } else {
+        let reason = if status == "not_good" {
+            format!("check `{check_step_id}` did not pass on `{item_key}`")
+        } else {
+            format!("check `{check_step_id}` was not done on `{item_key}`")
+        };
+        tx.execute(
+            "INSERT OR REPLACE INTO blocks_v1_open_points (
+                run_id, point_id, kind, reason, subject_key, subject_version,
+                settled_for_version, settled_for_good, showable, created_at
+            ) VALUES (?1, ?2, 'check', ?3, ?4, ?5, NULL, 0, 1, ?6)",
+            params![
+                run_id,
+                point_id,
+                reason,
+                item_key,
+                i64::from(started_version),
+                now,
+            ],
+        )?;
+    }
+
+    Ok(outcome)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn record_check_result(
     conn: &mut Connection,
@@ -329,113 +688,35 @@ pub fn record_check_result(
     good_word: &str,
     now: &str,
 ) -> Result<CheckOutcome> {
+    let checked_by_kind = match (policy, checker) {
+        (WhoMayCheck::PersonOnly, None) => CheckedByKind::NotCheckedBySecondAi,
+        (WhoMayCheck::AnyFreshStart | WhoMayCheck::OtherConversation, Some(_)) => {
+            CheckedByKind::SameModelFreshStart
+        }
+        (WhoMayCheck::OtherModel | WhoMayCheck::OtherProvider, Some(_)) => {
+            CheckedByKind::AnotherModel
+        }
+        _ => CheckedByKind::NotCheckedBySecondAi,
+    };
     global_run_locks().with_lock(run_id, || {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        let wants_pass = verdict == good_word;
-        if wants_pass {
-            if !diff_available || started_digest.trim().is_empty() || live_digest.trim().is_empty()
-            {
-                return Ok(CheckOutcome::VoidedMissingEvidence);
-            }
-            if live_version != started_version || live_digest != started_digest {
-                return Ok(CheckOutcome::VoidedContentChanged);
-            }
-            let Some(cand) = checker else {
-                return Ok(CheckOutcome::RefusedIneligibleChecker {
-                    reason: "missing checker identity",
-                });
-            };
-            if let CheckerEligibility::Refused { reason } =
-                evaluate_checker(&tx, run_id, item_key, started_version, policy, cand)?
-            {
-                return Ok(CheckOutcome::RefusedIneligibleChecker { reason });
-            }
-        } else if live_version != started_version
-            || (!started_digest.trim().is_empty()
-                && !live_digest.trim().is_empty()
-                && live_digest != started_digest)
-        {
-            return Ok(CheckOutcome::VoidedContentChanged);
-        }
-
-        let (mut status, mut outcome) = if wants_pass {
-            ("passed", CheckOutcome::RecordedPassed)
-        } else if verdict == "not_allowed" || verdict == "left_out" {
-            ("not_done", CheckOutcome::RecordedLeftOutOrNotAllowed)
-        } else {
-            ("not_good", CheckOutcome::RecordedNotGood)
-        };
-
-        // Preserve a previous failed (`not_good`) verdict on the same version when a later try is
-        // `not_allowed` or `left_out`: a failed check stays failed even if later disallowed.
-        let existing: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT checked_version, status FROM blocks_v1_check_results
-                 WHERE run_id = ?1 AND item_key = ?2 AND check_step_id = ?3",
-                params![run_id, item_key, check_step_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((prev_ver, prev_status)) = existing {
-            if i64::from(started_version) < prev_ver {
-                return Ok(CheckOutcome::VoidedContentChanged);
-            }
-            if prev_ver == i64::from(started_version)
-                && prev_status == "not_good"
-                && status == "not_done"
-            {
-                status = "not_good";
-                outcome = CheckOutcome::RecordedNotGood;
-            }
-        }
-
-        tx.execute(
-            "INSERT OR REPLACE INTO blocks_v1_check_results (
-                run_id, item_key, check_step_id, checked_version, status,
-                checker_conversation_id, recorded_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                run_id,
-                item_key,
-                check_step_id,
-                i64::from(started_version),
-                status,
-                checker.map(|c| c.conversation_id.as_str()),
-                now,
-            ],
+        let outcome = record_check_result_in_tx(
+            &tx,
+            run_id,
+            item_key,
+            check_step_id,
+            policy,
+            checker,
+            checked_by_kind,
+            diff_available,
+            started_version,
+            started_digest,
+            live_version,
+            live_digest,
+            verdict,
+            good_word,
+            now,
         )?;
-
-        let point_id = format!("check:{item_key}:{check_step_id}");
-        if status == "passed" {
-            tx.execute(
-                "UPDATE blocks_v1_open_points
-                 SET subject_version = ?3, settled_for_version = ?3
-                 WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
-                params![run_id, point_id, i64::from(started_version)],
-            )?;
-        } else {
-            let reason = if status == "not_good" {
-                format!("check `{check_step_id}` did not pass on `{item_key}`")
-            } else {
-                format!("check `{check_step_id}` was not done on `{item_key}`")
-            };
-            tx.execute(
-                "INSERT OR REPLACE INTO blocks_v1_open_points (
-                    run_id, point_id, kind, reason, subject_key, subject_version,
-                    settled_for_version, settled_for_good, showable, created_at
-                ) VALUES (?1, ?2, 'check', ?3, ?4, ?5, NULL, 0, 1, ?6)",
-                params![
-                    run_id,
-                    point_id,
-                    reason,
-                    item_key,
-                    i64::from(started_version),
-                    now,
-                ],
-            )?;
-        }
-
         tx.commit()?;
         Ok(outcome)
     })
