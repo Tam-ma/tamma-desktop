@@ -296,11 +296,20 @@ pub async fn dispatch(
                     "Tamma AI server is not configured for blocks.v1",
                 )
             })?;
-        // U6: read-only lookup for an existing pending start for `(work_key, flow)` so a second
-        // press reuses its exact saved `run_id` and request payload WITHOUT pre-recording a new
-        // start before `BlocksV1RunLoop::start_run` checks `was_ever_sent`.
+        // U6 & Z5: read-only lookup for an existing pending start for `(work_key, flow)` scoped
+        // to the active signed-in account so a second account never adopts the first account's
+        // pending `run_id` and `inputs`.
+        let signed_in_account = state
+            .brain
+            .as_ref()
+            .and_then(|b| b.store().signed_in_identity().ok().flatten())
+            .map(|id| id.user_id);
         let existing_pending = wf
-            .blocks_v1_find_pending_sent_start(&work_key, &flow)
+            .blocks_v1_find_pending_sent_start_for_account(
+                &work_key,
+                &flow,
+                signed_in_account.as_deref(),
+            )
             .map_err(|e| RpcError::new(e.code, e.message))?;
         let req = existing_pending
             .as_ref()
@@ -375,16 +384,27 @@ pub async fn dispatch(
     .map_err(|e| RpcError::new(e.code, e.message))?;
 
     if let Some(run_id) = cancel_run_id {
-        // W7: for `blocks_v1.stop` always cancel after saving; for `blocks_v1.late_no` cancel
-        // ONLY when the daemon actually took back or held the run (never on `no_previous_answer`
-        // or `cannot_take_back_no_or_handover`).
+        // W7 & Z2: for `blocks_v1.stop` always cancel after saving; for `blocks_v1.late_no`
+        // cancel ONLY when the step was directly reverted (`reverted_to_question_with_no`), NEVER
+        // on `held_for_person_decision` because the card offers "Let it finish".
         let should_cancel = method == "blocks_v1.stop"
             || matches!(
                 res.get("outcome").and_then(Value::as_str),
-                Some("held_for_person_decision" | "reverted_to_question_with_no")
+                Some("reverted_to_question_with_no")
             );
         if should_cancel {
             cancel_active_run_on_all_loops(state, &run_id);
+        }
+    } else if method == "blocks_v1.answer" {
+        // Z2: cancel active AI when the person explicitly chooses "Stop it" on a `late_no` card
+        // or "End the run" on any app card.
+        if matches!(
+            res.get("action").and_then(Value::as_str),
+            Some("late_no_stop_it" | "end_the_run")
+        ) {
+            if let Some(run_id) = res.get("run_id").and_then(Value::as_str) {
+                cancel_active_run_on_all_loops(state, run_id);
+            }
         }
     }
 

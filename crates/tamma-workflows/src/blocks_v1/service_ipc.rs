@@ -2941,6 +2941,27 @@ impl Workflows {
                             st.stopped_by_person = true;
                             st.late_no_hold = false;
                             st.pending_report = None;
+                            // Z6: when the run has no server block (e.g. a refused `/runs/start`
+                            // card), end the run locally right away and clear any pending start
+                            // so it stays ended across sweeps.
+                            let has_block = saved_card.block_json.is_some()
+                                || load_run_expectation(&tx, &saved_card.run_id)?
+                                    .and_then(|e| e.current_block_json)
+                                    .is_some();
+                            if !has_block {
+                                st.begun = BegunState::RunAlreadyFinished;
+                                restart_recovery::upsert_local_run_in_tx(
+                                    &tx,
+                                    &saved_card.run_id,
+                                    LocalRunState::Ended,
+                                    &now,
+                                )?;
+                                restart_recovery::clear_sent_start_by_run_id_in_tx(
+                                    &tx,
+                                    &saved_card.run_id,
+                                    &now,
+                                )?;
+                            }
                             one_move::save_state(&tx, &st, &now)?;
                             ("action_applied", 1)
                         }
@@ -4221,6 +4242,11 @@ impl Workflows {
                             one_move::clear_accepted_report_in_tx(&tx, &exp.run_id, &now)?;
                         }
                         let mut move_st = one_move::load_state(&tx, &exp.run_id)?;
+                        // Z7: a message that arrived during a report that ended the run becomes
+                        // a draft message in the same transaction (never auto-starts a new run).
+                        if let Some(msg) = move_st.pending_message.take() {
+                            move_st.draft_message = Some(msg);
+                        }
                         move_st.begun = BegunState::RunAlreadyFinished;
                         move_st.pending_report = None;
                         move_st.report_in_flight = false;
@@ -4247,6 +4273,26 @@ impl Workflows {
                             &now,
                         )? {
                             Ok(st) => {
+                                // Z7: promote any message held during a report into an open wish
+                                // atomically in the same transaction that saves the server's next
+                                // block so subsequent AI starts are never stranded on
+                                // `pending_message`.
+                                let mut move_st = one_move::load_state(&tx, &exp.run_id)?;
+                                if let Some(msg) = move_st.pending_message.take() {
+                                    let wish_id =
+                                        format!("msg:{}:{}", exp.run_id, uuid::Uuid::new_v4());
+                                    open_wish::record_open_wish_in_tx(
+                                        &tx,
+                                        &exp.run_id,
+                                        &wish_id,
+                                        &msg,
+                                        None,
+                                        false,
+                                        &privs,
+                                        &now,
+                                    )?;
+                                    one_move::save_state(&tx, &move_st, &now)?;
+                                }
                                 restart_recovery::upsert_local_run_in_tx(
                                     &tx,
                                     &exp.run_id,
@@ -4262,6 +4308,21 @@ impl Workflows {
                     } else {
                         if clear_accepted_report {
                             one_move::clear_accepted_report_in_tx(&tx, &exp.run_id, &now)?;
+                        }
+                        let mut move_st = one_move::load_state(&tx, &exp.run_id)?;
+                        if let Some(msg) = move_st.pending_message.take() {
+                            let wish_id = format!("msg:{}:{}", exp.run_id, uuid::Uuid::new_v4());
+                            open_wish::record_open_wish_in_tx(
+                                &tx,
+                                &exp.run_id,
+                                &wish_id,
+                                &msg,
+                                None,
+                                false,
+                                &privs,
+                                &now,
+                            )?;
+                            one_move::save_state(&tx, &move_st, &now)?;
                         }
                         save_run_expectation_in_tx(&tx, exp, &now)?;
                         tx.commit()?;
@@ -4436,6 +4497,13 @@ impl Workflows {
         let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
             let _ = one_move::record_person_stop(conn, run_id, &now)?;
+            // Z6: register the run locally so clicking "End the run" on the broken-form card
+            // succeeds even when `/runs/start` produced the invalid block, and clear any pending
+            // sent start so the caretaker never retries a broken start.
+            if restart_recovery::get_local_run_state(conn, run_id)?.is_none() {
+                restart_recovery::upsert_local_run(conn, run_id, LocalRunState::Open, &now)?;
+            }
+            restart_recovery::clear_sent_start_by_run_id_in_tx(conn, run_id, &now)?;
             let cleaned_reason = safety::scan_and_clean(reason, &privs)
                 .map(|c| c.text)
                 .unwrap_or_else(|_| "The flow block could not be read and the run ended.".to_owned());
@@ -4506,6 +4574,35 @@ impl Workflows {
         self.read(|conn| restart_recovery::find_pending_sent_start(conn, work_key, flow))
     }
 
+    /// Looks up an unresolved sent start for `(work_key, flow)` scoped to `account_id` (Z5) so a
+    /// second signed-in account never adopts the first account's pending `run_id` and `inputs`.
+    pub fn blocks_v1_find_pending_sent_start_for_account(
+        &self,
+        work_key: &str,
+        flow: &str,
+        account_id: Option<&str>,
+    ) -> Result<Option<restart_recovery::PendingSentStart>> {
+        self.read(|conn| {
+            let Some(pending) = restart_recovery::find_pending_sent_start(conn, work_key, flow)?
+            else {
+                return Ok(None);
+            };
+            let owner: Option<String> = conn
+                .query_row(
+                    "SELECT account_id FROM blocks_v1_run_local_meta WHERE run_id = ?1",
+                    params![&pending.run_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if owner.as_deref() == account_id {
+                Ok(Some(pending))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
     /// Lists unresolved sent starts that have not yet reached `blocks_v1_run_recovery` (U6).
     pub fn blocks_v1_list_pending_sent_starts(
         &self,
@@ -4531,6 +4628,11 @@ impl Workflows {
         let now = now_iso();
         let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
+            // Z6: register the run locally so the mismatch card's buttons work even when the
+            // mismatch occurred on `/runs/start`.
+            if restart_recovery::get_local_run_state(conn, run_id)?.is_none() {
+                restart_recovery::upsert_local_run(conn, run_id, LocalRunState::Open, &now)?;
+            }
             persist_where_mismatch_card(
                 conn, run_id, computer, flow, version, reason, block_json, &privs, &now,
             )
@@ -5059,11 +5161,13 @@ impl Workflows {
         let now = now_iso();
         self.with_conn_mut(|conn| {
             ensure_tables(conn)?;
+            // Z5: write-once owner — once an account owns `run_id`, a second account may never
+            // overwrite it.
             conn.execute(
                 "INSERT INTO blocks_v1_run_local_meta (run_id, account_id, updated_at)
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(run_id) DO UPDATE SET
-                     account_id = excluded.account_id,
+                     account_id = COALESCE(blocks_v1_run_local_meta.account_id, excluded.account_id),
                      updated_at = excluded.updated_at",
                 params![run_id, account_id, now],
             )?;
@@ -5098,4 +5202,20 @@ impl Workflows {
             pre_start::has_passed_program_trial(conn, program, program_version)
         })
     }
+}
+
+/// Counts how many times the person clicked `"Choose another AI"` for `run_id` using an
+/// independent read-only connection so pre-start selection can advance to the next ranked account
+/// without deadlocking the workflow write mutex (Y6).
+pub fn count_choose_another_ai_readonly(db_path: &Path, run_id: &str) -> Result<usize> {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM blocks_v1_card_actions
+             WHERE run_id = ?1 AND action = 'choose_another_ai'",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    Ok(count.max(0) as usize)
 }

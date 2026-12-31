@@ -164,6 +164,12 @@ pub trait DriverPort {
     ) -> Option<PreStartInput> {
         self.pre_start_input(run_id, stage)
     }
+    /// Optional transient provider waiting reason (e.g. all eligible accounts exhausted or
+    /// cooling down) populated by `pre_start_input_with_reads` so the driver waits without
+    /// burning a try or showing an untrue card.
+    fn provider_waiting_reason(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
+        None
+    }
     /// Supplies the live work snapshot right after `answer_question` returns (to detect unshown
     /// changes — including files changed from outside — between card display and answer).
     /// Returning `None` (unknown) fails closed and prevents accepting `yes`.
@@ -1695,6 +1701,11 @@ impl<'a> BlockDriver<'a> {
         let Some(mut pre) =
             port.pre_start_input_with_reads(&block.run_id, &cleaned_stage, &review_reads)
         else {
+            if let Some(reason) = port.provider_waiting_reason(&block.run_id, &cleaned_stage) {
+                return Ok(PreparedStepOutcome::Completed(
+                    DriverOutcome::WaitingForProvider { reason },
+                ));
+            }
             return Ok(PreparedStepOutcome::Completed(
                 DriverOutcome::PreStartBlocked(PreStartDecision::ShowStartCard(StartCard::simple(
                     "pre-start facts are unavailable for this AI step".to_owned(),
@@ -1703,6 +1714,13 @@ impl<'a> BlockDriver<'a> {
                 ))),
             ));
         };
+        if pre.account_id.is_none() {
+            if let Some(reason) = port.provider_waiting_reason(&block.run_id, &cleaned_stage) {
+                return Ok(PreparedStepOutcome::Completed(
+                    DriverOutcome::WaitingForProvider { reason },
+                ));
+            }
+        }
         pre.step_id = canonical_step.clone();
 
         let all_words =
@@ -2836,6 +2854,11 @@ impl<'a> BlockDriver<'a> {
                 let Some(mut pre) =
                     port.pre_start_input_with_reads(&block.run_id, &cleaned_stage, &review_reads)
                 else {
+                    if let Some(reason) =
+                        port.provider_waiting_reason(&block.run_id, &cleaned_stage)
+                    {
+                        return Ok(DriverOutcome::WaitingForProvider { reason });
+                    }
                     return Ok(DriverOutcome::PreStartBlocked(
                         PreStartDecision::ShowStartCard(StartCard::simple(
                             "pre-start facts are unavailable for this AI step".to_owned(),
@@ -2844,6 +2867,13 @@ impl<'a> BlockDriver<'a> {
                         )),
                     ));
                 };
+                if pre.account_id.is_none() {
+                    if let Some(reason) =
+                        port.provider_waiting_reason(&block.run_id, &cleaned_stage)
+                    {
+                        return Ok(DriverOutcome::WaitingForProvider { reason });
+                    }
+                }
                 pre.step_id = canonical_step.clone();
 
                 // Load ALL recorded person's words newest-first with question & choice context
