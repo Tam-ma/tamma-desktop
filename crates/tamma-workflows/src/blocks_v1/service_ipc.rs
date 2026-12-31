@@ -141,6 +141,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             run_id TEXT PRIMARY KEY,
             project_id TEXT,
             run_folder TEXT,
+            account_id TEXT,
             updated_at TEXT NOT NULL
         );",
     )?;
@@ -195,6 +196,20 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
         if !base_cols.contains(col) {
             conn.execute(ddl, [])?;
         }
+    }
+    let mut meta_cols = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(blocks_v1_run_local_meta)")?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in cols {
+            meta_cols.insert(col?);
+        }
+    }
+    if !meta_cols.contains("account_id") {
+        conn.execute(
+            "ALTER TABLE blocks_v1_run_local_meta ADD COLUMN account_id TEXT",
+            [],
+        )?;
     }
     Ok(())
 }
@@ -1211,6 +1226,21 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
             Ok(bytes) => {
                 ver_sum = ver_sum.saturating_add(1);
                 let sha = safety::sha256_hex(&bytes);
+
+                // W5 / V3: compare raw fingerprints FIRST before cleaning or UTF-8 checks so an
+                // untouched project file with a zero byte or unclosed PEM header never blocks
+                // every `yes` button!
+                if let Some(base) = &baseline {
+                    if base.existed && base.raw_sha256.as_deref() == Some(sha.as_str()) {
+                        digest_input.push_str("file:");
+                        digest_input.push_str(file_path);
+                        digest_input.push_str(":unchanged:");
+                        digest_input.push_str(&sha);
+                        digest_input.push('\n');
+                        continue;
+                    }
+                }
+
                 match std::str::from_utf8(&bytes) {
                     Ok(text) => {
                         let Ok(cleaned_text_res) = safety::scan_and_clean(text, private_values)
@@ -1223,14 +1253,6 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                         digest_input.push_str(":text:");
                         digest_input.push_str(&sha);
                         digest_input.push('\n');
-
-                        // V3: compare raw fingerprints first; unchanged files are never falsely
-                        // labelled "changed" and are omitted from the changed-files list.
-                        if let Some(base) = &baseline {
-                            if base.existed && base.raw_sha256.as_deref() == Some(sha.as_str()) {
-                                continue;
-                            }
-                        }
 
                         let (file_state, diff_text, summary_opt) = match &baseline {
                             Some(base) if !base.existed => {
@@ -2851,12 +2873,15 @@ impl Workflows {
                 } else {
                     None
                 };
-                // Item 9: `ReportKept426` and `CannotAskNow` runs are still open — `EndTheRun`
-                // ALWAYS works (and `LookAgain`/`TryAgain` work on them too). Only `Ended`,
-                // missing run, or an already-recorded stop is terminal.
-                let is_terminal = matches!(local_state, None | Some(LocalRunState::Ended))
-                    || move_state.stopped_by_person
-                    || move_state.late_no_stop_pressed;
+                // Item 9 / X3: `ReportKept426` and `CannotAskNow` runs are still open — `EndTheRun`
+                // ALWAYS works (and `LookAgain`/`TryAgain` work on them too). `broken_form_ended`
+                // also allows `"end_the_run"` to acknowledge and close the card.
+                let is_broken_form_ack = saved_card.card_kind == "broken_form_ended"
+                    && app_action_preview == Some(AppCardAction::EndTheRun);
+                let is_terminal = !is_broken_form_ack
+                    && (matches!(local_state, None | Some(LocalRunState::Ended))
+                        || move_state.stopped_by_person
+                        || move_state.late_no_stop_pressed);
                 let allowed_on_degraded_open = matches!(
                     app_action_preview,
                     Some(
@@ -4332,15 +4357,39 @@ impl Workflows {
             let cleaned_reason = safety::scan_and_clean(reason, &privs)
                 .map(|c| c.text)
                 .unwrap_or_else(|_| "The server refused this step.".to_owned());
+            // X3: ensure the run is registered locally so `"try_again"` and `"end_the_run"` on
+            // the refusal card work even if the server refused `/runs/start`.
+            if restart_recovery::get_local_run_state(conn, run_id)?.is_none() {
+                restart_recovery::upsert_local_run(conn, run_id, LocalRunState::Open, &now)?;
+            }
             let card_id = format!("app:{run_id}:run_refused:{}", uuid::Uuid::new_v4());
+            // X3: only offer `"try_again"` when the run already has a block to resume; a refused
+            // `/runs/start` has no block, so offer only `"end_the_run"` (never a dead button).
+            let mut buttons = Vec::new();
+            if block_json.is_some() {
+                buttons.push(json!({
+                    "id": "try_again",
+                    "label": "Try again",
+                    "app_word": "Try again",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none"
+                }));
+            }
+            buttons.push(json!({
+                "id": "end_the_run",
+                "label": "End the run",
+                "app_word": "End the run",
+                "is_yes": false,
+                "is_no": true,
+                "takes_words": "none"
+            }));
             let display = json!({
                 "card_kind": "run_refused",
                 "title": "Run refused",
+                "status_line": cleaned_reason,
                 "reason": cleaned_reason,
-                "buttons": [
-                    { "id": "try_again", "label": "Try again", "app_word": "Try again", "is_yes": false, "is_no": false, "takes_words": "none" },
-                    { "id": "end_the_run", "label": "End the run", "app_word": "End the run", "is_yes": false, "is_no": true, "takes_words": "none" }
-                ]
+                "buttons": buttons
             });
             persist_open_card_on_conn(
                 conn,
@@ -4389,6 +4438,7 @@ impl Workflows {
             let display = json!({
                 "card_kind": "broken_form_ended",
                 "title": "Run stopped (invalid flow block)",
+                "status_line": cleaned_reason,
                 "reason": cleaned_reason,
                 "buttons": [
                     { "id": "end_the_run", "label": "End the run", "app_word": "End the run", "is_yes": false, "is_no": true, "takes_words": "none" }
@@ -4865,9 +4915,13 @@ impl Workflows {
         self.with_conn_mut(|conn| {
             ensure_tables(conn)?;
             conn.execute(
-                "INSERT OR REPLACE INTO blocks_v1_run_local_meta (
+                "INSERT INTO blocks_v1_run_local_meta (
                     run_id, project_id, run_folder, updated_at
-                ) VALUES (?1, ?2, ?3, ?4)",
+                ) VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    project_id = COALESCE(excluded.project_id, project_id),
+                    run_folder = COALESCE(excluded.run_folder, run_folder),
+                    updated_at = excluded.updated_at",
                 params![run_id, project_id, run_folder, now],
             )?;
             Ok(())
@@ -4922,6 +4976,56 @@ impl Workflows {
         self.with_conn_mut(|conn| {
             ensure_tables(conn)?;
             pre_start::has_any_program_trial(conn, program, program_version)
+        })
+    }
+
+    /// Returns `Some(card_id)` when `run_id` currently has an unanswered open card (X1/X2).
+    pub fn blocks_v1_unanswered_open_card_id(&self, run_id: &str) -> Result<Option<String>> {
+        self.with_conn_mut(|conn| {
+            ensure_tables(conn)?;
+            let cid = conn
+                .query_row(
+                    "SELECT card_id FROM blocks_v1_open_cards
+                     WHERE run_id = ?1 AND answered = 0
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![run_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(cid)
+        })
+    }
+
+    /// Saves the Brain account ID that owns `run_id` in local-only `blocks_v1_run_local_meta` (X4).
+    pub fn blocks_v1_save_run_account(&self, run_id: &str, account_id: &str) -> Result<()> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            ensure_tables(conn)?;
+            conn.execute(
+                "INSERT INTO blocks_v1_run_local_meta (run_id, account_id, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(run_id) DO UPDATE SET
+                     account_id = excluded.account_id,
+                     updated_at = excluded.updated_at",
+                params![run_id, account_id, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Loads the Brain account ID that owns `run_id`, if recorded (X4).
+    pub fn blocks_v1_load_run_account(&self, run_id: &str) -> Result<Option<String>> {
+        self.with_conn_mut(|conn| {
+            ensure_tables(conn)?;
+            let acc = conn
+                .query_row(
+                    "SELECT account_id FROM blocks_v1_run_local_meta WHERE run_id = ?1",
+                    params![run_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(acc)
         })
     }
 

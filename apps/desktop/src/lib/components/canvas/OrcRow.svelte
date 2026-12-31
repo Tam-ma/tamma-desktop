@@ -155,6 +155,7 @@
         not_made_steps?: string[];
         open_points?: { point_id: string; kind: string; reason?: string; showable?: boolean }[];
         partial_steps?: string[];
+        reason?: string;
       };
     };
     if (typeof c.card_id !== "string") return null;
@@ -251,7 +252,8 @@
                 f.state === "new" ||
                 f.state === "changed" ||
                 f.state === "deleted" ||
-                f.state === "binary"
+                f.state === "binary" ||
+                f.state === "earlier_state_unknown"
                   ? f.state
                   : "changed";
               return {
@@ -272,7 +274,10 @@
         (typeof display.title === "string" && display.title) ||
         c.question_id ||
         "",
-      statusLine: typeof display.status_line === "string" ? display.status_line : "",
+      statusLine:
+        (typeof display.status_line === "string" && display.status_line) ||
+        (typeof display.reason === "string" && display.reason) ||
+        "",
       ...(typeof display.more === "string" ? { more: display.more } : {}),
       ...(mappedWorkItems.length > 0 ? { workItems: mappedWorkItems } : {}),
       ...(mappedChangedFiles.length > 0 ? { changedFiles: mappedChangedFiles } : {}),
@@ -351,7 +356,9 @@
         res?.status === "accepted" ||
         res?.status === "action_applied" ||
         res?.status === "action_queued" ||
-        res?.status === "void_reask"
+        res?.status === "void_reask" ||
+        res?.status === "already_answered" ||
+        res?.status === "unknown_card"
       ) {
         await refreshBlocksV1OpenCard(runId, true);
       }

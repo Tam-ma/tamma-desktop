@@ -66,11 +66,13 @@ fn shared_run_loop(
     wf: Arc<tamma_workflows::Workflows>,
     base_url: String,
 ) -> Result<Arc<crate::blocks_v1_loop::BlocksV1RunLoop>, RpcError> {
+    let active_account = state.brain.as_ref().and_then(|b| b.signed_in_identity());
     let mut map = state
         .blocks_v1_loops
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if let Some(existing) = map.get(&base_url) {
+        existing.set_active_account_id(active_account);
         return Ok(existing.clone());
     }
     let mut client = tamma_brain_client::blocks_v1::BlocksV1Client::new(
@@ -87,6 +89,7 @@ fn shared_run_loop(
         });
     }
     let run_loop = Arc::new(crate::blocks_v1_loop::BlocksV1RunLoop::new(wf, client));
+    run_loop.set_active_account_id(active_account);
     map.insert(base_url, run_loop.clone());
     Ok(run_loop)
 }
@@ -281,16 +284,12 @@ pub async fn dispatch(
         let mut inputs = params.get("inputs").cloned().unwrap_or_else(|| json!({}));
         let (local_project_id, local_run_folder) =
             crate::blocks_v1_loop::extract_and_strip_local_meta(&params, &mut inputs);
-        let base_url = params
-            .get("server_url")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| {
-                state
-                    .brain
-                    .as_ref()
-                    .and_then(|b| b.store().settings().ok().map(|s| s.brain_url))
-            })
+        // X6: always send the seat token ONLY to the Brain server configured in `state.brain`
+        // (never accept a caller-supplied `server_url` override).
+        let base_url = state
+            .brain
+            .as_ref()
+            .and_then(|b| b.store().settings().ok().map(|s| s.brain_url))
             .ok_or_else(|| {
                 RpcError::new(
                     ErrorCode::InvalidRequest,
@@ -346,13 +345,17 @@ pub async fn dispatch(
     }
     let method_owned = method.to_owned();
     let params = raw.unwrap_or_else(|| json!({}));
-    // U2: on Stop, cancel any live AI step IMMEDIATELY without waiting on SQLite or the run lock.
-    if method == "blocks_v1.stop" {
-        if let Some(run_id) = params.get("run_id").and_then(Value::as_str) {
-            cancel_active_run_on_all_loops(state, run_id);
-        }
-    }
+    let cancel_run_id = if matches!(method, "blocks_v1.stop" | "blocks_v1.late_no") {
+        params
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        None
+    };
     let wf_for_drive = wf.clone();
+    // W7: persist Stop / Late-No in SQLite FIRST, then cancel any live AI step so no in-flight
+    // tick can read the old unstopped state and launch an AI after cancellation.
     let res = tokio::task::spawn_blocking(move || match method_owned.as_str() {
         "blocks_v1.start" => wf.blocks_v1_start(params),
         "blocks_v1.answer" => wf.blocks_v1_answer(params),
@@ -371,12 +374,26 @@ pub async fn dispatch(
     .map_err(|e| RpcError::new(ErrorCode::Internal, format!("blocks_v1 worker failed: {e}")))?
     .map_err(|e| RpcError::new(e.code, e.message))?;
 
+    if let Some(run_id) = cancel_run_id {
+        // W7: for `blocks_v1.stop` always cancel after saving; for `blocks_v1.late_no` cancel
+        // ONLY when the daemon actually took back or held the run (never on `no_previous_answer`
+        // or `cannot_take_back_no_or_handover`).
+        let should_cancel = method == "blocks_v1.stop"
+            || matches!(
+                res.get("outcome").and_then(Value::as_str),
+                Some("held_for_person_decision" | "reverted_to_question_with_no")
+            );
+        if should_cancel {
+            cancel_active_run_on_all_loops(state, &run_id);
+        }
+    }
+
     // When `SUPPORTED_BLOCKS_V1_PIECE >= 1`, wake the shared run loop after person answers,
-    // stop, or late-no so the run continues driving automatically.
+    // messages (W6), stop, or late-no so the run continues driving automatically.
     if is_piece_enabled(SUPPORTED_BLOCKS_V1_PIECE)
         && matches!(
             method,
-            "blocks_v1.answer" | "blocks_v1.stop" | "blocks_v1.late_no"
+            "blocks_v1.answer" | "blocks_v1.message" | "blocks_v1.stop" | "blocks_v1.late_no"
         )
     {
         if let Some(run_id) = res.get("run_id").and_then(Value::as_str) {

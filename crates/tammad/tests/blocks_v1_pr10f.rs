@@ -557,14 +557,24 @@ async fn u4_restart_verifies_saved_pid_and_start_time_before_continuing() {
     assert_eq!(oc1["card"]["card_kind"], "old_ai_running");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    // 2. OS reports `Seen::Unknown` -> still fail closed!
+    // 2. OS reports `Seen::Unknown` -> clicking "Look again" still fails closed!
+    let oc1_id = oc1["card"]["card_id"].as_str().unwrap().to_owned();
+    wf.blocks_v1_answer(json!({ "card_id": oc1_id, "button_id": "look_again" }))
+        .unwrap();
     proc_ctrl.set(42_424, Seen::Unknown);
     let out2 = run_loop.tick_run(run_id, &mut port, false).await.unwrap();
     assert!(matches!(out2, LoopTickOutcome::WaitingForCard { .. }));
+    let oc2 = wf
+        .blocks_v1_get_open_card(json!({ "run_id": run_id }))
+        .unwrap();
+    assert_eq!(oc2["card"]["card_kind"], "old_ai_running");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     // 3. PID reused by a NEW process (`Seen::Alive(99_999) != 99_001`) -> old AI is confirmed
     // gone! Clicking "Look again" (next tick) proceeds and runs the step!
+    let oc2_id = oc2["card"]["card_id"].as_str().unwrap().to_owned();
+    wf.blocks_v1_answer(json!({ "card_id": oc2_id, "button_id": "look_again" }))
+        .unwrap();
     proc_ctrl.set(42_424, Seen::Alive(99_999));
     let out3 = run_loop.tick_run(run_id, &mut port, false).await.unwrap();
     assert!(

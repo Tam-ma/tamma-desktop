@@ -219,6 +219,8 @@ pub enum DriverOutcome {
     /// A `task` failed or lacked a required document, but retry budget remains -> stay on
     /// `stage_id` and retry.
     StepRetryScheduled { stage_id: String, try_count: u32 },
+    /// Transient provider/network/quota/sign-out condition: wait without burning a failed try (W11).
+    WaitingForProvider { reason: String },
     /// A `task` exhausted its retry cap -> show the app's own failed-step card with the last
     /// cleaned failure reason.
     NeedsFailedStepCard {
@@ -1635,21 +1637,12 @@ impl<'a> BlockDriver<'a> {
         private_values: &[String],
         now: &str,
     ) -> Result<DriverOutcome> {
+        // W6: only Stop, active late-no hold, or an already-finished run discards a late AI
+        // result. A person message arriving during an AI step is an open wish and NEVER throws
+        // finished work away.
         let move_st = super::one_move::load_state(self.conn, &prepared.run_id)?;
-        let current_open_wishes: usize = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM blocks_v1_wishes
-                 WHERE run_id = ?1 AND task_settled = 0",
-                params![&prepared.run_id],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            .max(0) as usize;
         if move_st.stopped_by_person
             || move_st.late_no_hold
-            || move_st.pending_message.is_some()
-            || current_open_wishes > prepared.open_wish_count_at_start
             || matches!(
                 move_st.begun,
                 super::one_move::BegunState::RunAlreadyFinished
@@ -1658,8 +1651,7 @@ impl<'a> BlockDriver<'a> {
             let _ = super::pre_start::mark_ai_start_finished(self.conn, &prepared.start_id, now);
             return Ok(DriverOutcome::ResultIgnoredAfterWithdrawal {
                 saved_artifacts_summary: Some(
-                    "run was stopped or received a person event while the AI was running"
-                        .to_owned(),
+                    "run was stopped or held by late-no while the AI was running".to_owned(),
                 ),
             });
         }
@@ -1843,6 +1835,9 @@ impl<'a> BlockDriver<'a> {
                         try_count,
                     })
                 }
+            }
+            RunnerStepOutcome::WaitingForProvider { reason } => {
+                Ok(DriverOutcome::WaitingForProvider { reason })
             }
             RunnerStepOutcome::StepRetryOrFailedCard {
                 try_count,
@@ -2926,6 +2921,9 @@ impl<'a> BlockDriver<'a> {
                                 try_count,
                             })
                         }
+                    }
+                    RunnerStepOutcome::WaitingForProvider { reason } => {
+                        Ok(DriverOutcome::WaitingForProvider { reason })
                     }
                     RunnerStepOutcome::StepRetryOrFailedCard {
                         try_count,
