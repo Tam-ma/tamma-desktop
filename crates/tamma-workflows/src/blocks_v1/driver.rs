@@ -202,6 +202,12 @@ pub trait DriverPort {
     ) -> Option<(String, String, super::who_checks::CheckedByKind)> {
         None
     }
+    /// Optional truthful reason explaining why no AI account can be used for this step (e.g.
+    /// no connected accounts, empty role ranking, or all ranked accounts signed out/disabled)
+    /// and where to change it (CC13).
+    fn no_ai_usable_reason(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
+        None
+    }
     /// Supplies the live work snapshot right after `answer_question` returns (to detect unshown
     /// changes — including files changed from outside — between card display and answer).
     /// Returning `None` (unknown) fails closed and prevents accepting `yes`.
@@ -1779,6 +1785,13 @@ impl<'a> BlockDriver<'a> {
                     DriverOutcome::WaitingForProvider { reason },
                 ));
             }
+            if let Some(reason) = port.no_ai_usable_reason(&block.run_id, &cleaned_stage) {
+                return Ok(PreparedStepOutcome::Completed(
+                    DriverOutcome::PreStartBlocked(PreStartDecision::ShowStartCard(
+                        StartCard::simple(reason, vec![StartCardButton::EndTheRun], true),
+                    )),
+                ));
+            }
         }
         pre.step_id = canonical_step.clone();
 
@@ -3118,6 +3131,15 @@ impl<'a> BlockDriver<'a> {
                         port.provider_waiting_reason(&block.run_id, &cleaned_stage)
                     {
                         return Ok(DriverOutcome::WaitingForProvider { reason });
+                    }
+                    if let Some(reason) = port.no_ai_usable_reason(&block.run_id, &cleaned_stage) {
+                        return Ok(DriverOutcome::PreStartBlocked(
+                            PreStartDecision::ShowStartCard(StartCard::simple(
+                                reason,
+                                vec![StartCardButton::EndTheRun],
+                                true,
+                            )),
+                        ));
                     }
                 }
                 pre.step_id = canonical_step.clone();

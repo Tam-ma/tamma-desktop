@@ -72,6 +72,9 @@ pub trait StepExecutor: Send + std::fmt::Debug {
     )> {
         None
     }
+    fn no_ai_usable_reason(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
+        None
+    }
     fn work_is_showable(&mut self, _run_id: &str, _stage: &Value) -> bool {
         true
     }
@@ -293,6 +296,13 @@ impl DriverPort for DaemonDriverPort {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .selected_checker_info(run_id, stage)
+    }
+
+    fn no_ai_usable_reason(&mut self, run_id: &str, stage: &Value) -> Option<String> {
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .no_ai_usable_reason(run_id, stage)
     }
 
     fn live_work_snapshot(&mut self, run_id: &str, stage: &Value) -> Option<LiveWorkSnapshot> {
