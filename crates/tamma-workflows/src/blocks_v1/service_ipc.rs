@@ -4928,6 +4928,19 @@ impl Workflows {
         })
     }
 
+    /// Returns whether `(program, program_version)` has any recorded contract trial (passing or
+    /// failed) so automatic trial registration never overwrites a failed trial (W9).
+    pub fn blocks_v1_has_any_program_trial(
+        &self,
+        program: &str,
+        program_version: &str,
+    ) -> Result<bool> {
+        self.with_conn_mut(|conn| {
+            ensure_tables(conn)?;
+            pre_start::has_any_program_trial(conn, program, program_version)
+        })
+    }
+
     /// Returns whether `(program, program_version)` has a passing contract trial on record (W9).
     pub fn blocks_v1_has_passed_program_trial(
         &self,

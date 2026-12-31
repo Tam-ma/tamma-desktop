@@ -88,8 +88,8 @@ pub fn ensure_verified_program_trials_recorded(wf: &Workflows, hub: &ProviderHub
             continue;
         }
         if wf
-            .blocks_v1_has_passed_program_trial(driver, &version)
-            .unwrap_or(false)
+            .blocks_v1_has_any_program_trial(driver, &version)
+            .unwrap_or(true)
         {
             continue;
         }
@@ -243,40 +243,157 @@ impl BlocksV1StepApprovalHandler {
             return false;
         }
         if self.resolved.allow_git_read && tokens[0] == "git" {
-            // Reject global git flags that redirect repos/config or write files.
-            if tokens.iter().any(|t| {
-                matches!(
-                    *t,
-                    "-c" | "-C" | "--git-dir" | "--work-tree" | "-o" | "--ext-diff"
-                ) || t.starts_with("--git-dir=")
-                    || t.starts_with("--work-tree=")
-                    || t.starts_with("--output=")
-                    || t.starts_with("--output")
-            }) {
-                return false;
-            }
-            return match tokens.get(1).copied() {
-                Some(
-                    "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "describe",
-                ) => true,
-                // `git branch` and `git tag` are read-only ONLY when listing (no create/delete/rename).
-                Some("branch") => tokens[2..].iter().all(|a| {
-                    matches!(
-                        *a,
-                        "--list"
-                            | "-l"
-                            | "-a"
-                            | "--all"
-                            | "-r"
-                            | "--remotes"
-                            | "--show-current"
-                            | "-v"
-                            | "-vv"
+            let sub = match tokens.get(1).copied() {
+                Some(s) => s,
+                None => return false,
+            };
+            let args = &tokens[2..];
+            // Strict per-subcommand flag allowlist: reject any unknown `-*` option so mutating or
+            // file-writing flags (`-c`, `--output`, `--ext-diff`, `--no-index`, etc.) can never pass.
+            let is_safe_arg = |a: &str, allowed_flags: &[&str], allow_positionals: bool| -> bool {
+                if a == "--" {
+                    return allow_positionals;
+                }
+                if a.starts_with('-') {
+                    if allowed_flags.contains(&a) {
+                        return true;
+                    }
+                    if allowed_flags.contains(&"-n")
+                        && a.strip_prefix("-n")
+                            .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+                allow_positionals && !a.is_empty()
+            };
+            return match sub {
+                "status" => args.iter().all(|a| {
+                    is_safe_arg(
+                        a,
+                        &[
+                            "-s",
+                            "--short",
+                            "--porcelain",
+                            "-b",
+                            "--branch",
+                            "-u",
+                            "--untracked-files=all",
+                            "--untracked-files=no",
+                            "--untracked-files=normal",
+                        ],
+                        true,
                     )
                 }),
-                Some("tag") => tokens[2..]
+                "diff" => args.iter().all(|a| {
+                    is_safe_arg(
+                        a,
+                        &[
+                            "--stat",
+                            "--name-only",
+                            "--name-status",
+                            "--cached",
+                            "--staged",
+                            "--no-color",
+                            "--unified=0",
+                            "--unified=3",
+                            "-U0",
+                            "-U3",
+                            "-w",
+                            "--ignore-all-space",
+                        ],
+                        true,
+                    )
+                }),
+                "log" => args.iter().all(|a| {
+                    is_safe_arg(
+                        a,
+                        &[
+                            "--oneline",
+                            "--stat",
+                            "--name-only",
+                            "--name-status",
+                            "--no-merges",
+                            "--graph",
+                            "--decorate",
+                            "-n",
+                            "--no-color",
+                        ],
+                        true,
+                    )
+                }),
+                "show" => args.iter().all(|a| {
+                    is_safe_arg(
+                        a,
+                        &[
+                            "--stat",
+                            "--name-only",
+                            "--name-status",
+                            "--no-patch",
+                            "-s",
+                            "--no-color",
+                        ],
+                        true,
+                    )
+                }),
+                "rev-parse" => args.iter().all(|a| {
+                    is_safe_arg(
+                        a,
+                        &[
+                            "--short",
+                            "--abbrev-ref",
+                            "--show-toplevel",
+                            "--is-inside-work-tree",
+                            "--verify",
+                        ],
+                        true,
+                    )
+                }),
+                "ls-files" => args.iter().all(|a| {
+                    is_safe_arg(
+                        a,
+                        &[
+                            "-c",
+                            "--cached",
+                            "-o",
+                            "--others",
+                            "--exclude-standard",
+                            "-m",
+                            "--modified",
+                            "-d",
+                            "--deleted",
+                        ],
+                        true,
+                    )
+                }),
+                "describe" => args.iter().all(|a| {
+                    is_safe_arg(
+                        a,
+                        &["--tags", "--always", "--abbrev=0", "--dirty", "--long"],
+                        true,
+                    )
+                }),
+                "branch" => args.iter().all(|a| {
+                    is_safe_arg(
+                        a,
+                        &[
+                            "--list",
+                            "-l",
+                            "-a",
+                            "--all",
+                            "-r",
+                            "--remotes",
+                            "--show-current",
+                            "-v",
+                            "-vv",
+                        ],
+                        false,
+                    )
+                }),
+                "tag" => args
                     .iter()
-                    .all(|a| matches!(*a, "--list" | "-l" | "-n")),
+                    .all(|a| is_safe_arg(a, &["--list", "-l", "-n"], false)),
                 _ => false,
             };
         }

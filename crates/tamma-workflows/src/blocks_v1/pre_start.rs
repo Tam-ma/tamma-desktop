@@ -230,6 +230,26 @@ pub fn record_program_trial(
     Ok(())
 }
 
+/// Returns whether `(program, program_version)` has any recorded trial (passing or failed) (W9).
+pub fn has_any_program_trial(
+    conn: &Connection,
+    program: &str,
+    program_version: &str,
+) -> Result<bool> {
+    let prog = program.trim();
+    let ver = program_version.trim();
+    if prog.is_empty() || ver.is_empty() || ver == "unknown" {
+        return Ok(false);
+    }
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM blocks_v1_program_trials
+         WHERE program = ?1 AND program_version = ?2",
+        params![prog, ver],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
 /// Returns whether `(program, program_version)` has a passing contract trial on record (W9).
 pub fn has_passed_program_trial(
     conn: &Connection,
