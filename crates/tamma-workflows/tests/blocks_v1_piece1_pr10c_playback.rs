@@ -1815,8 +1815,10 @@ fn piece1_pr10c_r4_through_r8_end_to_end() {
                 }],
             })
             .unwrap();
-        let bin_card = wf.blocks_v1_get_open_card(run_id).unwrap().unwrap();
-        let has_binary = bin_card["card_display_json"]["changed_files"]
+        let bin_card = wf
+            .blocks_v1_get_open_card(json!({ "run_id": run_id }))
+            .unwrap();
+        let has_binary = bin_card["card"]["display"]["changed_files"]
             .as_array()
             .into_iter()
             .flatten()
