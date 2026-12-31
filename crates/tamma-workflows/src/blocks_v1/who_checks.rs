@@ -121,7 +121,7 @@ pub fn compute_subject_version_key(
         for saved in safety::list_all_latest_versions_oldest_first(conn, run_id)? {
             parts.push(format!(
                 "{}:v{}:{}",
-                saved.step_id, saved.version, saved.digest
+                saved.step_id, saved.version, saved.sha256
             ));
         }
     } else {
@@ -133,7 +133,7 @@ pub fn compute_subject_version_key(
             let found = safety::latest_version(conn, run_id, &step)?
                 .or(safety::latest_version(conn, run_id, bare)?);
             if let Some(saved) = found {
-                parts.push(format!("{step}:v{}:{}", saved.version, saved.digest));
+                parts.push(format!("{step}:v{}:{}", saved.version, saved.sha256));
             } else {
                 parts.push(format!("{step}:v0"));
             }

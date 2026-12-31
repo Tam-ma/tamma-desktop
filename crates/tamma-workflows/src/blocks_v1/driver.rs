@@ -1899,7 +1899,7 @@ impl<'a> BlockDriver<'a> {
                                 check_started_subjects.push((
                                     saved.step_id,
                                     saved.version,
-                                    saved.digest,
+                                    saved.sha256,
                                 ));
                             }
                         }
@@ -1918,7 +1918,7 @@ impl<'a> BlockDriver<'a> {
                                 check_started_subjects.push((
                                     saved.step_id,
                                     saved.version,
-                                    saved.digest,
+                                    saved.sha256,
                                 ));
                             }
                         }
@@ -2032,7 +2032,7 @@ impl<'a> BlockDriver<'a> {
             for (item_key, started_ver, started_digest) in check_started_subjects {
                 let live = safety::latest_version(tx, run_id, item_key)?;
                 let (live_ver, live_digest) = live
-                    .map(|s| (s.version, s.digest))
+                    .map(|s| (s.version, s.sha256))
                     .unwrap_or((*started_ver, started_digest.clone()));
                 let out = super::who_checks::record_check_result_in_tx(
                     tx,
@@ -3202,7 +3202,7 @@ impl<'a> BlockDriver<'a> {
                                 sync_check_subjects.push((
                                     saved.step_id,
                                     saved.version,
-                                    saved.digest,
+                                    saved.sha256,
                                 ));
                             }
                         }
@@ -3221,7 +3221,7 @@ impl<'a> BlockDriver<'a> {
                                 sync_check_subjects.push((
                                     saved.step_id,
                                     saved.version,
-                                    saved.digest,
+                                    saved.sha256,
                                 ));
                             }
                         }

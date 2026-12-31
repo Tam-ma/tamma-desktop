@@ -44,6 +44,7 @@ use super::refusals;
 use super::restart_recovery::{self, LocalRunState, RestartDecision};
 use super::safety;
 use super::step_progress;
+use super::who_checks;
 use super::{FORM_NAME, FORM_VERSION, SUPPORTED_BLOCKS_V1_PIECE, UNSUPPORTED_MESSAGE};
 
 const fn is_piece_enabled(piece: u32) -> bool {
@@ -4192,7 +4193,7 @@ impl Workflows {
                                 let live =
                                     safety::latest_version(&tx, &saved_card.run_id, &item_key)?;
                                 let (ver, digest) = live
-                                    .map(|s| (s.version, s.digest))
+                                    .map(|s| (s.version, s.sha256))
                                     .unwrap_or((saved_card.shown_version.max(1), saved_card.shown_digest.clone()));
                                 let _ = who_checks::record_check_result_in_tx(
                                     &tx,
