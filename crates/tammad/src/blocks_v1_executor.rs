@@ -2419,11 +2419,11 @@ impl StepExecutor for DaemonStepExecutor {
                             .get("__canonical_step")
                             .and_then(Value::as_str)
                             .unwrap_or(&stage_id);
-                        let non_empty_str = |v: Option<&Value>| {
+                        fn non_empty_str(v: Option<&Value>) -> Option<&str> {
                             v.and_then(Value::as_str)
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
-                        };
+                        }
                         let used_model = non_empty_str(val.get("model_reported"))
                             .or_else(|| non_empty_str(val.get("model_resolved")))
                             .or_else(|| non_empty_str(val.pointer("/result/model")))
