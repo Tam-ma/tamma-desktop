@@ -708,7 +708,6 @@ async fn play_after_restart_ended_elsewhere(faults: RunnerFaults) -> RealObserva
             run_id,
             "b1/t1",
             "saved work before restart",
-            false,
             &[],
             "2026-12-30T20:00:00Z",
         )
