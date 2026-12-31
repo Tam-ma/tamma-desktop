@@ -122,8 +122,9 @@ pub fn spawn_caretaker(state: Arc<ServerState>) {
                     .and_then(|b| b.store().settings().ok().map(|s| s.brain_url)),
             ) {
                 if let Ok(run_loop) = shared_run_loop(&state, wf.clone(), base_url) {
-                    let results = run_loop
-                        .drive_open_runs_once(|run_id| {
+                    let results = tokio::select! {
+                        () = state.shutdown.cancelled() => break,
+                        res = run_loop.drive_open_runs_once(|run_id| {
                             let (project_id, run_folder) = resolve_run_folder(&wf, run_id);
                             let executor = crate::blocks_v1_executor::DaemonStepExecutor::new(
                                 state.providers.clone(),
@@ -137,8 +138,8 @@ pub fn spawn_caretaker(state: Arc<ServerState>) {
                                 Vec::new(),
                                 Box::new(executor),
                             )
-                        })
-                        .await;
+                        }) => res,
+                    };
                     any_retry_later = results.iter().any(|(_, o)| {
                         matches!(o, crate::blocks_v1_loop::LoopTickOutcome::RetryLater { .. })
                     });
@@ -304,18 +305,29 @@ pub async fn dispatch(
                     "Tamma AI server is not configured for blocks.v1",
                 )
             })?;
-        // U6: if an unresolved start already exists for `(work_key, flow)`, reuse its exact
-        // `run_id` rather than failing with a duplicate-start error.
-        let effective_run_id = wf
-            .blocks_v1_record_start_sent_with_request(&work_key, &flow, &run_id, None)
+        // U6: read-only lookup for an existing pending start for `(work_key, flow)` so a second
+        // press reuses its exact saved `run_id` and request payload WITHOUT pre-recording a new
+        // start before `BlocksV1RunLoop::start_run` checks `was_ever_sent`.
+        let existing_pending = wf
+            .blocks_v1_find_pending_sent_start(&work_key, &flow)
             .map_err(|e| RpcError::new(e.code, e.message))?;
+        let req = existing_pending
+            .as_ref()
+            .and_then(|p| p.request_json.as_deref())
+            .and_then(|raw| {
+                serde_json::from_str::<tamma_brain_client::blocks_v1::RunsStartRequest>(raw).ok()
+            })
+            .unwrap_or_else(|| tamma_brain_client::blocks_v1::RunsStartRequest {
+                run_id: existing_pending
+                    .as_ref()
+                    .map(|p| p.run_id.clone())
+                    .unwrap_or(run_id),
+                computer,
+                flow,
+                inputs,
+            });
+        let effective_run_id = req.run_id.clone();
         let run_loop = shared_run_loop(state, wf.clone(), base_url)?;
-        let req = tamma_brain_client::blocks_v1::RunsStartRequest {
-            run_id: effective_run_id.clone(),
-            computer,
-            flow,
-            inputs,
-        };
         let outcome = run_loop
             .start_run(&req, &work_key)
             .await

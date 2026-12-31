@@ -280,7 +280,10 @@ async fn u5_restart_where_applies_pending_report_counter_reset() {
     // Case B: route does NOT reset `outer_c` -> missing `outer_c` in `at_limit` MUST show mismatch!
     let run_bad = "run-u5-bad";
     let blk1_b = make_block(run_bad, 1, "b1");
-    let blk2_b = make_block(run_bad, 2, "b2");
+    let mut blk2_b = make_block(run_bad, 2, "b2");
+    // Give block 2 a loop referencing `outer_c` so `block_mentions_counter` requires `outer_c`
+    // in `at_limit` when it was not reset.
+    blk2_b.definition["inside"]["loops"] = json!({ "outer_c": { "limit": 2 } });
     let routes_no_reset = json!({
         "done": { "goto": "b2" }
     });
@@ -544,10 +547,10 @@ async fn u8_refusal_card_v4_binary_strips_yes_and_v8_partial_reset() {
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
 
-    // U8: 400 refusal persists a visible `run_refused` card!
+    // U8: 400 `unknown_field` (known refusal pair) persists a visible `run_refused` card!
     let url_400 = spawn_static_server(
         "400 Bad Request",
-        json!({ "code": "bad_request" }).to_string(),
+        json!({ "code": "unknown_field" }).to_string(),
     )
     .await;
     let run_ref = "44444444-4444-4444-8444-444444444444";
@@ -621,4 +624,74 @@ async fn u8_refusal_card_v4_binary_strips_yes_and_v8_partial_reset() {
         .iter()
         .any(|b| b["is_yes"] == true);
     assert!(!has_yes, "V4: binary tracked file must strip yes");
+
+    // V8: `GoOnWithoutIt` on a `failed_step` card resets `__partial__:<step>`!
+    let run_v8 = "run-v8-partial-reset";
+    let mut blk_v8 = make_block(run_v8, 1, "b1");
+    blk_v8.definition["inside"]["stages"][0]["routes"]["without_it"] = json!({ "goto": "ask1" });
+    let exp_v8 = PersistedRunExpectation {
+        run_id: run_v8.to_owned(),
+        computer: blk_v8.computer.clone(),
+        flow: blk_v8.flow.clone(),
+        version: blk_v8.version.clone(),
+        current_block_json: Some(serde_json::to_string(&blk_v8).unwrap()),
+        reported_block_routes_json: None,
+        run_inputs_json: "{}".to_owned(),
+        reported_state_json: "{}".to_owned(),
+        exhausted_outer_counters_json: "[]".to_owned(),
+        last_server_fingerprint: None,
+    };
+    wf.blocks_v1_save_expectation_and_block(&exp_v8, Some(&blk_v8), 1, false, false)
+        .unwrap()
+        .unwrap();
+    {
+        let c = Connection::open(wf.blocks_v1_db_path()).unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO blocks_v1_step_tries (
+                run_id, step_id, try_count, last_result_digest, awaiting_missing_document,
+                last_failed_reason, updated_at
+            ) VALUES (?1, '__partial__:b1/t1', 2, NULL, 1, 'sha-v1', '2026-12-31T00:00:00Z')",
+            [run_v8],
+        )
+        .unwrap();
+    }
+    let _ = wf
+        .blocks_v1_open_card(OpenCardSpec {
+            card_id: "card-v8".into(),
+            run_id: run_v8.into(),
+            card_kind: "failed_step".into(),
+            question_id: "failed_step".into(),
+            step_id: "b1/t1".into(),
+            computer: blk_v8.computer.clone(),
+            flow: blk_v8.flow.clone(),
+            version: blk_v8.version.clone(),
+            reads: vec![],
+            tracked_files: vec![],
+            work_showable: true,
+            offers_tick: false,
+            buttons: vec![],
+            block_json: Some(serde_json::to_string(&blk_v8).unwrap()),
+            card_display_json: Some(json!({ "card_kind": "failed_step" }).to_string()),
+        })
+        .unwrap();
+    let ans_v8 = wf
+        .blocks_v1_answer(json!({
+            "card_id": "card-v8",
+            "button_id": "go_on_without_it"
+        }))
+        .unwrap();
+    assert_eq!(ans_v8["status"], "action_applied");
+    let conn_v8 = Connection::open(wf.blocks_v1_db_path()).unwrap();
+    let remaining_partial: i64 = conn_v8
+        .query_row(
+            "SELECT COUNT(*) FROM blocks_v1_step_tries
+             WHERE run_id = ?1 AND step_id = '__partial__:b1/t1'",
+            [run_v8],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        remaining_partial, 0,
+        "V8: GoOnWithoutIt must reset __partial__:<step> try row"
+    );
 }

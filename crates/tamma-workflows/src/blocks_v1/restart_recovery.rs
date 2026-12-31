@@ -144,6 +144,33 @@ pub fn record_start_sent_with_request(
     })
 }
 
+/// Looks up an unresolved (`cleared = 0`) sent start for `(work_key, flow)`, if any (U6).
+/// Read-only so IPC can reuse an existing pending `run_id` without pre-recording a new start
+/// before `was_ever_sent` is checked.
+pub fn find_pending_sent_start(
+    conn: &Connection,
+    work_key: &str,
+    flow: &str,
+) -> Result<Option<PendingSentStart>> {
+    let row = conn
+        .query_row(
+            "SELECT work_key, flow, run_id, request_json
+             FROM blocks_v1_sent_starts
+             WHERE work_key = ?1 AND flow = ?2 AND cleared = 0",
+            params![work_key, flow],
+            |r| {
+                Ok(PendingSentStart {
+                    work_key: r.get(0)?,
+                    flow: r.get(1)?,
+                    run_id: r.get(2)?,
+                    request_json: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
 /// Lists unresolved sent starts that have not yet reached `blocks_v1_run_recovery` so the
 /// caretaker can retry them with the EXACT SAME `run_id` (U6).
 pub fn list_pending_sent_starts(conn: &Connection) -> Result<Vec<PendingSentStart>> {

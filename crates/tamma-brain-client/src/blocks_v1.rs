@@ -1157,7 +1157,7 @@ impl BlocksV1Client {
             .await
             .map_err(|()| BrainClientError::Api {
                 status: 401,
-                code: Some("reauth_required".to_owned()),
+                code: None,
                 message: "sign in required".to_owned(),
                 retry_after_ms: None,
             })?;

@@ -1526,23 +1526,26 @@ pub(crate) fn persist_open_card_on_conn_with_faults(
         &spec.tracked_files,
         private_values,
     )?;
-    let (shown_version, shown_digest, effective_showable, snap_changed_files) = match live_snap {
-        Some((v, d, cf)) => {
-            // V4: binary files cannot be shown as text, so they strip `yes` while still being
-            // displayed on the card as `"Binary file (N bytes)"`.
-            let has_binary = cf
-                .iter()
-                .any(|f| f.get("state").and_then(Value::as_str) == Some("binary"));
-            let showable = faults.skip_unshowable_yes_strip || (spec.work_showable && !has_binary);
-            (v, d, showable, cf)
-        }
-        None => (
-            0,
-            String::new(),
-            faults.skip_unshowable_yes_strip,
-            Vec::new(),
-        ),
-    };
+    let (shown_version, shown_digest, effective_showable, snap_readable, snap_changed_files) =
+        match live_snap {
+            Some((v, d, cf)) => {
+                // V4: binary files cannot be shown as text, so they strip `yes` while still being
+                // displayed on the card as `"Binary file (N bytes)"`.
+                let has_binary = cf
+                    .iter()
+                    .any(|f| f.get("state").and_then(Value::as_str) == Some("binary"));
+                let showable =
+                    faults.skip_unshowable_yes_strip || (spec.work_showable && !has_binary);
+                (v, d, showable, true, cf)
+            }
+            None => (
+                0,
+                String::new(),
+                faults.skip_unshowable_yes_strip,
+                false,
+                Vec::new(),
+            ),
+        };
     let prev_drv_opt = driver::load_driver_state(conn, &spec.run_id)?;
     let card_block_number = prev_drv_opt.as_ref().map(|s| s.block_number).unwrap_or(0);
     let prev_state_json = prev_drv_opt
@@ -1583,7 +1586,7 @@ pub(crate) fn persist_open_card_on_conn_with_faults(
                 // the digest authorizes.
                 obj.insert(
                     "changed_files".into(),
-                    Value::Array(if effective_showable {
+                    Value::Array(if snap_readable {
                         snap_changed_files
                     } else {
                         Vec::new()
@@ -4133,6 +4136,12 @@ impl Workflows {
                             &now,
                         )? {
                             Ok(st) => {
+                                restart_recovery::upsert_local_run_in_tx(
+                                    &tx,
+                                    &exp.run_id,
+                                    LocalRunState::Open,
+                                    &now,
+                                )?;
                                 save_run_expectation_in_tx(&tx, exp, &now)?;
                                 tx.commit()?;
                                 Ok(Ok(Some(st)))
@@ -4291,7 +4300,7 @@ impl Workflows {
         let now = now_iso();
         let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
-            let _ = one_move::on_stop_pressed(conn, run_id, &now)?;
+            let _ = one_move::record_person_stop(conn, run_id, &now)?;
             let cleaned_reason = safety::scan_and_clean(reason, &privs)
                 .map(|c| c.text)
                 .unwrap_or_else(|_| "The flow block could not be read and the run ended.".to_owned());
@@ -4350,6 +4359,15 @@ impl Workflows {
                 &now,
             )
         })
+    }
+
+    /// Looks up an unresolved sent start for `(work_key, flow)` without mutating state (U6).
+    pub fn blocks_v1_find_pending_sent_start(
+        &self,
+        work_key: &str,
+        flow: &str,
+    ) -> Result<Option<restart_recovery::PendingSentStart>> {
+        self.read(|conn| restart_recovery::find_pending_sent_start(conn, work_key, flow))
     }
 
     /// Lists unresolved sent starts that have not yet reached `blocks_v1_run_recovery` (U6).

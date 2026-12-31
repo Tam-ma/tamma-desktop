@@ -526,6 +526,39 @@ impl BlocksV1RunLoop {
         }
     }
 
+    /// Marks a broken-form run for `SendEnd` + visible `broken_form_ended` card and sends
+    /// `POST /v1/runs/end` (U8). If `/end` succeeds, marks the run ended locally; if deferred,
+    /// leaves `stopped_by_person = true` so the caretaker retries `/end`.
+    async fn finish_broken_form(
+        &self,
+        run_id: &str,
+        computer: &str,
+        flow: &str,
+        version: &str,
+        reason: String,
+    ) -> LoopTickOutcome {
+        let _ = self
+            .wf
+            .blocks_v1_mark_broken_form_ended(run_id, computer, flow, version, &reason);
+        match self
+            .client
+            .end_run(&RunsEndRequest {
+                run_id: run_id.to_owned(),
+            })
+            .await
+        {
+            RunsCallOutcome::Ok(_) => {
+                let _ = self.wf.blocks_v1_on_end_accepted(run_id);
+                LoopTickOutcome::Refused { reason }
+            }
+            other => {
+                let wait = format!("ending broken-form run deferred: {other:?}");
+                self.set_waiting_reason(run_id, Some(wait.clone()));
+                LoopTickOutcome::RetryLater { reason: wait }
+            }
+        }
+    }
+
     /// Immediately cancels any currently running AI step for `run_id` (U2). Safe to call from
     /// IPC handlers (`blocks_v1.stop`, `blocks_v1.late_no`) without waiting on the run lock or
     /// SQLite mutex.
@@ -634,22 +667,15 @@ impl BlocksV1RunLoop {
                             block_number: blk.number,
                         })
                     }
-                    Err((DriverOutcome::ValidationRejected { message, .. }, _)) => {
-                        let _ = self.wf.blocks_v1_mark_broken_form_ended(
+                    Err((DriverOutcome::ValidationRejected { message, .. }, _)) => Ok(self
+                        .finish_broken_form(
                             &req.run_id,
                             &req.computer,
                             &blk.flow,
                             &blk.version,
-                            &message,
-                        );
-                        let _ = self
-                            .client
-                            .end_run(&RunsEndRequest {
-                                run_id: req.run_id.clone(),
-                            })
-                            .await;
-                        Ok(LoopTickOutcome::Refused { reason: message })
-                    }
+                            message,
+                        )
+                        .await),
                     Err((
                         DriverOutcome::WhereBlockNumberMismatch {
                             saved_number,
@@ -876,6 +902,17 @@ impl BlocksV1RunLoop {
                                 ),
                             });
                         }
+                        Err((DriverOutcome::ValidationRejected { message, .. }, _)) => {
+                            return Ok(self
+                                .finish_broken_form(
+                                    run_id,
+                                    &persisted_exp.computer,
+                                    &blk.flow,
+                                    &blk.version,
+                                    message,
+                                )
+                                .await);
+                        }
                         Err((other, _)) => {
                             return Ok(LoopTickOutcome::Refused {
                                 reason: format!("where block rejected: {other:?}"),
@@ -1026,6 +1063,17 @@ impl BlocksV1RunLoop {
                                         "saved block {saved_number}, server reported block {server_number}"
                                     ),
                                 });
+                            }
+                            Err((DriverOutcome::ValidationRejected { message, .. }, _)) => {
+                                return Ok(self
+                                    .finish_broken_form(
+                                        run_id,
+                                        &persisted_exp.computer,
+                                        &next_blk.flow,
+                                        &next_blk.version,
+                                        message,
+                                    )
+                                    .await);
                             }
                             Err((other, _)) => {
                                 return Ok(LoopTickOutcome::Refused {
@@ -1306,38 +1354,26 @@ impl BlocksV1RunLoop {
                     "saved block {saved_number}, server reported block {server_number}"
                 ),
             }),
-            DriverOutcome::ValidationRejected { message, .. } => {
-                let _ = self.wf.blocks_v1_mark_broken_form_ended(
+            DriverOutcome::ValidationRejected { message, .. } => Ok(self
+                .finish_broken_form(
                     run_id,
                     &persisted_exp.computer,
                     &persisted_exp.flow,
                     &persisted_exp.version,
-                    &message,
-                );
-                let _ = self
-                    .client
-                    .end_run(&RunsEndRequest {
-                        run_id: run_id.to_owned(),
-                    })
-                    .await;
-                Ok(LoopTickOutcome::Refused { reason: message })
-            }
+                    message,
+                )
+                .await),
             DriverOutcome::UnsupportedStepKind { kind } => {
                 let reason = format!("unsupported step kind `{kind}`");
-                let _ = self.wf.blocks_v1_mark_broken_form_ended(
-                    run_id,
-                    &persisted_exp.computer,
-                    &persisted_exp.flow,
-                    &persisted_exp.version,
-                    &reason,
-                );
-                let _ = self
-                    .client
-                    .end_run(&RunsEndRequest {
-                        run_id: run_id.to_owned(),
-                    })
-                    .await;
-                Ok(LoopTickOutcome::Refused { reason })
+                Ok(self
+                    .finish_broken_form(
+                        run_id,
+                        &persisted_exp.computer,
+                        &persisted_exp.flow,
+                        &persisted_exp.version,
+                        reason,
+                    )
+                    .await)
             }
             other => Ok(LoopTickOutcome::RetryLater {
                 reason: format!("step yielded {other:?}"),

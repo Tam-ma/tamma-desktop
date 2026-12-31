@@ -358,7 +358,7 @@ pub(crate) async fn dispatch(
     // async threads; the drive of each run checks again.
     if r.as_ref().is_ok_and(|answer| signed_in(method, answer)) {
         // A connection back: the flow store is checked at once too.
-        state.flow_store_connected.notify_one();
+        state.flow_store_connected.notify_waiters();
         if let Some(w) = state.workflows.clone() {
             drop(tokio::task::spawn_blocking(move || {
                 if let Err(e) = w.resume_flow_off_waits() {
