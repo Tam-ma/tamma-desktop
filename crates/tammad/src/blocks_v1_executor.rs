@@ -1414,6 +1414,14 @@ impl DaemonStepExecutor {
                 let default_model = model_override.unwrap_or_else(|| {
                     acc.get("default_model")
                         .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            acc.get("models")
+                                .and_then(Value::as_array)
+                                .and_then(|a| a.first())
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                        })
                         .unwrap_or("")
                         .to_owned()
                 });
@@ -1492,6 +1500,14 @@ impl DaemonStepExecutor {
                 let default_model = acc
                     .get("default_model")
                     .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        acc.get("models")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
                     .unwrap_or("");
                 if who_checks_snap
                     .author_models
@@ -1542,6 +1558,14 @@ impl DaemonStepExecutor {
                 let default_model = acc
                     .get("default_model")
                     .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        acc.get("models")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
                     .unwrap_or("");
                 if let Some(other_model) =
                     acc.get("models").and_then(Value::as_array).and_then(|arr| {
