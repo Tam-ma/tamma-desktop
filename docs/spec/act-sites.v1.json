@@ -11503,22 +11503,6 @@
     {
       "count": 1,
       "events": [],
-      "file": "crates/tammad/src/blocks_v1_executor.rs",
-      "function": "probe_binary_version",
-      "kind": "spawn",
-      "site": "let detected = std::process::Command::new(key)"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tammad/src/blocks_v1_executor.rs",
-      "function": "run_look_with_text",
-      "kind": "spawn",
-      "site": "if let Ok(out) = std::process::Command::new(\"git\")"
-    },
-    {
-      "count": 1,
-      "events": [],
       "file": "crates/tammad/src/decisions/keychain.rs",
       "function": "record",
       "kind": "fs_write",

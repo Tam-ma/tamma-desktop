@@ -202,6 +202,7 @@ impl ResolvedBlocksV1Tools {
 }
 
 /// Step-scoped [`ApprovalHandler`] attached to every `blocks.v1` AI turn (W1b, section K).
+#[derive(Debug)]
 pub struct BlocksV1StepApprovalHandler {
     resolved: ResolvedBlocksV1Tools,
     run_folder: Option<PathBuf>,
@@ -610,7 +611,7 @@ impl DaemonStepExecutor {
                 return cached.clone();
             }
         }
-        let detected = std::process::Command::new(key)
+        let detected = tamma_core::process::Cmd::new(key)
             .arg("--version")
             .output()
             .ok()
@@ -1303,7 +1304,7 @@ impl StepExecutor for DaemonStepExecutor {
 
         if matches!(look_kind, Some("git_status" | "working_tree_clean")) {
             if let Some(root) = self.run_folder.as_deref() {
-                if let Ok(out) = std::process::Command::new("git")
+                if let Ok(out) = tamma_core::process::Cmd::new("git")
                     .args(["status", "--porcelain"])
                     .current_dir(root)
                     .output()
