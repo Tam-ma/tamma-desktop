@@ -33,6 +33,15 @@ use crate::blocks_v1_loop::StepExecutor;
 
 const MAX_TRACKED_FILES: usize = 2_000;
 
+#[derive(Debug, Default)]
+struct SelectedAccount {
+    account_id: Option<String>,
+    default_model: Option<String>,
+    program: Option<ProgramVerification>,
+    permission_revoked: bool,
+    over_spending_limit: bool,
+}
+
 /// Production `blocks.v1` step executor wired to the daemon's `ProviderHub` and run folder (U1).
 pub struct DaemonStepExecutor {
     providers: Option<Arc<ProviderHub>>,
@@ -155,25 +164,16 @@ impl DaemonStepExecutor {
         out
     }
 
-    /// Selects an enabled account from `ProviderHub::list(false)` and maps it to
-    /// `(account_id, model, ProgramVerification, permission_revoked, over_spending_limit)`.
-    /// Returns `(None, None, None, false, false)` when no provider hub or enabled account is
+    /// Selects an enabled account from `ProviderHub::list(false)` and maps it to a
+    /// [`SelectedAccount`]. Returns default (empty) when no provider hub or enabled account is
     /// available so `pre_start` fails closed with the start card.
-    fn select_account_and_program(
-        &self,
-    ) -> (
-        Option<String>,
-        Option<String>,
-        Option<ProgramVerification>,
-        bool,
-        bool,
-    ) {
+    fn select_account_and_program(&self) -> SelectedAccount {
         let Some(hub) = self.providers.as_ref() else {
-            return (None, None, None, false, false);
+            return SelectedAccount::default();
         };
         let listing = hub.list(false);
         let Some(accounts) = listing.get("accounts").and_then(Value::as_array) else {
-            return (None, None, None, false, false);
+            return SelectedAccount::default();
         };
         for acc in accounts {
             let enabled = acc.get("enabled").and_then(Value::as_bool).unwrap_or(false);
@@ -245,15 +245,15 @@ impl DaemonStepExecutor {
                 has_unseen_egress,
                 has_unseen_local_reads,
             };
-            return (
-                Some(id.to_owned()),
-                Some(default_model),
-                Some(prog),
+            return SelectedAccount {
+                account_id: Some(id.to_owned()),
+                default_model: Some(default_model),
+                program: Some(prog),
                 permission_revoked,
                 over_spending_limit,
-            );
+            };
         }
-        (None, None, None, false, false)
+        SelectedAccount::default()
     }
 
     /// Parses an AI turn output into `(AiStepReply, Option<String>)`, admitting ONLY option words
@@ -361,11 +361,10 @@ impl StepExecutor for DaemonStepExecutor {
             .and_then(Value::as_str)
             .unwrap_or("task")
             .to_owned();
-        let (account_id, default_model, program, permission_revoked, over_spending_limit) =
-            self.select_account_and_program();
-        self.selected_pin = account_id.as_ref().map(|id| ModelPin {
+        let selected = self.select_account_and_program();
+        self.selected_pin = selected.account_id.as_ref().map(|id| ModelPin {
             instance_id: id.clone(),
-            model: default_model.unwrap_or_default(),
+            model: selected.default_model.unwrap_or_default(),
         });
         Some(PreStartInput {
             run_id: run_id.to_owned(),
@@ -377,13 +376,13 @@ impl StepExecutor for DaemonStepExecutor {
             work_kind,
             is_orchestrator: false,
             step_allows_web,
-            account_id,
-            permission_revoked,
-            over_spending_limit,
+            account_id: selected.account_id,
+            permission_revoked: selected.permission_revoked,
+            over_spending_limit: selected.over_spending_limit,
             message_waiting: false,
             brief_too_long_for_ai: false,
             has_other_ai_with_larger_window: false,
-            program,
+            program: selected.program,
         })
     }
 

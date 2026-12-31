@@ -429,11 +429,19 @@ pub fn record_ai_start_process(
     Ok(())
 }
 
-/// Returns `(start_id, process_pid, process_start_time)` for all unfinished AI starts of `run_id`.
+/// One unfinished AI start row recorded in `blocks_v1_ai_starts` (U4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedAiStart {
+    pub start_id: String,
+    pub process_pid: Option<u32>,
+    pub process_start_time: Option<u64>,
+}
+
+/// Returns all unfinished AI starts for `run_id`.
 pub fn list_unfinished_ai_starts(
     conn: &Connection,
     run_id: &str,
-) -> Result<Vec<(String, Option<u32>, Option<u64>)>> {
+) -> Result<Vec<UnfinishedAiStart>> {
     let mut stmt = conn.prepare(
         "SELECT start_id, process_pid, process_start_time
          FROM blocks_v1_ai_starts
@@ -444,11 +452,11 @@ pub fn list_unfinished_ai_starts(
         let start_id: String = r.get(0)?;
         let pid: Option<i64> = r.get(1)?;
         let st: Option<i64> = r.get(2)?;
-        Ok((
+        Ok(UnfinishedAiStart {
             start_id,
-            pid.and_then(|v| u32::try_from(v).ok()),
-            st.map(|v| v as u64),
-        ))
+            process_pid: pid.and_then(|v| u32::try_from(v).ok()),
+            process_start_time: st.map(|v| v as u64),
+        })
     })?;
     let mut out = Vec::new();
     for row in rows {
@@ -476,16 +484,16 @@ pub fn check_unfinished_ai_starts_gone(
     if unfinished.is_empty() {
         return Ok(true);
     }
-    for (_start_id, pid_opt, start_opt) in &unfinished {
-        let (Some(pid), Some(start_time)) = (*pid_opt, *start_opt) else {
+    for row in &unfinished {
+        let (Some(pid), Some(start_time)) = (row.process_pid, row.process_start_time) else {
             return Ok(false);
         };
         if !control.seen(pid).gone_for(start_time) {
             return Ok(false);
         }
     }
-    for (start_id, _, _) in &unfinished {
-        mark_ai_start_finished(conn, start_id, now)?;
+    for row in &unfinished {
+        mark_ai_start_finished(conn, &row.start_id, now)?;
     }
     Ok(true)
 }
