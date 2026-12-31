@@ -739,48 +739,92 @@ pub fn compute_unified_line_diff(before: &str, after: &str) -> String {
         }
         out
     } else {
-        // O(N) hash-anchored resync diff for large files (> 250,000 line pairs) so even a large
-        // multi-hundred-line insertion/deletion resyncs immediately at the next matching anchor
-        // line without duplicating unchanged intervening lines.
-        let mut b_positions: std::collections::HashMap<&str, Vec<usize>> =
+        // O(N log N) Patience-style unique-anchor diff for large files (> 250,000 line pairs):
+        // find lines that appear EXACTLY ONCE in both `a` and `b`, take their Longest Increasing
+        // Subsequence (LIS) of `b` indices as invariant anchors, and diff only the gaps between
+        // anchors. Even deleting a repeated line before 600+ unique lines matches all 600 unique
+        // anchors without duplicating unchanged intervening lines.
+        let mut a_counts: std::collections::HashMap<&str, (usize, usize)> =
+            std::collections::HashMap::new();
+        for (idx, line) in a.iter().enumerate() {
+            let entry = a_counts.entry(*line).or_insert((0, idx));
+            entry.0 += 1;
+            entry.1 = idx;
+        }
+        let mut b_counts: std::collections::HashMap<&str, (usize, usize)> =
             std::collections::HashMap::new();
         for (idx, line) in b.iter().enumerate() {
-            b_positions.entry(*line).or_default().push(idx);
+            let entry = b_counts.entry(*line).or_insert((0, idx));
+            entry.0 += 1;
+            entry.1 = idx;
         }
-        let mut out = Vec::with_capacity(a.len().max(b.len()));
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < a.len() && j < b.len() {
-            if a[i] == b[j] {
-                out.push(Op::Equal(a[i]));
-                i += 1;
-                j += 1;
-                continue;
-            }
-            // Find the next occurrence of `a[i]` in `b[j..]` (if any) using binary search.
-            let next_j_for_ai = b_positions.get(a[i]).and_then(|pos| {
-                let p = pos.partition_point(|&idx| idx < j);
-                pos.get(p).copied()
-            });
-            if let Some(j_match) = next_j_for_ai {
-                for l in &b[j..j_match] {
-                    out.push(Op::Add(l));
+        // Pairs `(a_idx, b_idx)` for lines unique in both `a` and `b`, sorted by `a_idx`.
+        let mut unique_pairs: Vec<(usize, usize)> = Vec::new();
+        for (a_idx, line) in a.iter().enumerate() {
+            if a_counts.get(line).is_some_and(|&(c, _)| c == 1) {
+                if let Some(&(1, b_idx)) = b_counts.get(line) {
+                    unique_pairs.push((a_idx, b_idx));
                 }
-                j = j_match;
-                out.push(Op::Equal(a[i]));
-                i += 1;
-                j += 1;
-            } else {
-                out.push(Op::Remove(a[i]));
-                i += 1;
             }
         }
-        while i < a.len() {
-            out.push(Op::Remove(a[i]));
-            i += 1;
+        // Compute LIS over `b_idx` in `unique_pairs` in O(K log K).
+        let mut tails: Vec<usize> = Vec::new();
+        let mut tail_pair_idx: Vec<usize> = Vec::new();
+        let mut prev_pair: Vec<Option<usize>> = vec![None; unique_pairs.len()];
+        for (pi, &(_, b_idx)) in unique_pairs.iter().enumerate() {
+            let pos = tails.partition_point(|&v| v < b_idx);
+            if pos == tails.len() {
+                tails.push(b_idx);
+                tail_pair_idx.push(pi);
+            } else {
+                tails[pos] = b_idx;
+                tail_pair_idx[pos] = pi;
+            }
+            if pos > 0 {
+                prev_pair[pi] = Some(tail_pair_idx[pos - 1]);
+            }
         }
-        while j < b.len() {
-            out.push(Op::Add(b[j]));
-            j += 1;
+        let mut anchors: Vec<(usize, usize)> = Vec::with_capacity(tails.len());
+        if let Some(&last_pi) = tail_pair_idx.last() {
+            let mut cur = Some(last_pi);
+            while let Some(pi) = cur {
+                anchors.push(unique_pairs[pi]);
+                cur = prev_pair[pi];
+            }
+            anchors.reverse();
+        }
+
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        let (mut ai, mut bi) = (0usize, 0usize);
+        for (ax, bx) in anchors
+            .into_iter()
+            .chain(std::iter::once((a.len(), b.len())))
+        {
+            // Trim matching prefix/suffix inside each small gap between anchors.
+            let mut gp = 0usize;
+            while ai + gp < ax && bi + gp < bx && a[ai + gp] == b[bi + gp] {
+                out.push(Op::Equal(a[ai + gp]));
+                gp += 1;
+            }
+            let (ga_start, gb_start) = (ai + gp, bi + gp);
+            let mut gs = 0usize;
+            while ga_start < ax - gs && gb_start < bx - gs && a[ax - 1 - gs] == b[bx - 1 - gs] {
+                gs += 1;
+            }
+            for l in &a[ga_start..(ax - gs)] {
+                out.push(Op::Remove(l));
+            }
+            for l in &b[gb_start..(bx - gs)] {
+                out.push(Op::Add(l));
+            }
+            for l in &a[(ax - gs)..ax] {
+                out.push(Op::Equal(l));
+            }
+            if ax < a.len() {
+                out.push(Op::Equal(a[ax]));
+                ai = ax + 1;
+                bi = bx + 1;
+            }
         }
         out
     };

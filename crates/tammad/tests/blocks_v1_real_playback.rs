@@ -75,6 +75,7 @@ fn fixture_cases(filename: &str) -> Vec<(String, Value)> {
 struct RealPlaybackExecutor {
     task_reply: AiStepReply,
     task_option: Option<String>,
+    account_id: Option<String>,
     task_calls: Arc<AtomicUsize>,
     events: Arc<Mutex<Vec<&'static str>>>,
 }
@@ -91,6 +92,7 @@ impl RealPlaybackExecutor {
                 has_document: true,
             },
             task_option: Some("done".to_owned()),
+            account_id: Some("acct-pb".into()),
             task_calls,
             events,
         }
@@ -106,6 +108,20 @@ impl RealPlaybackExecutor {
                 text: text.to_owned(),
             },
             task_option: Some("a_part".to_owned()),
+            account_id: Some("acct-pb".into()),
+            task_calls,
+            events,
+        }
+    }
+
+    fn no_account(task_calls: Arc<AtomicUsize>, events: Arc<Mutex<Vec<&'static str>>>) -> Self {
+        Self {
+            task_reply: AiStepReply::Done {
+                text: "unreachable".into(),
+                has_document: true,
+            },
+            task_option: Some("done".into()),
+            account_id: None,
             task_calls,
             events,
         }
@@ -121,7 +137,7 @@ impl StepExecutor for RealPlaybackExecutor {
             work_kind: stage["work"].as_str().unwrap_or("write").to_owned(),
             is_orchestrator: false,
             step_allows_web: false,
-            account_id: Some("acct-pb".into()),
+            account_id: self.account_id.clone(),
             permission_revoked: false,
             over_spending_limit: false,
             message_waiting: false,
@@ -405,7 +421,9 @@ fn check_fixture_expect(file: &str, expect: &Value, obs: &RealObservation) -> bo
         }
         "step-broke-off.json" => match expect.as_str() {
             Some("opens" | "standard_help") => obs.open_card_kind.as_deref() == Some("failed_step"),
-            Some("no_failed_card") => obs.open_card_kind.as_deref() == Some("flow_question"),
+            Some("the app's card before an AI starts, no repair") => {
+                obs.open_card_kind.as_deref() == Some("before_ai_start")
+            }
             _ => false,
         },
         "yes-to-what-was-shown.json" => match expect.get("accepting").and_then(Value::as_str) {
@@ -432,10 +450,17 @@ fn check_fixture_expect(file: &str, expect: &Value, obs: &RealObservation) -> bo
     }
 }
 
-async fn play_one_move_late_no_hold(faults: RunnerFaults) -> RealObservation {
+async fn play_one_move_late_no_scene(
+    next_already_begun: bool,
+    faults: RunnerFaults,
+) -> RealObservation {
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
-    let run_id = "run-pb-onemove";
+    let run_id = if next_already_begun {
+        "run-pb-onemove-begun"
+    } else {
+        "run-pb-onemove-not-begun"
+    };
     let blk = make_two_task_block(run_id);
     seed_run(&wf, &blk);
     let real_file = tmp.path().join("work.txt");
@@ -469,8 +494,7 @@ async fn play_one_move_late_no_hold(faults: RunnerFaults) -> RealObservation {
     assert_eq!(a["status"], "accepted");
     let calls_before_hold = task_calls.load(Ordering::SeqCst);
 
-    // Next step (`t2`) is queued and `begun = AiStartWritten`, then person presses late-No.
-    {
+    if next_already_begun {
         let conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
         let mut mst = one_move::load_state(&conn, run_id).unwrap();
         mst.begun = one_move::BegunState::AiStartWritten {
@@ -479,7 +503,9 @@ async fn play_one_move_late_no_hold(faults: RunnerFaults) -> RealObservation {
         one_move::save_state(&conn, &mst, "2026-12-30T20:01:00Z").unwrap();
     }
     let _ = wf.blocks_v1_late_no(json!({ "run_id": run_id })).unwrap();
-    let _ = run_loop.tick_run(run_id, &mut port, true).await.unwrap();
+    if next_already_begun {
+        let _ = run_loop.tick_run(run_id, &mut port, true).await.unwrap();
+    }
     let calls_after_hold = task_calls.load(Ordering::SeqCst);
     let oc = wf
         .blocks_v1_get_open_card(json!({ "run_id": run_id }))
@@ -559,7 +585,7 @@ async fn play_step_broke_off_scene(partial: bool, faults: RunnerFaults) -> RealO
     let run_id = if partial {
         "run-pb-partial"
     } else {
-        "run-pb-whole"
+        "run-pb-no-account"
     };
     let blk = make_task_ask_block(run_id);
     seed_run(&wf, &blk);
@@ -578,7 +604,7 @@ async fn play_step_broke_off_scene(partial: bool, faults: RunnerFaults) -> RealO
             events,
         ))
     } else {
-        Box::new(RealPlaybackExecutor::done("full work", task_calls, events))
+        Box::new(RealPlaybackExecutor::no_account(task_calls, events))
     };
     let mut port = DaemonDriverPort::new(wf.blocks_v1_db_path(), tracked, exec);
     let _ = run_loop
@@ -715,7 +741,7 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
         ),
         ("open-points.json", "the same, and the step succeeded later"),
         ("step-broke-off.json", "the AI stopped answering"),
-        ("step-broke-off.json", "the flow names no part"),
+        ("step-broke-off.json", "no account may be used"),
         (
             "yes-to-what-was-shown.json",
             "a file the yes would cover is missing",
@@ -756,29 +782,32 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
     );
     assert_eq!(not_played.len(), 5);
 
-    // 1. one-move: driven directly by the loaded fixture `expect` arrays!
-    let exp_1a = &played_expectations[("one-move.json", "a message right after it".to_owned())];
-    let exp_1b = &played_expectations[(
+    // 1. one-move: driven directly by the loaded fixture `expect` arrays + bidirectional swap!
+    let exp_1a = &played_expectations[&("one-move.json", "a message right after it".to_owned())];
+    let exp_1b = &played_expectations[&(
         "one-move.json",
         "a yes was saved, nothing has begun yet, and a no to the same question comes".to_owned(),
     )];
-    let clean_1 = play_one_move_late_no_hold(RunnerFaults::none()).await;
-    assert!(check_fixture_expect("one-move.json", exp_1a, &clean_1));
-    assert!(!check_fixture_expect("one-move.json", exp_1b, &clean_1));
+    let clean_1a = play_one_move_late_no_scene(true, RunnerFaults::none()).await;
+    let clean_1b = play_one_move_late_no_scene(false, RunnerFaults::none()).await;
+    assert!(check_fixture_expect("one-move.json", exp_1a, &clean_1a));
+    assert!(check_fixture_expect("one-move.json", exp_1b, &clean_1b));
+    assert!(!check_fixture_expect("one-move.json", exp_1b, &clean_1a));
+    assert!(!check_fixture_expect("one-move.json", exp_1a, &clean_1b));
     let mut fault_1 = RunnerFaults::none();
     fault_1.skip_late_no_hold = true;
-    let red_1 = play_one_move_late_no_hold(fault_1).await;
+    let red_1 = play_one_move_late_no_scene(true, fault_1).await;
     assert!(
         red_1.next_task_ran_after_hold && !check_fixture_expect("one-move.json", exp_1a, &red_1),
         "T4 mutation proof failed: skip_late_no_hold must allow next task to run and turn red"
     );
 
     // 2. open-points: driven directly by the loaded fixture `expect` arrays + bidirectional swap!
-    let exp_2a = &played_expectations[(
+    let exp_2a = &played_expectations[&(
         "open-points.json",
         "a task failed for good, the flow leads to a finished result".to_owned(),
     )];
-    let exp_2b = &played_expectations[(
+    let exp_2b = &played_expectations[&(
         "open-points.json",
         "the same, and the step succeeded later".to_owned(),
     )];
@@ -796,10 +825,11 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
         "T4 mutation proof failed: skip_open_point_block must turn red"
     );
 
-    // 3. step-broke-off: driven directly by the loaded fixture `expect` strings + swap!
+    // 3. step-broke-off: driven directly by BOTH loaded fixture `expect` strings + bidirectional swap!
     let exp_3a =
-        &played_expectations[("step-broke-off.json", "the AI stopped answering".to_owned())];
-    let exp_3b = json!("no_failed_card");
+        &played_expectations[&("step-broke-off.json", "the AI stopped answering".to_owned())];
+    let exp_3b =
+        &played_expectations[&("step-broke-off.json", "no account may be used".to_owned())];
     let clean_3a = play_step_broke_off_scene(true, RunnerFaults::none()).await;
     let clean_3b = play_step_broke_off_scene(false, RunnerFaults::none()).await;
     assert!(check_fixture_expect(
@@ -809,12 +839,12 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
     ));
     assert!(check_fixture_expect(
         "step-broke-off.json",
-        &exp_3b,
+        exp_3b,
         &clean_3b
     ));
     assert!(!check_fixture_expect(
         "step-broke-off.json",
-        &exp_3b,
+        exp_3b,
         &clean_3a
     ));
     assert!(!check_fixture_expect(
@@ -831,11 +861,11 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
     );
 
     // 4. yes-to-what-was-shown: driven directly by the loaded fixture `expect` objects + swap!
-    let exp_4a = &played_expectations[(
+    let exp_4a = &played_expectations[&(
         "yes-to-what-was-shown.json",
         "a file the yes would cover is missing".to_owned(),
     )];
-    let exp_4b = &played_expectations[(
+    let exp_4b = &played_expectations[&(
         "yes-to-what-was-shown.json",
         "all of it can be shown".to_owned(),
     )];
@@ -870,7 +900,7 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
     );
 
     // 5. after-a-restart: driven directly by `["ask_where", "no_new_work", "the_work_is_kept"]`!
-    let exp_5 = &played_expectations[(
+    let exp_5 = &played_expectations[&(
         "after-a-restart.json",
         "the run was ended on another computer while this one was closed".to_owned(),
     )];
