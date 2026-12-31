@@ -440,12 +440,10 @@ impl BlocksV1TestFrame {
             .unwrap()
     }
 
-    pub async fn late_no(&self, run_id: &str, words: Option<&str>) -> Value {
-        let mut params = json!({ "run_id": run_id });
-        if let Some(w) = words {
-            params["words"] = json!(w);
-        }
-        self.ipc("blocks_v1.late_no", params).await.unwrap()
+    pub async fn late_no(&self, run_id: &str) -> Value {
+        self.ipc("blocks_v1.late_no", json!({ "run_id": run_id }))
+            .await
+            .unwrap()
     }
 
     pub async fn list_runs(&self) -> Value {

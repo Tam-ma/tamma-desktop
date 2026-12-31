@@ -9,12 +9,14 @@
 #[path = "common/blocks_v1_frame.rs"]
 mod blocks_v1_frame;
 
-use serde_json::{json, Value};
+use serde_json::json;
+#[cfg(unix)]
+use serde_json::Value;
 use tamma_workflows::blocks_v1::SUPPORTED_BLOCKS_V1_PIECE;
 
-use blocks_v1_frame::{
-    make_ended_response, make_threat_model_block, BlocksV1TestFrame, RecordedHttpRequest,
-};
+#[cfg(unix)]
+use blocks_v1_frame::{make_ended_response, make_threat_model_block};
+use blocks_v1_frame::{BlocksV1TestFrame, RecordedHttpRequest};
 
 #[tokio::test]
 async fn production_ipc_dispatch_keeps_piece_switch_disabled() {
