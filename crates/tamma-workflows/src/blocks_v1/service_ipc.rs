@@ -32,12 +32,16 @@ use super::approvals::{
     ShownCard,
 };
 use super::choice_with_words;
-use super::driver::{self, BlockDriver, DriverFrame, PersistedDriverState, ServerBlock};
+use super::driver::{
+    self, BlockDriver, DriverFrame, DriverOutcome, PersistedDriverState, ServerBlock,
+};
 use super::one_move::{self, global_run_locks, BegunState, OutboundAction};
 use super::open_points;
 use super::open_wish;
+use super::orchestrator_boundary::{self, PersonCardKind};
+use super::pre_start::{PreStartDecision, StartCardButton};
 use super::refusals;
-use super::restart_recovery::{self, LocalRunState};
+use super::restart_recovery::{self, LocalRunState, RestartDecision};
 use super::safety;
 use super::step_progress;
 use super::{FORM_NAME, FORM_VERSION, SUPPORTED_BLOCKS_V1_PIECE, UNSUPPORTED_MESSAGE};
@@ -97,6 +101,26 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             action TEXT NOT NULL,
             consumed INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_deleted_files (
+            run_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            step_id TEXT NOT NULL,
+            deleted_at TEXT NOT NULL,
+            PRIMARY KEY (run_id, file_path)
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_run_expectations (
+            run_id TEXT PRIMARY KEY,
+            computer TEXT NOT NULL,
+            flow TEXT NOT NULL,
+            version TEXT NOT NULL,
+            current_block_json TEXT,
+            reported_block_routes_json TEXT,
+            run_inputs_json TEXT NOT NULL DEFAULT '{}',
+            reported_state_json TEXT NOT NULL DEFAULT '{}',
+            exhausted_outer_counters_json TEXT NOT NULL DEFAULT '[]',
+            last_server_fingerprint TEXT,
+            updated_at TEXT NOT NULL
         );",
     )?;
     // Upgrade older databases that created `blocks_v1_open_cards` before PR 9c.
@@ -263,6 +287,7 @@ pub fn resolve_app_card_action(card_kind: &str, button_id: &str) -> Option<AppCa
         ("waiting_for_provider", "end_the_run") => Some(AppCardAction::EndTheRun),
         ("before_ai_start", "yes") => Some(AppCardAction::AllowOneStart),
         ("before_ai_start", "no") => Some(AppCardAction::RefuseStart),
+        ("before_ai_start", "always_in_project") => Some(AppCardAction::AlwaysInProject),
         ("before_ai_start", "try_again") => Some(AppCardAction::TryAgain),
         ("before_ai_start", "choose_another_ai") => Some(AppCardAction::ChooseAnotherAi),
         ("before_ai_start", "end_the_run") => Some(AppCardAction::EndTheRun),
@@ -531,6 +556,199 @@ fn load_last_answered_flow_card(
     }
 }
 
+/// Records that a step of `run_id` explicitly deleted `file_path` (T2: a missing file counts as
+/// `"deleted"` ONLY when its parent folder still exists AND this table records that the run
+/// deleted it; otherwise a missing file makes the work unshowable and strips `yes`).
+pub fn record_run_deleted_file_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    step_id: &str,
+    file_path: &str,
+    now: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO blocks_v1_deleted_files (
+            run_id, file_path, step_id, deleted_at
+        ) VALUES (?1, ?2, ?3, ?4)",
+        params![run_id, file_path, step_id, now],
+    )?;
+    Ok(())
+}
+
+/// Records that a step of `run_id` explicitly deleted `file_path` under the per-run lock.
+pub fn record_run_deleted_file(
+    conn: &mut Connection,
+    run_id: &str,
+    step_id: &str,
+    file_path: &str,
+    now: &str,
+) -> Result<()> {
+    global_run_locks().with_lock(run_id, || -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        record_run_deleted_file_in_tx(&tx, run_id, step_id, file_path, now)?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Returns `true` iff `blocks_v1_deleted_files` records that a step of `run_id` deleted `file_path`.
+pub fn is_file_recorded_deleted_by_run(
+    conn: &Connection,
+    run_id: &str,
+    file_path: &str,
+) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM blocks_v1_deleted_files WHERE run_id = ?1 AND file_path = ?2",
+            params![run_id, file_path],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Durable server-answer expectation record persisted alongside each accepted block/report (R1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedRunExpectation {
+    pub run_id: String,
+    pub computer: String,
+    pub flow: String,
+    pub version: String,
+    pub current_block_json: Option<String>,
+    pub reported_block_routes_json: Option<String>,
+    pub run_inputs_json: String,
+    pub reported_state_json: String,
+    pub exhausted_outer_counters_json: String,
+    pub last_server_fingerprint: Option<String>,
+}
+
+/// Persists `exp` inside an existing transaction so block/report state and server-answer
+/// expectations commit atomically in ONE write (R1).
+pub fn save_run_expectation_in_tx(
+    tx: &Connection,
+    exp: &PersistedRunExpectation,
+    now: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO blocks_v1_run_expectations (
+            run_id, computer, flow, version, current_block_json,
+            reported_block_routes_json, run_inputs_json, reported_state_json,
+            exhausted_outer_counters_json, last_server_fingerprint, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            exp.run_id,
+            exp.computer,
+            exp.flow,
+            exp.version,
+            exp.current_block_json,
+            exp.reported_block_routes_json,
+            exp.run_inputs_json,
+            exp.reported_state_json,
+            exp.exhausted_outer_counters_json,
+            exp.last_server_fingerprint,
+            now,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Persists `exp` under the per-run lock.
+pub fn save_run_expectation(
+    conn: &mut Connection,
+    exp: &PersistedRunExpectation,
+    now: &str,
+) -> Result<()> {
+    global_run_locks().with_lock(&exp.run_id, || -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        save_run_expectation_in_tx(&tx, exp, now)?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Loads persisted server-answer expectations for `run_id`, if any.
+pub fn load_run_expectation(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Option<PersistedRunExpectation>> {
+    let row = conn
+        .query_row(
+            "SELECT computer, flow, version, current_block_json,
+                    reported_block_routes_json, run_inputs_json, reported_state_json,
+                    exhausted_outer_counters_json, last_server_fingerprint
+             FROM blocks_v1_run_expectations
+             WHERE run_id = ?1",
+            params![run_id],
+            |r| {
+                Ok(PersistedRunExpectation {
+                    run_id: run_id.to_owned(),
+                    computer: r.get(0)?,
+                    flow: r.get(1)?,
+                    version: r.get(2)?,
+                    current_block_json: r.get(3)?,
+                    reported_block_routes_json: r.get(4)?,
+                    run_inputs_json: r.get(5)?,
+                    reported_state_json: r.get(6)?,
+                    exhausted_outer_counters_json: r.get(7)?,
+                    last_server_fingerprint: r.get(8)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Derives the daemon-owned last-answer button state (R9: CONTRACT line 94 & 98) from the `no`
+/// button of the most recently answered flow card for `run_id`.
+pub fn derive_last_answer_state(conn: &Connection, run_id: &str) -> Result<Value> {
+    let move_st = one_move::load_state(conn, run_id)?;
+    let run_ended = matches!(move_st.begun, BegunState::RunAlreadyFinished);
+    let stop_pressed_while_report_may_be_out =
+        move_st.late_no_stop_pressed && move_st.report_may_be_out_block.is_some();
+    let Some(last_card) = load_last_answered_flow_card(conn, run_id)? else {
+        return Ok(json!({
+            "has_last_answer": false,
+            "run_ended": run_ended,
+            "ended_from_another_computer": false,
+            "stop_pressed_while_report_may_be_out": stop_pressed_while_report_may_be_out,
+            "server_answered_end": run_ended,
+            "effect": "default",
+        }));
+    };
+    let no_btn = last_card.buttons.iter().find(|b| b.is_no);
+    let effect = match no_btn {
+        Some(nb) if nb.app_word == "No, end the run" || nb.app_word == "End the run" => {
+            "end_the_run"
+        }
+        Some(nb) if nb.app_word == "No, work on it again" || nb.app_word == "Work on it again" => {
+            "work_on_it_again"
+        }
+        Some(nb) if nb.takes_words == "must_be_filled" => "ask_me",
+        _ => "default",
+    };
+    let summary = last_card
+        .answered_choice
+        .as_deref()
+        .and_then(|cid| last_card.buttons.iter().find(|b| b.id == cid))
+        .map(|b| {
+            if !b.label.is_empty() {
+                b.label.clone()
+            } else {
+                b.id.clone()
+            }
+        });
+    Ok(json!({
+        "has_last_answer": true,
+        "run_ended": run_ended,
+        "ended_from_another_computer": false,
+        "stop_pressed_while_report_may_be_out": stop_pressed_while_report_may_be_out,
+        "server_answered_end": run_ended,
+        "effect": effect,
+        "last_answer_summary": summary,
+        "last_answer_author": "person",
+    }))
+}
+
 /// Computes a live `(version_sum, digest)` directly from SQLite step texts AND real on-disk
 /// Single-snapshot helper (R7): reads `blocks_v1_texts` and each tracked file ONCE, deriving
 /// BOTH the live `(version_sum, digest)` AND the cleaned `changed_files` display array from the
@@ -623,6 +841,17 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // T2: a missing file counts as `"deleted"` ONLY when its parent folder still
+                // exists on disk AND this computer's own record (`blocks_v1_deleted_files`) shows
+                // that a step of this run deleted it. If the folder is gone or the file vanished
+                // outside the run, fail closed (`Ok(None)`) so no `yes` is offered.
+                let parent_exists = Path::new(file_path)
+                    .parent()
+                    .is_none_or(|p| p.as_os_str().is_empty() || p.is_dir());
+                let deleted_by_run = is_file_recorded_deleted_by_run(conn, run_id, file_path)?;
+                if !parent_exists || !deleted_by_run {
+                    return Ok(None);
+                }
                 ver_sum = ver_sum.saturating_add(1);
                 digest_input.push_str("file:");
                 digest_input.push_str(file_path);
@@ -647,7 +876,9 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
 
 /// Computes live `(version_sum, digest)` directly from `blocks_v1_texts` and on-disk
 /// `tracked_files` (delegating to [`compute_live_work_and_changed_files_snapshot`]).
-pub(crate) fn compute_live_work_from_store_and_disk(
+/// Public so the daemon's real `DriverPort` (R11b) uses the exact same digest function as person
+/// cards for level/Orchestrator answers.
+pub fn compute_live_work_from_store_and_disk(
     conn: &Connection,
     run_id: &str,
     reads: &[String],
@@ -657,6 +888,37 @@ pub(crate) fn compute_live_work_from_store_and_disk(
         compute_live_work_and_changed_files_snapshot(conn, run_id, reads, tracked_files, &[])?
             .map(|(v, d, _)| (v, d)),
     )
+}
+
+/// Computes a full [`LiveWorkSnapshot`] (version sum, digest over SQLite step texts + on-disk
+/// tracked files, and live open points) over a separate read-only SQLite connection to `db_path`
+/// (R11b). Safe to call from `DaemonDriverPort` while `BlockDriver` holds `&mut Connection`.
+pub fn compute_live_work_snapshot_readonly(
+    db_path: &Path,
+    run_id: &str,
+    reads: &[String],
+    tracked_files: &[String],
+) -> Result<Option<LiveWorkSnapshot>> {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let Some((version, digest)) =
+        compute_live_work_from_store_and_disk(&conn, run_id, reads, tracked_files)?
+    else {
+        return Ok(None);
+    };
+    let open_points = open_points::list_points(&conn, run_id)?
+        .into_iter()
+        .filter(|pt| pt.is_open())
+        .map(|pt| OpenPointSnapshot {
+            point_id: pt.point_id,
+            kind: pt.kind,
+            version: pt.subject_version,
+        })
+        .collect();
+    Ok(Some(LiveWorkSnapshot {
+        version,
+        digest,
+        open_points,
+    }))
 }
 
 /// Item 11: checks whether an unanswered (`answered = 0`) `flow_question` card is already open
@@ -720,9 +982,12 @@ pub fn find_matching_open_flow_card(
 /// Persists an authoritative `blocks.v1` open card in `blocks_v1_open_cards` directly on a
 /// mutable SQLite connection (used by both [`Workflows::blocks_v1_open_card`] and
 /// [`BlockDriver::step_once_interactive`]).
+/// T1: accepts `private_values` so `changed_files` and display payloads are scrubbed with the
+/// run's configured private values before persisting.
 pub fn persist_open_card_on_conn(
     conn: &mut Connection,
     spec: OpenCardSpec,
+    private_values: &[String],
     now: &str,
 ) -> Result<String> {
     let live_open_points: Vec<StoredOpenPointSnapshot> =
@@ -740,7 +1005,7 @@ pub fn persist_open_card_on_conn(
         &spec.run_id,
         &spec.reads,
         &spec.tracked_files,
-        &[],
+        private_values,
     )?;
     let (shown_version, shown_digest, effective_showable, snap_changed_files) = match live_snap {
         Some((v, d, cf)) => (v, d, spec.work_showable, cf),
@@ -853,6 +1118,456 @@ pub fn persist_open_card_on_conn(
         tx.commit()?;
         Ok(spec.card_id)
     })
+}
+
+/// Authoritative writer for app-owned `blocks.v1` cards (R2): persists the exact open card row
+/// (with `block_json`, `partial_option`, `tracked_files`, live hashes, live open points, and
+/// cleaned display buttons matching `resolve_app_card_action`) for any `DriverOutcome` that needs a
+/// person decision. Returns `Ok(Some(card_id))` when a card was written, or `Ok(None)` when
+/// `outcome` does not open an app card.
+#[allow(clippy::too_many_arguments)]
+pub fn persist_app_card_for_outcome(
+    conn: &mut Connection,
+    block: &ServerBlock,
+    outcome: &DriverOutcome,
+    tracked_files: &[String],
+    private_values: &[String],
+    work_showable: bool,
+    now: &str,
+) -> Result<Option<String>> {
+    let block_json = serde_json::to_string(block)
+        .map_err(|e| WorkflowError::invalid(format!("serialize block: {e}")))?;
+    let drv_st = driver::load_driver_state(conn, &block.run_id)?;
+    let step_id = drv_st
+        .as_ref()
+        .and_then(|st| {
+            st.frames
+                .last()
+                .map(|f| BlockDriver::canonical_step_name(st, f))
+        })
+        .unwrap_or_else(|| {
+            block.definition["stage_id"]
+                .as_str()
+                .unwrap_or("block")
+                .to_owned()
+        });
+
+    let (card_kind, question_id, card_step_id, reads, card_showable, buttons_disp, extra_display) =
+        match outcome {
+            DriverOutcome::NeedsPointsCard {
+                open_point_ids,
+                partial_steps,
+            } => {
+                let mut btns = vec![json!({
+                    "id": "take_it_as_is",
+                    "label": "Take it as it is",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none",
+                })];
+                if BlockDriver::block_allows_give_direction(block) {
+                    btns.push(json!({
+                        "id": "work_on_it_again",
+                        "label": "Work on it again",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "none",
+                    }));
+                }
+                btns.push(json!({
+                    "id": "end_the_run",
+                    "label": "End the run",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none",
+                }));
+                let pts = open_points::list_points(conn, &block.run_id)?;
+                let open_disp: Vec<Value> = pts
+                    .into_iter()
+                    .filter(|p| p.is_open())
+                    .map(|p| {
+                        json!({
+                            "point_id": p.point_id,
+                            "kind": open_points::kind_as_str(p.kind),
+                            "reason": p.reason,
+                            "showable": p.showable,
+                        })
+                    })
+                    .collect();
+                (
+                    "points_card",
+                    "points_card".to_owned(),
+                    step_id,
+                    Vec::new(),
+                    work_showable,
+                    btns,
+                    json!({
+                        "card_kind": "points_card",
+                        "question": "Still open before this part of the run can finish",
+                        "status_line": format!("Still open: {} item(s)", open_point_ids.len()),
+                        "open_points": open_disp,
+                        "partial_steps": partial_steps,
+                    }),
+                )
+            }
+            DriverOutcome::NeedsFailedStepCard {
+                stage_id,
+                try_count,
+                last_reason,
+            } => {
+                let partial_prefix = format!("{stage_id}::");
+                let partial_opt = drv_st.as_ref().and_then(|st| {
+                    st.last_partial_option
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix(&partial_prefix))
+                        .map(str::to_owned)
+                });
+                let has_without_it = drv_st
+                    .as_ref()
+                    .and_then(|st| st.frames.last())
+                    .and_then(|top| {
+                        let stages = if top.map_name == "inside" {
+                            block.definition.pointer("/inside/stages")
+                        } else {
+                            block.parts.get(&top.map_name).and_then(|m| m.get("stages"))
+                        }
+                        .and_then(Value::as_array)?;
+                        stages
+                            .iter()
+                            .find(|s| {
+                                s.get("stage_id").and_then(Value::as_str)
+                                    == Some(top.stage_id.as_str())
+                            })
+                            .and_then(|s| s.get("without_it"))
+                    })
+                    .is_some();
+                let mut btns = vec![json!({
+                    "id": "try_again",
+                    "label": "Try again",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none",
+                })];
+                if BlockDriver::block_allows_give_direction(block) {
+                    btns.push(json!({
+                        "id": "give_direction",
+                        "label": "Give a direction",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "must_be_filled",
+                    }));
+                }
+                if partial_opt.is_some() && work_showable {
+                    btns.push(json!({
+                        "id": "take_part",
+                        "label": "Take the part",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "none",
+                    }));
+                }
+                if has_without_it {
+                    btns.push(json!({
+                        "id": "go_on_without_it",
+                        "label": "Go on without it",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "none",
+                    }));
+                }
+                btns.push(json!({
+                    "id": "end_the_run",
+                    "label": "End the run",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none",
+                }));
+                let status = last_reason
+                    .as_deref()
+                    .unwrap_or("This step could not finish after retrying.");
+                (
+                    "failed_step",
+                    format!("failed:{stage_id}"),
+                    stage_id.clone(),
+                    vec![stage_id.clone()],
+                    work_showable,
+                    btns,
+                    json!({
+                        "card_kind": "failed_step",
+                        "question": format!("Step `{stage_id}` needs your decision"),
+                        "status_line": status,
+                        "try_count": try_count,
+                        "partial_option": partial_opt,
+                    }),
+                )
+            }
+            DriverOutcome::CircleLimitReached => (
+                "circle_limit",
+                "circle_limit".to_owned(),
+                step_id,
+                Vec::new(),
+                true,
+                vec![
+                    json!({
+                        "id": "go_on",
+                        "label": "Go on",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "none",
+                    }),
+                    json!({
+                        "id": "end_the_run",
+                        "label": "End the run",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "none",
+                    }),
+                ],
+                json!({
+                    "card_kind": "circle_limit",
+                    "question": "This part of the run has looped many times",
+                    "status_line": "Do you want to go on or end the run?",
+                }),
+            ),
+            DriverOutcome::WhereBlockNumberMismatch {
+                saved_number,
+                server_number,
+            } => (
+                "where_block_mismatch",
+                "where_block_mismatch".to_owned(),
+                step_id,
+                Vec::new(),
+                true,
+                vec![
+                    json!({
+                        "id": "look_again",
+                        "label": "Look again",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "none",
+                    }),
+                    json!({
+                        "id": "end_the_run",
+                        "label": "End the run",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "none",
+                    }),
+                ],
+                json!({
+                    "card_kind": "where_block_mismatch",
+                    "question": "The server is at another place in this run than this computer",
+                    "status_line": format!(
+                        "This computer saved block {saved_number}, while the server reported block {server_number}."
+                    ),
+                }),
+            ),
+            DriverOutcome::BriefTooLong {
+                total_bytes,
+                max_bytes,
+            } => (
+                "before_ai_start",
+                "brief_too_long".to_owned(),
+                step_id,
+                Vec::new(),
+                true,
+                vec![
+                    json!({
+                        "id": "choose_another_ai",
+                        "label": "Choose another AI",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "none",
+                    }),
+                    json!({
+                        "id": "end_the_run",
+                        "label": "End the run",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "none",
+                    }),
+                ],
+                json!({
+                    "card_kind": "before_ai_start",
+                    "question": "The input for this step is too long for this AI",
+                    "status_line": format!(
+                        "Prepared brief is {total_bytes} bytes (limit {max_bytes} bytes)."
+                    ),
+                }),
+            ),
+            DriverOutcome::PreStartBlocked(PreStartDecision::ShowStartCard(card)) => {
+                let btns: Vec<Value> = card
+                    .buttons
+                    .iter()
+                    .map(|b| match b {
+                        StartCardButton::AllowOnce => json!({
+                            "id": "yes",
+                            "label": "Yes",
+                            "is_yes": false,
+                            "is_no": false,
+                            "takes_words": "none",
+                        }),
+                        StartCardButton::AllowLocalReadsForProject => json!({
+                            "id": "always_in_project",
+                            "label": "Always in this project",
+                            "is_yes": false,
+                            "is_no": false,
+                            "takes_words": "none",
+                        }),
+                        StartCardButton::ChooseAnotherAi => json!({
+                            "id": "choose_another_ai",
+                            "label": "Choose another AI",
+                            "is_yes": false,
+                            "is_no": false,
+                            "takes_words": "none",
+                        }),
+                        StartCardButton::TryAgain => json!({
+                            "id": "try_again",
+                            "label": "Try again",
+                            "is_yes": false,
+                            "is_no": false,
+                            "takes_words": "none",
+                        }),
+                        StartCardButton::EndTheRun => json!({
+                            "id": "end_the_run",
+                            "label": "End the run",
+                            "is_yes": false,
+                            "is_no": false,
+                            "takes_words": "none",
+                        }),
+                    })
+                    .collect();
+                (
+                    "before_ai_start",
+                    "before_ai_start".to_owned(),
+                    step_id.clone(),
+                    Vec::new(),
+                    true,
+                    btns,
+                    json!({
+                        "card_kind": "before_ai_start",
+                        "question": "Before this AI starts",
+                        "status_line": card.reason,
+                        "work_kind": step_id,
+                    }),
+                )
+            }
+            DriverOutcome::BlockedByGate(RestartDecision::WaitForOldAiCard) => (
+                "old_ai_running",
+                "old_ai_running".to_owned(),
+                step_id,
+                Vec::new(),
+                true,
+                vec![
+                    json!({
+                        "id": "look_again",
+                        "label": "Look again",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "none",
+                    }),
+                    json!({
+                        "id": "end_the_run",
+                        "label": "End the run",
+                        "is_yes": false,
+                        "is_no": false,
+                        "takes_words": "none",
+                    }),
+                ],
+                json!({
+                    "card_kind": "old_ai_running",
+                    "question": "An earlier AI process may still be running",
+                    "status_line": "Wait until the earlier AI stops, or end the run.",
+                }),
+            ),
+            _ => return Ok(None),
+        };
+
+    let mut display_obj = extra_display;
+    if let Some(m) = display_obj.as_object_mut() {
+        m.insert("buttons".into(), Value::Array(buttons_disp));
+    }
+    let cleaned_display = safety::clean_json_value_everywhere(&display_obj, private_values)?;
+    let card_id = format!(
+        "app:{}:{}:{}",
+        block.run_id,
+        card_kind,
+        uuid::Uuid::new_v4()
+    );
+    persist_open_card_on_conn(
+        conn,
+        OpenCardSpec {
+            card_id: card_id.clone(),
+            run_id: block.run_id.clone(),
+            card_kind: card_kind.to_owned(),
+            question_id,
+            step_id: card_step_id,
+            computer: block.computer.clone(),
+            flow: block.flow.clone(),
+            version: block.version.clone(),
+            reads,
+            tracked_files: tracked_files.to_vec(),
+            work_showable: card_showable,
+            offers_tick: false,
+            buttons: Vec::new(),
+            block_json: Some(block_json),
+            card_display_json: Some(cleaned_display.to_string()),
+        },
+        private_values,
+        now,
+    )?;
+    Ok(Some(card_id))
+}
+
+/// Persists a `where_block_mismatch` app card directly (used when the server returns a valid-form
+/// 200 answer that contradicts this computer's local record, without auto-ending the run).
+#[allow(clippy::too_many_arguments)]
+pub fn persist_where_mismatch_card(
+    conn: &mut Connection,
+    run_id: &str,
+    computer: &str,
+    flow: &str,
+    version: &str,
+    reason: &str,
+    block_json: Option<String>,
+    private_values: &[String],
+    now: &str,
+) -> Result<String> {
+    let display = safety::clean_json_value_everywhere(
+        &json!({
+            "card_kind": "where_block_mismatch",
+            "question": "The server is at another place in this run than this computer",
+            "status_line": reason,
+            "buttons": [
+                { "id": "look_again", "label": "Look again", "is_yes": false, "is_no": false, "takes_words": "none" },
+                { "id": "end_the_run", "label": "End the run", "is_yes": false, "is_no": false, "takes_words": "none" },
+            ],
+        }),
+        private_values,
+    )?;
+    let card_id = format!("app:{run_id}:where_block_mismatch:{}", uuid::Uuid::new_v4());
+    persist_open_card_on_conn(
+        conn,
+        OpenCardSpec {
+            card_id: card_id.clone(),
+            run_id: run_id.to_owned(),
+            card_kind: "where_block_mismatch".to_owned(),
+            question_id: "where_block_mismatch".to_owned(),
+            step_id: "where_block_mismatch".to_owned(),
+            computer: computer.to_owned(),
+            flow: flow.to_owned(),
+            version: version.to_owned(),
+            reads: Vec::new(),
+            tracked_files: Vec::new(),
+            work_showable: true,
+            offers_tick: false,
+            buttons: Vec::new(),
+            block_json,
+            card_display_json: Some(display.to_string()),
+        },
+        private_values,
+        now,
+    )
 }
 
 /// Inserts a replacement open card inside an existing `IMMEDIATE` transaction (used on
@@ -1318,17 +2033,20 @@ impl Workflows {
     /// `blocks_v1_open_cards`, superseding any prior unanswered card for the same `run_id`.
     pub fn blocks_v1_open_card(&self, spec: OpenCardSpec) -> Result<String> {
         let now = now_iso();
-        self.with_conn_mut(|conn| persist_open_card_on_conn(conn, spec, &now))
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| persist_open_card_on_conn(conn, spec, &privs, &now))
     }
 
     /// `blocks_v1.open_card`: returns the single active (`answered = 0`) daemon-owned open card
     /// for `run_id` (including `late_no` cards) with its exact saved display payload, version,
-    /// digest, open points, and buttons so window reloads restore it identically.
+    /// digest, open points, buttons, and daemon-derived `last_answer` button state (R9) so window
+    /// reloads restore it identically.
     pub fn blocks_v1_get_open_card(&self, raw: Value) -> Result<Value> {
         let p: OpenCardReadParams = serde_json::from_value(raw).map_err(|e| {
             WorkflowError::invalid(format!("invalid blocks_v1.open_card params: {e}"))
         })?;
         self.read(|conn| {
+            let last_answer = derive_last_answer_state(conn, &p.run_id)?;
             let cid: Option<String> = conn
                 .query_row(
                     "SELECT card_id FROM blocks_v1_open_cards
@@ -1340,10 +2058,18 @@ impl Workflows {
                 )
                 .optional()?;
             let Some(card_id) = cid else {
-                return Ok(json!({ "run_id": p.run_id, "card": Value::Null }));
+                return Ok(json!({
+                    "run_id": p.run_id,
+                    "card": Value::Null,
+                    "last_answer": last_answer,
+                }));
             };
             let Some(card) = load_open_card(conn, &card_id)? else {
-                return Ok(json!({ "run_id": p.run_id, "card": Value::Null }));
+                return Ok(json!({
+                    "run_id": p.run_id,
+                    "card": Value::Null,
+                    "last_answer": last_answer,
+                }));
             };
             let display: Value =
                 serde_json::from_str(&card.card_display_json).unwrap_or_else(|_| json!({}));
@@ -1366,6 +2092,7 @@ impl Workflows {
                 .collect();
             Ok(json!({
                 "run_id": p.run_id,
+                "last_answer": last_answer,
                 "card": {
                     "card_id": card.card_id,
                     "card_kind": card.card_kind,
@@ -1819,7 +2546,7 @@ impl Workflows {
                             }];
                             drv_st.loops.clear();
                             drv_st.pending_end_result = None;
-                            drv_st.last_chosen_option = Some(action.as_str().to_owned());
+                            drv_st.last_app_action = Some(action.as_str().to_owned());
                             driver::save_driver_state_in_tx(&tx, &drv_st, &now)?;
                             // Also reset persisted step retry counters for the fresh round.
                             tx.execute(
@@ -1917,11 +2644,11 @@ impl Workflows {
                                     }));
                                 };
                                 let (next_st, _next_label, _target) =
-                                    BlockDriver::compute_transition_for_route(
+                                    BlockDriver::compute_transition_for_app_route(
                                         &blk,
                                         &drv_st,
                                         without_it_route,
-                                        "go_on_without_it",
+                                        action.as_str(),
                                     )?;
                                 tx.execute(
                                     "UPDATE blocks_v1_open_points
@@ -2059,12 +2786,13 @@ impl Workflows {
                             ("action_applied", 1)
                         }
                         AppCardAction::GoOn => {
-                            // Item 7 (CONTRACT line 194): settle ONLY this circle standstill;
-                            // NEVER clear flow counters (`drv_st.loops`)!
+                            // Item 7 (CONTRACT line 194) & R10: settle ONLY this circle
+                            // standstill; NEVER clear flow counters (`drv_st.loops`) and NEVER
+                            // write app words into `last_chosen_option`.
                             if let Some(mut drv_st) =
                                 driver::load_driver_state(&tx, &saved_card.run_id)?
                             {
-                                drv_st.last_chosen_option = Some(action.as_str().to_owned());
+                                drv_st.last_app_action = Some(action.as_str().to_owned());
                                 driver::save_driver_state_in_tx(&tx, &drv_st, &now)?;
                             }
                             ("action_applied", 1)
@@ -2149,6 +2877,26 @@ impl Workflows {
                          WHERE card_id = ?1",
                         params![saved_card.card_id, p.button_id, now],
                     )?;
+                    // T3 (CONTRACT lines 56 & 209): lift an active handover in the SAME write ONLY
+                    // when the person answers a points card or a failed-step card (never on other
+                    // app cards such as `late_no`, `before_ai_start`, `circle_limit`, etc.).
+                    match saved_card.card_kind.as_str() {
+                        "points_card" => {
+                            orchestrator_boundary::clear_handover_on_person_answer_in_tx(
+                                &tx,
+                                &saved_card.run_id,
+                                PersonCardKind::PointsCard,
+                            )?;
+                        }
+                        "failed_step" => {
+                            orchestrator_boundary::clear_handover_on_person_answer_in_tx(
+                                &tx,
+                                &saved_card.run_id,
+                                PersonCardKind::FailedStepCard,
+                            )?;
+                        }
+                        _ => {}
+                    }
                     tx.commit()?;
                     return Ok(json!({
                         "run_id": saved_card.run_id,
@@ -2355,11 +3103,20 @@ impl Workflows {
                         } else if let Some(mut drv_st) = drv_st_opt {
                             drv_st.last_chosen_option = Some(btn.id.clone());
                             drv_st.last_partial_option = None;
+                            drv_st.last_app_action = None;
                             if let Some(top) = drv_st.frames.last_mut() {
                                 top.stage_id = btn.next_step.clone();
                             }
                             driver::save_driver_state_in_tx(&tx, &drv_st, &now)?;
                         }
+                        // T3 (CONTRACT lines 56 & 209): lift an active handover in the SAME write
+                        // when the person answers a flow question (including one originally
+                        // `by_level`).
+                        orchestrator_boundary::clear_handover_on_person_answer_in_tx(
+                            &tx,
+                            &saved_card.run_id,
+                            PersonCardKind::Question,
+                        )?;
                         tx.commit()?;
                     }
                     AnswerOutcome::VoidReask { .. } => {
@@ -2701,6 +3458,267 @@ impl Workflows {
                     "text": Value::Null,
                 })),
             }
+        })
+    }
+
+    /// Returns the path to `workflows.sqlite` so `DaemonDriverPort` can open a read-only SQLite
+    /// connection for live digest calculation without re-entering `Workflows`'s write mutex.
+    pub fn blocks_v1_db_path(&self) -> std::path::PathBuf {
+        self.cfg.dir.join("workflows.sqlite")
+    }
+
+    /// Persists the `run_id` start record BEFORE `POST /v1/runs/start` leaves the computer (R1).
+    pub fn blocks_v1_record_start_sent(
+        &self,
+        work_key: &str,
+        flow: &str,
+        run_id: &str,
+    ) -> Result<()> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            restart_recovery::record_start_sent(conn, work_key, flow, run_id, &now)?;
+            restart_recovery::upsert_local_run(conn, run_id, LocalRunState::Open, &now)?;
+            Ok(())
+        })
+    }
+
+    /// Clears a previously recorded sent start after a clear server refusal or explicit end.
+    pub fn blocks_v1_clear_sent_start(
+        &self,
+        work_key: &str,
+        flow: &str,
+        run_id: &str,
+    ) -> Result<()> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            restart_recovery::clear_sent_start(conn, work_key, flow, run_id, &now)
+        })
+    }
+
+    /// Returns `true` iff `run_id` has an unresolved sent start persisted on disk.
+    pub fn blocks_v1_was_start_ever_sent(&self, run_id: &str) -> Result<bool> {
+        self.read(|conn| restart_recovery::was_start_ever_sent(conn, run_id))
+    }
+
+    /// Persists server-answer expectations together with optional block initialization/resume and
+    /// accepted-report clearance (R1).
+    pub fn blocks_v1_save_expectation_and_block(
+        &self,
+        exp: &PersistedRunExpectation,
+        block: Option<&ServerBlock>,
+        supported_piece: u32,
+        clear_accepted_report: bool,
+        ended: bool,
+    ) -> Result<std::result::Result<Option<PersistedDriverState>, DriverOutcome>> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            if ended {
+                if clear_accepted_report {
+                    one_move::clear_accepted_report(conn, &exp.run_id, &now)?;
+                }
+                let mut move_st = one_move::load_state(conn, &exp.run_id)?;
+                move_st.begun = BegunState::RunAlreadyFinished;
+                move_st.pending_report = None;
+                move_st.report_in_flight = false;
+                move_st.late_no_hold = false;
+                move_st.late_no_stop_pressed = false;
+                one_move::save_state(conn, &move_st, &now)?;
+                restart_recovery::upsert_local_run(conn, &exp.run_id, LocalRunState::Ended, &now)?;
+                save_run_expectation(conn, exp, &now)?;
+                return Ok(Ok(None));
+            }
+            if let Some(blk) = block {
+                let init_res = {
+                    let mut drv = BlockDriver::with_piece_and_faults(
+                        conn,
+                        supported_piece,
+                        super::runner::RunnerFaults::none(),
+                    );
+                    drv.init_or_resume_block(blk, &now)?
+                };
+                match init_res {
+                    Ok(st) => {
+                        if clear_accepted_report {
+                            one_move::clear_accepted_report(conn, &exp.run_id, &now)?;
+                        }
+                        save_run_expectation(conn, exp, &now)?;
+                        Ok(Ok(Some(st)))
+                    }
+                    Err(outcome) => {
+                        let privs = self.daemon_private_values();
+                        let _ = persist_app_card_for_outcome(
+                            conn,
+                            blk,
+                            &outcome,
+                            &[],
+                            &privs,
+                            true,
+                            &now,
+                        )?;
+                        Ok(Err(outcome))
+                    }
+                }
+            } else {
+                if clear_accepted_report {
+                    one_move::clear_accepted_report(conn, &exp.run_id, &now)?;
+                }
+                save_run_expectation(conn, exp, &now)?;
+                Ok(Ok(None))
+            }
+        })
+    }
+
+    /// Loads durable server-answer expectations for `run_id`, if any.
+    pub fn blocks_v1_load_expectation(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<PersistedRunExpectation>> {
+        self.read(|conn| load_run_expectation(conn, run_id))
+    }
+
+    /// Loads current `RunMoveState` for `run_id`.
+    pub fn blocks_v1_load_move_state(&self, run_id: &str) -> Result<one_move::RunMoveState> {
+        self.read(|conn| one_move::load_state(conn, run_id))
+    }
+
+    /// Marks the saved report as in flight BEFORE sending it over HTTP.
+    pub fn blocks_v1_mark_report_in_flight(
+        &self,
+        run_id: &str,
+        block_id: &str,
+    ) -> Result<Option<String>> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| one_move::mark_report_in_flight(conn, run_id, block_id, &now))
+    }
+
+    /// Marks an uncertain send (dropped connection / timeout) so a later refusal never reverts.
+    pub fn blocks_v1_on_report_uncertain_reply(&self, run_id: &str) -> Result<()> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            let _ = one_move::mark_report_uncertain_send(conn, run_id, &now)?;
+            Ok(())
+        })
+    }
+
+    /// Handles a clear refusal of a report (4xx other than 409) atomically with late-no card
+    /// rewriting (R5/R6).
+    pub fn blocks_v1_on_report_clearly_refused(&self, run_id: &str) -> Result<()> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            let _ = one_move::on_report_clearly_refused(conn, run_id, &now)?;
+            Ok(())
+        })
+    }
+
+    /// Marks `run_id` ended after `POST /v1/runs/end` is accepted.
+    pub fn blocks_v1_on_end_accepted(&self, run_id: &str) -> Result<()> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            let mut move_st = one_move::load_state(conn, run_id)?;
+            move_st.begun = BegunState::RunAlreadyFinished;
+            move_st.pending_report = None;
+            move_st.report_in_flight = false;
+            move_st.late_no_hold = false;
+            move_st.late_no_stop_pressed = false;
+            one_move::save_state(conn, &move_st, &now)?;
+            restart_recovery::upsert_local_run(conn, run_id, LocalRunState::Ended, &now)?;
+            Ok(())
+        })
+    }
+
+    /// Persists a `where_block_mismatch` card without auto-ending the run (R2/R12).
+    pub fn blocks_v1_record_where_mismatch(
+        &self,
+        run_id: &str,
+        computer: &str,
+        flow: &str,
+        version: &str,
+        reason: &str,
+        block_json: Option<String>,
+    ) -> Result<String> {
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            persist_where_mismatch_card(
+                conn, run_id, computer, flow, version, reason, block_json, &privs, &now,
+            )
+        })
+    }
+
+    /// Records that a step of `run_id` explicitly deleted `file_path` (T2).
+    pub fn blocks_v1_record_deleted_file(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        file_path: &str,
+    ) -> Result<()> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| record_run_deleted_file(conn, run_id, step_id, file_path, &now))
+    }
+
+    /// Executes one interactive step of `block` through `BlockDriver::step_once_interactive` and
+    /// persists any authoritative app card (R2) if the step stops on a person decision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blocks_v1_step_block<P: driver::DriverPort>(
+        &self,
+        block: &ServerBlock,
+        port: &mut P,
+        tracked_files: &[String],
+        supported_piece: u32,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+    ) -> Result<DriverOutcome> {
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            let mut drv = BlockDriver::with_piece_and_faults(
+                conn,
+                supported_piece,
+                super::runner::RunnerFaults::none(),
+            );
+            let mut st = match drv.init_or_resume_block(block, &now)? {
+                Ok(s) => s,
+                Err(outcome) => {
+                    let _ = persist_app_card_for_outcome(
+                        conn,
+                        block,
+                        &outcome,
+                        tracked_files,
+                        &privs,
+                        true,
+                        &now,
+                    )?;
+                    return Ok(outcome);
+                }
+            };
+            let outcome = drv.step_once_interactive(
+                block,
+                &mut st,
+                port,
+                tracked_files,
+                &privs,
+                restart_recovery::ServerCapabilitiesState::SupportsBlocksV1,
+                where_checked_this_session,
+                old_ai_confirmed_gone,
+                &now,
+            )?;
+            let work_showable = match &outcome {
+                DriverOutcome::NeedsFailedStepCard { .. } => {
+                    compute_live_work_from_store_and_disk(conn, &block.run_id, &[], tracked_files)?
+                        .is_some()
+                }
+                _ => true,
+            };
+            let _ = persist_app_card_for_outcome(
+                conn,
+                block,
+                &outcome,
+                tracked_files,
+                &privs,
+                work_showable,
+                &now,
+            )?;
+            Ok(outcome)
         })
     }
 }

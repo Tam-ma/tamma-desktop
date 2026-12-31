@@ -147,18 +147,29 @@ pub enum PersonCardKind {
     FailedStepCard,
 }
 
+/// Clears the active handover inside an existing transaction once the person answers a question,
+/// points card, or failed-step card (T3: CONTRACT lines 56 & 209).
+pub fn clear_handover_on_person_answer_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    _card: PersonCardKind,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM blocks_v1_orc_handovers WHERE run_id = ?1",
+        params![run_id],
+    )?;
+    Ok(())
+}
+
 /// Clears the active handover once the person answers a question, points card, or failed-step card.
 pub fn clear_handover_on_person_answer(
     conn: &mut Connection,
     run_id: &str,
-    _card: PersonCardKind,
+    card: PersonCardKind,
 ) -> Result<()> {
     global_run_locks().with_lock(run_id, || -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "DELETE FROM blocks_v1_orc_handovers WHERE run_id = ?1",
-            params![run_id],
-        )?;
+        clear_handover_on_person_answer_in_tx(&tx, run_id, card)?;
         tx.commit()?;
         Ok(())
     })

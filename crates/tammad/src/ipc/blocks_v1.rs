@@ -63,6 +63,69 @@ pub async fn dispatch(
             "workflows service is unavailable",
         ));
     };
+    if method == "blocks_v1.start" {
+        // R1: when `SUPPORTED_BLOCKS_V1_PIECE >= 1` (flipped in PR 11), start the run through
+        // `BlocksV1RunLoop::start_run` using the configured Brain endpoint.
+        let params = raw.unwrap_or_else(|| json!({}));
+        let flow = params
+            .get("flow")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::new(ErrorCode::InvalidRequest, "missing `flow`"))?
+            .to_owned();
+        let computer = params
+            .get("computer")
+            .and_then(Value::as_str)
+            .unwrap_or("desktop")
+            .to_owned();
+        let run_id = params
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("run-{}", uuid::Uuid::new_v4()));
+        let work_key = params
+            .get("work_key")
+            .and_then(Value::as_str)
+            .unwrap_or(&flow)
+            .to_owned();
+        let inputs = params.get("inputs").cloned().unwrap_or_else(|| json!({}));
+        let base_url = params
+            .get("server_url")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                state
+                    .brain
+                    .as_ref()
+                    .and_then(|b| b.store().settings().ok().map(|s| s.brain_url))
+            })
+            .ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::InvalidRequest,
+                    "Tamma AI server is not configured for blocks.v1",
+                )
+            })?;
+        let client = tamma_brain_client::blocks_v1::BlocksV1Client::new(
+            base_url,
+            None,
+            SUPPORTED_BLOCKS_V1_PIECE,
+        )
+        .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let run_loop = crate::blocks_v1_loop::BlocksV1RunLoop::new(wf, client);
+        let req = tamma_brain_client::blocks_v1::RunsStartRequest {
+            run_id: run_id.clone(),
+            computer,
+            flow,
+            inputs,
+        };
+        let outcome = run_loop
+            .start_run(&req, &work_key)
+            .await
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+        return Ok(json!({
+            "run_id": run_id,
+            "outcome": format!("{outcome:?}"),
+        }));
+    }
     let method_owned = method.to_owned();
     let params = raw.unwrap_or_else(|| json!({}));
     tokio::task::spawn_blocking(move || match method_owned.as_str() {

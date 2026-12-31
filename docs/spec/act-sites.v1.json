@@ -6869,7 +6869,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 3,
+      "count": 4,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
       "function": "ensure_tables",
@@ -7016,7 +7016,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/orchestrator_boundary.rs",
-      "function": "clear_handover_on_person_answer",
+      "function": "clear_handover_on_person_answer_in_tx",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7301,6 +7301,14 @@
       "site": "tx.execute("
     },
     {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "record_run_deleted_file_in_tx",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
       "count": 2,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
@@ -7313,6 +7321,14 @@
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "revert_last_answered_card_to_no_in_tx",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "save_run_expectation_in_tx",
       "kind": "durable_state",
       "site": "tx.execute("
     },
