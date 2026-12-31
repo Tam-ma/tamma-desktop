@@ -574,7 +574,7 @@ fn play_one_move_case(
             let yes_res = wf
                 .blocks_v1_answer(json!({ "card_id": cid, "button_id": "approve" }))
                 .unwrap();
-            obs.yes_starts_nothing = yes_res["status"] == "run_stopped";
+            obs.yes_starts_nothing = yes_res["status"] == "run_not_open";
         }
         _ => {
             return Ok(CaseDisposition::NotPlayed {
