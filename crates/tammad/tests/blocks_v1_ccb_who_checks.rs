@@ -143,7 +143,7 @@ async fn cc1_and_cc3_same_model_this_time_is_scoped_to_one_check_and_records_pro
     let standin =
         blocks_v1_frame::write_tool_asking_standin_claude(frame.bin_dir.path(), &readme, &tool_log);
 
-    frame.sign_in("acct-cc1");
+    frame.sign_in("acct-cc1").await;
     frame.register_claude_account("acct-only", &standin, vec!["claude-opus-4-6".to_owned()]);
     frame.set_single_model_rankings("acct-only", "claude-opus-4-6");
 
@@ -237,7 +237,7 @@ async fn cc2_and_cc3_i_check_myself_shows_full_text_with_two_buttons_and_stays_n
     let standin =
         blocks_v1_frame::write_tool_asking_standin_claude(frame.bin_dir.path(), &readme, &tool_log);
 
-    frame.sign_in("acct-cc2");
+    frame.sign_in("acct-cc2").await;
     frame.register_claude_account("acct-only", &standin, vec!["claude-opus-4-6".to_owned()]);
     frame.set_single_model_rankings("acct-only", "claude-opus-4-6");
 
