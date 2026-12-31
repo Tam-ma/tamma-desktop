@@ -171,7 +171,7 @@ fn parse_http_request(raw: &[u8]) -> RecordedHttpRequest {
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("authorization") {
                 authorization = Some(v.trim().to_owned());
-            } else if k.eq_ignore_ascii_case("dpop") {
+            } else if k.eq_ignore_ascii_case(tamma_brain_client::protocol::DPOP_HEADER) {
                 dpop = Some(v.trim().to_owned());
             }
         }

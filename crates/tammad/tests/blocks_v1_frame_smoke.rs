@@ -131,8 +131,15 @@ async fn frame_runs_full_ipc_caretaker_flow_with_tool_request_restart_and_accoun
         .unwrap();
     assert_eq!(started["run_id"], run_id);
 
-    // 2. Caretaker sweep 1: runs `draft` (stand-in asks for `Read` tool via `can_use_tool`)
-    //    and advances to `review`, which opens `who_checks`.
+    // 2. Caretaker sweep 1 opens the real `before_ai_start` permission card; person clicks
+    //    `"yes"` via IPC, then caretaker runs `draft` (stand-in asks for `Read` tool via
+    //    `can_use_tool`) and advances to `review`, which opens `who_checks`.
+    let _ = frame.sweep().await;
+    let start_card = frame.open_card(run_id).await;
+    assert_eq!(start_card["card"]["card_kind"], "before_ai_start");
+    let start_cid = start_card["card"]["card_id"].as_str().unwrap().to_owned();
+    let _ = frame.click(&start_cid, "yes", None).await;
+
     let _ = frame.sweep().await;
     let _ = frame.sweep().await;
     let wc = frame.open_card(run_id).await;
@@ -166,13 +173,20 @@ async fn frame_runs_full_ipc_caretaker_flow_with_tool_request_restart_and_accoun
         frame.server.requests()
     );
 
-    // 5. Switch back to `acct-alpha`, click `same_model_fresh` via IPC, sweep to `ask_person`,
-    //    click `approve` via IPC, and sweep to send `/report` and finish the run.
+    // 5. Switch back to `acct-alpha`, click `same_model_fresh` via IPC, approve `review`'s
+    //    `before_ai_start` card, sweep to `ask_person`, click `approve` via IPC, and sweep to
+    //    send `/report` and finish the run.
     frame.sign_in("acct-alpha");
     let ans = frame.click(&wc_cid, "same_model_fresh", None).await;
     assert_eq!(ans["action"], "use_same_model_fresh");
 
     let _ = frame.sweep().await;
+    let review_start = frame.open_card(run_id).await;
+    if review_start["card"]["card_kind"] == "before_ai_start" {
+        let cid = review_start["card"]["card_id"].as_str().unwrap().to_owned();
+        let _ = frame.click(&cid, "yes", None).await;
+        let _ = frame.sweep().await;
+    }
     let _ = frame.sweep().await;
     let final_card = frame.open_card(run_id).await;
     assert_eq!(final_card["card"]["card_kind"], "flow_question");
