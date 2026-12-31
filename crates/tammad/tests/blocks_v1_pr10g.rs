@@ -12,16 +12,15 @@
 //!   resets `__partial__:<step>`.
 #![allow(clippy::disallowed_types, clippy::unwrap_used)]
 
-use std::future::Future;
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 use tamma_brain_client::blocks_v1::{
-    BlocksV1Client, DynamicRequestAuth, RequestAuth, RunsReportRequest, RunsStartRequest,
+    AuthHeadersFuture, BlocksV1Client, DynamicRequestAuth, RequestAuth, RunsReportRequest,
+    RunsStartRequest,
 };
 use tamma_brain_client::HttpSettings;
 use tamma_workflows::blocks_v1::approvals::{CardAnswer, ShownCard};
@@ -442,11 +441,7 @@ struct MockDynamicAuth {
 }
 
 impl DynamicRequestAuth for MockDynamicAuth {
-    fn auth_headers<'a>(
-        &'a self,
-        method: &'a str,
-        path: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Option<(String, String)>> + Send + 'a>> {
+    fn auth_headers<'a>(&'a self, method: &'a str, path: &'a str) -> AuthHeadersFuture<'a> {
         let method = method.to_owned();
         let path = path.to_owned();
         Box::pin(async move {

@@ -55,15 +55,15 @@ pub enum ServerBlocksSupport {
 /// Per-request DPoP proof generator bound to `(http_method, path)`.
 pub type DpopSigner = Arc<dyn Fn(&str, &str) -> String + Send + Sync>;
 
+/// Boxed future returning fresh `(bearer_token, dpop_proof)` headers for one HTTP call.
+pub type AuthHeadersFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<(String, String)>> + Send + 'a>>;
+
 /// Dynamic per-request auth provider returning fresh `(bearer_token, dpop_proof)` on each HTTP
 /// call (U7). Returning `None` signals that the person is signed out (`ReauthRequired`, waiting,
 /// never ending the run).
 pub trait DynamicRequestAuth: Send + Sync {
-    fn auth_headers<'a>(
-        &'a self,
-        method: &'a str,
-        path: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<(String, String)>> + Send + 'a>>;
+    fn auth_headers<'a>(&'a self, method: &'a str, path: &'a str) -> AuthHeadersFuture<'a>;
 }
 
 /// Optional seat `Bearer` token and per-request `(method, path)`-bound DPoP signer matching the

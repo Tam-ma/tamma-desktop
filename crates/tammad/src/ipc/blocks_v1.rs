@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use tamma_brain_client::blocks_v1::{DynamicRequestAuth, RequestAuth};
+use tamma_brain_client::blocks_v1::{AuthHeadersFuture, DynamicRequestAuth, RequestAuth};
 use tamma_core::ErrorCode;
 use tamma_workflows::blocks_v1::{
     FORM_NAME, FORM_VERSION, SUPPORTED_BLOCKS_V1_PIECE, UNSUPPORTED_MESSAGE,
@@ -25,12 +25,7 @@ use super::rpc::RpcError;
 struct BrainDynamicAuth(Arc<tamma_brain_client::BrainService>);
 
 impl DynamicRequestAuth for BrainDynamicAuth {
-    fn auth_headers<'a>(
-        &'a self,
-        method: &'a str,
-        path: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<(String, String)>> + Send + 'a>>
-    {
+    fn auth_headers<'a>(&'a self, method: &'a str, path: &'a str) -> AuthHeadersFuture<'a> {
         Box::pin(async move {
             let bearer = self.0.seat_bearer().await.ok()?;
             let device = self.0.device().ok()?;
