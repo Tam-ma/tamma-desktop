@@ -1855,11 +1855,18 @@ pub fn persist_app_card_for_outcome(
                     let prefixed = format!("{block_prefix}/{step}");
                     let found = all_latest
                         .iter()
-                        .find(|s| {
-                            s.step_id == *step
-                                || s.step_id == prefixed
-                                || s.step_id == bare
-                                || s.step_id.rsplit('/').next() == Some(bare)
+                        .find(|s| s.step_id == *step)
+                        .or_else(|| all_latest.iter().find(|s| s.step_id == prefixed))
+                        .or_else(|| all_latest.iter().find(|s| s.step_id == bare))
+                        .or_else(|| {
+                            if step.contains('/') {
+                                None
+                            } else {
+                                all_latest
+                                    .iter()
+                                    .rev()
+                                    .find(|s| s.step_id.rsplit('/').next() == Some(bare))
+                            }
                         })
                         .cloned();
                     if let Some(saved) = found {
