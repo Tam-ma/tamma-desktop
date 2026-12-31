@@ -276,6 +276,7 @@ fn make_two_task_block(run_id: &str) -> ServerBlock {
                         "question": "Accept this work?",
                         "who": "person",
                         "reads": ["b1/t1"],
+                        "no": "rework",
                         "options": ["approve", "rework"],
                         "routes": {
                             "approve": { "goto": "t2" },
