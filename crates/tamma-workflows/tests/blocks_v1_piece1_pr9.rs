@@ -611,7 +611,6 @@ fn every_app_card_button_maps_to_an_explicit_daemon_action() {
         (
             "who_checks",
             &[
-                "choose_another_ai",
                 "same_model_fresh",
                 "let_same_ai_check",
                 "i_check_myself",
