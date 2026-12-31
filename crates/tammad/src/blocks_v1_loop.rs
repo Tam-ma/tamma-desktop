@@ -14,7 +14,7 @@
 //!   same digest function over SQLite texts + on-disk tracked files as person cards, R11b).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
@@ -30,10 +30,12 @@ use tamma_workflows::blocks_v1::pre_start::PreStartInput;
 use tamma_workflows::blocks_v1::restart_recovery::RestartDecision;
 use tamma_workflows::blocks_v1::runner::{AiStepReply, RunnerFaults};
 use tamma_workflows::blocks_v1::service_ipc::{
-    compute_live_work_snapshot_readonly, PersistedRunExpectation,
+    compute_live_work_snapshot_readonly, PersistedRunExpectation, PreparedBlockStep,
 };
 use tamma_workflows::blocks_v1::SUPPORTED_BLOCKS_V1_PIECE;
+use tamma_workflows::processes::{OsProcesses, ProcessControl};
 use tamma_workflows::Workflows;
+use tokio_util::sync::CancellationToken;
 
 /// Execution adapter plugged into [`DaemonDriverPort`] for AI tasks, checks, level/Orchestrator
 /// questions, deterministic looks, and records.
@@ -53,7 +55,22 @@ pub trait StepExecutor: Send + std::fmt::Debug {
     fn tracked_files(&mut self, _run_id: &str, _stage: &Value) -> Vec<String> {
         Vec::new()
     }
+    fn run_folder(&mut self, _run_id: &str) -> Option<PathBuf> {
+        None
+    }
     fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>);
+    /// Cancellable variant executed on a dedicated blocking thread with NO SQLite lock held (U2).
+    /// Implementations that spawn a child AI process should invoke `on_pid(pid, start_time)` as
+    /// soon as the process starts so restart recovery can verify whether it is gone (U4).
+    fn run_task_cancellable(
+        &mut self,
+        stage: &Value,
+        brief: &str,
+        _cancel: CancellationToken,
+        _on_pid: Arc<dyn Fn(u32, u64) + Send + Sync>,
+    ) -> (AiStepReply, Option<String>) {
+        self.run_task(stage, brief)
+    }
     fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer;
     fn run_look_with_text(&mut self, stage: &Value) -> (Option<String>, String);
     fn run_record(&mut self, stage: &Value) -> (String, String);
@@ -96,7 +113,7 @@ impl StepExecutor for UnavailableStepExecutor {
 pub struct DaemonDriverPort {
     db_path: PathBuf,
     default_tracked_files: Vec<String>,
-    executor: Box<dyn StepExecutor>,
+    executor: Arc<Mutex<Box<dyn StepExecutor>>>,
 }
 
 impl DaemonDriverPort {
@@ -108,12 +125,39 @@ impl DaemonDriverPort {
         Self {
             db_path,
             default_tracked_files,
-            executor,
+            executor: Arc::new(Mutex::new(executor)),
         }
     }
 
+    fn executor_arc(&self) -> Arc<Mutex<Box<dyn StepExecutor>>> {
+        self.executor.clone()
+    }
+
+    fn run_folder(&self, run_id: &str, block: &ServerBlock) -> Option<PathBuf> {
+        if let Some(p) = self
+            .executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .run_folder(run_id)
+        {
+            return Some(p);
+        }
+        block
+            .inputs
+            .get("workspace_path")
+            .or_else(|| block.inputs.get("repo_path"))
+            .or_else(|| block.inputs.get("folder"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }
+
     fn effective_tracked_files(&mut self, run_id: &str, stage: &Value) -> Vec<String> {
-        let stage_files = self.executor.tracked_files(run_id, stage);
+        let stage_files = self
+            .executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .tracked_files(run_id, stage);
         if stage_files.is_empty() {
             self.default_tracked_files.clone()
         } else {
@@ -137,7 +181,10 @@ impl DaemonDriverPort {
 
 impl DriverPort for DaemonDriverPort {
     fn pre_start_input(&mut self, run_id: &str, stage: &Value) -> Option<PreStartInput> {
-        self.executor.pre_start_input(run_id, stage)
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pre_start_input(run_id, stage)
     }
 
     fn live_work_snapshot(&mut self, run_id: &str, stage: &Value) -> Option<LiveWorkSnapshot> {
@@ -149,7 +196,12 @@ impl DriverPort for DaemonDriverPort {
     }
 
     fn work_is_showable(&mut self, run_id: &str, stage: &Value) -> bool {
-        if !self.executor.work_is_showable(run_id, stage) {
+        if !self
+            .executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .work_is_showable(run_id, stage)
+        {
             return false;
         }
         let reads = Self::stage_reads(stage);
@@ -161,11 +213,17 @@ impl DriverPort for DaemonDriverPort {
     }
 
     fn project_areas_summary(&mut self, run_id: &str, stage: &Value) -> Option<String> {
-        self.executor.project_areas_summary(run_id, stage)
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .project_areas_summary(run_id, stage)
     }
 
     fn changed_files_summary(&mut self, run_id: &str, stage: &Value) -> Option<String> {
-        self.executor.changed_files_summary(run_id, stage)
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .changed_files_summary(run_id, stage)
     }
 
     fn tracked_files(&mut self, run_id: &str, stage: &Value) -> Vec<String> {
@@ -173,23 +231,39 @@ impl DriverPort for DaemonDriverPort {
     }
 
     fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>) {
-        self.executor.run_task(stage, brief)
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .run_task(stage, brief)
     }
 
     fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer {
-        self.executor.answer_question(stage, card)
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .answer_question(stage, card)
     }
 
     fn run_look(&mut self, stage: &Value) -> String {
-        self.executor.run_look_with_text(stage).1
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .run_look_with_text(stage)
+            .1
     }
 
     fn run_look_with_text(&mut self, stage: &Value) -> (Option<String>, String) {
-        self.executor.run_look_with_text(stage)
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .run_look_with_text(stage)
     }
 
     fn run_record(&mut self, stage: &Value) -> (String, String) {
-        self.executor.run_record(stage)
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .run_record(stage)
     }
 }
 
@@ -362,12 +436,28 @@ pub struct BlocksV1RunLoop {
     client: BlocksV1Client,
     supported_piece: u32,
     faults: RunnerFaults,
+    process_control: Arc<dyn ProcessControl>,
     run_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     where_checked_runs: Mutex<HashSet<String>>,
+    active_cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
+}
+
+struct ActiveCancelGuard {
+    map: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    run_id: String,
+}
+
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.run_id);
+    }
 }
 
 impl BlocksV1RunLoop {
-    /// Production constructor using [`SUPPORTED_BLOCKS_V1_PIECE`].
+    /// Production constructor using [`SUPPORTED_BLOCKS_V1_PIECE`] and [`OsProcesses`].
     pub fn new(wf: Arc<Workflows>, client: BlocksV1Client) -> Self {
         Self::with_piece(wf, client, SUPPORTED_BLOCKS_V1_PIECE)
     }
@@ -386,13 +476,41 @@ impl BlocksV1RunLoop {
         supported_piece: u32,
         faults: RunnerFaults,
     ) -> Self {
+        Self::with_process_control(wf, client, supported_piece, faults, Arc::new(OsProcesses))
+    }
+
+    /// Constructor accepting an explicit [`ProcessControl`] for deterministic U4 restart tests.
+    pub fn with_process_control(
+        wf: Arc<Workflows>,
+        client: BlocksV1Client,
+        supported_piece: u32,
+        faults: RunnerFaults,
+        process_control: Arc<dyn ProcessControl>,
+    ) -> Self {
         Self {
             wf,
             client,
             supported_piece,
             faults,
+            process_control,
             run_locks: Mutex::new(HashMap::new()),
             where_checked_runs: Mutex::new(HashSet::new()),
+            active_cancels: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Immediately cancels any currently running AI step for `run_id` (U2). Safe to call from
+    /// IPC handlers (`blocks_v1.stop`, `blocks_v1.late_no`) without waiting on the run lock or
+    /// SQLite mutex.
+    pub fn cancel_run(&self, run_id: &str) {
+        if let Some(tok) = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(run_id)
+            .cloned()
+        {
+            tok.cancel();
         }
     }
 
@@ -917,7 +1035,8 @@ impl BlocksV1RunLoop {
             OutboundAction::None => {}
         }
 
-        // 3. Step the active block once through `BlockDriver::step_once_interactive`.
+        // 3. Step the active block once through 3-phase unlocked AI execution (U2) and real
+        // process verification (U4).
         let Some(raw_blk) = persisted_exp.current_block_json.as_deref() else {
             return Ok(LoopTickOutcome::Refused {
                 reason: "no active block persisted for run".to_owned(),
@@ -926,22 +1045,110 @@ impl BlocksV1RunLoop {
         let block: ServerBlock =
             serde_json::from_str(raw_blk).map_err(|e| format!("corrupt saved block: {e}"))?;
         let tracked = port.effective_tracked_files(run_id, &block.definition);
-        // T5: capture pre-run file baselines once before any step mutates or deletes tracked files.
+        let run_folder = port.run_folder(run_id, &block);
+        // V1: capture pre-run file baselines ONCE before the first step (whole run folder when
+        // available) and seal so subsequent ticks never capture post-step changes as baselines.
         self.wf
-            .blocks_v1_capture_file_baselines_if_missing(run_id, &tracked)
+            .blocks_v1_capture_file_baselines_once(run_id, run_folder.as_deref(), &tracked)
             .map_err(|e| e.message)?;
-        let (outcome, persisted_card_id) = self
+
+        // U4: verify any unfinished AI starts via saved PID + start time before deciding whether
+        // the old AI is confirmed gone.
+        let effective_old_ai_gone = if old_ai_confirmed_gone {
+            true
+        } else {
+            self.wf
+                .blocks_v1_confirm_old_ai_gone(run_id, self.process_control.as_ref())
+                .map_err(|e| e.message)?
+        };
+
+        let (outcome, persisted_card_id) = match self
             .wf
-            .blocks_v1_step_block_with_faults(
+            .blocks_v1_prepare_step_with_faults(
                 &block,
                 port,
                 &tracked,
                 self.supported_piece,
                 self.faults,
                 true,
-                old_ai_confirmed_gone,
+                effective_old_ai_gone,
             )
-            .map_err(|e| e.message)?;
+            .map_err(|e| e.message)?
+        {
+            PreparedBlockStep::Completed(out, cid) => (out, cid),
+            PreparedBlockStep::RunAi(prepared) => {
+                // Snapshot which tracked files exist on disk BEFORE the AI runs so any file
+                // deleted by this step is recorded via `blocks_v1_record_deleted_file` (U1/T2).
+                let existing_before: Vec<String> = tracked
+                    .iter()
+                    .filter(|p| Path::new(p).exists())
+                    .cloned()
+                    .collect();
+
+                let cancel = CancellationToken::new();
+                self.active_cancels
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(run_id.to_owned(), cancel.clone());
+                let _cancel_guard = ActiveCancelGuard {
+                    map: self.active_cancels.clone(),
+                    run_id: run_id.to_owned(),
+                };
+
+                // Phase 2 (U2): run the AI on its own blocking thread with NO SQLite lock held!
+                let exec_arc = port.executor_arc();
+                let wf_for_pid = self.wf.clone();
+                let start_id_for_pid = prepared.start_id.clone();
+                let stage_for_ai = prepared.cleaned_stage.clone();
+                let brief_for_ai = prepared.scrubbed_brief.clone();
+                let cancel_for_ai = cancel.clone();
+                let (reply, chosen_opt) = tokio::task::spawn_blocking(move || {
+                    let on_pid: Arc<dyn Fn(u32, u64) + Send + Sync> =
+                        Arc::new(move |pid: u32, start_time: u64| {
+                            let _ = wf_for_pid.blocks_v1_record_ai_start_process(
+                                &start_id_for_pid,
+                                pid,
+                                start_time,
+                            );
+                        });
+                    let mut exec = exec_arc.lock().unwrap_or_else(|p| p.into_inner());
+                    exec.run_task_cancellable(&stage_for_ai, &brief_for_ai, cancel_for_ai, on_pid)
+                })
+                .await
+                .map_err(|e| format!("AI step worker task panicked: {e}"))?;
+
+                // U1/T2: record any tracked file deleted during this AI step (when parent folder
+                // still exists).
+                for path in &existing_before {
+                    let p = Path::new(path);
+                    let parent_exists = p
+                        .parent()
+                        .is_none_or(|dir| dir.as_os_str().is_empty() || dir.is_dir());
+                    if !p.exists() && parent_exists {
+                        let _ = self.wf.blocks_v1_record_deleted_file(
+                            run_id,
+                            &prepared.canonical_step,
+                            path,
+                        );
+                    }
+                }
+                let tracked_after = port.effective_tracked_files(run_id, &block.definition);
+
+                // Phase 3 (U2): re-acquire SQLite briefly to verify no stop/withdrawal/block
+                // move occurred while the AI ran, and commit the result atomically.
+                self.wf
+                    .blocks_v1_finish_ai_step_with_faults(
+                        &block,
+                        &prepared,
+                        reply,
+                        chosen_opt,
+                        &tracked_after,
+                        self.supported_piece,
+                        self.faults,
+                    )
+                    .map_err(|e| e.message)?
+            }
+        };
 
         match outcome {
             DriverOutcome::Stepped { next_stage_id } => Ok(LoopTickOutcome::Stepped {

@@ -114,8 +114,15 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             file_path TEXT NOT NULL,
             existed INTEGER NOT NULL,
             baseline_text TEXT,
+            raw_sha256 TEXT,
+            unshowable INTEGER NOT NULL DEFAULT 0,
             recorded_at TEXT NOT NULL,
             PRIMARY KEY (run_id, file_path)
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_baseline_seals (
+            run_id TEXT PRIMARY KEY,
+            folder_scanned INTEGER NOT NULL DEFAULT 0,
+            sealed_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS blocks_v1_run_expectations (
             run_id TEXT PRIMARY KEY,
@@ -157,6 +164,29 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
         ),
     ] {
         if !existing_cols.contains(col) {
+            conn.execute(ddl, [])?;
+        }
+    }
+    // Upgrade older databases that created `blocks_v1_file_baselines` before V1/V2/V3.
+    let mut base_cols = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(blocks_v1_file_baselines)")?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in cols {
+            base_cols.insert(col?);
+        }
+    }
+    for (col, ddl) in [
+        (
+            "raw_sha256",
+            "ALTER TABLE blocks_v1_file_baselines ADD COLUMN raw_sha256 TEXT",
+        ),
+        (
+            "unshowable",
+            "ALTER TABLE blocks_v1_file_baselines ADD COLUMN unshowable INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        if !base_cols.contains(col) {
             conn.execute(ddl, [])?;
         }
     }
@@ -616,8 +646,47 @@ pub fn is_file_recorded_deleted_by_run(
 }
 
 /// Records the pre-run baseline state of `file_path` for `run_id` ONCE (`INSERT OR IGNORE`, never
-/// overwriting an earlier pre-run baseline) and scrubs `baseline_text` with `private_values`
-/// before persisting (T5).
+/// overwriting an earlier pre-run baseline), saving its raw SHA-256 fingerprint and scrubbing
+/// `baseline_text` with `private_values` before persisting (T5, V1, V2, V3).
+///
+/// V2: if `baseline_text` cannot be cleaned (e.g. NUL byte or malformed PEM header), records
+/// `unshowable = 1, baseline_text = NULL` instead of returning an error that would halt the run.
+#[allow(clippy::too_many_arguments)]
+pub fn record_file_baseline_with_hash_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    file_path: &str,
+    existed: bool,
+    raw_sha256: Option<&str>,
+    baseline_text: Option<&str>,
+    private_values: &[String],
+    now: &str,
+) -> Result<()> {
+    let (cleaned_baseline, unshowable) = match baseline_text {
+        Some(raw) => match safety::scan_and_clean(raw, private_values) {
+            Ok(c) => (Some(c.text), false),
+            Err(_) => (None, true),
+        },
+        None => (None, existed && raw_sha256.is_some()),
+    };
+    tx.execute(
+        "INSERT OR IGNORE INTO blocks_v1_file_baselines (
+            run_id, file_path, existed, baseline_text, raw_sha256, unshowable, recorded_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            run_id,
+            file_path,
+            i64::from(existed),
+            cleaned_baseline,
+            raw_sha256,
+            i64::from(unshowable),
+            now,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Records the pre-run baseline state of `file_path` for `run_id` ONCE (`INSERT OR IGNORE`).
 pub fn record_file_baseline_in_tx(
     tx: &Connection,
     run_id: &str,
@@ -627,20 +696,17 @@ pub fn record_file_baseline_in_tx(
     private_values: &[String],
     now: &str,
 ) -> Result<()> {
-    let cleaned_baseline = baseline_text
-        .map(|raw| {
-            safety::scan_and_clean(raw, private_values)
-                .map(|c| c.text)
-                .map_err(|e| WorkflowError::invalid(e.reason))
-        })
-        .transpose()?;
-    tx.execute(
-        "INSERT OR IGNORE INTO blocks_v1_file_baselines (
-            run_id, file_path, existed, baseline_text, recorded_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![run_id, file_path, i64::from(existed), cleaned_baseline, now],
-    )?;
-    Ok(())
+    let computed_sha = baseline_text.map(|raw| safety::sha256_hex(raw.as_bytes()));
+    record_file_baseline_with_hash_in_tx(
+        tx,
+        run_id,
+        file_path,
+        existed,
+        computed_sha.as_deref(),
+        baseline_text,
+        private_values,
+        now,
+    )
 }
 
 /// Records the pre-run baseline state of `file_path` for `run_id` under the per-run lock.
@@ -669,20 +735,82 @@ pub fn record_file_baseline(
     })
 }
 
+#[derive(Debug, Clone)]
+struct FileBaselineRow {
+    existed: bool,
+    baseline_text: Option<String>,
+    raw_sha256: Option<String>,
+    unshowable: bool,
+}
+
 fn load_file_baseline(
     conn: &Connection,
     run_id: &str,
     file_path: &str,
-) -> Result<Option<(bool, Option<String>)>> {
-    let row: Option<(i64, Option<String>)> = conn
+) -> Result<Option<FileBaselineRow>> {
+    let row: Option<(i64, Option<String>, Option<String>, i64)> = conn
         .query_row(
-            "SELECT existed, baseline_text FROM blocks_v1_file_baselines
+            "SELECT existed, baseline_text, raw_sha256, unshowable
+             FROM blocks_v1_file_baselines
              WHERE run_id = ?1 AND file_path = ?2",
             params![run_id, file_path],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    Ok(row.map(|(ex, txt)| (ex != 0, txt)))
+    Ok(row.map(|(ex, txt, sha, unsh)| FileBaselineRow {
+        existed: ex != 0,
+        baseline_text: txt,
+        raw_sha256: sha,
+        unshowable: unsh != 0,
+    }))
+}
+
+fn load_baseline_seal(conn: &Connection, run_id: &str) -> Result<Option<bool>> {
+    let row: Option<i64> = conn
+        .query_row(
+            "SELECT folder_scanned FROM blocks_v1_baseline_seals WHERE run_id = ?1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(row.map(|v| v != 0))
+}
+
+fn collect_folder_files_bounded(root: &Path, max_files: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if out.len() >= max_files {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            if out.len() >= max_files {
+                break;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(
+                name_str.as_ref(),
+                ".git" | "target" | "node_modules" | ".tamma" | "dist"
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_dir() {
+                    stack.push(path);
+                } else if ft.is_file() {
+                    out.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Computes a compact multi-hunk unified line diff between `before` and `after` (T5) using an
@@ -1053,11 +1181,15 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
         }
     }
 
+    let folder_scanned = load_baseline_seal(conn, run_id)?.unwrap_or(false);
     let mut changed_files = Vec::with_capacity(tracked_files.len());
     for file_path in tracked_files {
-        let cleaned_path = safety::scan_and_clean(file_path, private_values)
-            .map_err(|e| WorkflowError::invalid(e.reason))?
-            .text;
+        // V2: if a path or file cannot be cleaned, fail closed (`Ok(None)`) so the card opens
+        // without a `yes` button instead of halting the run with an error.
+        let Ok(cleaned_path_res) = safety::scan_and_clean(file_path, private_values) else {
+            return Ok(None);
+        };
+        let cleaned_path = cleaned_path_res.text;
         let baseline = load_file_baseline(conn, run_id, file_path)?;
         match std::fs::read(Path::new(file_path)) {
             Ok(bytes) => {
@@ -1065,36 +1197,84 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                 let sha = safety::sha256_hex(&bytes);
                 match std::str::from_utf8(&bytes) {
                     Ok(text) => {
-                        let cleaned_text = safety::scan_and_clean(text, private_values)
-                            .map_err(|e| WorkflowError::invalid(e.reason))?
-                            .text;
-                        let (file_state, diff_text) = match &baseline {
-                            Some((false, _)) => {
-                                ("new", compute_unified_line_diff("", &cleaned_text))
-                            }
-                            Some((true, Some(base_raw))) => {
-                                let cleaned_base = safety::scan_and_clean(base_raw, private_values)
-                                    .map_err(|e| WorkflowError::invalid(e.reason))?
-                                    .text;
-                                (
-                                    "changed",
-                                    compute_unified_line_diff(&cleaned_base, &cleaned_text),
-                                )
-                            }
-                            _ => ("changed", compute_unified_line_diff("", &cleaned_text)),
+                        let Ok(cleaned_text_res) = safety::scan_and_clean(text, private_values)
+                        else {
+                            return Ok(None);
                         };
+                        let cleaned_text = cleaned_text_res.text;
                         digest_input.push_str("file:");
                         digest_input.push_str(file_path);
                         digest_input.push_str(":text:");
                         digest_input.push_str(&sha);
                         digest_input.push('\n');
-                        changed_files.push(json!({
+
+                        // V3: compare raw fingerprints first; unchanged files are never falsely
+                        // labelled "changed" and are omitted from the changed-files list.
+                        if let Some(base) = &baseline {
+                            if base.existed && base.raw_sha256.as_deref() == Some(sha.as_str()) {
+                                continue;
+                            }
+                        }
+
+                        let (file_state, diff_text, summary_opt) = match &baseline {
+                            Some(base) if !base.existed => {
+                                ("new", compute_unified_line_diff("", &cleaned_text), None)
+                            }
+                            Some(base) if base.existed && !base.unshowable => {
+                                if let Some(base_raw) = base.baseline_text.as_deref() {
+                                    let cleaned_base =
+                                        match safety::scan_and_clean(base_raw, private_values) {
+                                            Ok(c) => c.text,
+                                            Err(_) => {
+                                                return Ok(None);
+                                            }
+                                        };
+                                    let diff =
+                                        compute_unified_line_diff(&cleaned_base, &cleaned_text);
+                                    if diff.is_empty() {
+                                        (
+                                            "changed",
+                                            String::new(),
+                                            Some("Changed (line endings, trailing newline, or redacted value changed)"),
+                                        )
+                                    } else {
+                                        ("changed", diff, None)
+                                    }
+                                } else {
+                                    (
+                                        "changed",
+                                        String::new(),
+                                        Some("Earlier state could not be shown"),
+                                    )
+                                }
+                            }
+                            Some(_) => (
+                                "changed",
+                                String::new(),
+                                Some("Earlier state could not be shown"),
+                            ),
+                            None if folder_scanned => {
+                                ("new", compute_unified_line_diff("", &cleaned_text), None)
+                            }
+                            None => (
+                                "earlier_state_unknown",
+                                String::new(),
+                                Some("Earlier state unknown"),
+                            ),
+                        };
+                        let mut entry = json!({
                             "path": cleaned_path,
                             "state": file_state,
                             "diff": diff_text,
                             "content": cleaned_text,
                             "sha256": sha,
-                        }));
+                        });
+                        if let Some(summary) = summary_opt {
+                            if let Some(obj) = entry.as_object_mut() {
+                                obj.insert("summary".into(), json!(summary));
+                            }
+                        }
+                        changed_files.push(entry);
                     }
                     Err(_) => {
                         digest_input.push_str("file:");
@@ -1102,6 +1282,11 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                         digest_input.push_str(":binary:");
                         digest_input.push_str(&sha);
                         digest_input.push('\n');
+                        if let Some(base) = &baseline {
+                            if base.existed && base.raw_sha256.as_deref() == Some(sha.as_str()) {
+                                continue;
+                            }
+                        }
                         changed_files.push(json!({
                             "path": cleaned_path,
                             "state": "binary",
@@ -1125,11 +1310,17 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                     return Ok(None);
                 }
                 let deleted_diff = match &baseline {
-                    Some((true, Some(base_raw))) => {
-                        let cleaned_base = safety::scan_and_clean(base_raw, private_values)
-                            .map_err(|e| WorkflowError::invalid(e.reason))?
-                            .text;
-                        compute_unified_line_diff(&cleaned_base, "")
+                    Some(base) if base.existed && !base.unshowable => {
+                        if let Some(base_raw) = base.baseline_text.as_deref() {
+                            match safety::scan_and_clean(base_raw, private_values) {
+                                Ok(cleaned_base) => {
+                                    compute_unified_line_diff(&cleaned_base.text, "")
+                                }
+                                Err(_) => String::new(),
+                            }
+                        } else {
+                            String::new()
+                        }
                     }
                     _ => String::new(),
                 };
@@ -2317,6 +2508,13 @@ fn revert_last_answered_card_to_no_in_tx(
 /// driver state (`Ok`) or `(blocking_outcome, persisted_card_id)` (`Err`).
 pub type SaveExpectationBlockResult =
     std::result::Result<Option<PersistedDriverState>, (DriverOutcome, Option<String>)>;
+
+/// Outcome of [`Workflows::blocks_v1_prepare_step_with_faults`] (U2).
+#[derive(Debug, Clone)]
+pub enum PreparedBlockStep {
+    Completed(DriverOutcome, Option<String>),
+    RunAi(driver::PreparedAiStep),
+}
 
 impl Workflows {
     fn daemon_private_values(&self) -> Vec<String> {
@@ -4035,44 +4233,232 @@ impl Workflows {
         })
     }
 
-    /// Captures pre-run baselines from disk for any tracked files of `run_id` that do not yet
-    /// have a baseline row (T5: called by `BlocksV1RunLoop` before stepping a block so normal
-    /// production runs record pre-run file state automatically).
-    pub fn blocks_v1_capture_file_baselines_if_missing(
+    /// Captures pre-run baselines from disk ONCE before the first step of `run_id` (V1, V2, V3).
+    /// Once sealed in `blocks_v1_baseline_seals`, subsequent ticks NEVER take new baselines so
+    /// files created or edited by an AI step are never recorded as "before the run".
+    pub fn blocks_v1_capture_file_baselines_once(
         &self,
         run_id: &str,
+        folder_root: Option<&Path>,
         tracked_files: &[String],
     ) -> Result<()> {
-        if tracked_files.is_empty() {
-            return Ok(());
-        }
         let now = now_iso();
         let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
             global_run_locks().with_lock(run_id, || -> Result<()> {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                for file_path in tracked_files {
+                if load_baseline_seal(&tx, run_id)?.is_some() {
+                    return Ok(());
+                }
+                let mut paths: std::collections::BTreeSet<String> =
+                    tracked_files.iter().cloned().collect();
+                let mut folder_scanned = false;
+                if let Some(root) = folder_root {
+                    if root.is_dir() {
+                        folder_scanned = true;
+                        for p in collect_folder_files_bounded(root, 2_000) {
+                            paths.insert(p);
+                        }
+                    }
+                }
+                for file_path in &paths {
                     if load_file_baseline(&tx, run_id, file_path)?.is_some() {
                         continue;
                     }
                     match std::fs::read(Path::new(file_path)) {
                         Ok(bytes) => {
+                            let sha = safety::sha256_hex(&bytes);
                             let text_opt = std::str::from_utf8(&bytes).ok();
-                            record_file_baseline_in_tx(
-                                &tx, run_id, file_path, true, text_opt, &privs, &now,
+                            record_file_baseline_with_hash_in_tx(
+                                &tx,
+                                run_id,
+                                file_path,
+                                true,
+                                Some(&sha),
+                                text_opt,
+                                &privs,
+                                &now,
                             )?;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            record_file_baseline_in_tx(
-                                &tx, run_id, file_path, false, None, &privs, &now,
+                            record_file_baseline_with_hash_in_tx(
+                                &tx, run_id, file_path, false, None, None, &privs, &now,
                             )?;
                         }
                         Err(_) => {}
                     }
                 }
+                tx.execute(
+                    "INSERT OR IGNORE INTO blocks_v1_baseline_seals (
+                        run_id, folder_scanned, sealed_at
+                    ) VALUES (?1, ?2, ?3)",
+                    params![run_id, i64::from(folder_scanned), now],
+                )?;
                 tx.commit()?;
                 Ok(())
             })
+        })
+    }
+
+    /// Backwards-compatible wrapper that seals baselines for `tracked_files` once before step 1.
+    pub fn blocks_v1_capture_file_baselines_if_missing(
+        &self,
+        run_id: &str,
+        tracked_files: &[String],
+    ) -> Result<()> {
+        self.blocks_v1_capture_file_baselines_once(run_id, None, tracked_files)
+    }
+
+    /// Persists the OS process ID and start time for an active AI start row (U1/U4).
+    pub fn blocks_v1_record_ai_start_process(
+        &self,
+        start_id: &str,
+        pid: u32,
+        start_time: u64,
+    ) -> Result<()> {
+        self.with_conn_mut(|conn| {
+            super::pre_start::record_ai_start_process(conn, start_id, pid, start_time)
+        })
+    }
+
+    /// Checks whether every unfinished AI start for `run_id` is confirmed gone using `control`
+    /// (both PID and start time), marking confirmed-gone rows finished (U4).
+    pub fn blocks_v1_confirm_old_ai_gone(
+        &self,
+        run_id: &str,
+        control: &dyn crate::processes::ProcessControl,
+    ) -> Result<bool> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            super::pre_start::check_unfinished_ai_starts_gone(conn, run_id, control, &now)
+        })
+    }
+
+    /// OS-backed helper for [`Self::blocks_v1_confirm_old_ai_gone`] using `OsProcesses` (U4).
+    pub fn blocks_v1_confirm_old_ai_gone_os(&self, run_id: &str) -> Result<bool> {
+        self.blocks_v1_confirm_old_ai_gone(run_id, &crate::processes::OsProcesses)
+    }
+
+    /// Returns distinct account IDs that previously authored `step_id` in `run_id` (U1 check
+    /// independence).
+    pub fn blocks_v1_step_authors(&self, run_id: &str, step_id: &str) -> Result<Vec<String>> {
+        self.read(|conn| super::pre_start::list_step_author_accounts(conn, run_id, step_id))
+    }
+
+    /// Phase 1 of an interactive step (U2): holds the SQLite lock ONLY long enough to run
+    /// non-AI steps OR prepare an AI step (persisting `blocks_v1_ai_starts` + `AiStartWritten`
+    /// and scrubbing the brief). Returns `PreparedBlockStep::RunAi(prepared)` when the caller
+    /// must release the lock, execute the AI on its own thread, and then call
+    /// [`Self::blocks_v1_finish_ai_step_with_faults`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn blocks_v1_prepare_step_with_faults<P: driver::DriverPort>(
+        &self,
+        block: &ServerBlock,
+        port: &mut P,
+        tracked_files: &[String],
+        supported_piece: u32,
+        faults: super::runner::RunnerFaults,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+    ) -> Result<PreparedBlockStep> {
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            let mut drv = BlockDriver::with_piece_and_faults(conn, supported_piece, faults);
+            let mut st = match drv.init_or_resume_block(block, &now)? {
+                Ok(s) => s,
+                Err(outcome) => {
+                    let cid = persist_app_card_for_outcome(
+                        conn,
+                        block,
+                        &outcome,
+                        tracked_files,
+                        &privs,
+                        true,
+                        &now,
+                    )?;
+                    return Ok(PreparedBlockStep::Completed(outcome, cid));
+                }
+            };
+            match drv.prepare_step_interactive(
+                block,
+                &mut st,
+                port,
+                tracked_files,
+                &privs,
+                restart_recovery::ServerCapabilitiesState::KnownWithBlocksV1,
+                where_checked_this_session,
+                old_ai_confirmed_gone,
+                &now,
+            )? {
+                driver::PreparedStepOutcome::RunAi(prepared) => {
+                    Ok(PreparedBlockStep::RunAi(prepared))
+                }
+                driver::PreparedStepOutcome::Completed(outcome) => {
+                    let work_showable = match &outcome {
+                        DriverOutcome::NeedsFailedStepCard { .. } => {
+                            compute_live_work_from_store_and_disk(
+                                conn,
+                                &block.run_id,
+                                &[],
+                                tracked_files,
+                            )?
+                            .is_some()
+                        }
+                        _ => true,
+                    };
+                    let cid = persist_app_card_for_outcome(
+                        conn,
+                        block,
+                        &outcome,
+                        tracked_files,
+                        &privs,
+                        work_showable,
+                        &now,
+                    )?;
+                    Ok(PreparedBlockStep::Completed(outcome, cid))
+                }
+            }
+        })
+    }
+
+    /// Phase 3 of an AI step (U2): re-acquires the SQLite lock briefly to verify the run was not
+    /// stopped/withdrawn/moved while the AI ran, commits the reply atomically, and persists any
+    /// resulting app card.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blocks_v1_finish_ai_step_with_faults(
+        &self,
+        block: &ServerBlock,
+        prepared: &driver::PreparedAiStep,
+        reply: super::runner::AiStepReply,
+        chosen_opt: Option<String>,
+        tracked_files: &[String],
+        supported_piece: u32,
+        faults: super::runner::RunnerFaults,
+    ) -> Result<(DriverOutcome, Option<String>)> {
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            let mut drv = BlockDriver::with_piece_and_faults(conn, supported_piece, faults);
+            let outcome =
+                drv.finish_ai_step_interactive(block, prepared, reply, chosen_opt, &privs, &now)?;
+            let work_showable = match &outcome {
+                DriverOutcome::NeedsFailedStepCard { .. } => {
+                    compute_live_work_from_store_and_disk(conn, &block.run_id, &[], tracked_files)?
+                        .is_some()
+                }
+                _ => true,
+            };
+            let cid = persist_app_card_for_outcome(
+                conn,
+                block,
+                &outcome,
+                tracked_files,
+                &privs,
+                work_showable,
+                &now,
+            )?;
+            Ok((outcome, cid))
         })
     }
 

@@ -11,6 +11,7 @@
 #![deny(unsafe_code)]
 
 mod act_sink;
+pub mod blocks_v1_executor;
 pub mod blocks_v1_loop;
 mod brain_devruns;
 mod brain_exec;

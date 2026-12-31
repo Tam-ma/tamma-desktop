@@ -166,6 +166,15 @@ pub enum RunnerStepOutcome {
     ValidationRejected { code: &'static str, message: String },
 }
 
+/// Result of Phase 1 of an AI step ([`BlockRunner::prepare_ai_task_step`]): either ready to
+/// invoke the AI with the cleaned brief (with no SQLite lock held), or stopped early by a gate,
+/// pre-start card, or brief-too-long check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreparedAiRunnerStep {
+    Ready { scrubbed_brief: String },
+    Early(RunnerStepOutcome),
+}
+
 /// Stateful piece-1 block runner bound to a SQLite connection and an external observer sink.
 #[derive(Debug)]
 pub struct BlockRunner<'a> {
@@ -370,20 +379,21 @@ impl<'a> BlockRunner<'a> {
         )
     }
 
-    /// Same as [`Self::run_ai_task_step`], but includes full CONTRACT "What a step gets" metadata
-    /// (`extra_brief`) in ONE assembled+cleaned brief and runs
-    /// `after_save_in_tx(&tx, next_route_key)` inside the SAME `IMMEDIATE` transaction as saving
-    /// the cleaned result/progress/open point.
+    /// Phase 1 of an AI `task`/`check` step (U2): runs the pre-step gate, loads `reads_steps`,
+    /// assembles the brief, runs `pre_start::check_and_record_ai_start_with_faults` (durably
+    /// writing `blocks_v1_ai_starts` + `BegunState::AiStartWritten` BEFORE anything is sent to the
+    /// AI), and runs the fail-closed outbound scrub.
+    ///
+    /// Callers can release the SQLite connection lock after this returns `Ready { scrubbed_brief }`,
+    /// invoke the AI on its own thread, and then commit the reply via [`Self::commit_ai_task_reply`].
     #[allow(clippy::too_many_arguments)]
-    pub fn run_ai_task_step_with_tx_hook<F, H>(
+    pub fn prepare_ai_task_step(
         &mut self,
         run_id: &str,
         start_id: &str,
         pre_start_input: &PreStartInput,
         extra_brief: &ExtraBriefInputs<'_>,
         reads_steps: &[&str],
-        done_when_document: bool,
-        max_tries: u32,
         person_words: &[String],
         project_areas_summary: Option<&str>,
         private_values: &[String],
@@ -391,13 +401,7 @@ impl<'a> BlockRunner<'a> {
         where_checked_this_session: bool,
         old_ai_confirmed_gone: bool,
         now: &str,
-        invoke_ai: F,
-        after_save_in_tx: H,
-    ) -> Result<RunnerStepOutcome>
-    where
-        F: FnOnce(&str) -> AiStepReply,
-        H: FnOnce(&Connection, &str) -> Result<()>,
-    {
+    ) -> Result<PreparedAiRunnerStep> {
         if let Some(blocked) = self.pre_step_gate(
             run_id,
             &pre_start_input.step_id,
@@ -405,7 +409,7 @@ impl<'a> BlockRunner<'a> {
             where_checked_this_session,
             old_ai_confirmed_gone,
         )? {
-            return Ok(blocked);
+            return Ok(PreparedAiRunnerStep::Early(blocked));
         }
 
         // Load saved texts for `reads_steps`, explicitly tagging any result whose saved row has
@@ -445,10 +449,12 @@ impl<'a> BlockRunner<'a> {
                 total_bytes,
                 max_bytes,
             } => {
-                return Ok(RunnerStepOutcome::BriefTooLong {
-                    total_bytes,
-                    max_bytes,
-                });
+                return Ok(PreparedAiRunnerStep::Early(
+                    RunnerStepOutcome::BriefTooLong {
+                        total_bytes,
+                        max_bytes,
+                    },
+                ));
             }
         };
 
@@ -465,7 +471,9 @@ impl<'a> BlockRunner<'a> {
                 start_id: start_id.to_owned(),
             });
             if !matches!(pre_outcome, PreStartDecision::StartRecorded { .. }) {
-                return Ok(RunnerStepOutcome::PreStartBlocked(pre_outcome));
+                return Ok(PreparedAiRunnerStep::Early(
+                    RunnerStepOutcome::PreStartBlocked(pre_outcome),
+                ));
             }
         }
         let scrubbed_brief = if !self.faults.skip_pre_ai_scrub {
@@ -482,9 +490,29 @@ impl<'a> BlockRunner<'a> {
             start_id: start_id.to_owned(),
             is_orchestrator: pre_start_input.is_orchestrator,
         });
+        Ok(PreparedAiRunnerStep::Ready { scrubbed_brief })
+    }
 
-        let reply = invoke_ai(&scrubbed_brief);
-
+    /// Phase 3 of an AI `task`/`check` step (U2): marks the AI start finished, checks for
+    /// withdrawals/stops recorded while the AI ran, and atomically commits the cleaned result,
+    /// try accounting, open points, and `after_save_in_tx` hook in ONE `IMMEDIATE` transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_ai_task_reply<H>(
+        &mut self,
+        run_id: &str,
+        start_id: &str,
+        step_id: &str,
+        reads_steps: &[&str],
+        done_when_document: bool,
+        max_tries: u32,
+        private_values: &[String],
+        now: &str,
+        reply: AiStepReply,
+        after_save_in_tx: H,
+    ) -> Result<RunnerStepOutcome>
+    where
+        H: FnOnce(&Connection, &str) -> Result<()>,
+    {
         // Mark AI start finished now that the invocation returned.
         let _ = pre_start::mark_ai_start_finished(self.conn, start_id, now);
 
@@ -513,7 +541,7 @@ impl<'a> BlockRunner<'a> {
                             let attempt = step_progress::record_step_try_in_tx(
                                 &tx,
                                 run_id,
-                                &pre_start_input.step_id,
+                                step_id,
                                 None,
                                 Some(true),
                                 max_tries,
@@ -546,7 +574,7 @@ impl<'a> BlockRunner<'a> {
                         let saved = safety::save_cleaned_version_with_part_flag(
                             &tx,
                             run_id,
-                            &pre_start_input.step_id,
+                            step_id,
                             &text,
                             false,
                             private_values,
@@ -556,17 +584,17 @@ impl<'a> BlockRunner<'a> {
                             "UPDATE blocks_v1_open_points
                          SET settled_for_good = 1, settled_for_version = subject_version
                          WHERE run_id = ?1 AND point_id = ?2 AND showable = 1",
-                            params![run_id, format!("part:{}", pre_start_input.step_id)],
+                            params![run_id, format!("part:{step_id}")],
                         )?;
                         tx.execute(
                             "DELETE FROM blocks_v1_step_tries
                              WHERE run_id = ?1 AND step_id = ?2",
-                            params![run_id, format!("__partial__:{}", pre_start_input.step_id)],
+                            params![run_id, format!("__partial__:{step_id}")],
                         )?;
                         let _ = step_progress::record_step_try_in_tx(
                             &tx,
                             run_id,
-                            &pre_start_input.step_id,
+                            step_id,
                             Some(&saved.sha256),
                             Some(false),
                             max_tries,
@@ -597,7 +625,7 @@ impl<'a> BlockRunner<'a> {
                         let saved = safety::save_cleaned_version_with_part_flag(
                             &tx,
                             run_id,
-                            &pre_start_input.step_id,
+                            step_id,
                             &text,
                             true,
                             private_values,
@@ -610,21 +638,21 @@ impl<'a> BlockRunner<'a> {
                         ) VALUES (?1, ?2, 'part', ?3, ?4, ?5, NULL, 0, 1, ?6)",
                             params![
                                 run_id,
-                                format!("part:{}", pre_start_input.step_id),
-                                format!("step `{}` made only a part", pre_start_input.step_id),
-                                pre_start_input.step_id,
+                                format!("part:{step_id}"),
+                                format!("step `{step_id}` made only a part"),
+                                step_id,
                                 i64::from(saved.version),
                                 now,
                             ],
                         )?;
-                        let partial_try_key = format!("__partial__:{}", pre_start_input.step_id);
+                        let partial_try_key = format!("__partial__:{step_id}");
                         // T6: hash ONLY upstream input work (excluding this step's own prior
                         // output and its `part:<step>` open point) so automatic partial retries
                         // of the same input hit the retry cap, while a new upstream version or
                         // a new person wish/direction resets the partial count.
                         let mut upstream_fp_input = String::new();
                         for rstep in reads_steps {
-                            if *rstep == pre_start_input.step_id {
+                            if *rstep == step_id {
                                 continue;
                             }
                             if let Some(sv) = safety::latest_version(&tx, run_id, rstep)? {
@@ -729,7 +757,7 @@ impl<'a> BlockRunner<'a> {
                     let cleaned = step_progress::record_blocked_text_in_tx(
                         &tx,
                         run_id,
-                        &pre_start_input.step_id,
+                        step_id,
                         &explanation,
                         private_values,
                         now,
@@ -764,7 +792,7 @@ impl<'a> BlockRunner<'a> {
                         let attempt = step_progress::record_step_try_with_reason_in_tx(
                             &tx,
                             run_id,
-                            &pre_start_input.step_id,
+                            step_id,
                             None,
                             None,
                             Some(&cleaned_reason),
@@ -801,7 +829,7 @@ impl<'a> BlockRunner<'a> {
                             let _ = safety::save_cleaned_version_with_part_flag(
                                 &tx,
                                 run_id,
-                                &pre_start_input.step_id,
+                                step_id,
                                 raw_text,
                                 true,
                                 private_values,
@@ -811,7 +839,7 @@ impl<'a> BlockRunner<'a> {
                         let attempt = step_progress::record_step_try_with_reason_in_tx(
                             &tx,
                             run_id,
-                            &pre_start_input.step_id,
+                            step_id,
                             None,
                             None,
                             Some(&cleaned_reason),
@@ -834,6 +862,66 @@ impl<'a> BlockRunner<'a> {
                 })
             }
         }
+    }
+
+    /// Same as [`Self::run_ai_task_step`], but includes full CONTRACT "What a step gets" metadata
+    /// (`extra_brief`) in ONE assembled+cleaned brief and runs
+    /// `after_save_in_tx(&tx, next_route_key)` inside the SAME `IMMEDIATE` transaction as saving
+    /// the cleaned result/progress/open point.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_ai_task_step_with_tx_hook<F, H>(
+        &mut self,
+        run_id: &str,
+        start_id: &str,
+        pre_start_input: &PreStartInput,
+        extra_brief: &ExtraBriefInputs<'_>,
+        reads_steps: &[&str],
+        done_when_document: bool,
+        max_tries: u32,
+        person_words: &[String],
+        project_areas_summary: Option<&str>,
+        private_values: &[String],
+        server_caps: ServerCapabilitiesState,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+        now: &str,
+        invoke_ai: F,
+        after_save_in_tx: H,
+    ) -> Result<RunnerStepOutcome>
+    where
+        F: FnOnce(&str) -> AiStepReply,
+        H: FnOnce(&Connection, &str) -> Result<()>,
+    {
+        let scrubbed_brief = match self.prepare_ai_task_step(
+            run_id,
+            start_id,
+            pre_start_input,
+            extra_brief,
+            reads_steps,
+            person_words,
+            project_areas_summary,
+            private_values,
+            server_caps,
+            where_checked_this_session,
+            old_ai_confirmed_gone,
+            now,
+        )? {
+            PreparedAiRunnerStep::Ready { scrubbed_brief } => scrubbed_brief,
+            PreparedAiRunnerStep::Early(outcome) => return Ok(outcome),
+        };
+        let reply = invoke_ai(&scrubbed_brief);
+        self.commit_ai_task_reply(
+            run_id,
+            start_id,
+            &pre_start_input.step_id,
+            reads_steps,
+            done_when_document,
+            max_tries,
+            private_values,
+            now,
+            reply,
+            after_save_in_tx,
+        )
     }
 
     /// Runs a flow `ask` step through the single pre-step gate, emitting `TypedCardShown` +
