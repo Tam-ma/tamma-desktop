@@ -18,8 +18,8 @@ use tamma_providers::approvals::ReadPolicy;
 use tamma_providers::driver::{ApprovalHandler, ApprovalRequest};
 #[cfg(unix)]
 use tamma_providers::hub::{AmbientEnv, HubConfig, ProviderHub, RegisterSpec};
-use tamma_workflows::blocks_v1::approvals::{person_choice_answer, CardAnswer, ShownCard};
-use tamma_workflows::blocks_v1::driver::ServerBlock;
+use tamma_workflows::blocks_v1::approvals::{CardAnswer, ShownCard};
+use tamma_workflows::blocks_v1::driver::{person_choice_answer, ServerBlock};
 #[cfg(unix)]
 use tamma_workflows::blocks_v1::pre_start;
 use tamma_workflows::blocks_v1::pre_start::{PreStartInput, ProgramVerification};
