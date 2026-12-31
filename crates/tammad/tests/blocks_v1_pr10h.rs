@@ -403,7 +403,7 @@ print(json.dumps({{
         )
     }
 
-    fn register_standin_account(hub: &Arc<ProviderHub>, id: &str, binary: &Path) {
+    fn register_standin_account(hub: &Arc<ProviderHub>, id: &str, binary: &Path, model: &str) {
         hub.register(RegisterSpec {
             account_home: tamma_providers::registry::AccountHome::Isolated,
             instance_id: id.into(),
@@ -414,7 +414,7 @@ print(json.dumps({{
             billing: None,
             accent_color: None,
             enabled: Some(true),
-            models: vec!["claude-opus-5-5".into()],
+            models: vec![model.into()],
             config: Some(json!({
                 "binary": binary.to_string_lossy(),
                 "transport": "stream_json",
@@ -482,8 +482,8 @@ print(json.dumps({{
         let log_path = tmp.path().join("standin-log.jsonl");
         let fake_claude = write_standin_claude(bin_dir.path(), &log_path);
         let hub = open_test_hub(tmp.path(), &home_dir);
-        register_standin_account(&hub, "acct-author", &fake_claude);
-        register_standin_account(&hub, "acct-reviewer", &fake_claude);
+        register_standin_account(&hub, "acct-author", &fake_claude, "claude-opus-5-5");
+        register_standin_account(&hub, "acct-reviewer", &fake_claude, "claude-sonnet-4-6");
 
         let wf = open_wf(tmp.path());
         // Record passing contract trial for the stand-in via the production helper (W9).
@@ -643,6 +643,13 @@ print(json.dumps({{
             LoopTickOutcome::WaitingForCard { card_id, .. } => card_id,
             other => panic!("expected ask_person card after draft+review, got {other:?}"),
         };
+        let ask_card = wf
+            .blocks_v1_get_open_card(json!({ "run_id": run_id }))
+            .unwrap();
+        assert_eq!(
+            ask_card["card"]["card_kind"], "flow_question",
+            "expected flow_question card after draft+review, got: {ask_card}"
+        );
 
         // Verify stand-in log: both steps saw `[reply_format]`, `Read` was allowed, and the
         // disallowed tool (`Bash rm -rf /` on draft, `Edit` on check) was denied!
