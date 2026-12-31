@@ -1481,17 +1481,6 @@ impl DaemonStepExecutor {
                     acc.get("default_model")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            if has_saved_ranking {
-                                None
-                            } else {
-                                acc.get("models")
-                                    .and_then(Value::as_array)
-                                    .and_then(|a| a.first())
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                            }
-                        })
                         .unwrap_or("")
                         .to_owned()
                 });
@@ -2430,14 +2419,15 @@ impl StepExecutor for DaemonStepExecutor {
                             .get("__canonical_step")
                             .and_then(Value::as_str)
                             .unwrap_or(&stage_id);
-                        let used_model = val
-                            .get("model_reported")
-                            .or_else(|| val.get("model_resolved"))
-                            .or_else(|| val.pointer("/result/model"))
-                            .or_else(|| val.pointer("/selected/model"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                        let non_empty_str = |v: Option<&Value>| {
+                            v.and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        };
+                        let used_model = non_empty_str(val.get("model_reported"))
+                            .or_else(|| non_empty_str(val.get("model_resolved")))
+                            .or_else(|| non_empty_str(val.pointer("/result/model")))
+                            .or_else(|| non_empty_str(val.pointer("/selected/model")))
                             .or_else(|| {
                                 let m = pin.model.trim();
                                 (!m.is_empty()).then_some(m)

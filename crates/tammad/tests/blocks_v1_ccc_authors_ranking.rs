@@ -133,3 +133,104 @@ async fn cc9_and_cc4_who_checks_has_contract_buttons_without_choose_another_ai_a
         "choose_another_ai must not be offered on who_checks: {btn_ids:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cc4_unknown_author_opens_who_checks_even_when_second_model_is_ranked() {
+    let run_id = "run-cc4-unknown-author";
+    let block = make_threat_model_block(run_id);
+    let frame = BlocksV1TestFrame::new(move |req: &RecordedHttpRequest| {
+        if req.path.ends_with("/runs/start") || req.path.ends_with("/where") {
+            (200, block.clone())
+        } else {
+            (200, json!({}))
+        }
+    })
+    .await;
+
+    let readme = frame.run_dir.join("README.md");
+    std::fs::write(&readme, "# sample\n").unwrap();
+    let tool_log = frame.bin_dir.path().join("cc4-unknown-tools.jsonl");
+    let standin =
+        blocks_v1_frame::write_tool_asking_standin_claude(frame.bin_dir.path(), &readme, &tool_log);
+
+    frame.sign_in("acct-cc4").await;
+    frame.register_claude_account(
+        "acct-two",
+        &standin,
+        vec!["claude-opus-4-6".to_owned(), "claude-sonnet-4-6".to_owned()],
+    );
+    // Rank TWO distinct models for `reviewer`.
+    let opus = tamma_providers::chains::ChainEntry {
+        instance_id: "acct-two".to_owned(),
+        model: "claude-opus-4-6".to_owned(),
+        tier: None,
+        allow_roles: Vec::new(),
+        deny_roles: Vec::new(),
+    };
+    let sonnet = tamma_providers::chains::ChainEntry {
+        instance_id: "acct-two".to_owned(),
+        model: "claude-sonnet-4-6".to_owned(),
+        tier: None,
+        allow_roles: Vec::new(),
+        deny_roles: Vec::new(),
+    };
+    frame
+        .providers()
+        .set_roles(tamma_providers::hub::RolesSetSpec {
+            roles: vec![
+                tamma_providers::hub::RoleRanking {
+                    role: "developer".to_owned(),
+                    entries: vec![opus.clone()],
+                    rules: None,
+                },
+                tamma_providers::hub::RoleRanking {
+                    role: "reviewer".to_owned(),
+                    entries: vec![opus, sonnet],
+                    rules: None,
+                },
+            ],
+            expected_revision: None,
+        })
+        .unwrap();
+
+    let _ = frame
+        .start_run(
+            run_id,
+            "threat-model",
+            "wk-cc4-unk",
+            json!({}),
+            Some("proj-cc4"),
+        )
+        .await
+        .unwrap();
+
+    let _ = frame.sweep().await;
+    let start_cid = frame.open_card(run_id).await["card"]["card_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = frame.click(&start_cid, "always_in_project", None).await;
+    // Run `draft`.
+    let _ = frame.sweep().await;
+
+    // Simulate missing/unknown author record for `b1/draft` -> `review` must open `who_checks`
+    // with unknown-author reason even though a second model is ranked!
+    {
+        let conn = rusqlite::Connection::open(frame.workflows().blocks_v1_db_path()).unwrap();
+        conn.execute(
+            "DELETE FROM blocks_v1_work_authors WHERE run_id = ?1",
+            rusqlite::params![run_id],
+        )
+        .unwrap();
+    }
+
+    let _ = frame.sweep().await;
+    let wc = frame.open_card(run_id).await;
+    assert_eq!(wc["card"]["card_kind"], "who_checks");
+    let status_line = wc["card"]["display"]["status_line"].as_str().unwrap_or("");
+    assert!(
+        status_line.contains("author of this work is unknown"),
+        "expected unknown-author reason, got {status_line:?}"
+    );
+}
