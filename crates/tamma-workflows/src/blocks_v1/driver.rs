@@ -153,6 +153,17 @@ pub trait DriverPort {
     fn pre_start_input(&mut self, _run_id: &str, _stage: &Value) -> Option<PreStartInput> {
         None
     }
+    /// Variant of [`DriverPort::pre_start_input`] that receives the driver's single shared
+    /// resolved list of reviewed prior steps (excluding earlier checks when `reads` is omitted)
+    /// so author exclusion at pre-start matches Phase 2 execution.
+    fn pre_start_input_with_reads(
+        &mut self,
+        run_id: &str,
+        stage: &Value,
+        _resolved_reads: &[String],
+    ) -> Option<PreStartInput> {
+        self.pre_start_input(run_id, stage)
+    }
     /// Supplies the live work snapshot right after `answer_question` returns (to detect unshown
     /// changes — including files changed from outside — between card display and answer).
     /// Returning `None` (unknown) fails closed and prevents accepting `yes`.
@@ -408,6 +419,7 @@ pub struct PreparedAiStep {
     pub scrubbed_brief: String,
     pub valid_options: Vec<String>,
     pub reads_owned: Vec<String>,
+    pub review_reads: Vec<String>,
     pub done_when_doc: bool,
     pub total_starts: u32,
     pub pending_word_ids: Vec<String>,
@@ -675,6 +687,191 @@ impl<'a> BlockDriver<'a> {
             .map(|v| v.step_id)
             .filter(|id| id != current_canonical_step)
             .collect())
+    }
+
+    /// Resolves the canonical step names whose authors must be excluded for a review/check step
+    /// from ONE shared rule used by both pre-start and execution:
+    /// - When `stage["reads"]` is explicitly declared, returns `reads_owned` as resolved.
+    /// - When `stage["reads"]` is omitted, returns all prior task steps from `reads_owned`,
+    ///   excluding earlier checks (stages marked `kind == "check"`, `check`, or `work == "review"`,
+    ///   or recorded in `blocks_v1_ai_starts` with `work_kind` in `("check", "review")`).
+    fn resolve_review_subject_step_names(
+        conn: &Connection,
+        block: &ServerBlock,
+        block_id: &str,
+        stage: &Value,
+        reads_owned: &[String],
+    ) -> Vec<String> {
+        if stage.get("reads").and_then(Value::as_array).is_some() {
+            return reads_owned.to_vec();
+        }
+        let mut check_canonicals: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let collect_checks =
+            |map: &Value, prefix: &str, out: &mut std::collections::HashSet<String>| {
+                if let Some(stages) = map.get("stages").and_then(Value::as_array) {
+                    for s in stages {
+                        let kind = s.get("kind").and_then(Value::as_str).unwrap_or("");
+                        let work = s.get("work").and_then(Value::as_str).unwrap_or("");
+                        let is_chk =
+                            kind == "check" || s.get("check").is_some() || work == "review";
+                        if is_chk {
+                            if let Some(sid) = s.get("stage_id").and_then(Value::as_str) {
+                                out.insert(format!("{prefix}/{sid}"));
+                            }
+                        }
+                    }
+                }
+            };
+        if let Some(inside) = block.definition.get("inside") {
+            collect_checks(inside, block_id, &mut check_canonicals);
+        }
+        for (pname, pmap) in &block.parts {
+            collect_checks(pmap, &format!("{block_id}/{pname}"), &mut check_canonicals);
+        }
+
+        let mut out = Vec::with_capacity(reads_owned.len());
+        for step_id in reads_owned {
+            if check_canonicals.contains(step_id) {
+                continue;
+            }
+            let recorded_as_check: bool = conn
+                .query_row(
+                    "SELECT work_kind FROM blocks_v1_ai_starts
+                     WHERE run_id = ?1 AND step_id = ?2
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![&block.run_id, step_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .is_some_and(|wk| matches!(wk.as_str(), "check" | "review"));
+            if recorded_as_check {
+                continue;
+            }
+            out.push(step_id.clone());
+        }
+        out
+    }
+
+    /// Normalizes an AI step reply against the stage's declared options and routes:
+    /// - Rejects AI-emitted `not_allowed` as unusable.
+    /// - Converts `failed` (when not routed), `cannot` (when not routed), and `blocked` (when not
+    ///   routed) into `AiStepReply::Failed` so their explanation is preserved and counted as a try
+    ///   instead of rolling back with a missing-route error.
+    fn normalize_ai_step_reply(
+        stage: &Value,
+        valid_options: &[String],
+        reply: AiStepReply,
+        chosen_opt: Option<String>,
+    ) -> (AiStepReply, Option<String>) {
+        let has_route = |key: &str| -> bool {
+            stage
+                .get("routes")
+                .and_then(Value::as_object)
+                .is_some_and(|r| r.contains_key(key))
+        };
+        if chosen_opt.as_deref() == Some("not_allowed") {
+            let maybe_text = match reply {
+                AiStepReply::Done { text, .. }
+                | AiStepReply::OnlyAPart { text }
+                | AiStepReply::Blocked { explanation: text } => Some(text),
+                AiStepReply::Failed { maybe_text } | AiStepReply::Unusable { maybe_text, .. } => {
+                    maybe_text
+                }
+                AiStepReply::Waiting { reason } => Some(reason),
+            };
+            return (
+                AiStepReply::Unusable {
+                    maybe_text,
+                    reason: "AI may not return reserved option `not_allowed`".to_owned(),
+                },
+                None,
+            );
+        }
+        match reply {
+            AiStepReply::Done { text, has_document } => match chosen_opt {
+                None => (
+                    AiStepReply::Unusable {
+                        maybe_text: Some(text),
+                        reason: "AI reply did not include an option word".to_owned(),
+                    },
+                    None,
+                ),
+                Some(ref w) if w == "failed" && !has_route("failed") => (
+                    AiStepReply::Failed {
+                        maybe_text: Some(text),
+                    },
+                    None,
+                ),
+                Some(ref w) if w == "cannot" && !has_route("cannot") => (
+                    AiStepReply::Failed {
+                        maybe_text: Some(text),
+                    },
+                    None,
+                ),
+                Some(ref w) if w == "blocked" => {
+                    if has_route("blocked") {
+                        (AiStepReply::Blocked { explanation: text }, Some(w.clone()))
+                    } else {
+                        (
+                            AiStepReply::Failed {
+                                maybe_text: Some(text),
+                            },
+                            None,
+                        )
+                    }
+                }
+                Some(ref w)
+                    if !valid_options.is_empty() && !valid_options.iter().any(|v| v == w) =>
+                {
+                    (
+                        AiStepReply::Unusable {
+                            maybe_text: Some(text),
+                            reason: format!("AI reply used unknown option word `{w}`"),
+                        },
+                        None,
+                    )
+                }
+                Some(w) => (AiStepReply::Done { text, has_document }, Some(w)),
+            },
+            AiStepReply::OnlyAPart { text } => match chosen_opt {
+                None => (
+                    AiStepReply::Unusable {
+                        maybe_text: Some(text),
+                        reason: "AI reply did not include an option word".to_owned(),
+                    },
+                    None,
+                ),
+                Some(ref w)
+                    if !valid_options.is_empty() && !valid_options.iter().any(|v| v == w) =>
+                {
+                    (
+                        AiStepReply::Unusable {
+                            maybe_text: Some(text),
+                            reason: format!("AI reply used unknown option word `{w}`"),
+                        },
+                        None,
+                    )
+                }
+                Some(w) => (AiStepReply::OnlyAPart { text }, Some(w)),
+            },
+            AiStepReply::Blocked { explanation } => {
+                if has_route("blocked") {
+                    (
+                        AiStepReply::Blocked { explanation },
+                        Some("blocked".to_owned()),
+                    )
+                } else {
+                    (
+                        AiStepReply::Failed {
+                            maybe_text: Some(explanation),
+                        },
+                        None,
+                    )
+                }
+            }
+            other => (other, chosen_opt),
+        }
     }
 
     fn current_map<'b>(block: &'b ServerBlock, map_name: &str) -> Result<&'b Value> {
@@ -1422,6 +1619,13 @@ impl<'a> BlockDriver<'a> {
             stage,
             &canonical_step,
         )?;
+        let review_reads = Self::resolve_review_subject_step_names(
+            self.conn,
+            block,
+            &st.block_id,
+            stage,
+            &reads_owned,
+        );
         let reads_refs: Vec<&str> = reads_owned.iter().map(String::as_str).collect();
         let done_when_str = stage.get("done_when").and_then(Value::as_str);
         let done_when_doc = done_when_str == Some("document");
@@ -1488,7 +1692,9 @@ impl<'a> BlockDriver<'a> {
             })
             .unwrap_or_default();
         let cleaned_stage = super::safety::clean_json_value_everywhere(stage, private_values)?;
-        let Some(mut pre) = port.pre_start_input(&block.run_id, &cleaned_stage) else {
+        let Some(mut pre) =
+            port.pre_start_input_with_reads(&block.run_id, &cleaned_stage, &review_reads)
+        else {
             return Ok(PreparedStepOutcome::Completed(
                 DriverOutcome::PreStartBlocked(PreStartDecision::ShowStartCard(StartCard::simple(
                     "pre-start facts are unavailable for this AI step".to_owned(),
@@ -1615,6 +1821,7 @@ impl<'a> BlockDriver<'a> {
                     scrubbed_brief,
                     valid_options,
                     reads_owned,
+                    review_reads,
                     done_when_doc,
                     total_starts,
                     pending_word_ids,
@@ -1676,51 +1883,8 @@ impl<'a> BlockDriver<'a> {
 
         let map = Self::current_map(block, &prepared.map_name)?;
         let (stage_idx, stage) = Self::find_stage(map, &prepared.stage_id)?;
-        let mut chosen_override: Option<String> = None;
-        let normalized_reply = match reply {
-            AiStepReply::Done { text, has_document } => match chosen_opt {
-                None => AiStepReply::Unusable {
-                    maybe_text: Some(text),
-                    reason: "AI reply did not include an option word".to_owned(),
-                },
-                Some(ref w)
-                    if !prepared.valid_options.is_empty()
-                        && !prepared.valid_options.iter().any(|v| v == w) =>
-                {
-                    AiStepReply::Unusable {
-                        maybe_text: Some(text),
-                        reason: format!("AI reply used unknown option word `{w}`"),
-                    }
-                }
-                Some(w) => {
-                    chosen_override = Some(w);
-                    AiStepReply::Done { text, has_document }
-                }
-            },
-            AiStepReply::OnlyAPart { text } => match chosen_opt {
-                None => AiStepReply::Unusable {
-                    maybe_text: Some(text),
-                    reason: "AI reply did not include an option word".to_owned(),
-                },
-                Some(ref w)
-                    if !prepared.valid_options.is_empty()
-                        && !prepared.valid_options.iter().any(|v| v == w) =>
-                {
-                    AiStepReply::Unusable {
-                        maybe_text: Some(text),
-                        reason: format!("AI reply used unknown option word `{w}`"),
-                    }
-                }
-                Some(w) => {
-                    chosen_override = Some(w);
-                    AiStepReply::OnlyAPart { text }
-                }
-            },
-            other => {
-                chosen_override = chosen_opt;
-                other
-            }
-        };
+        let (normalized_reply, chosen_override) =
+            Self::normalize_ai_step_reply(stage, &prepared.valid_options, reply, chosen_opt);
 
         let reads_refs: Vec<&str> = prepared.reads_owned.iter().map(String::as_str).collect();
         let split_fault = self.faults.split_driver_state_write;
@@ -2584,6 +2748,13 @@ impl<'a> BlockDriver<'a> {
                     stage,
                     &canonical_step,
                 )?;
+                let review_reads = Self::resolve_review_subject_step_names(
+                    self.conn,
+                    block,
+                    &st.block_id,
+                    stage,
+                    &reads_owned,
+                );
                 let reads_refs: Vec<&str> = reads_owned.iter().map(String::as_str).collect();
                 let done_when_str = stage.get("done_when").and_then(Value::as_str);
                 let done_when_doc = done_when_str == Some("document");
@@ -2662,7 +2833,9 @@ impl<'a> BlockDriver<'a> {
                 // Pull real pre-start facts from the port; unknown (`None`) fails closed directly
                 // without constructing any synthetic `PreStartInput`. Override `step_id` with the
                 // driver's canonical `box/step` name so results/tries/open points never collide.
-                let Some(mut pre) = port.pre_start_input(&block.run_id, &cleaned_stage) else {
+                let Some(mut pre) =
+                    port.pre_start_input_with_reads(&block.run_id, &cleaned_stage, &review_reads)
+                else {
                     return Ok(DriverOutcome::PreStartBlocked(
                         PreStartDecision::ShowStartCard(StartCard::simple(
                             "pre-start facts are unavailable for this AI step".to_owned(),
@@ -2763,61 +2936,10 @@ impl<'a> BlockDriver<'a> {
                         now,
                         |brief| {
                             let (reply, opt) = port.run_task(&cleaned_stage, brief);
-                            match reply {
-                                AiStepReply::Done { text, has_document } => {
-                                    // An answer without an option word or with an unknown option
-                                    // word is an unusable try (keep any produced text, count the
-                                    // try, never map silently to `done` or roll back uncounted).
-                                    match opt {
-                                        None => AiStepReply::Unusable {
-                                            maybe_text: Some(text),
-                                            reason: "AI reply did not include an option word"
-                                                .to_owned(),
-                                        },
-                                        Some(ref w)
-                                            if !valid_options.is_empty()
-                                                && !valid_options.iter().any(|v| v == w) =>
-                                        {
-                                            AiStepReply::Unusable {
-                                                maybe_text: Some(text),
-                                                reason: format!(
-                                                    "AI reply used unknown option word `{w}`"
-                                                ),
-                                            }
-                                        }
-                                        Some(w) => {
-                                            *chosen_override.borrow_mut() = Some(w);
-                                            AiStepReply::Done { text, has_document }
-                                        }
-                                    }
-                                }
-                                AiStepReply::OnlyAPart { text } => match opt {
-                                    None => AiStepReply::Unusable {
-                                        maybe_text: Some(text),
-                                        reason: "AI reply did not include an option word"
-                                            .to_owned(),
-                                    },
-                                    Some(ref w)
-                                        if !valid_options.is_empty()
-                                            && !valid_options.iter().any(|v| v == w) =>
-                                    {
-                                        AiStepReply::Unusable {
-                                            maybe_text: Some(text),
-                                            reason: format!(
-                                                "AI reply used unknown option word `{w}`"
-                                            ),
-                                        }
-                                    }
-                                    Some(w) => {
-                                        *chosen_override.borrow_mut() = Some(w);
-                                        AiStepReply::OnlyAPart { text }
-                                    }
-                                },
-                                other => {
-                                    *chosen_override.borrow_mut() = opt;
-                                    other
-                                }
-                            }
+                            let (norm_reply, norm_opt) =
+                                Self::normalize_ai_step_reply(stage, &valid_options, reply, opt);
+                            *chosen_override.borrow_mut() = norm_opt;
+                            norm_reply
                         },
                         |tx, default_route_key| {
                             let opt_owned = chosen_override.borrow().clone();

@@ -65,6 +65,7 @@ fn w1_tool_translation_approval_handler_and_section_k() {
     assert_eq!(err, vec!["made_up_tool".to_owned()]);
 
     let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("README.md"), "# demo\n").unwrap();
     let policy = ReadPolicy {
         workflow_step: true,
         sandbox_read_only: true,
