@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::error::{Result, WorkflowError};
 
@@ -27,6 +27,7 @@ use super::runner::{
     AiStepReply, BlockReportMeta, BlockRunner, PreparedAiRunnerStep, RunnerFaults,
     RunnerStepOutcome,
 };
+use super::safety;
 use super::step_progress;
 use super::validator;
 use super::SUPPORTED_BLOCKS_V1_PIECE;
