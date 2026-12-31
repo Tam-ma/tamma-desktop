@@ -452,6 +452,14 @@ printf '{{"type":"result","subtype":"success","session_id":"sess-10i2","result":
 #[cfg(unix)]
 fn make_real_text_flow_block(run_id: &str) -> ServerBlock {
     // Mirrors the real text flow structure: `draft` -> `review` check with OMITTED `reads` -> `ask`.
+    let mut texts = serde_json::Map::new();
+    texts.insert(
+        "q_final".to_owned(),
+        json!({
+            "question": "Approve the reviewed draft?",
+            "options": { "approve": "Approve", "revise": "Revise" }
+        }),
+    );
     ServerBlock {
         run_id: run_id.to_owned(),
         computer: "cmp-10i2".to_owned(),
@@ -459,7 +467,6 @@ fn make_real_text_flow_block(run_id: &str) -> ServerBlock {
         version: "1".to_owned(),
         number: 1,
         definition: json!({
-            "kind": "box",
             "stage_id": "b1",
             "state": {},
             "inside": {
@@ -467,18 +474,22 @@ fn make_real_text_flow_block(run_id: &str) -> ServerBlock {
                     {
                         "kind": "task",
                         "stage_id": "draft",
+                        "title": "Draft",
+                        "work": "write",
                         "brief": "DRAFT_STEP: write the document",
                         "done_when": "document",
-                        "tools": ["read", "grep", "glob"],
+                        "allowed_tools": ["read", "grep", "glob"],
                         "options": ["done"],
                         "routes": { "done": { "goto": "review" } }
                     },
                     {
                         "kind": "task",
                         "stage_id": "review",
-                        "check": { "good": "ok", "not_good": "needs_changes" },
+                        "title": "Review",
+                        "work": "review",
+                        "check": { "good": "ok" },
                         "brief": "REVIEW_STEP: check the draft",
-                        "tools": ["read", "grep", "glob"],
+                        "allowed_tools": ["read", "grep", "glob"],
                         "options": ["ok", "needs_changes"],
                         "routes": {
                             "ok": { "goto": "ask_person" },
@@ -488,7 +499,10 @@ fn make_real_text_flow_block(run_id: &str) -> ServerBlock {
                     {
                         "kind": "ask",
                         "stage_id": "ask_person",
-                        "question": "Approve the reviewed draft?",
+                        "who": "person",
+                        "title": "Final Approval",
+                        "question": "q_final",
+                        "no": "revise",
                         "options": ["approve", "revise"],
                         "routes": {
                             "approve": { "end": "done" },
@@ -505,7 +519,7 @@ fn make_real_text_flow_block(run_id: &str) -> ServerBlock {
         }),
         parts: serde_json::Map::new(),
         settings: serde_json::Map::new(),
-        texts: serde_json::Map::new(),
+        texts,
         ends_as_done: vec!["done".to_owned()],
         inputs: serde_json::Map::new(),
         initial_state: serde_json::Map::new(),
@@ -731,7 +745,7 @@ async fn reply_normalization_and_save_error_opens_card_without_restarting() {
         DaemonStepExecutor::parse_ai_reply("waiting on input\nRESULT: blocked", &opts, &[]);
     assert!(matches!(r_blocked, AiStepReply::Blocked { .. }));
 
-    // 2. Save error during commit (e.g. a declared option missing from `routes`) opens a
+    // 2. Save error during commit (e.g. an un-cleanable NUL byte in the AI reply) opens a
     // `failed_step` card immediately, and 3 subsequent sweeps wait on that card with 0 new starts.
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
@@ -743,7 +757,6 @@ async fn reply_normalization_and_save_error_opens_card_without_restarting() {
         version: "1".to_owned(),
         number: 1,
         definition: json!({
-            "kind": "box",
             "stage_id": "b1",
             "state": {},
             "inside": {
@@ -751,7 +764,10 @@ async fn reply_normalization_and_save_error_opens_card_without_restarting() {
                     {
                         "kind": "task",
                         "stage_id": "t1",
-                        "options": ["done", "orphan_opt"],
+                        "title": "Task 1",
+                        "work": "write",
+                        "brief": "Produce text",
+                        "options": ["done"],
                         "routes": { "done": { "end": "done" } }
                     }
                 ]
@@ -801,10 +817,10 @@ async fn reply_normalization_and_save_error_opens_card_without_restarting() {
         calls: calls.clone(),
         replies: Mutex::new(vec![(
             AiStepReply::Done {
-                text: "produced result text".to_owned(),
+                text: "result with un-cleanable \0 byte".to_owned(),
                 has_document: true,
             },
-            Some("orphan_opt".to_owned()),
+            Some("done".to_owned()),
         )]),
     };
     let mut port = DaemonDriverPort::new(wf.blocks_v1_db_path(), Vec::new(), Box::new(exec));
