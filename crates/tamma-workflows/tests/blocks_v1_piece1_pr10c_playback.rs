@@ -133,7 +133,6 @@ fn make_demo_block(run_id: &str) -> ServerBlock {
                         "question": "q_review",
                         "reads": ["write"],
                         "options": ["approve", "revise", "reject"],
-                        "yes": "approve",
                         "no": "reject",
                         "routes": {
                             "approve": { "end": "done" },
@@ -1822,7 +1821,6 @@ fn piece1_pr10c_r4_through_r8_end_to_end() {
                 "question": "q_person",
                 "reads": ["write"],
                 "options": ["approve", "reject"],
-                "yes": "approve",
                 "no": "reject",
                 "routes": { "approve": { "end": "done" }, "reject": { "end": "stopped" } }
             }
