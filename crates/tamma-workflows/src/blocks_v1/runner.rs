@@ -631,12 +631,11 @@ impl<'a> BlockRunner<'a> {
                                 upstream_fp_input.push('\n');
                             }
                         }
-                        {
-                            let mut stmt = tx.prepare(
-                                "SELECT wish_id FROM blocks_v1_wishes
-                                 WHERE run_id = ?1 AND task_settled = 0
-                                 ORDER BY wish_id ASC",
-                            )?;
+                        if let Ok(mut stmt) = tx.prepare(
+                            "SELECT wish_id FROM blocks_v1_wishes
+                             WHERE run_id = ?1 AND task_settled = 0
+                             ORDER BY wish_id ASC",
+                        ) {
                             let rows =
                                 stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
                             for w in rows {
@@ -645,16 +644,15 @@ impl<'a> BlockRunner<'a> {
                                 upstream_fp_input.push('\n');
                             }
                         }
-                        {
-                            // Include ALL pending word IDs (including already-delivered ones) so
-                            // marking words delivered on try 1 never mutates the fingerprint on
-                            // the automatic retry, while a NEW person direction/answer adds a new
-                            // `word_id` and resets the partial counter.
-                            let mut stmt = tx.prepare(
-                                "SELECT word_id FROM blocks_v1_pending_words
-                                 WHERE run_id = ?1
-                                 ORDER BY word_id ASC",
-                            )?;
+                        // Include ALL pending word IDs (including already-delivered ones) so
+                        // marking words delivered on try 1 never mutates the fingerprint on
+                        // the automatic retry, while a NEW person direction/answer adds a new
+                        // `word_id` and resets the partial counter.
+                        if let Ok(mut stmt) = tx.prepare(
+                            "SELECT word_id FROM blocks_v1_pending_words
+                             WHERE run_id = ?1
+                             ORDER BY word_id ASC",
+                        ) {
                             let rows =
                                 stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
                             for w in rows {
