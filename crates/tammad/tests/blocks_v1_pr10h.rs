@@ -478,8 +478,9 @@ print(json.dumps({{
         std::fs::create_dir_all(&home_dir).unwrap();
         std::fs::write(run_dir.join("doc.txt"), "initial document").unwrap();
 
+        let bin_dir = tempfile::tempdir().unwrap();
         let log_path = tmp.path().join("standin-log.jsonl");
-        let fake_claude = write_standin_claude(tmp.path(), &log_path);
+        let fake_claude = write_standin_claude(bin_dir.path(), &log_path);
         let hub = open_test_hub(tmp.path(), &home_dir);
         register_standin_account(&hub, "acct-author", &fake_claude);
         register_standin_account(&hub, "acct-reviewer", &fake_claude);
