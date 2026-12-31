@@ -114,6 +114,16 @@ impl RealPlaybackExecutor {
         }
     }
 
+    fn ai_failed(task_calls: Arc<AtomicUsize>, events: Arc<Mutex<Vec<&'static str>>>) -> Self {
+        Self {
+            task_reply: AiStepReply::Failed { maybe_text: None },
+            task_option: None,
+            account_id: Some("acct-pb".into()),
+            task_calls,
+            events,
+        }
+    }
+
     fn no_account(task_calls: Arc<AtomicUsize>, events: Arc<Mutex<Vec<&'static str>>>) -> Self {
         Self {
             task_reply: AiStepReply::Done {
@@ -382,6 +392,7 @@ async fn spawn_ordered_where_server(
 #[derive(Debug, Default)]
 struct RealObservation {
     open_card_kind: Option<String>,
+    reverted_to_stage_id: Option<String>,
     next_task_ran_after_hold: bool,
     report_saved: bool,
     has_yes_button: bool,
@@ -401,7 +412,11 @@ fn check_fixture_expect(file: &str, expect: &Value, obs: &RealObservation) -> bo
             if has("the_action_does_not_begin") {
                 obs.open_card_kind.as_deref() == Some("late_no") && !obs.next_task_ran_after_hold
             } else if has("the_no_counts") {
-                obs.open_card_kind.as_deref() != Some("late_no") && !obs.next_task_ran_after_hold
+                // Must have actually reverted along the `no` route (`rework` -> `t1`) with no
+                // `late_no` hold card.
+                obs.open_card_kind.as_deref() != Some("late_no")
+                    && obs.reverted_to_stage_id.as_deref() == Some("t1")
+                    && !obs.next_task_ran_after_hold
             } else {
                 false
             }
@@ -510,8 +525,13 @@ async fn play_one_move_late_no_scene(
     let oc = wf
         .blocks_v1_get_open_card(json!({ "run_id": run_id }))
         .unwrap();
+    let conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
+    let active_stage = tamma_workflows::blocks_v1::driver::load_driver_state(&conn, run_id)
+        .unwrap()
+        .and_then(|st| st.frames.last().map(|f| f.stage_id.clone()));
     RealObservation {
         open_card_kind: oc["card"]["card_kind"].as_str().map(str::to_owned),
+        reverted_to_stage_id: active_stage,
         next_task_ran_after_hold: calls_after_hold > calls_before_hold,
         ..Default::default()
     }
@@ -579,13 +599,23 @@ async fn play_open_points_scene(with_open_point: bool, faults: RunnerFaults) -> 
     }
 }
 
-async fn play_step_broke_off_scene(partial: bool, faults: RunnerFaults) -> RealObservation {
+#[derive(Debug, Clone, Copy)]
+enum StepBrokeOffMode {
+    AiFailed,
+    OnlyAPart,
+    NoAccount,
+}
+
+async fn play_step_broke_off_scene(
+    mode: StepBrokeOffMode,
+    faults: RunnerFaults,
+) -> RealObservation {
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
-    let run_id = if partial {
-        "run-pb-partial"
-    } else {
-        "run-pb-no-account"
+    let run_id = match mode {
+        StepBrokeOffMode::AiFailed => "run-pb-ai-failed",
+        StepBrokeOffMode::OnlyAPart => "run-pb-partial",
+        StepBrokeOffMode::NoAccount => "run-pb-no-account",
     };
     let blk = make_task_ask_block(run_id);
     seed_run(&wf, &blk);
@@ -597,14 +627,16 @@ async fn play_step_broke_off_scene(partial: bool, faults: RunnerFaults) -> RealO
     let base_url = spawn_ordered_where_server(&blk, events.clone()).await;
     let run_loop =
         BlocksV1RunLoop::with_piece_and_faults(wf.clone(), make_client(&base_url), 1, faults);
-    let exec: Box<dyn StepExecutor> = if partial {
-        Box::new(RealPlaybackExecutor::only_a_part(
+    let exec: Box<dyn StepExecutor> = match mode {
+        StepBrokeOffMode::AiFailed => Box::new(RealPlaybackExecutor::ai_failed(task_calls, events)),
+        StepBrokeOffMode::OnlyAPart => Box::new(RealPlaybackExecutor::only_a_part(
             "half work",
             task_calls,
             events,
-        ))
-    } else {
-        Box::new(RealPlaybackExecutor::no_account(task_calls, events))
+        )),
+        StepBrokeOffMode::NoAccount => {
+            Box::new(RealPlaybackExecutor::no_account(task_calls, events))
+        }
     };
     let mut port = DaemonDriverPort::new(wf.blocks_v1_db_path(), tracked, exec);
     let _ = run_loop
@@ -825,13 +857,17 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
         "T4 mutation proof failed: skip_open_point_block must turn red"
     );
 
-    // 3. step-broke-off: driven directly by BOTH loaded fixture `expect` strings + bidirectional swap!
+    // 3. step-broke-off: `"the AI stopped answering"` exercises real `AiStepReply::Failed` and
+    //    `"no account may be used"` exercises `account_id: None`, plus `skip_partial_retry_cap`
+    //    mutation proof on `OnlyAPart`!
     let exp_3a =
         &played_expectations[&("step-broke-off.json", "the AI stopped answering".to_owned())];
     let exp_3b =
         &played_expectations[&("step-broke-off.json", "no account may be used".to_owned())];
-    let clean_3a = play_step_broke_off_scene(true, RunnerFaults::none()).await;
-    let clean_3b = play_step_broke_off_scene(false, RunnerFaults::none()).await;
+    let clean_3a =
+        play_step_broke_off_scene(StepBrokeOffMode::AiFailed, RunnerFaults::none()).await;
+    let clean_3b =
+        play_step_broke_off_scene(StepBrokeOffMode::NoAccount, RunnerFaults::none()).await;
     assert!(check_fixture_expect(
         "step-broke-off.json",
         exp_3a,
@@ -851,10 +887,17 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
         "step-broke-off.json",
         exp_3a,
         &clean_3b
+    ));
+    let clean_3_part =
+        play_step_broke_off_scene(StepBrokeOffMode::OnlyAPart, RunnerFaults::none()).await;
+    assert!(check_fixture_expect(
+        "step-broke-off.json",
+        exp_3a,
+        &clean_3_part
     ));
     let mut fault_3 = RunnerFaults::none();
     fault_3.skip_partial_retry_cap = true;
-    let red_3 = play_step_broke_off_scene(true, fault_3).await;
+    let red_3 = play_step_broke_off_scene(StepBrokeOffMode::OnlyAPart, fault_3).await;
     assert!(
         !check_fixture_expect("step-broke-off.json", exp_3a, &red_3),
         "T4 mutation proof failed: skip_partial_retry_cap must turn red"
