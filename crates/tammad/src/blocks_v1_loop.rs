@@ -1055,7 +1055,7 @@ impl BlocksV1RunLoop {
         // X1 & X2: an unanswered open card means waiting — unless the person explicitly pressed
         // Stop (`SendEnd`), do NOT replace the open card, do NOT resend a refused report, and do
         // NOT start another AI turn!
-        if !matches!(outbound, OutboundAction::SendEnd) {
+        if !matches!(outbound, OutboundAction::SendEnd) && !self.faults.skip_late_no_hold {
             if let Some(open_cid) = self
                 .wf
                 .blocks_v1_unanswered_open_card_id(run_id)
@@ -1364,7 +1364,7 @@ impl BlocksV1RunLoop {
                     .map_err(|e| e.message)?;
                 let stopped_before_launch = cancel.is_cancelled()
                     || move_before_launch.stopped_by_person
-                    || move_before_launch.late_no_hold;
+                    || (move_before_launch.late_no_hold && !self.faults.skip_late_no_hold);
 
                 let (reply, chosen_opt) = if stopped_before_launch {
                     (
