@@ -1836,8 +1836,9 @@ pub fn persist_app_card_for_outcome(
         let mut not_made_steps: Vec<String> = Vec::new();
         let mut resolved_reads: Vec<String> = Vec::new();
         if work_showable {
+            let all_latest = safety::list_all_latest_versions_oldest_first(conn, &block.run_id)?;
             if stage_reads.is_empty() {
-                for saved in safety::list_all_latest_versions_oldest_first(conn, &block.run_id)? {
+                for saved in all_latest {
                     resolved_reads.push(saved.step_id.clone());
                     work_items_json.push(json!({
                         "step_id": saved.step_id,
@@ -1848,10 +1849,19 @@ pub fn persist_app_card_for_outcome(
                     }));
                 }
             } else {
+                let block_prefix = block.definition["stage_id"].as_str().unwrap_or("block");
                 for step in &stage_reads {
                     let bare = step.rsplit('/').next().unwrap_or(step.as_str());
-                    let found = safety::latest_version(conn, &block.run_id, step)?
-                        .or(safety::latest_version(conn, &block.run_id, bare)?);
+                    let prefixed = format!("{block_prefix}/{step}");
+                    let found = all_latest
+                        .iter()
+                        .find(|s| {
+                            s.step_id == *step
+                                || s.step_id == prefixed
+                                || s.step_id == bare
+                                || s.step_id.rsplit('/').next() == Some(bare)
+                        })
+                        .cloned();
                     if let Some(saved) = found {
                         resolved_reads.push(saved.step_id.clone());
                         work_items_json.push(json!({

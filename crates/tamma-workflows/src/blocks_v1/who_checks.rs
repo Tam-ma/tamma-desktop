@@ -161,22 +161,21 @@ pub fn record_who_checks_once_in_tx(
     Ok(())
 }
 
-/// Looks up a scoped one-check grant for `(run_id, step_id, subject_version_key)` (CC1).
+/// Looks up a scoped one-check grant for exact `(run_id, step_id, subject_version_key)` (CC1).
 pub fn lookup_who_checks_once(
     conn: &Connection,
     run_id: &str,
     step_id: &str,
     subject_version_key: &str,
 ) -> Result<Option<String>> {
-    let bare = step_id.rsplit('/').next().unwrap_or(step_id);
     let action: Option<String> = conn
         .query_row(
             "SELECT action FROM blocks_v1_who_checks_once
              WHERE run_id = ?1
-               AND (step_id = ?2 OR step_id = ?3 OR step_id LIKE '%/' || ?3)
-               AND subject_version_key = ?4
+               AND step_id = ?2
+               AND subject_version_key = ?3
              LIMIT 1",
-            params![run_id, step_id, bare, subject_version_key],
+            params![run_id, step_id, subject_version_key],
             |r| r.get(0),
         )
         .optional()?;

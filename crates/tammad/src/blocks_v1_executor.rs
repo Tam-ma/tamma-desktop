@@ -2003,7 +2003,8 @@ impl DaemonStepExecutor {
             || !unsupported_tools.is_empty();
         let step_allows_web = resolved_opt.as_ref().is_some_and(|r| r.allow_web);
         let step_id = stage
-            .get("stage_id")
+            .get("__canonical_step")
+            .or_else(|| stage.get("stage_id"))
             .and_then(Value::as_str)
             .unwrap_or("step")
             .to_owned();
