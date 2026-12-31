@@ -293,7 +293,7 @@ impl BlocksV1TestFrame {
     }
 
     /// Registers a stand-in Claude (`stream_json`) account in the real `ProviderHub` and records
-    /// its passed program trial (`claude`, `"2.1.358"`).
+    /// its passed program trial (`claudeAgent`, `"claude 2.1.358"`).
     #[cfg(unix)]
     pub fn register_claude_account(&self, id: &str, binary: &Path, models: Vec<String>) {
         self.providers()
@@ -317,7 +317,7 @@ impl BlocksV1TestFrame {
                 credential: None,
             })
             .unwrap();
-        self.record_passed_trial("claude", "2.1.358");
+        self.record_passed_trial("claudeAgent", "claude 2.1.358");
     }
 
     #[cfg(unix)]
