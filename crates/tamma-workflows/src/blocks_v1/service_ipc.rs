@@ -615,22 +615,30 @@ pub fn is_file_recorded_deleted_by_run(
     Ok(found.is_some())
 }
 
-/// Records the pre-run baseline state of `file_path` for `run_id` (T5: enables `"new"` vs
-/// `"changed"` vs `"deleted"` diffs against pre-run content, including showing what was in a
-/// deleted file before deletion).
+/// Records the pre-run baseline state of `file_path` for `run_id` ONCE (`INSERT OR IGNORE`, never
+/// overwriting an earlier pre-run baseline) and scrubs `baseline_text` with `private_values`
+/// before persisting (T5).
 pub fn record_file_baseline_in_tx(
     tx: &Connection,
     run_id: &str,
     file_path: &str,
     existed: bool,
     baseline_text: Option<&str>,
+    private_values: &[String],
     now: &str,
 ) -> Result<()> {
+    let cleaned_baseline = baseline_text
+        .map(|raw| {
+            safety::scan_and_clean(raw, private_values)
+                .map(|c| c.text)
+                .map_err(|e| WorkflowError::invalid(e.reason))
+        })
+        .transpose()?;
     tx.execute(
-        "INSERT OR REPLACE INTO blocks_v1_file_baselines (
+        "INSERT OR IGNORE INTO blocks_v1_file_baselines (
             run_id, file_path, existed, baseline_text, recorded_at
         ) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![run_id, file_path, i64::from(existed), baseline_text, now],
+        params![run_id, file_path, i64::from(existed), cleaned_baseline, now],
     )?;
     Ok(())
 }
@@ -642,11 +650,20 @@ pub fn record_file_baseline(
     file_path: &str,
     existed: bool,
     baseline_text: Option<&str>,
+    private_values: &[String],
     now: &str,
 ) -> Result<()> {
     global_run_locks().with_lock(run_id, || -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        record_file_baseline_in_tx(&tx, run_id, file_path, existed, baseline_text, now)?;
+        record_file_baseline_in_tx(
+            &tx,
+            run_id,
+            file_path,
+            existed,
+            baseline_text,
+            private_values,
+            now,
+        )?;
         tx.commit()?;
         Ok(())
     })
@@ -668,40 +685,120 @@ fn load_file_baseline(
     Ok(row.map(|(ex, txt)| (ex != 0, txt)))
 }
 
-/// Computes a compact unified-style line diff between `before` and `after` (T5) so long files
-/// with a small edit show only the changed lines plus 1 line of surrounding context instead of
-/// dumping the whole file inline.
+/// Computes a compact multi-hunk unified line diff between `before` and `after` (T5) using an
+/// LCS edit script with 1 line of context around each changed hunk, so distant edits in a long
+/// file never duplicate unchanged intervening lines.
 pub fn compute_unified_line_diff(before: &str, after: &str) -> String {
     let a: Vec<&str> = before.lines().collect();
     let b: Vec<&str> = after.lines().collect();
     if a == b {
         return String::new();
     }
-    // Trim common prefix and suffix lines to focus on the changed region.
-    let mut prefix = 0usize;
-    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
-        prefix += 1;
+    #[derive(Clone, Copy)]
+    enum Op<'a> {
+        Equal(&'a str),
+        Remove(&'a str),
+        Add(&'a str),
     }
-    let mut a_end = a.len();
-    let mut b_end = b.len();
-    while a_end > prefix && b_end > prefix && a[a_end - 1] == b[b_end - 1] {
-        a_end -= 1;
-        b_end -= 1;
+    // Bound DP table for huge files to stay fast and memory-safe.
+    let ops: Vec<Op<'_>> = if a.len().saturating_mul(b.len()) <= 250_000 {
+        let m = a.len();
+        let n = b.len();
+        let mut dp = vec![vec![0u32; n + 1]; m + 1];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i][j] = if a[i] == b[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let mut out = Vec::with_capacity(m + n);
+        let (mut i, mut j) = (0, 0);
+        while i < m && j < n {
+            if a[i] == b[j] {
+                out.push(Op::Equal(a[i]));
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                out.push(Op::Remove(a[i]));
+                i += 1;
+            } else {
+                out.push(Op::Add(b[j]));
+                j += 1;
+            }
+        }
+        while i < m {
+            out.push(Op::Remove(a[i]));
+            i += 1;
+        }
+        while j < n {
+            out.push(Op::Add(b[j]));
+            j += 1;
+        }
+        out
+    } else {
+        // Fallback for very large files: trim common prefix/suffix.
+        let mut prefix = 0;
+        while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+            prefix += 1;
+        }
+        let mut a_end = a.len();
+        let mut b_end = b.len();
+        while a_end > prefix && b_end > prefix && a[a_end - 1] == b[b_end - 1] {
+            a_end -= 1;
+            b_end -= 1;
+        }
+        let mut out = Vec::new();
+        for l in &a[..prefix] {
+            out.push(Op::Equal(l));
+        }
+        for l in &a[prefix..a_end] {
+            out.push(Op::Remove(l));
+        }
+        for l in &b[prefix..b_end] {
+            out.push(Op::Add(l));
+        }
+        for l in &a[a_end..] {
+            out.push(Op::Equal(l));
+        }
+        out
+    };
+
+    // Group non-Equal ops into hunks with 1 line of surrounding context.
+    let mut keep = vec![false; ops.len()];
+    for (idx, op) in ops.iter().enumerate() {
+        if !matches!(op, Op::Equal(_)) {
+            if idx > 0 {
+                keep[idx - 1] = true;
+            }
+            keep[idx] = true;
+            if idx + 1 < ops.len() {
+                keep[idx + 1] = true;
+            }
+        }
     }
-    let mut out = Vec::new();
-    if prefix > 0 {
-        out.push(format!(" {}", a[prefix - 1]));
+    let mut lines = Vec::new();
+    let mut in_hunk = false;
+    let mut had_hunk = false;
+    for (idx, op) in ops.iter().enumerate() {
+        if keep[idx] {
+            if !in_hunk && had_hunk {
+                lines.push("@@ ... @@".to_owned());
+            }
+            in_hunk = true;
+            had_hunk = true;
+            match op {
+                Op::Equal(s) => lines.push(format!(" {s}")),
+                Op::Remove(s) => lines.push(format!("-{s}")),
+                Op::Add(s) => lines.push(format!("+{s}")),
+            }
+        } else {
+            in_hunk = false;
+        }
     }
-    for line in &a[prefix..a_end] {
-        out.push(format!("-{line}"));
-    }
-    for line in &b[prefix..b_end] {
-        out.push(format!("+{line}"));
-    }
-    if a_end < a.len() {
-        out.push(format!(" {}", a[a_end]));
-    }
-    out.join("\n")
+    lines.join("\n")
 }
 
 /// Durable server-answer expectation record persisted alongside each accepted block/report (R1).
@@ -3852,7 +3949,7 @@ impl Workflows {
         self.with_conn_mut(|conn| record_run_deleted_file(conn, run_id, step_id, file_path, &now))
     }
 
-    /// Records the pre-run baseline state of `file_path` for `run_id` (T5).
+    /// Records the pre-run baseline state of `file_path` for `run_id` ONCE (T5).
     pub fn blocks_v1_record_file_baseline(
         &self,
         run_id: &str,
@@ -3861,8 +3958,58 @@ impl Workflows {
         baseline_text: Option<&str>,
     ) -> Result<()> {
         let now = now_iso();
+        let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
-            record_file_baseline(conn, run_id, file_path, existed, baseline_text, &now)
+            record_file_baseline(
+                conn,
+                run_id,
+                file_path,
+                existed,
+                baseline_text,
+                &privs,
+                &now,
+            )
+        })
+    }
+
+    /// Captures pre-run baselines from disk for any tracked files of `run_id` that do not yet
+    /// have a baseline row (T5: called by `BlocksV1RunLoop` before stepping a block so normal
+    /// production runs record pre-run file state automatically).
+    pub fn blocks_v1_capture_file_baselines_if_missing(
+        &self,
+        run_id: &str,
+        tracked_files: &[String],
+    ) -> Result<()> {
+        if tracked_files.is_empty() {
+            return Ok(());
+        }
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            global_run_locks().with_lock(run_id, || -> Result<()> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                for file_path in tracked_files {
+                    if load_file_baseline(&tx, run_id, file_path)?.is_some() {
+                        continue;
+                    }
+                    match std::fs::read(Path::new(file_path)) {
+                        Ok(bytes) => {
+                            let text_opt = std::str::from_utf8(&bytes).ok();
+                            record_file_baseline_in_tx(
+                                &tx, run_id, file_path, true, text_opt, &privs, &now,
+                            )?;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            record_file_baseline_in_tx(
+                                &tx, run_id, file_path, false, None, &privs, &now,
+                            )?;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })
         })
     }
 

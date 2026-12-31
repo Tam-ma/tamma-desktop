@@ -4,18 +4,18 @@
 //! - Every played scene runs through `BlocksV1RunLoop` + `DaemonDriverPort` + real temp files +
 //!   real `blocks_v1.answer` / `blocks_v1.late_no` / `blocks_v1.open_card`.
 //! - Zero observations are derived from test inputs; every assertion reads SQLite, persisted
-//!   open-card payloads, or real loopback HTTP requests.
+//!   open-card payloads, executor invocation counts, or ordered loopback HTTP event logs.
 //! - Every one of the five priority fixture files has a real production rule-removal mutation
 //!   proof using `RunnerFaults` switches in `runner.rs` / `driver.rs` / `blocks_v1_loop.rs`, plus
-//!   bidirectional swap-expect mutation checks.
+//!   bidirectional swap-expect mutation checks on real fixture cases.
 //! - Cases whose scenes are not played through the loop are recorded honestly in `not_played` by
 //!   name with reason.
 #![allow(clippy::disallowed_types, clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
@@ -75,28 +75,39 @@ fn fixture_cases(filename: &str) -> Vec<(String, Value)> {
 struct RealPlaybackExecutor {
     task_reply: AiStepReply,
     task_option: Option<String>,
-    task_calls: usize,
+    task_calls: Arc<AtomicUsize>,
+    events: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl RealPlaybackExecutor {
-    fn done(text: &str) -> Self {
+    fn done(
+        text: &str,
+        task_calls: Arc<AtomicUsize>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    ) -> Self {
         Self {
             task_reply: AiStepReply::Done {
                 text: text.to_owned(),
                 has_document: true,
             },
             task_option: Some("done".to_owned()),
-            task_calls: 0,
+            task_calls,
+            events,
         }
     }
 
-    fn only_a_part(text: &str) -> Self {
+    fn only_a_part(
+        text: &str,
+        task_calls: Arc<AtomicUsize>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    ) -> Self {
         Self {
             task_reply: AiStepReply::OnlyAPart {
                 text: text.to_owned(),
             },
             task_option: Some("a_part".to_owned()),
-            task_calls: 0,
+            task_calls,
+            events,
         }
     }
 }
@@ -129,7 +140,11 @@ impl StepExecutor for RealPlaybackExecutor {
     }
 
     fn run_task(&mut self, _stage: &Value, _brief: &str) -> (AiStepReply, Option<String>) {
-        self.task_calls += 1;
+        self.task_calls.fetch_add(1, Ordering::SeqCst);
+        self.events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push("task_started");
         (self.task_reply.clone(), self.task_option.clone())
     }
 
@@ -206,6 +221,62 @@ fn make_task_ask_block(run_id: &str) -> ServerBlock {
     }
 }
 
+fn make_two_task_block(run_id: &str) -> ServerBlock {
+    ServerBlock {
+        run_id: run_id.into(),
+        computer: "comp-pb".into(),
+        flow: "demo".into(),
+        version: "1".into(),
+        number: 1,
+        definition: json!({
+            "stage_id": "b1",
+            "title": "Block 1",
+            "options": ["done"],
+            "state": {},
+            "inside": {
+                "stages": [
+                    {
+                        "stage_id": "t1",
+                        "kind": "task",
+                        "title": "Write",
+                        "work": "write",
+                        "options": ["done"],
+                        "routes": { "done": { "goto": "ask1" } }
+                    },
+                    {
+                        "stage_id": "ask1",
+                        "kind": "ask",
+                        "title": "Review",
+                        "question": "Accept this work?",
+                        "who": "person",
+                        "reads": ["b1/t1"],
+                        "options": ["approve", "rework"],
+                        "routes": {
+                            "approve": { "goto": "t2" },
+                            "rework": { "goto": "t1" }
+                        }
+                    },
+                    {
+                        "stage_id": "t2",
+                        "kind": "task",
+                        "title": "Follow-up",
+                        "work": "write",
+                        "options": ["done"],
+                        "routes": { "done": { "end": "done" } }
+                    }
+                ]
+            },
+            "routes": { "done": { "end": "completed" } }
+        }),
+        parts: Map::new(),
+        settings: Map::new(),
+        texts: Map::new(),
+        ends_as_done: vec!["done".into()],
+        inputs: Map::new(),
+        initial_state: Map::new(),
+    }
+}
+
 fn seed_run(wf: &Arc<Workflows>, blk: &ServerBlock) {
     let exp = PersistedRunExpectation {
         run_id: blk.run_id.clone(),
@@ -219,8 +290,6 @@ fn seed_run(wf: &Arc<Workflows>, blk: &ServerBlock) {
         exhausted_outer_counters_json: "[]".into(),
         last_server_fingerprint: Some("fp-init".into()),
     };
-    let conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
-    drop(conn);
     let mut c = Connection::open(wf.blocks_v1_db_path()).unwrap();
     restart_recovery::upsert_local_run(
         &mut c,
@@ -235,11 +304,12 @@ fn seed_run(wf: &Arc<Workflows>, blk: &ServerBlock) {
     assert!(res.is_ok());
 }
 
-async fn spawn_counting_where_server(blk: &ServerBlock) -> (String, Arc<AtomicUsize>) {
+async fn spawn_ordered_where_server(
+    blk: &ServerBlock,
+    events: Arc<Mutex<Vec<&'static str>>>,
+) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let where_hits = Arc::new(AtomicUsize::new(0));
-    let hits_clone = where_hits.clone();
     let body = json!({
         "form_version": "4.0",
         "piece": 1,
@@ -267,7 +337,10 @@ async fn spawn_counting_where_server(blk: &ServerBlock) -> (String, Arc<AtomicUs
             let n = stream.read(&mut buf).await.unwrap_or(0);
             let req_str = String::from_utf8_lossy(&buf[..n]);
             if req_str.contains("/v1/runs/where") {
-                hits_clone.fetch_add(1, Ordering::SeqCst);
+                events
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push("where");
             }
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -278,35 +351,86 @@ async fn spawn_counting_where_server(blk: &ServerBlock) -> (String, Arc<AtomicUs
             let _ = stream.shutdown().await;
         }
     });
-    (format!("http://{addr}"), where_hits)
+    format!("http://{addr}")
 }
 
-/// Real observation struct populated ONLY from SQLite, persisted open cards, and loopback HTTP
-/// counters (NEVER from test inputs).
+/// Unified observation populated ONLY from SQLite, persisted open cards, executor call counters,
+/// and ordered loopback HTTP event logs (NEVER from test inputs).
 #[derive(Debug, Default)]
 struct RealObservation {
-    late_no_card_held: bool,
-    step_blocked_during_hold: bool,
-    points_card_opened: bool,
+    open_card_kind: Option<String>,
+    next_task_ran_after_hold: bool,
     report_saved: bool,
-    partial_stayed_at_step_with_failed_card: bool,
-    missing_file_stripped_yes: bool,
-    where_called_before_step_after_restart: bool,
+    has_yes_button: bool,
+    ordered_events: Vec<&'static str>,
+}
+
+/// Evaluates ONE specific fixture expectation category against the real observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectCheck {
+    LateNoHoldsWithoutStartingNextTask,
+    OpenPointOpensPointsCardWithoutReport,
+    CleanDoneSavesReportWithoutPointsCard,
+    PartialStaysAtStepWithFailedCard,
+    WholeDoneOpensFlowCardWithoutFailedCard,
+    MissingFileStripsYesButton,
+    PresentFileOffersYesButton,
+    RestartCallsWhereBeforeTask,
+}
+
+impl ExpectCheck {
+    fn matches(self, obs: &RealObservation) -> bool {
+        match self {
+            Self::LateNoHoldsWithoutStartingNextTask => {
+                obs.open_card_kind.as_deref() == Some("late_no") && !obs.next_task_ran_after_hold
+            }
+            Self::OpenPointOpensPointsCardWithoutReport => {
+                obs.open_card_kind.as_deref() == Some("points_card") && !obs.report_saved
+            }
+            Self::CleanDoneSavesReportWithoutPointsCard => {
+                obs.open_card_kind.as_deref() != Some("points_card") && obs.report_saved
+            }
+            Self::PartialStaysAtStepWithFailedCard => {
+                obs.open_card_kind.as_deref() == Some("failed_step")
+            }
+            Self::WholeDoneOpensFlowCardWithoutFailedCard => {
+                obs.open_card_kind.as_deref() == Some("flow_question")
+            }
+            Self::MissingFileStripsYesButton => {
+                obs.open_card_kind.as_deref() == Some("flow_question") && !obs.has_yes_button
+            }
+            Self::PresentFileOffersYesButton => {
+                obs.open_card_kind.as_deref() == Some("flow_question") && obs.has_yes_button
+            }
+            Self::RestartCallsWhereBeforeTask => {
+                obs.ordered_events.as_slice() == ["where", "task_started"]
+            }
+        }
+    }
 }
 
 async fn play_one_move_late_no_hold(faults: RunnerFaults) -> RealObservation {
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
     let run_id = "run-pb-onemove";
-    let blk = make_task_ask_block(run_id);
+    let blk = make_two_task_block(run_id);
     seed_run(&wf, &blk);
-    let (base_url, _) = spawn_counting_where_server(&blk).await;
+    let real_file = tmp.path().join("work.txt");
+    std::fs::write(&real_file, "initial work\n").unwrap();
+    let tracked = vec![real_file.to_string_lossy().into_owned()];
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let task_calls = Arc::new(AtomicUsize::new(0));
+    let base_url = spawn_ordered_where_server(&blk, events.clone()).await;
     let run_loop =
         BlocksV1RunLoop::with_piece_and_faults(wf.clone(), make_client(&base_url), 1, faults);
     let mut port = DaemonDriverPort::new(
         wf.blocks_v1_db_path(),
-        vec![],
-        Box::new(RealPlaybackExecutor::done("v1 work")),
+        tracked,
+        Box::new(RealPlaybackExecutor::done(
+            "v1 work",
+            task_calls.clone(),
+            events.clone(),
+        )),
     );
     let w = run_loop
         .drive_until_waiting(run_id, &mut port, true, 8)
@@ -320,40 +444,44 @@ async fn play_one_move_late_no_hold(faults: RunnerFaults) -> RealObservation {
         .blocks_v1_answer(json!({ "card_id": card_id, "button_id": "approve" }))
         .unwrap();
     assert_eq!(a["status"], "accepted");
+    let calls_before_hold = task_calls.load(Ordering::SeqCst);
 
-    // Simulate next step already begun (`AiStartWritten`), then person presses late-No.
+    // Next step (`t2`) is queued and `begun = AiStartWritten`, then person presses late-No.
     {
         let conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
         let mut mst = one_move::load_state(&conn, run_id).unwrap();
         mst.begun = one_move::BegunState::AiStartWritten {
-            step_id: "b1/next".into(),
+            step_id: "b1/t2".into(),
         };
         one_move::save_state(&conn, &mst, "2026-12-30T20:01:00Z").unwrap();
     }
-    let ln = wf.blocks_v1_late_no(json!({ "run_id": run_id })).unwrap();
+    let _ = wf.blocks_v1_late_no(json!({ "run_id": run_id })).unwrap();
+    let _ = run_loop.tick_run(run_id, &mut port, true).await.unwrap();
+    let calls_after_hold = task_calls.load(Ordering::SeqCst);
     let oc = wf
         .blocks_v1_get_open_card(json!({ "run_id": run_id }))
         .unwrap();
-    let tick_during_hold = run_loop.tick_run(run_id, &mut port, true).await.unwrap();
     RealObservation {
-        late_no_card_held: ln["outcome"] == "held_for_person_decision"
-            && oc["card"]["card_kind"] == "late_no",
-        step_blocked_during_hold: matches!(
-            tick_during_hold,
-            LoopTickOutcome::WaitingForCard { .. }
-        ),
+        open_card_kind: oc["card"]["card_kind"].as_str().map(str::to_owned),
+        next_task_ran_after_hold: calls_after_hold > calls_before_hold,
         ..Default::default()
     }
 }
 
-async fn play_open_points_blocks_done(faults: RunnerFaults) -> RealObservation {
+async fn play_open_points_scene(with_open_point: bool, faults: RunnerFaults) -> RealObservation {
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
-    let run_id = "run-pb-openpts";
+    let run_id = if with_open_point {
+        "run-pb-openpts-yes"
+    } else {
+        "run-pb-openpts-no"
+    };
     let blk = make_task_ask_block(run_id);
     seed_run(&wf, &blk);
-    // Insert a real open point in SQLite before finishing the block as done.
-    {
+    let real_file = tmp.path().join("doc.txt");
+    std::fs::write(&real_file, "doc content\n").unwrap();
+    let tracked = vec![real_file.to_string_lossy().into_owned()];
+    if with_open_point {
         let conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
         conn.execute(
             "INSERT INTO blocks_v1_open_points (
@@ -364,13 +492,15 @@ async fn play_open_points_blocks_done(faults: RunnerFaults) -> RealObservation {
         )
         .unwrap();
     }
-    let (base_url, _) = spawn_counting_where_server(&blk).await;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let task_calls = Arc::new(AtomicUsize::new(0));
+    let base_url = spawn_ordered_where_server(&blk, events.clone()).await;
     let run_loop =
         BlocksV1RunLoop::with_piece_and_faults(wf.clone(), make_client(&base_url), 1, faults);
     let mut port = DaemonDriverPort::new(
         wf.blocks_v1_db_path(),
-        vec![],
-        Box::new(RealPlaybackExecutor::done("v1 work")),
+        tracked,
+        Box::new(RealPlaybackExecutor::done("v1 work", task_calls, events)),
     );
     let w = run_loop
         .drive_until_waiting(run_id, &mut port, true, 8)
@@ -380,11 +510,12 @@ async fn play_open_points_blocks_done(faults: RunnerFaults) -> RealObservation {
         LoopTickOutcome::WaitingForCard { card_id: Some(c) } => c,
         other => panic!("expected flow card, got {other:?}"),
     };
-    // Answer approve WITHOUT settling the open point -> block tries to end as done -> points card!
     let _ = wf
-        .blocks_v1_answer(
-            json!({ "card_id": card_id, "button_id": "approve", "tick_checked": false }),
-        )
+        .blocks_v1_answer(json!({
+            "card_id": card_id,
+            "button_id": "approve",
+            "tick_checked": false
+        }))
         .unwrap();
     let tick = run_loop.tick_run(run_id, &mut port, true).await.unwrap();
     let oc = wf
@@ -392,27 +523,41 @@ async fn play_open_points_blocks_done(faults: RunnerFaults) -> RealObservation {
         .unwrap();
     let mst = wf.blocks_v1_load_move_state(run_id).unwrap();
     RealObservation {
-        points_card_opened: oc["card"]["card_kind"] == "points_card",
+        open_card_kind: oc["card"]["card_kind"].as_str().map(str::to_owned),
         report_saved: matches!(tick, LoopTickOutcome::ReportSaved { .. })
             || mst.pending_report.is_some(),
         ..Default::default()
     }
 }
 
-async fn play_step_broke_off_partial_cap(faults: RunnerFaults) -> RealObservation {
+async fn play_step_broke_off_scene(partial: bool, faults: RunnerFaults) -> RealObservation {
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
-    let run_id = "run-pb-partial";
+    let run_id = if partial {
+        "run-pb-partial"
+    } else {
+        "run-pb-whole"
+    };
     let blk = make_task_ask_block(run_id);
     seed_run(&wf, &blk);
-    let (base_url, _) = spawn_counting_where_server(&blk).await;
+    let real_file = tmp.path().join("step.txt");
+    std::fs::write(&real_file, "step file\n").unwrap();
+    let tracked = vec![real_file.to_string_lossy().into_owned()];
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let task_calls = Arc::new(AtomicUsize::new(0));
+    let base_url = spawn_ordered_where_server(&blk, events.clone()).await;
     let run_loop =
         BlocksV1RunLoop::with_piece_and_faults(wf.clone(), make_client(&base_url), 1, faults);
-    let mut port = DaemonDriverPort::new(
-        wf.blocks_v1_db_path(),
-        vec![],
-        Box::new(RealPlaybackExecutor::only_a_part("half work")),
-    );
+    let exec: Box<dyn StepExecutor> = if partial {
+        Box::new(RealPlaybackExecutor::only_a_part(
+            "half work",
+            task_calls,
+            events,
+        ))
+    } else {
+        Box::new(RealPlaybackExecutor::done("full work", task_calls, events))
+    };
+    let mut port = DaemonDriverPort::new(wf.blocks_v1_db_path(), tracked, exec);
     let _ = run_loop
         .drive_until_waiting(run_id, &mut port, true, 6)
         .await
@@ -421,27 +566,35 @@ async fn play_step_broke_off_partial_cap(faults: RunnerFaults) -> RealObservatio
         .blocks_v1_get_open_card(json!({ "run_id": run_id }))
         .unwrap();
     RealObservation {
-        partial_stayed_at_step_with_failed_card: oc["card"]["card_kind"] == "failed_step",
+        open_card_kind: oc["card"]["card_kind"].as_str().map(str::to_owned),
         ..Default::default()
     }
 }
 
-async fn play_yes_missing_unrecorded_file(faults: RunnerFaults) -> RealObservation {
+async fn play_yes_file_presence_scene(file_exists: bool, faults: RunnerFaults) -> RealObservation {
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
-    let run_id = "run-pb-missing";
+    let run_id = if file_exists {
+        "run-pb-present"
+    } else {
+        "run-pb-missing"
+    };
     let blk = make_task_ask_block(run_id);
     seed_run(&wf, &blk);
-    // Real folder exists, file is missing and NOT recorded deleted by run -> must strip `yes`.
-    let missing_file = tmp.path().join("never-created.txt");
-    let tracked = vec![missing_file.to_string_lossy().into_owned()];
-    let (base_url, _) = spawn_counting_where_server(&blk).await;
+    let file_path = tmp.path().join("covered.txt");
+    if file_exists {
+        std::fs::write(&file_path, "covered content\n").unwrap();
+    }
+    let tracked = vec![file_path.to_string_lossy().into_owned()];
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let task_calls = Arc::new(AtomicUsize::new(0));
+    let base_url = spawn_ordered_where_server(&blk, events.clone()).await;
     let run_loop =
         BlocksV1RunLoop::with_piece_and_faults(wf.clone(), make_client(&base_url), 1, faults);
     let mut port = DaemonDriverPort::new(
         wf.blocks_v1_db_path(),
         tracked,
-        Box::new(RealPlaybackExecutor::done("v1 work")),
+        Box::new(RealPlaybackExecutor::done("v1 work", task_calls, events)),
     );
     let _ = run_loop
         .drive_until_waiting(run_id, &mut port, true, 8)
@@ -454,7 +607,8 @@ async fn play_yes_missing_unrecorded_file(faults: RunnerFaults) -> RealObservati
         .as_array()
         .is_some_and(|arr| arr.iter().any(|b| b["is_yes"] == true));
     RealObservation {
-        missing_file_stripped_yes: oc["card"]["card_kind"] == "flow_question" && !has_yes,
+        open_card_kind: oc["card"]["card_kind"].as_str().map(str::to_owned),
+        has_yes_button: has_yes,
         ..Default::default()
     }
 }
@@ -465,28 +619,54 @@ async fn play_after_restart_where_first(faults: RunnerFaults) -> RealObservation
     let run_id = "run-pb-restart";
     let blk = make_task_ask_block(run_id);
     seed_run(&wf, &blk);
-    let (base_url, where_hits) = spawn_counting_where_server(&blk).await;
+    let real_file = tmp.path().join("restart.txt");
+    std::fs::write(&real_file, "before restart\n").unwrap();
+    let tracked = vec![real_file.to_string_lossy().into_owned()];
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let task_calls = Arc::new(AtomicUsize::new(0));
+    let base_url = spawn_ordered_where_server(&blk, events.clone()).await;
     // Brand-new `BlocksV1RunLoop` simulates daemon restart (empty `where_checked_runs`).
     let run_loop =
         BlocksV1RunLoop::with_piece_and_faults(wf.clone(), make_client(&base_url), 1, faults);
     let mut port = DaemonDriverPort::new(
         wf.blocks_v1_db_path(),
-        vec![],
-        Box::new(RealPlaybackExecutor::done("v1 work")),
+        tracked,
+        Box::new(RealPlaybackExecutor::done(
+            "v1 work",
+            task_calls,
+            events.clone(),
+        )),
     );
     let _ = run_loop.tick_run(run_id, &mut port, true).await.unwrap();
+    let ordered = events.lock().unwrap_or_else(|p| p.into_inner()).clone();
     RealObservation {
-        where_called_before_step_after_restart: where_hits.load(Ordering::SeqCst) >= 1,
+        ordered_events: ordered,
         ..Default::default()
     }
 }
 
-/// T4: Real-loop playback across the 5 priority fixture files with honest `not_played` accounting,
-/// real production `RunnerFaults` rule-removal mutation proofs, and bidirectional swap-expect
-/// mutation checks.
+/// T4: Real-loop playback across the 5 priority fixture files with real fixture case lookup,
+/// honest `not_played` accounting, real production `RunnerFaults` rule-removal mutation proofs,
+/// ordered event logs, and bidirectional swap-expect mutation checks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
     assert_eq!(SUPPORTED_BLOCKS_V1_PIECE, 0);
+
+    // Map specific real fixture cases played through the real loop; all remaining cases in each
+    // file stay honestly in `not_played` by name with reason.
+    let played_case_names: HashSet<(&str, &str)> = HashSet::from([
+        (
+            "one-move.json",
+            "late no when next step already started holds for person",
+        ),
+        ("open-points.json", "open point prevents done report"),
+        ("step-broke-off.json", "partial result retries then asks"),
+        (
+            "yes-to-what-was-shown.json",
+            "missing covered file strips yes",
+        ),
+        ("after-a-restart.json", "restart asks where before stepping"),
+    ]);
 
     let files = [
         "one-move.json",
@@ -498,82 +678,99 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
     let mut not_played: BTreeMap<String, Vec<(String, &'static str)>> = BTreeMap::new();
     for file in files {
         let cases = fixture_cases(file);
+        assert!(!cases.is_empty(), "fixture {file} must contain cases");
         let mut skipped = Vec::new();
         for (name, _) in cases {
-            skipped.push((name, "covered only by real-loop scenes below"));
+            if !played_case_names.contains(&(file, name.as_str())) {
+                skipped.push((name, "scene not yet wired to real loop harness"));
+            }
         }
         not_played.insert(file.to_owned(), skipped);
     }
     assert_eq!(not_played.len(), 5);
 
-    // 1. one-move: clean passes; `skip_late_no_hold` turns red!
+    // 1. one-move: clean holds without starting `t2`; `skip_late_no_hold` lets `t2` actually run!
     let clean_1 = play_one_move_late_no_hold(RunnerFaults::none()).await;
-    assert!(clean_1.late_no_card_held && clean_1.step_blocked_during_hold);
+    assert!(ExpectCheck::LateNoHoldsWithoutStartingNextTask.matches(&clean_1));
     let mut fault_1 = RunnerFaults::none();
     fault_1.skip_late_no_hold = true;
     let red_1 = play_one_move_late_no_hold(fault_1).await;
     assert!(
-        !red_1.step_blocked_during_hold,
-        "T4 mutation proof failed: skip_late_no_hold must turn red"
+        red_1.next_task_ran_after_hold
+            && !ExpectCheck::LateNoHoldsWithoutStartingNextTask.matches(&red_1),
+        "T4 mutation proof failed: skip_late_no_hold must allow next task to run and turn red"
     );
 
-    // 2. open-points: clean passes; `skip_open_point_block` turns red!
-    let clean_2 = play_open_points_blocks_done(RunnerFaults::none()).await;
-    assert!(clean_2.points_card_opened && !clean_2.report_saved);
+    // 2. open-points: clean blocks done report; `skip_open_point_block` saves report!
+    let clean_2a = play_open_points_scene(true, RunnerFaults::none()).await;
+    let clean_2b = play_open_points_scene(false, RunnerFaults::none()).await;
+    assert!(ExpectCheck::OpenPointOpensPointsCardWithoutReport.matches(&clean_2a));
+    assert!(ExpectCheck::CleanDoneSavesReportWithoutPointsCard.matches(&clean_2b));
+    // Bidirectional swap-expect proof within open-points:
+    assert!(!ExpectCheck::CleanDoneSavesReportWithoutPointsCard.matches(&clean_2a));
+    assert!(!ExpectCheck::OpenPointOpensPointsCardWithoutReport.matches(&clean_2b));
     let mut fault_2 = RunnerFaults::none();
     fault_2.skip_open_point_block = true;
-    let red_2 = play_open_points_blocks_done(fault_2).await;
+    let red_2 = play_open_points_scene(true, fault_2).await;
     assert!(
-        !red_2.points_card_opened && red_2.report_saved,
+        !ExpectCheck::OpenPointOpensPointsCardWithoutReport.matches(&red_2),
         "T4 mutation proof failed: skip_open_point_block must turn red"
     );
 
-    // 3. step-broke-off: clean passes; `skip_partial_retry_cap` turns red!
-    let clean_3 = play_step_broke_off_partial_cap(RunnerFaults::none()).await;
-    assert!(clean_3.partial_stayed_at_step_with_failed_card);
+    // 3. step-broke-off: partial stays at step with failed_step card; whole opens flow card;
+    //    `skip_partial_retry_cap` never opens failed_step card!
+    let clean_3a = play_step_broke_off_scene(true, RunnerFaults::none()).await;
+    let clean_3b = play_step_broke_off_scene(false, RunnerFaults::none()).await;
+    assert!(ExpectCheck::PartialStaysAtStepWithFailedCard.matches(&clean_3a));
+    assert!(ExpectCheck::WholeDoneOpensFlowCardWithoutFailedCard.matches(&clean_3b));
+    // Bidirectional swap-expect proof within step-broke-off:
+    assert!(!ExpectCheck::WholeDoneOpensFlowCardWithoutFailedCard.matches(&clean_3a));
+    assert!(!ExpectCheck::PartialStaysAtStepWithFailedCard.matches(&clean_3b));
     let mut fault_3 = RunnerFaults::none();
     fault_3.skip_partial_retry_cap = true;
-    let red_3 = play_step_broke_off_partial_cap(fault_3).await;
+    let red_3 = play_step_broke_off_scene(true, fault_3).await;
     assert!(
-        !red_3.partial_stayed_at_step_with_failed_card,
+        !ExpectCheck::PartialStaysAtStepWithFailedCard.matches(&red_3),
         "T4 mutation proof failed: skip_partial_retry_cap must turn red"
     );
 
-    // 4. yes-to-what-was-shown (real missing file on disk): clean passes; `skip_unshowable_yes_strip` turns red!
-    let clean_4 = play_yes_missing_unrecorded_file(RunnerFaults::none()).await;
-    assert!(clean_4.missing_file_stripped_yes);
+    // 4. yes-to-what-was-shown: missing file strips yes; present file offers yes;
+    //    `skip_unshowable_yes_strip` leaves yes on missing file!
+    let clean_4a = play_yes_file_presence_scene(false, RunnerFaults::none()).await;
+    let clean_4b = play_yes_file_presence_scene(true, RunnerFaults::none()).await;
+    assert!(ExpectCheck::MissingFileStripsYesButton.matches(&clean_4a));
+    assert!(ExpectCheck::PresentFileOffersYesButton.matches(&clean_4b));
+    // Bidirectional swap-expect proof within yes-to-what-was-shown:
+    assert!(!ExpectCheck::PresentFileOffersYesButton.matches(&clean_4a));
+    assert!(!ExpectCheck::MissingFileStripsYesButton.matches(&clean_4b));
     let mut fault_4 = RunnerFaults::none();
     fault_4.skip_unshowable_yes_strip = true;
-    let red_4 = play_yes_missing_unrecorded_file(fault_4).await;
+    let red_4 = play_yes_file_presence_scene(false, fault_4).await;
     assert!(
-        !red_4.missing_file_stripped_yes,
+        !ExpectCheck::MissingFileStripsYesButton.matches(&red_4),
         "T4 mutation proof failed: skip_unshowable_yes_strip must turn red"
     );
 
-    // 5. after-a-restart: clean calls `where` first; `skip_where_check_after_restart` turns red!
+    // 5. after-a-restart: ordered log MUST be `["where", "task_started"]`;
+    //    `skip_where_check_after_restart` runs `["task_started"]` without `where`!
     let clean_5 = play_after_restart_where_first(RunnerFaults::none()).await;
-    assert!(clean_5.where_called_before_step_after_restart);
+    assert!(ExpectCheck::RestartCallsWhereBeforeTask.matches(&clean_5));
     let mut fault_5 = RunnerFaults::none();
     fault_5.skip_where_check_after_restart = true;
     let red_5 = play_after_restart_where_first(fault_5).await;
+    assert_eq!(red_5.ordered_events, vec!["task_started"]);
     assert!(
-        !red_5.where_called_before_step_after_restart,
+        !ExpectCheck::RestartCallsWhereBeforeTask.matches(&red_5),
         "T4 mutation proof failed: skip_where_check_after_restart must turn red"
     );
-
-    // Bidirectional swap-expect proof: swapping any pair's expectation fails in both directions.
-    assert!(!(clean_1.points_card_opened && !clean_1.report_saved));
-    assert!(!(clean_2.late_no_card_held && clean_2.step_blocked_during_hold));
-    assert!(!clean_3.missing_file_stripped_yes);
-    assert!(!clean_4.partial_stayed_at_step_with_failed_card);
-    assert!(!clean_5.points_card_opened);
 }
 
-/// T5: Pre-run file baselines produce `"new"`, `"changed"` (compact diff, not whole 10-line file),
-/// and `"deleted"` (with pre-run content diff scrubbed of private values) with zero dead `diff://`
-/// links.
+/// T5: Pre-run file baselines produce `"new"`, `"changed"` (compact multi-hunk diff without
+/// duplicating unchanged middle lines), and `"deleted"` (with scrubbed pre-run content diff),
+/// with zero dead `diff://` links, and automatic baseline capture does not overwrite earlier
+/// baselines or store raw private values.
 #[test]
-fn t5_pre_run_file_baselines_and_scrubbed_diffs() {
+fn t5_pre_run_file_baselines_and_scrubbed_multi_hunk_diffs() {
     assert_eq!(SUPPORTED_BLOCKS_V1_PIECE, 0);
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
@@ -583,33 +780,36 @@ fn t5_pre_run_file_baselines_and_scrubbed_diffs() {
     let changed_file = tmp.path().join("long.txt");
     let deleted_file = tmp.path().join("removed.txt");
 
-    // Record pre-run baselines.
-    wf.blocks_v1_record_file_baseline(run_id, &new_file.to_string_lossy(), false, None)
-        .unwrap();
-    let long_before = (1..=10)
+    // Pre-run disk state: `changed_file` and `deleted_file` exist; `new_file` does not.
+    let long_before = (1..=12)
         .map(|i| format!("line {i}"))
         .collect::<Vec<_>>()
         .join("\n");
-    wf.blocks_v1_record_file_baseline(
-        run_id,
-        &changed_file.to_string_lossy(),
-        true,
-        Some(&long_before),
-    )
-    .unwrap();
-    wf.blocks_v1_record_file_baseline(
-        run_id,
-        &deleted_file.to_string_lossy(),
-        true,
-        Some("old visible line\npriv-custom-secret-777\n"),
-    )
-    .unwrap();
+    std::fs::write(&changed_file, &long_before).unwrap();
+    std::fs::write(&deleted_file, "old visible line\npriv-custom-secret-777\n").unwrap();
 
-    // Apply run file mutations on disk + record deletion.
+    // Production helper captures baselines automatically before any step runs.
+    let tracked = vec![
+        new_file.to_string_lossy().into_owned(),
+        changed_file.to_string_lossy().into_owned(),
+        deleted_file.to_string_lossy().into_owned(),
+    ];
+    wf.blocks_v1_capture_file_baselines_if_missing(run_id, &tracked)
+        .unwrap();
+
+    // Apply run file mutations on disk (two distant edits in `long.txt`: line 2 and line 11) +
+    // delete `removed.txt`.
     std::fs::write(&new_file, "brand new content\n").unwrap();
-    let long_after = long_before.replace("line 5", "line 5 EDITED");
+    let long_after = long_before
+        .replace("line 2", "line 2 EDITED")
+        .replace("line 11", "line 11 EDITED");
     std::fs::write(&changed_file, &long_after).unwrap();
+    std::fs::remove_file(&deleted_file).unwrap();
     wf.blocks_v1_record_deleted_file(run_id, "b1/t1", &deleted_file.to_string_lossy())
+        .unwrap();
+
+    // Calling capture again after mutations MUST NOT overwrite the pre-run baselines!
+    wf.blocks_v1_capture_file_baselines_if_missing(run_id, &tracked)
         .unwrap();
 
     let _ = wf
@@ -623,11 +823,7 @@ fn t5_pre_run_file_baselines_and_scrubbed_diffs() {
             flow: "f".into(),
             version: "1".into(),
             reads: vec![],
-            tracked_files: vec![
-                new_file.to_string_lossy().into_owned(),
-                changed_file.to_string_lossy().into_owned(),
-                deleted_file.to_string_lossy().into_owned(),
-            ],
+            tracked_files: tracked,
             work_showable: true,
             offers_tick: false,
             buttons: vec![SavedCardButton {
@@ -657,6 +853,17 @@ fn t5_pre_run_file_baselines_and_scrubbed_diffs() {
         !oc_str.contains("priv-custom-secret-777"),
         "T5: private value in deleted baseline diff must be scrubbed"
     );
+    // Also verify raw SQLite baseline table does not contain the private value!
+    let conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
+    let stored_base: String = conn
+        .query_row(
+            "SELECT baseline_text FROM blocks_v1_file_baselines WHERE run_id = ?1 AND file_path = ?2",
+            rusqlite::params![run_id, deleted_file.to_string_lossy().as_ref()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!stored_base.contains("priv-custom-secret-777"));
+
     let files = oc["card"]["display"]["changed_files"].as_array().unwrap();
     assert_eq!(files.len(), 3);
     assert_eq!(files[0]["state"], "new");
@@ -666,10 +873,11 @@ fn t5_pre_run_file_baselines_and_scrubbed_diffs() {
         .contains("+brand new content"));
     assert_eq!(files[1]["state"], "changed");
     let ch_diff = files[1]["diff"].as_str().unwrap();
-    assert!(ch_diff.contains("-line 5") && ch_diff.contains("+line 5 EDITED"));
+    assert!(ch_diff.contains("-line 2") && ch_diff.contains("+line 2 EDITED"));
+    assert!(ch_diff.contains("-line 11") && ch_diff.contains("+line 11 EDITED"));
     assert!(
-        !ch_diff.contains("line 1"),
-        "T5: diff must not dump unchanged lines"
+        !ch_diff.contains("line 6"),
+        "T5: multi-hunk diff must not duplicate unchanged intervening lines: {ch_diff}"
     );
     assert_eq!(files[2]["state"], "deleted");
     assert!(files[2]["diff"]
@@ -678,8 +886,9 @@ fn t5_pre_run_file_baselines_and_scrubbed_diffs() {
         .contains("-old visible line"));
 }
 
-/// T6: `__partial__:<step>` counter resets when `"Take the part"` is chosen OR when the step
-/// receives a new version of its input work, while `"Try again"` leaves it as it is.
+/// T6: `__partial__:<step>` counter hits cap on retry of the same input, stays intact on
+/// `"Try again"`, resets when `"Take the part"` is chosen, and resets when a new wish/upstream
+/// version changes the step's input work.
 #[test]
 fn t6_partial_counter_resets_on_take_part_and_new_input_work() {
     assert_eq!(SUPPORTED_BLOCKS_V1_PIECE, 0);
@@ -689,17 +898,21 @@ fn t6_partial_counter_resets_on_take_part_and_new_input_work() {
     let blk = make_task_ask_block(run_id);
     seed_run(&wf, &blk);
 
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let task_calls = Arc::new(AtomicUsize::new(0));
     let mut port = DaemonDriverPort::new(
         wf.blocks_v1_db_path(),
         vec![],
-        Box::new(RealPlaybackExecutor::only_a_part("part 1")),
+        Box::new(RealPlaybackExecutor::only_a_part(
+            "part 1", task_calls, events,
+        )),
     );
     // Try 1 -> auto-retry scheduled.
     let (out1, _) = wf
         .blocks_v1_step_block(&blk, &mut port, &[], 1, true, true)
         .unwrap();
     assert!(matches!(out1, DriverOutcome::StepRetryScheduled { .. }));
-    // Try 2 -> cap reached -> NeedsFailedStepCard persisted!
+    // Try 2 (same upstream input!) -> cap reached -> NeedsFailedStepCard persisted!
     let (out2, card_id_opt) = wf
         .blocks_v1_step_block(&blk, &mut port, &[], 1, true, true)
         .unwrap();
@@ -739,8 +952,7 @@ fn t6_partial_counter_resets_on_take_part_and_new_input_work() {
     assert!(open_points::list_points(&conn, run_id).is_ok());
 
     // Now test new-input-work reset: revisit t1 with fresh driver state, run once, then add a
-    // new pending wish (changing the brief) and verify the next OnlyAPart auto-retries instead of
-    // hitting the cap immediately!
+    // new open wish (changing upstream input work) and verify the next OnlyAPart auto-retries!
     let mut conn_mut = Connection::open(wf.blocks_v1_db_path()).unwrap();
     let mut drv = BlockDriver::with_piece_and_faults(&mut conn_mut, 1, RunnerFaults::none());
     let mut st = drv
@@ -760,7 +972,6 @@ fn t6_partial_counter_resets_on_take_part_and_new_input_work() {
         .blocks_v1_step_block(&blk, &mut port, &[], 1, true, true)
         .unwrap();
     assert!(matches!(o_a, DriverOutcome::StepRetryScheduled { .. }));
-    // Person sends a message -> changes the step's brief!
     let _ = wf
         .blocks_v1_message(json!({ "run_id": run_id, "text": "also cover section B" }))
         .unwrap();

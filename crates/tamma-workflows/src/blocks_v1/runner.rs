@@ -309,7 +309,9 @@ impl<'a> BlockRunner<'a> {
             effective_where_checked,
             old_ai_confirmed_gone,
         )?;
-        if decision != RestartDecision::ContinueRun {
+        if decision != RestartDecision::ContinueRun
+            && !(self.faults.skip_late_no_hold && decision == RestartDecision::WaitForLateNoCard)
+        {
             if decision == RestartDecision::AskWhereFirst {
                 self.observed.push(ObservedEvent::RestartObserved {
                     saved_report_may_be_out: false,
@@ -611,11 +613,54 @@ impl<'a> BlockRunner<'a> {
                             ],
                         )?;
                         let partial_try_key = format!("__partial__:{}", pre_start_input.step_id);
-                        // T6: reset the partial retry counter when the step receives a NEW
-                        // version of its input work (different brief SHA-256), while leaving it
-                        // intact on plain "Try again" with the same input.
-                        let brief_sha = safety::sha256_hex(scrubbed_brief.as_bytes());
-                        let prev_brief_sha: Option<String> =
+                        // T6: hash ONLY upstream input work (excluding this step's own prior
+                        // output and its `part:<step>` open point) so automatic partial retries
+                        // of the same input hit the retry cap, while a new upstream version or
+                        // a new person wish/direction resets the partial count.
+                        let mut upstream_fp_input = String::new();
+                        for rstep in &brief_inputs.read_steps {
+                            if rstep == &pre_start_input.step_id {
+                                continue;
+                            }
+                            if let Some(sv) = safety::latest_version(&tx, run_id, rstep)? {
+                                upstream_fp_input.push_str(rstep);
+                                upstream_fp_input.push(':');
+                                upstream_fp_input.push_str(&sv.version.to_string());
+                                upstream_fp_input.push(':');
+                                upstream_fp_input.push_str(&sv.sha256);
+                                upstream_fp_input.push('\n');
+                            }
+                        }
+                        {
+                            let mut stmt = tx.prepare(
+                                "SELECT wish_id FROM blocks_v1_wishes
+                                 WHERE run_id = ?1 AND task_settled = 0
+                                 ORDER BY wish_id ASC",
+                            )?;
+                            let rows =
+                                stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+                            for w in rows {
+                                upstream_fp_input.push_str("wish:");
+                                upstream_fp_input.push_str(&w?);
+                                upstream_fp_input.push('\n');
+                            }
+                        }
+                        {
+                            let mut stmt = tx.prepare(
+                                "SELECT word_id FROM blocks_v1_pending_words
+                                 WHERE run_id = ?1 AND delivered_to_ai = 0
+                                 ORDER BY word_id ASC",
+                            )?;
+                            let rows =
+                                stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+                            for w in rows {
+                                upstream_fp_input.push_str("words:");
+                                upstream_fp_input.push_str(&w?);
+                                upstream_fp_input.push('\n');
+                            }
+                        }
+                        let upstream_sha = safety::sha256_hex(upstream_fp_input.as_bytes());
+                        let prev_upstream_sha: Option<String> =
                             rusqlite::OptionalExtension::optional(tx.query_row(
                                 "SELECT last_failed_reason FROM blocks_v1_step_tries
                                  WHERE run_id = ?1 AND step_id = ?2",
@@ -623,9 +668,9 @@ impl<'a> BlockRunner<'a> {
                                 |r| r.get(0),
                             ))?
                             .flatten();
-                        if prev_brief_sha
+                        if prev_upstream_sha
                             .as_deref()
-                            .is_some_and(|prev| prev != brief_sha)
+                            .is_some_and(|prev| prev != upstream_sha)
                         {
                             step_progress::reset_step_tries_in_tx(
                                 &tx,
@@ -640,7 +685,7 @@ impl<'a> BlockRunner<'a> {
                             &partial_try_key,
                             None,
                             Some(true),
-                            Some(&brief_sha),
+                            Some(&upstream_sha),
                             2,
                             now,
                         )?;
@@ -657,7 +702,11 @@ impl<'a> BlockRunner<'a> {
                     TryAttemptOutcome::ProgressRecorded { try_count } => (try_count, false),
                 };
                 if self.faults.skip_partial_retry_cap {
-                    return Ok(RunnerStepOutcome::StepSaved { saved });
+                    return Ok(RunnerStepOutcome::StepPartialRetryOrCard {
+                        saved,
+                        try_count: 1,
+                        cap_reached: false,
+                    });
                 }
                 Ok(RunnerStepOutcome::StepPartialRetryOrCard {
                     saved,
