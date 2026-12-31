@@ -4,7 +4,7 @@
  * happened, among the messages, so the thread reads in order and every card stays answerable
  * where it is. There is no separate box of cards under the thread.
  */
-import type { OrcItem } from "../ipc/types";
+import type { BlocksV1CardItem, OrcItem } from "../ipc/types";
 import { waitsForBrainRun, type BrainWait } from "../brain/tamma-ai";
 import { itemAwaitsPerson } from "./completion";
 
@@ -124,7 +124,10 @@ export function chatCardRows(cards: LiveCards, now = Date.now()): ChatCardRow[] 
  * each card placed after the last row that happened at or before it. Cards that happened at the
  * same moment keep the order given. Nothing is moved out of time order to stay at the end.
  */
-export function placeCards(base: readonly OrcItem[], cards: readonly ChatCardRow[]): ChatRow[] {
+export function placeCards(
+  base: readonly OrcItem[],
+  cards: readonly (ChatCardRow | BlocksV1CardItem)[],
+): ChatRow[] {
   if (cards.length === 0) return [...base];
   const sorted = cards
     .map((card, i) => ({ card, i }))

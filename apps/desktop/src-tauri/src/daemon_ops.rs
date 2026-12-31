@@ -334,6 +334,8 @@ pub enum DaemonOp {
     BlocksV1OpenCard {
         run_id: String,
     },
+    /// Lists `blocks.v1` runs and open cards belonging to the signed-in account (`blocks_v1.list`).
+    BlocksV1List {},
     WorkflowResume {
         workflow_id: String,
         #[serde(default)]
@@ -2748,6 +2750,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             "blocks_v1.open_card"
         }
+        DaemonOp::BlocksV1List {} => "blocks_v1.list",
         DaemonOp::WorkflowResume {
             workflow_id,
             force_retest,

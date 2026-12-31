@@ -131,7 +131,11 @@ export function completionAwaitsPerson(completion: RunCompletionItem): boolean {
  * or a start proposal still waiting for "Approve and start".
  */
 export function itemAwaitsPerson(item: OrcItem): boolean {
-  return (item.kind === "completion" && completionAwaitsPerson(item)) || (item.kind === "activity" && Boolean(item.proposalId));
+  return (
+    item.kind === "blocks_v1_card" ||
+    (item.kind === "completion" && completionAwaitsPerson(item)) ||
+    (item.kind === "activity" && Boolean(item.proposalId))
+  );
 }
 
 /** Plain reason shown for `not_finished` runs. */

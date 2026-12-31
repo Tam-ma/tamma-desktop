@@ -13,6 +13,7 @@
   import { requirements } from "../../requirements/requirements.svelte";
   import { devruns } from "../../devruns/devruns.svelte";
   import { tammaAi } from "../../brain/brain.svelte";
+  import { blocksV1Cards } from "../../workflows/blocks-v1-cards.svelte";
   import { chatCardRows, placeCards, waitingRows, type ChatRow } from "../../workflows/chat-cards";
   const projectId = $derived(daemon.chatProjectId);
   const stream = $derived(projectId ? daemon.chatStreams[projectId] : null);
@@ -27,7 +28,10 @@
       gitPrograms: projectId && gitPrograms.waits(projectId) ? { projectId, fingerprint: gitPrograms.standings[projectId]?.fingerprint ?? "" } : null,
     }),
   );
-  const items = $derived<ChatRow[]>(placeCards([...daemon.activeThread, ...streamItems], cards));
+  const blocksV1Items = $derived(blocksV1Cards.inProject(projectId));
+  const items = $derived<ChatRow[]>(
+    placeCards([...daemon.activeThread, ...streamItems], [...cards, ...blocksV1Items]),
+  );
   // The rows waiting on the person. One that newly waits (a card arrives, or a run stops to
   // ask) is brought into view, whatever its time; a card that stops waiting never moves the view.
   const waiting = $derived(
@@ -53,6 +57,29 @@
   // Its debug and coding runs too (tammad keeps them at the step they were at).
   $effect(() => {
     if (projectId && devruns.instance) void devruns.resume(projectId);
+  });
+  // Daemon-persisted `blocks.v1` open cards for the signed-in account (CC8): cleared immediately
+  // on disconnect, sign-out, missing stable account id, or account switch.
+  let lastBlocksV1AccountKey: string | null = null;
+  $effect(() => {
+    void said;
+    void projectId;
+    const signedIn = Boolean(tammaAi.status?.signedIn);
+    const accountId = signedIn ? (tammaAi.status?.accountId ?? null) : null;
+    if (daemon.connection.phase !== "connected" || !signedIn || !accountId) {
+      lastBlocksV1AccountKey = null;
+      blocksV1Cards.clear();
+      return;
+    }
+    if (accountId !== lastBlocksV1AccountKey) {
+      lastBlocksV1AccountKey = accountId;
+      blocksV1Cards.clear();
+    }
+    untrack(() => void blocksV1Cards.refresh());
+    const timer = setInterval(() => {
+      void blocksV1Cards.refresh();
+    }, 3_000);
+    return () => clearInterval(timer);
   });
   // The sidebar opens a run: scroll its row into view so the card (mounted only while near the
   // view) can bring itself into focus.

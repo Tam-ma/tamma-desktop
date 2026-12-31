@@ -44,6 +44,8 @@ export interface BrainStatus {
   /** Registered with the full Brain, which serves GitHub updates (also for a paid seat that chose Lite). */
   fullRegistered: boolean;
   signedIn: boolean;
+  /** Stable signed-in account subject (`sub`/`user_id`), or `null` when signed out. */
+  accountId?: string | null;
   email?: string | null;
   seatTier: SeatTier;
   /** The engine new runs use (a free seat: always Lite). */
@@ -309,6 +311,7 @@ export function normalizeBrainStatus(v: unknown): BrainStatus {
     // An older tammad has no engine choice: a paid seat's registration is the full Brain's.
     fullRegistered: o["full_registered"] === undefined ? registered && seatTier !== "free" : b(o["full_registered"]),
     signedIn,
+    accountId: signedIn ? sOrNull(o["account_id"]) : null,
     email: signedIn && email && email.includes("@") && email.length <= 254 ? email.trim() : null,
     seatTier,
     engine: engineOf(o["engine"]) ?? "full",

@@ -430,10 +430,11 @@ fn play_one_move_case(
                 .unwrap();
             let after =
                 one_move::resolve_message_after_report(&mut conn, run_id, true, "t2").unwrap();
-            let run_count = wf.blocks_v1_list().unwrap()["runs"]
-                .as_array()
-                .map(Vec::len)
-                .unwrap_or(0);
+            let run_count: usize = conn
+                .query_row("SELECT COUNT(*) FROM blocks_v1_run_recovery", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap() as usize;
             obs.message_kept_as_draft = after.draft_message.as_deref() == Some("Follow-up task")
                 && after.pending_message.is_none();
             obs.no_run_started_by_itself = run_count == 1;
@@ -1135,10 +1136,11 @@ fn play_after_a_restart_case(
             )
             .unwrap();
             let st = one_move::load_state(&conn, run_id).unwrap();
-            let run_count = _wf.blocks_v1_list().unwrap()["runs"]
-                .as_array()
-                .map(Vec::len)
-                .unwrap_or(0);
+            let run_count: usize = conn
+                .query_row("SELECT COUNT(*) FROM blocks_v1_run_recovery", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap() as usize;
             obs.same_report_sent = dec == RestartDecision::SendKeptReport { report_json: rep };
             obs.message_kept_as_draft = st.draft_message.as_deref() == Some("Next task");
             obs.no_run_started_by_itself = run_count == 1;

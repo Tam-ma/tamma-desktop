@@ -390,6 +390,7 @@ pub async fn dispatch_with_piece(
         None
     };
     let wf_for_drive = wf.clone();
+    let signed_in_account = state.brain.as_ref().and_then(|b| b.signed_in_identity());
     // W7: persist Stop / Late-No in SQLite FIRST, then cancel any live AI step so no in-flight
     // tick can read the old unstopped state and launch an AI after cancellation.
     let res = tokio::task::spawn_blocking(move || match method_owned.as_str() {
@@ -397,7 +398,7 @@ pub async fn dispatch_with_piece(
         "blocks_v1.answer" => wf.blocks_v1_answer(params),
         "blocks_v1.message" => wf.blocks_v1_message(params),
         "blocks_v1.stop" => wf.blocks_v1_stop(params),
-        "blocks_v1.list" => wf.blocks_v1_list(),
+        "blocks_v1.list" => wf.blocks_v1_list(signed_in_account.as_deref()),
         "blocks_v1.report" => wf.blocks_v1_report(params),
         "blocks_v1.late_no" => wf.blocks_v1_late_no(params),
         "blocks_v1.check_text" => wf.blocks_v1_check_text(params),

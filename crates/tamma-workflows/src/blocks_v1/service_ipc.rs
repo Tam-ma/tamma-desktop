@@ -2845,6 +2845,61 @@ impl Workflows {
         self.with_conn_mut(|conn| persist_open_card_on_conn(conn, spec, &privs, &now))
     }
 
+    /// Loads and serializes the single latest unanswered card for `run_id` in the exact wire shape
+    /// returned by both `blocks_v1.open_card` and `blocks_v1.list` (CC8).
+    fn load_latest_open_card_json(conn: &Connection, run_id: &str) -> Result<Option<Value>> {
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT card_id, created_at FROM blocks_v1_open_cards
+                 WHERE run_id = ?1 AND answered = 0
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 1",
+                params![run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((card_id, created_at)) = row else {
+            return Ok(None);
+        };
+        let Some(card) = load_open_card(conn, &card_id)? else {
+            return Ok(None);
+        };
+        let display: Value =
+            serde_json::from_str(&card.card_display_json).unwrap_or_else(|_| json!({}));
+        let all_live_points = open_points::list_points(conn, run_id)?;
+        let pts: Vec<Value> = card
+            .shown_open_points
+            .iter()
+            .map(|pt| {
+                let full = all_live_points
+                    .iter()
+                    .find(|lp| lp.point_id == pt.point_id);
+                json!({
+                    "point_id": pt.point_id,
+                    "kind": open_points::kind_as_str(pt.kind),
+                    "version": pt.version,
+                    "reason": full.map(|f| f.reason.as_str()).unwrap_or_else(|| open_points::kind_as_str(pt.kind)),
+                    "showable": full.map(|f| f.showable).unwrap_or(true),
+                })
+            })
+            .collect();
+        Ok(Some(json!({
+            "card_id": card.card_id,
+            "card_kind": card.card_kind,
+            "question_id": card.question_id,
+            "step_id": card.step_id,
+            "created_at": created_at,
+            "shown_version": card.shown_version,
+            "shown_digest": card.shown_digest,
+            "shown_open_points": pts,
+            "work_showable": card.work_showable,
+            "offers_tick": card.offers_tick,
+            "buttons": card.buttons,
+            "late_no_needs_words": card.late_no_needs_words,
+            "display": display,
+        })))
+    }
+
     /// `blocks_v1.open_card`: returns the single active (`answered = 0`) daemon-owned open card
     /// for `run_id` (including `late_no` cards) with its exact saved display payload, version,
     /// digest, open points, buttons, and daemon-derived `last_answer` button state (R9) so window
@@ -2855,66 +2910,11 @@ impl Workflows {
         })?;
         self.read(|conn| {
             let last_answer = derive_last_answer_state(conn, &p.run_id)?;
-            let cid: Option<String> = conn
-                .query_row(
-                    "SELECT card_id FROM blocks_v1_open_cards
-                     WHERE run_id = ?1 AND answered = 0
-                     ORDER BY created_at DESC, rowid DESC
-                     LIMIT 1",
-                    params![p.run_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(card_id) = cid else {
-                return Ok(json!({
-                    "run_id": p.run_id,
-                    "card": Value::Null,
-                    "last_answer": last_answer,
-                }));
-            };
-            let Some(card) = load_open_card(conn, &card_id)? else {
-                return Ok(json!({
-                    "run_id": p.run_id,
-                    "card": Value::Null,
-                    "last_answer": last_answer,
-                }));
-            };
-            let display: Value =
-                serde_json::from_str(&card.card_display_json).unwrap_or_else(|_| json!({}));
-            let all_live_points = open_points::list_points(conn, &p.run_id)?;
-            let pts: Vec<Value> = card
-                .shown_open_points
-                .iter()
-                .map(|pt| {
-                    let full = all_live_points
-                        .iter()
-                        .find(|lp| lp.point_id == pt.point_id);
-                    json!({
-                        "point_id": pt.point_id,
-                        "kind": open_points::kind_as_str(pt.kind),
-                        "version": pt.version,
-                        "reason": full.map(|f| f.reason.as_str()).unwrap_or_else(|| open_points::kind_as_str(pt.kind)),
-                        "showable": full.map(|f| f.showable).unwrap_or(true),
-                    })
-                })
-                .collect();
+            let card = Self::load_latest_open_card_json(conn, &p.run_id)?;
             Ok(json!({
                 "run_id": p.run_id,
                 "last_answer": last_answer,
-                "card": {
-                    "card_id": card.card_id,
-                    "card_kind": card.card_kind,
-                    "question_id": card.question_id,
-                    "step_id": card.step_id,
-                    "shown_version": card.shown_version,
-                    "shown_digest": card.shown_digest,
-                    "shown_open_points": pts,
-                    "work_showable": card.work_showable,
-                    "offers_tick": card.offers_tick,
-                    "buttons": card.buttons,
-                    "late_no_needs_words": card.late_no_needs_words,
-                    "display": display,
-                }
+                "card": card.unwrap_or(Value::Null),
             }))
         })
     }
@@ -4084,27 +4084,46 @@ impl Workflows {
     }
 
     /// `blocks_v1.list`: lists local `blocks.v1` runs and their recovery/display status.
-    pub fn blocks_v1_list(&self) -> Result<Value> {
+    /// `blocks_v1.list` scoped strictly to `active_account` (CC8): fails closed when signed out
+    /// (`None`/blank) or when a run has no recorded account owner, returning only runs owned by
+    /// `active_account` along with each run's `project_id`, active `open_card`, and `last_answer`.
+    pub fn blocks_v1_list(&self, active_account: Option<&str>) -> Result<Value> {
+        let Some(acct) = active_account.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(json!({ "runs": [] }));
+        };
         self.read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT run_id, local_state, updated_at
-                 FROM blocks_v1_run_recovery
-                 ORDER BY updated_at DESC",
+                "SELECT r.run_id, r.local_state, r.updated_at, m.project_id
+                 FROM blocks_v1_run_recovery r
+                 INNER JOIN blocks_v1_run_local_meta m ON m.run_id = r.run_id
+                 WHERE m.account_id = ?1
+                 ORDER BY r.updated_at DESC",
             )?;
-            let rows = stmt
-                .query_map([], |r| {
-                    let run_id: String = r.get(0)?;
-                    let state_str: String = r.get(1)?;
-                    let updated_at: String = r.get(2)?;
-                    let st = LocalRunState::from_str_checked(&state_str);
-                    Ok(json!({
-                        "run_id": run_id,
-                        "local_state": st.as_str(),
-                        "display_status": st.display_status(),
-                        "updated_at": updated_at,
-                    }))
+            let raw_rows = stmt
+                .query_map(params![acct], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut rows = Vec::with_capacity(raw_rows.len());
+            for (run_id, state_str, updated_at, project_id) in raw_rows {
+                let st = LocalRunState::from_str_checked(&state_str);
+                let open_card = Self::load_latest_open_card_json(conn, &run_id)?;
+                let last_answer = derive_last_answer_state(conn, &run_id)?;
+                rows.push(json!({
+                    "run_id": run_id,
+                    "local_state": st.as_str(),
+                    "display_status": st.display_status(),
+                    "updated_at": updated_at,
+                    "project_id": project_id,
+                    "open_card": open_card.unwrap_or(Value::Null),
+                    "last_answer": last_answer,
+                }));
+            }
             Ok(json!({ "runs": rows }))
         })
     }
