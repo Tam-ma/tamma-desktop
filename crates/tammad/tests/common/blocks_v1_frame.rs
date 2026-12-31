@@ -15,8 +15,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use tamma_brain_client::protocol::SeatTier;
-use tamma_brain_client::service::{BrainConfig, BrainService, RefusingExecutor};
-use tamma_brain_client::{MemorySeatVault, SeatSession, SessionStore};
+use tamma_brain_client::service::{BrainConfig, BrainService, RefusingExecutor, SetSessionParams};
+use tamma_brain_client::MemorySeatVault;
 use tamma_core::StateRoot;
 #[cfg(unix)]
 use tamma_providers::chains::ChainEntry;
@@ -33,7 +33,6 @@ use tammad::ipc::router::ServerState;
 use tammad::ipc::rpc::RpcError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
-use zeroize::Zeroizing;
 
 /// Recorded HTTP request received by [`ScriptedServer`].
 #[derive(Debug, Clone)]
@@ -255,29 +254,25 @@ impl BlocksV1TestFrame {
         self.state.providers.clone().unwrap()
     }
 
-    /// Signs in `BrainService` as `subject` using the shared in-memory seat vault.
-    pub fn sign_in(&self, subject: &str) {
-        let brain_dir = self.state_dir.path().join("brain");
-        let sessions = SessionStore::new(&brain_dir, self.vault.clone());
-        sessions
-            .save_session(&SeatSession {
-                brain_origin: self.server.url.clone(),
-                auth_origin: None,
-                seat_jwt: Zeroizing::new(make_test_seat_jwt(subject)),
-                refresh_token: None,
-                expires_at_ms: Some(4_102_444_800_000),
+    /// Signs in `BrainService` as `subject` through the real `BrainService::set_session` path
+    /// so both the shared in-memory seat vault and `BrainService`'s session cache update together.
+    pub async fn sign_in(&self, subject: &str) {
+        self.state
+            .brain
+            .as_ref()
+            .unwrap()
+            .set_session(SetSessionParams {
+                seat_jwt: make_test_seat_jwt(subject),
                 seat_tier: Some(SeatTier::Pro),
-                tamma_ai_enabled: Some(true),
-                email: Some(format!("{subject}@example.test")),
+                auto_register_device: Some(false),
             })
+            .await
             .unwrap();
     }
 
-    /// Signs out `BrainService` by clearing the in-memory seat session.
+    /// Signs out `BrainService` through the real `BrainService::clear_session` path.
     pub fn sign_out(&self) {
-        let brain_dir = self.state_dir.path().join("brain");
-        let sessions = SessionStore::new(&brain_dir, self.vault.clone());
-        let _ = sessions.clear();
+        let _ = self.state.brain.as_ref().unwrap().clear_session().unwrap();
     }
 
     /// Simulates a full daemon restart on the exact same state root, SQLite files, and seat vault.

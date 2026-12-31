@@ -45,7 +45,7 @@ async fn blocks_v1_list_surfaces_open_cards_across_restart_and_isolates_accounts
     let standin =
         blocks_v1_frame::write_tool_asking_standin_claude(frame.bin_dir.path(), &readme, &tool_log);
 
-    frame.sign_in("acct-alpha");
+    frame.sign_in("acct-alpha").await;
     frame.register_claude_account("acct-only", &standin, vec!["claude-opus-4-6".to_owned()]);
     frame.set_single_model_rankings("acct-only", "claude-opus-4-6");
 
@@ -90,7 +90,7 @@ async fn blocks_v1_list_surfaces_open_cards_across_restart_and_isolates_accounts
     );
 
     // Switch to another account -> `blocks_v1.list` must not expose `acct-alpha`'s run/card.
-    frame.sign_in("acct-beta");
+    frame.sign_in("acct-beta").await;
     let listed_beta = frame.list_runs().await;
     assert!(
         listed_beta["runs"].as_array().unwrap().is_empty(),
@@ -106,7 +106,7 @@ async fn blocks_v1_list_surfaces_open_cards_across_restart_and_isolates_accounts
     );
 
     // Switch back to `acct-alpha` -> click card button -> advances to `flow_question`.
-    frame.sign_in("acct-alpha");
+    frame.sign_in("acct-alpha").await;
     let ans = frame.click(&wc_cid, "same_model_fresh", None).await;
     assert_eq!(ans["action"], "use_same_model_fresh");
     let _ = frame.sweep().await;
@@ -122,7 +122,7 @@ async fn blocks_v1_list_surfaces_open_cards_across_restart_and_isolates_accounts
 #[tokio::test]
 async fn blocks_v1_list_returns_empty_array_when_no_runs_exist() {
     let frame = BlocksV1TestFrame::new(|_req: &RecordedHttpRequest| (200, json!({}))).await;
-    frame.sign_in("acct-empty");
+    frame.sign_in("acct-empty").await;
     let listed = frame.list_runs().await;
     assert_eq!(listed["runs"], json!([]));
 }

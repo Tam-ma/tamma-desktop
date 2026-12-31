@@ -48,7 +48,7 @@ async fn frame_handles_server_refusal_through_ipc() {
         }
     })
     .await;
-    frame.sign_in("acct-refusal");
+    frame.sign_in("acct-refusal").await;
 
     let start_res = frame
         .start_run(
@@ -114,7 +114,7 @@ async fn frame_runs_full_ipc_caretaker_flow_with_tool_request_restart_and_accoun
     let standin =
         blocks_v1_frame::write_tool_asking_standin_claude(frame.bin_dir.path(), &readme, &tool_log);
 
-    frame.sign_in("acct-alpha");
+    frame.sign_in("acct-alpha").await;
     frame.register_claude_account("acct-only", &standin, vec!["claude-opus-4-6".to_owned()]);
     frame.set_single_model_rankings("acct-only", "claude-opus-4-6");
 
@@ -164,7 +164,7 @@ async fn frame_runs_full_ipc_caretaker_flow_with_tool_request_restart_and_accoun
 
     // 4. Switch Brain account to `acct-beta` and sweep: ZERO server requests for `acct-alpha`'s
     //    run may be sent while `acct-beta` is signed in.
-    frame.sign_in("acct-beta");
+    frame.sign_in("acct-beta").await;
     frame.server.clear_requests();
     let _ = frame.sweep().await;
     assert!(
@@ -176,7 +176,7 @@ async fn frame_runs_full_ipc_caretaker_flow_with_tool_request_restart_and_accoun
     // 5. Switch back to `acct-alpha`, click `same_model_fresh` via IPC, approve `review`'s
     //    `before_ai_start` card, sweep to `ask_person`, click `approve` via IPC, and sweep to
     //    send `/report` and finish the run.
-    frame.sign_in("acct-alpha");
+    frame.sign_in("acct-alpha").await;
     let ans = frame.click(&wc_cid, "same_model_fresh", None).await;
     assert_eq!(ans["action"], "use_same_model_fresh");
 
