@@ -72,6 +72,7 @@ fn make_task_ask_block(run_id: &str, folder: Option<&Path>) -> ServerBlock {
         definition: json!({
             "stage_id": "b1",
             "title": "Block 1",
+            "state": {},
             "options": ["done"],
             "inside": {
                 "stages": [
