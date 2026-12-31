@@ -1,7 +1,7 @@
 //! Local IPC: framing, JSON-RPC messages, transports and the per-connection router.
 
 mod activity;
-pub(crate) mod blocks_v1;
+pub mod blocks_v1;
 mod brain;
 mod cli_install;
 pub mod codec;
