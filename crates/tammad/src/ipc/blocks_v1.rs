@@ -150,7 +150,7 @@ pub fn spawn_caretaker(state: Arc<ServerState>) {
             };
             tokio::select! {
                 () = state.shutdown.cancelled() => break,
-                () = state.flow_store_connected.notified() => {
+                () = state.blocks_v1_connected.notified() => {
                     backoff_secs = 1;
                 }
                 () = tokio::time::sleep(wait_dur) => {}

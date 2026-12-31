@@ -942,7 +942,11 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     // Hosted Lawh online again is a connection back: the flow store is checked at once.
     if let Some(hosted) = &server_state.lawh_hosted {
         let connected = server_state.flow_store_connected.clone();
-        hosted.on_online(Arc::new(move || connected.notify_waiters()));
+        let blocks_connected = server_state.blocks_v1_connected.clone();
+        hosted.on_online(Arc::new(move || {
+            connected.notify_one();
+            blocks_connected.notify_one();
+        }));
     }
     // The public device id (no keychain read): an installation that has never made one has
     // none to register yet.
