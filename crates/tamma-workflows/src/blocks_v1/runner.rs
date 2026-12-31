@@ -454,8 +454,13 @@ impl<'a> BlockRunner<'a> {
 
         // Single-use pre-AI refusal lookup & fail-closed final scrub recorded for the observer.
         if !self.faults.skip_pre_ai_refusal_check {
-            let pre_outcome =
-                pre_start::check_and_record_ai_start(self.conn, pre_start_input, start_id, now)?;
+            let pre_outcome = pre_start::check_and_record_ai_start_with_faults(
+                self.conn,
+                pre_start_input,
+                start_id,
+                now,
+                self.faults.skip_late_no_hold,
+            )?;
             self.observed.push(ObservedEvent::PreAiRefusalChecked {
                 start_id: start_id.to_owned(),
             });
