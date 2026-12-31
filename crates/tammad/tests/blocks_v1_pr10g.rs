@@ -17,14 +17,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
+use tamma_brain_client::HttpSettings;
 use tamma_brain_client::blocks_v1::{
     AuthHeadersFuture, BlocksV1Client, DynamicRequestAuth, RequestAuth, RunsReportRequest,
     RunsStartRequest,
 };
-use tamma_brain_client::HttpSettings;
+use tamma_workflows::blocks_v1::SUPPORTED_BLOCKS_V1_PIECE;
 use tamma_workflows::blocks_v1::approvals::{CardAnswer, ShownCard};
-use tamma_workflows::blocks_v1::driver::{person_choice_answer, ServerBlock};
+use tamma_workflows::blocks_v1::driver::{ServerBlock, person_choice_answer};
 use tamma_workflows::blocks_v1::one_move;
 use tamma_workflows::blocks_v1::pre_start::{PreStartInput, ProgramVerification};
 use tamma_workflows::blocks_v1::restart_recovery::{self, LocalRunState};
@@ -32,7 +33,6 @@ use tamma_workflows::blocks_v1::runner::AiStepReply;
 use tamma_workflows::blocks_v1::service_ipc::{
     OpenCardSpec, PersistedRunExpectation, SavedCardButton,
 };
-use tamma_workflows::blocks_v1::SUPPORTED_BLOCKS_V1_PIECE;
 use tamma_workflows::{Workflows, WorkflowsConfig};
 use tammad::blocks_v1_loop::{BlocksV1RunLoop, DaemonDriverPort, LoopTickOutcome, StepExecutor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -643,7 +643,7 @@ async fn u8_refusal_card_v4_binary_strips_yes_and_v8_partial_reset() {
         let c = Connection::open(wf.blocks_v1_db_path()).unwrap();
         c.execute(
             "INSERT OR REPLACE INTO blocks_v1_step_tries (
-                run_id, step_id, try_count, last_result_digest, awaiting_missing_document,
+                run_id, step_id, try_count, last_content_digest, awaiting_missing_document,
                 last_failed_reason, updated_at
             ) VALUES (?1, '__partial__:b1/t1', 2, NULL, 1, 'sha-v1', '2026-12-31T00:00:00Z')",
             [run_v8],

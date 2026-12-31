@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use tamma_brain_client::blocks_v1::{AuthHeadersFuture, DynamicRequestAuth, RequestAuth};
 use tamma_core::ErrorCode;
@@ -96,7 +96,7 @@ fn shared_run_loop(
 ///   drives all open runs (`where` first).
 /// - On `RetryLater` (no network, 429, 503, 426, signed out), retries with growing backoff
 ///   (capped at 60s, never ending a run on timeout) OR wakes immediately when
-///   `state.flow_store_connected` fires (sign-in / connection back).
+///   `state.blocks_v1_connected` fires (sign-in / connection back).
 /// - Exits cleanly on `state.shutdown`.
 pub fn spawn_caretaker(state: Arc<ServerState>) {
     if !is_piece_enabled(SUPPORTED_BLOCKS_V1_PIECE) {
