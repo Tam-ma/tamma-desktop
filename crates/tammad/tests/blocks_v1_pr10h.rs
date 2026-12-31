@@ -297,7 +297,6 @@ mod unix_standin_ai {
     use tamma_brain_client::HttpSettings;
     use tamma_providers::hub::RegisterSpec;
     use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
-    use tamma_workflows::blocks_v1::driver::DriverOutcome;
     use tammad::blocks_v1_executor::{ensure_verified_program_trials_recorded, DaemonStepExecutor};
     use tammad::blocks_v1_loop::{BlocksV1RunLoop, DaemonDriverPort, LoopTickOutcome};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -681,17 +680,11 @@ print(json.dumps({{
             .await
             .unwrap();
         assert!(
-            matches!(end_out, LoopTickOutcome::Ended { .. }),
-            "expected Ended after approval report, got {end_out:?}"
+            matches!(end_out, LoopTickOutcome::RunEnded { .. }),
+            "expected RunEnded after approval report, got {end_out:?}"
         );
         let sent = reports.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["result"], "done");
-        assert!(!matches!(
-            DriverOutcome::Stepped {
-                next_stage_id: String::new()
-            },
-            DriverOutcome::BlockEnded { .. }
-        ));
     }
 }
