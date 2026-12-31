@@ -164,6 +164,7 @@ pub enum PreStartDecision {
         reason: String,
         is_check_step: bool,
         project_id: Option<String>,
+        subject_version_key: String,
     },
     /// The person chose `"I check it myself"` on a `"who_checks"` card: present the check stage's
     /// own options as a person question card so the person decides directly (AA3).

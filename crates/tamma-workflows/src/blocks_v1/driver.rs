@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::error::{Result, WorkflowError};
 
@@ -27,6 +27,7 @@ use super::runner::{
     AiStepReply, BlockReportMeta, BlockRunner, PreparedAiRunnerStep, RunnerFaults,
     RunnerStepOutcome,
 };
+use super::safety;
 use super::step_progress;
 use super::validator;
 use super::SUPPORTED_BLOCKS_V1_PIECE;
@@ -153,6 +154,7 @@ pub enum WhoChecksCardRequest {
         reason: String,
         is_check_step: bool,
         project_id: Option<String>,
+        subject_version_key: String,
     },
     PersonChecks,
 }
@@ -189,6 +191,15 @@ pub trait DriverPort {
         _run_id: &str,
         _stage: &Value,
     ) -> Option<WhoChecksCardRequest> {
+        None
+    }
+    /// Returns `(checker_model, checker_provider, checked_by_kind)` for the AI selected on a
+    /// check step so `BlockDriver` records durable check provenance atomically with the result (CC3).
+    fn selected_checker_info(
+        &mut self,
+        _run_id: &str,
+        _stage: &Value,
+    ) -> Option<(String, String, super::who_checks::CheckedByKind)> {
         None
     }
     /// Supplies the live work snapshot right after `answer_question` returns (to detect unshown
@@ -451,10 +462,13 @@ pub struct PreparedAiStep {
     pub total_starts: u32,
     pub pending_word_ids: Vec<String>,
     pub open_wish_count_at_start: usize,
+    pub checker_info: Option<(String, String, super::who_checks::CheckedByKind)>,
+    pub check_started_subjects: Vec<(String, u32, String)>,
 }
 
 /// Outcome of [`BlockDriver::prepare_step_interactive`] (U2).
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum PreparedStepOutcome {
     /// Non-AI step (or early gate/card stop) completed immediately under the short lock.
     Completed(DriverOutcome),
@@ -1718,7 +1732,10 @@ impl<'a> BlockDriver<'a> {
                     .collect()
             })
             .unwrap_or_default();
-        let cleaned_stage = super::safety::clean_json_value_everywhere(stage, private_values)?;
+        let mut cleaned_stage = super::safety::clean_json_value_everywhere(stage, private_values)?;
+        if let Some(obj) = cleaned_stage.as_object_mut() {
+            obj.insert("__canonical_step".into(), json!(canonical_step));
+        }
         let Some(mut pre) =
             port.pre_start_input_with_reads(&block.run_id, &cleaned_stage, &review_reads)
         else {
@@ -1742,10 +1759,12 @@ impl<'a> BlockDriver<'a> {
                         reason,
                         is_check_step,
                         project_id,
+                        subject_version_key,
                     } => PreStartDecision::ShowWhoChecksCard {
                         reason,
                         is_check_step,
                         project_id,
+                        subject_version_key,
                     },
                     WhoChecksCardRequest::PersonChecks => PreStartDecision::PersonChecks {
                         stage_id: canonical_step.clone(),
@@ -1867,6 +1886,46 @@ impl<'a> BlockDriver<'a> {
                     )
                     .unwrap_or(0)
                     .max(0) as usize;
+                let checker_info = if stage.get("check").is_some() {
+                    port.selected_checker_info(&block.run_id, &cleaned_stage)
+                } else {
+                    None
+                };
+                let mut check_started_subjects: Vec<(String, u32, String)> = Vec::new();
+                if stage.get("check").is_some() {
+                    if review_reads.is_empty() {
+                        if let Ok(all) =
+                            safety::list_all_latest_versions_oldest_first(self.conn, &block.run_id)
+                        {
+                            for saved in all {
+                                check_started_subjects.push((
+                                    saved.step_id,
+                                    saved.version,
+                                    saved.sha256,
+                                ));
+                            }
+                        }
+                    } else {
+                        for step in &review_reads {
+                            let bare = step.rsplit('/').next().unwrap_or(step.as_str());
+                            let found = safety::latest_version(self.conn, &block.run_id, step)
+                                .ok()
+                                .flatten()
+                                .or_else(|| {
+                                    safety::latest_version(self.conn, &block.run_id, bare)
+                                        .ok()
+                                        .flatten()
+                                });
+                            if let Some(saved) = found {
+                                check_started_subjects.push((
+                                    saved.step_id,
+                                    saved.version,
+                                    saved.sha256,
+                                ));
+                            }
+                        }
+                    }
+                }
                 Ok(PreparedStepOutcome::RunAi(PreparedAiStep {
                     run_id: block.run_id.clone(),
                     block_number: block.number,
@@ -1884,9 +1943,120 @@ impl<'a> BlockDriver<'a> {
                     total_starts,
                     pending_word_ids,
                     open_wish_count_at_start,
+                    checker_info,
+                    check_started_subjects,
                 }))
             }
         }
+    }
+
+    /// Records AI check provenance and verdict inside the active commit transaction (CC3),
+    /// failing closed (rolling back the transition) if the check was voided or refused.
+    #[allow(clippy::too_many_arguments)]
+    fn record_ai_check_outcome_in_tx(
+        tx: &Connection,
+        run_id: &str,
+        canonical_step: &str,
+        start_id: &str,
+        stage: &Value,
+        checker_info: Option<&(String, String, super::who_checks::CheckedByKind)>,
+        check_started_subjects: &[(String, u32, String)],
+        verdict: &str,
+        now: &str,
+    ) -> Result<()> {
+        let Some(check_obj) = stage.get("check") else {
+            return Ok(());
+        };
+        let good_word = check_obj
+            .get("good")
+            .and_then(Value::as_str)
+            .unwrap_or("ok");
+        let (model, provider, checked_by_kind) = checker_info.cloned().unwrap_or_else(|| {
+            (
+                "unknown".to_owned(),
+                "unknown".to_owned(),
+                super::who_checks::CheckedByKind::NotCheckedBySecondAi,
+            )
+        });
+        let policy = match checked_by_kind {
+            super::who_checks::CheckedByKind::AnotherModel => {
+                super::who_checks::WhoMayCheck::OtherModel
+            }
+            super::who_checks::CheckedByKind::SameModelFreshStart
+            | super::who_checks::CheckedByKind::NotCheckedBySecondAi => {
+                super::who_checks::WhoMayCheck::AnyFreshStart
+            }
+        };
+        let checker = super::who_checks::CheckerIdentity {
+            conversation_id: format!("check:{run_id}:{start_id}"),
+            model,
+            provider,
+            is_fresh_start: true,
+        };
+        let check_outcome = |outcome: super::who_checks::CheckOutcome| -> Result<()> {
+            match outcome {
+                super::who_checks::CheckOutcome::RecordedPassed
+                | super::who_checks::CheckOutcome::RecordedNotGood
+                | super::who_checks::CheckOutcome::RecordedLeftOutOrNotAllowed => Ok(()),
+                super::who_checks::CheckOutcome::VoidedContentChanged => Err(
+                    WorkflowError::invalid("check result voided because checked content changed"),
+                ),
+                super::who_checks::CheckOutcome::VoidedMissingEvidence => Err(
+                    WorkflowError::invalid("check result voided because evidence was missing"),
+                ),
+                super::who_checks::CheckOutcome::RefusedIneligibleChecker { reason } => {
+                    Err(WorkflowError::invalid(format!(
+                        "check result refused for ineligible checker: {reason}"
+                    )))
+                }
+            }
+        };
+        if check_started_subjects.is_empty() {
+            let out = super::who_checks::record_check_result_in_tx(
+                tx,
+                run_id,
+                canonical_step,
+                canonical_step,
+                policy,
+                Some(&checker),
+                checked_by_kind,
+                true,
+                1,
+                "no-prior-text",
+                1,
+                "no-prior-text",
+                verdict,
+                good_word,
+                now,
+            )?;
+            check_outcome(out)?;
+        } else {
+            for (item_key, started_ver, started_digest) in check_started_subjects {
+                let live = safety::latest_version(tx, run_id, item_key)?;
+                let (live_ver, live_digest) = live
+                    .map(|s| (s.version, s.sha256))
+                    .unwrap_or((*started_ver, started_digest.clone()));
+                let out = super::who_checks::record_check_result_in_tx(
+                    tx,
+                    run_id,
+                    item_key,
+                    canonical_step,
+                    policy,
+                    Some(&checker),
+                    checked_by_kind,
+                    true,
+                    *started_ver,
+                    started_digest,
+                    live_ver,
+                    &live_digest,
+                    verdict,
+                    good_word,
+                    now,
+                )?;
+                check_outcome(out)?;
+            }
+        }
+        Ok(())
     }
 
     /// Phase 3 of an AI step (U2): re-verifies that the run was not stopped, held by late-no,
@@ -1986,6 +2156,20 @@ impl<'a> BlockDriver<'a> {
                         stage_idx,
                         stage,
                         opt,
+                    )?;
+                    // CC3: record check provenance and result atomically inside the same
+                    // transaction as the AI step result and driver state transition, failing
+                    // closed if the check was voided or refused.
+                    Self::record_ai_check_outcome_in_tx(
+                        tx,
+                        &prepared.run_id,
+                        &prepared.canonical_step,
+                        &prepared.start_id,
+                        stage,
+                        prepared.checker_info.as_ref(),
+                        &prepared.check_started_subjects,
+                        opt,
+                        now,
                     )?;
                     next_st.last_partial_option = None;
                     if !split_fault {
@@ -2885,8 +3069,11 @@ impl<'a> BlockDriver<'a> {
 
                 // Clean the stage JSON through the single outbound cleaner BEFORE handing it to
                 // the port (for pre-start lookup, project areas, changed files, and task execution).
-                let cleaned_stage =
+                let mut cleaned_stage =
                     super::safety::clean_json_value_everywhere(stage, private_values)?;
+                if let Some(obj) = cleaned_stage.as_object_mut() {
+                    obj.insert("__canonical_step".into(), json!(canonical_step));
+                }
 
                 // Pull real pre-start facts from the port; unknown (`None`) fails closed directly
                 // without constructing any synthetic `PreStartInput`. Override `step_id` with the
@@ -2914,10 +3101,12 @@ impl<'a> BlockDriver<'a> {
                                 reason,
                                 is_check_step,
                                 project_id,
+                                subject_version_key,
                             } => PreStartDecision::ShowWhoChecksCard {
                                 reason,
                                 is_check_step,
                                 project_id,
+                                subject_version_key,
                             },
                             WhoChecksCardRequest::PersonChecks => PreStartDecision::PersonChecks {
                                 stage_id: canonical_step.clone(),
@@ -3000,6 +3189,47 @@ impl<'a> BlockDriver<'a> {
                     None;
                 let mut partial_st_saved: Option<PersistedDriverState> = None;
 
+                let sync_checker_info = if stage.get("check").is_some() {
+                    port.selected_checker_info(&block.run_id, &cleaned_stage)
+                } else {
+                    None
+                };
+                let mut sync_check_subjects: Vec<(String, u32, String)> = Vec::new();
+                if stage.get("check").is_some() {
+                    if review_reads.is_empty() {
+                        if let Ok(all) =
+                            safety::list_all_latest_versions_oldest_first(self.conn, &block.run_id)
+                        {
+                            for saved in all {
+                                sync_check_subjects.push((
+                                    saved.step_id,
+                                    saved.version,
+                                    saved.sha256,
+                                ));
+                            }
+                        }
+                    } else {
+                        for step in &review_reads {
+                            let bare = step.rsplit('/').next().unwrap_or(step.as_str());
+                            let found = safety::latest_version(self.conn, &block.run_id, step)
+                                .ok()
+                                .flatten()
+                                .or_else(|| {
+                                    safety::latest_version(self.conn, &block.run_id, bare)
+                                        .ok()
+                                        .flatten()
+                                });
+                            if let Some(saved) = found {
+                                sync_check_subjects.push((
+                                    saved.step_id,
+                                    saved.version,
+                                    saved.sha256,
+                                ));
+                            }
+                        }
+                    }
+                }
+
                 let step_out = {
                     let mut runner = BlockRunner::with_piece_and_faults(
                         self.conn,
@@ -3057,6 +3287,17 @@ impl<'a> BlockDriver<'a> {
                                 stage_idx,
                                 stage,
                                 opt,
+                            )?;
+                            Self::record_ai_check_outcome_in_tx(
+                                tx,
+                                &block.run_id,
+                                &canonical_step,
+                                &start_id,
+                                stage,
+                                sync_checker_info.as_ref(),
+                                &sync_check_subjects,
+                                opt,
+                                now,
                             )?;
                             next_st.last_partial_option = None;
                             if !split_fault {

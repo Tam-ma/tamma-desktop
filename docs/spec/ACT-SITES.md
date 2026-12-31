@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 569 | 452 |
 | network | 130 | 117 |
-| durable_state | 963 | 481 |
-| **all** | **1665** | **1050** |
+| durable_state | 966 | 484 |
+| **all** | **1668** | **1053** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -226,7 +226,7 @@ acts **Tamma itself** performs outside a turn.
 | `blocks_v1/service_ipc.rs` | `blocks_v1_answer`: 13 durable_state; `blocks_v1_capture_file_baselines_once`: 1 durable_state; `blocks_v1_consume_card_action`: 1 durable_state; `blocks_v1_late_no`: 2 durable_state; `blocks_v1_save_run_account`: 1 durable_state; `blocks_v1_save_run_local_meta`: 1 durable_state; `compute_live_work_snapshot_readonly`: 1 durable_state; `count_choose_another_ai_readonly`: 1 durable_state; `ensure_tables`: 4 durable_state; `has_passed_program_trial_readonly`: 1 durable_state; `list_deleted_files_readonly`: 1 durable_state; `list_step_authors_readonly`: 1 durable_state; `load_who_checks_grant_readonly`: 1 durable_state; `persist_open_card_on_conn_with_faults`: 2 durable_state; `record_file_baseline_with_hash_in_tx`: 1 durable_state; `record_run_deleted_file_in_tx`: 1 durable_state; `reopen_card_with_fresh_snapshot_in_tx`: 2 durable_state; `revert_last_answered_card_to_no_in_tx`: 8 durable_state; `save_run_expectation_in_tx`: 1 durable_state | none |
 | `blocks_v1/step_progress.rs` | `append_record_note_in_tx`: 1 durable_state; `ensure_tables`: 3 durable_state; `mark_record_note_withdrawn`: 1 durable_state; `record_blocked_text_in_tx`: 1 durable_state; `record_step_try_with_reason_in_tx`: 1 durable_state; `reset_orc_help_for_first_step`: 1 durable_state; `reset_step_tries_in_tx`: 1 durable_state; `set_awaiting_missing_document`: 1 durable_state; `try_use_orchestrator_help`: 1 durable_state | none |
 | `blocks_v1/taken_back.rs` | `ensure_tables`: 1 durable_state; `record_withdrawal_during_run`: 2 durable_state; `try_accept_ai_result`: 1 durable_state | none |
-| `blocks_v1/who_checks.rs` | `ensure_tables`: 1 durable_state; `record_check_result`: 3 durable_state; `record_outside_change`: 1 durable_state; `record_work_author`: 1 durable_state | none |
+| `blocks_v1/who_checks.rs` | `ensure_tables`: 2 durable_state; `record_check_result_in_tx`: 3 durable_state; `record_outside_change`: 1 durable_state; `record_who_checks_once_in_tx`: 1 durable_state; `record_work_author`: 1 durable_state; `set_project_allow_same_model_fresh`: 1 durable_state | none |
 | `cloud_inputs.rs` | `record_cloud_filed_issue`: 1 durable_state | none |
 | `completion.rs` | `commit_decision`: 2 durable_state; `drop`: 1 fs_write; `record`: 1 durable_state; `record_input`: 1 durable_state; `retract_turn_input`: 1 durable_state | (event via helper) [WORKFLOW.COMPLETION.CHECKED, WORKFLOW.COMPLETION.FORMAT_RETRIED, WORKFLOW.COMPLETION.OVERRIDE_CARRIED, WORKFLOW.EXACT_STRING.MUTATED, WORKFLOW.RUN.NOT_DONE] |
 | `design_budget.rs` | `allow_held`: 1 durable_state; `design_budget_set`: 2 durable_state; `hold`: 1 durable_state; `learn_price`: 1 durable_state; `reserve_design_spend`: 1 durable_state; `settle_design_spend`: 2 durable_state; `take_allowed`: 1 durable_state | DESIGN.APPROVAL.ALLOWED, DESIGN.BUDGET.SET, DESIGN.BUDGET.SPENT [DESIGN.BUDGET.APPROVED] |

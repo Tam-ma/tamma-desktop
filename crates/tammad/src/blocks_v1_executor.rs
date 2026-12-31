@@ -1048,6 +1048,11 @@ pub struct DaemonStepExecutor {
     selected_excluded_authors: Vec<String>,
     pending_waiting_reason: Option<String>,
     pending_who_checks_card: Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest>,
+    selected_checker_info: Option<(
+        String,
+        String,
+        tamma_workflows::blocks_v1::who_checks::CheckedByKind,
+    )>,
     allow_same_account_fresh: bool,
 }
 
@@ -1080,6 +1085,7 @@ impl DaemonStepExecutor {
             selected_excluded_authors: Vec::new(),
             pending_waiting_reason: None,
             pending_who_checks_card: None,
+            selected_checker_info: None,
             allow_same_account_fresh: false,
         }
     }
@@ -1269,8 +1275,10 @@ impl DaemonStepExecutor {
     /// `cannot_run`), honoring `"Choose another AI"` clicks (Y6), handling single-account check
     /// eligibility via another model or the `"Who may check"` card (AA3), and verifying real CLI
     /// binary version + recorded contract trials (W9).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn select_account_and_program(
         &self,
+        check_step_id: &str,
         is_check: bool,
         has_check_field: bool,
         needs_tools: bool,
@@ -1283,23 +1291,25 @@ impl DaemonStepExecutor {
             Option<String>,
             Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest>,
             bool,
+            Option<tamma_workflows::blocks_v1::who_checks::CheckedByKind>,
         ),
         String,
     > {
         let Some(hub) = self.providers.as_ref() else {
-            return Ok((SelectedAccount::default(), None, None, false));
+            return Ok((SelectedAccount::default(), None, None, false, None));
         };
         let listing = hub.list(false);
         let Some(accounts) = listing.get("accounts").and_then(Value::as_array) else {
-            return Ok((SelectedAccount::default(), None, None, false));
+            return Ok((SelectedAccount::default(), None, None, false, None));
         };
         let db_path = self.workflows.blocks_v1_db_path();
-        // AA3/Y7: load recorded author models and any person `who_checks` grant BEFORE selecting
-        // any reviewer account; fail closed on lookup error.
+        // AA3/Y7/CC1/CC11: load recorded author models and any scoped `who_checks` grant (or
+        // explicit project setting) BEFORE selecting any reviewer account; fail closed on error.
         let who_checks_snap = if is_check {
             service_ipc::load_who_checks_grant_readonly(
                 &db_path,
                 &self.run_id,
+                check_step_id,
                 self.project_id.as_deref(),
                 reviewed_steps,
             )
@@ -1564,24 +1574,32 @@ impl DaemonStepExecutor {
 
         if !runnable.is_empty() {
             let idx = choose_skips % runnable.len();
-            return Ok((runnable.swap_remove(idx), None, None, false));
+            let checked_by = is_check
+                .then_some(tamma_workflows::blocks_v1::who_checks::CheckedByKind::AnotherModel);
+            return Ok((runnable.swap_remove(idx), None, None, false, checked_by));
         }
 
-        // AA3: when only the author's own connected account(s)/model(s) exist for a check step:
-        // 1. If the person chose `"i_check_myself"`, present the check stage directly to the
-        //    person instead of reopening `"who_checks"`.
+        // AA3/CC1/CC2/CC11: when only the author's own connected account(s)/model(s) exist for a
+        // check step:
+        // 1. If the person chose `"i_check_myself"` AND the stage has `check`, present the check
+        //    stage directly to the person with full texts and `check.good`/`check.not_good`.
         // 2. Another model on the same account (from the person's ranked models if saved, or
         //    configured models if unranked) distinct from ALL recorded author models IS another
-        //    model -> select it automatically in a fresh start.
-        // 3. Otherwise, if the person explicitly granted `"use_same_model_fresh"` /
-        //    `"always_in_project"`, run in a fresh start; else open the `"who_checks"` card.
+        //    model -> select it automatically in a fresh start (`CheckedByKind::AnotherModel`).
+        // 3. Otherwise, if the person explicitly granted `"use_same_model_fresh"` for this exact
+        //    `(run, step, version)` or enabled the project setting, run in a fresh start
+        //    (`CheckedByKind::SameModelFreshStart`); else open the `"who_checks"` card.
         if is_check && !author_only.is_empty() {
-            if who_checks_snap.grant_action.as_deref() == Some("i_check_myself") {
+            if has_check_field && who_checks_snap.grant_action.as_deref() == Some("i_check_myself")
+            {
                 return Ok((
                     SelectedAccount::default(),
                     None,
                     Some(tamma_workflows::blocks_v1::driver::WhoChecksCardRequest::PersonChecks),
                     false,
+                    Some(
+                        tamma_workflows::blocks_v1::who_checks::CheckedByKind::NotCheckedBySecondAi,
+                    ),
                 ));
             }
 
@@ -1605,6 +1623,9 @@ impl DaemonStepExecutor {
                             None,
                             None,
                             true,
+                            Some(
+                                tamma_workflows::blocks_v1::who_checks::CheckedByKind::AnotherModel,
+                            ),
                         ));
                     }
                     if has_saved_ranking {
@@ -1626,6 +1647,9 @@ impl DaemonStepExecutor {
                             None,
                             None,
                             true,
+                            Some(
+                                tamma_workflows::blocks_v1::who_checks::CheckedByKind::AnotherModel,
+                            ),
                         ));
                     }
                 }
@@ -1641,6 +1665,9 @@ impl DaemonStepExecutor {
                     None,
                     None,
                     true,
+                    Some(
+                        tamma_workflows::blocks_v1::who_checks::CheckedByKind::SameModelFreshStart,
+                    ),
                 ));
             }
 
@@ -1653,9 +1680,11 @@ impl DaemonStepExecutor {
                             .to_owned(),
                         is_check_step: has_check_field,
                         project_id: self.project_id.clone(),
+                        subject_version_key: who_checks_snap.subject_version_key,
                     },
                 ),
                 false,
+                None,
             ));
         }
 
@@ -1664,7 +1693,7 @@ impl DaemonStepExecutor {
         } else {
             None
         };
-        Ok((SelectedAccount::default(), wait, None, false))
+        Ok((SelectedAccount::default(), wait, None, false, None))
     }
 
     /// Interprets the JSON value returned by `ProviderHub::run_turn_streaming` structurally (Z1).
@@ -1974,7 +2003,8 @@ impl DaemonStepExecutor {
             || !unsupported_tools.is_empty();
         let step_allows_web = resolved_opt.as_ref().is_some_and(|r| r.allow_web);
         let step_id = stage
-            .get("stage_id")
+            .get("__canonical_step")
+            .or_else(|| stage.get("stage_id"))
             .and_then(Value::as_str)
             .unwrap_or("step")
             .to_owned();
@@ -1994,8 +2024,9 @@ impl DaemonStepExecutor {
         self.selected_excluded_authors = excluded_authors.clone();
 
         let has_check_field = stage.get("check").is_some();
-        let (selected, waiting_reason, who_checks_card, allow_same_fresh) = match self
-            .select_account_and_program(
+        let (selected, waiting_reason, who_checks_card, allow_same_fresh, checked_by_kind) =
+            match self.select_account_and_program(
+                &step_id,
                 is_check,
                 has_check_field,
                 needs_tools,
@@ -2003,15 +2034,23 @@ impl DaemonStepExecutor {
                 resolved_reads,
                 &unsupported_tools,
             ) {
-            Ok(v) => v,
-            Err(_) => return None,
-        };
+                Ok(v) => v,
+                Err(_) => return None,
+            };
         self.pending_waiting_reason = waiting_reason;
         self.pending_who_checks_card = who_checks_card;
         self.allow_same_account_fresh = allow_same_fresh;
+        let selected_model = selected.default_model.clone().unwrap_or_default();
+        let selected_provider = selected
+            .program
+            .as_ref()
+            .map(|p| p.program.clone())
+            .unwrap_or_else(|| "unknown".to_owned());
+        self.selected_checker_info =
+            checked_by_kind.map(|kind| (selected_model.clone(), selected_provider, kind));
         self.selected_pin = selected.account_id.as_ref().map(|id| ModelPin {
             instance_id: id.clone(),
-            model: selected.default_model.unwrap_or_default(),
+            model: selected_model,
         });
         Some(PreStartInput {
             run_id: run_id.to_owned(),
@@ -2056,6 +2095,18 @@ impl StepExecutor for DaemonStepExecutor {
         _stage: &Value,
     ) -> Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest> {
         self.pending_who_checks_card.clone()
+    }
+
+    fn selected_checker_info(
+        &mut self,
+        _run_id: &str,
+        _stage: &Value,
+    ) -> Option<(
+        String,
+        String,
+        tamma_workflows::blocks_v1::who_checks::CheckedByKind,
+    )> {
+        self.selected_checker_info.clone()
     }
 
     fn run_folder(&mut self, _run_id: &str) -> Option<PathBuf> {

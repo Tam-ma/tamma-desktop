@@ -44,6 +44,7 @@ use super::refusals;
 use super::restart_recovery::{self, LocalRunState, RestartDecision};
 use super::safety;
 use super::step_progress;
+use super::who_checks;
 use super::{FORM_NAME, FORM_VERSION, SUPPORTED_BLOCKS_V1_PIECE, UNSUPPORTED_MESSAGE};
 
 const fn is_piece_enabled(piece: u32) -> bool {
@@ -1661,6 +1662,15 @@ pub(crate) fn persist_open_card_on_conn_with_faults(
                     }),
                 );
             }
+            if spec.card_kind == "flow_question" {
+                if let Ok((checks, overall_checked_by)) =
+                    who_checks::summarize_run_checks(conn, &spec.run_id)
+                {
+                    obj.entry("checked_by".to_owned())
+                        .or_insert_with(|| json!(overall_checked_by));
+                    obj.insert("checks".into(), Value::Array(checks));
+                }
+            }
         }
         disp_val.to_string()
     };
@@ -1756,8 +1766,10 @@ pub fn persist_app_card_for_outcome(
         });
 
     if let DriverOutcome::PreStartBlocked(PreStartDecision::PersonChecks { stage_id }) = outcome {
-        // AA3: person chose `"I check it myself"` — present the active check stage's own options
-        // directly as a `flow_question` card so the person can answer and advance the flow.
+        // CC2: person chose `"I check it myself"` — only honored on a stage with `check`.
+        // Shows the checked texts whole (matching `flow_question`) and offers ONLY two buttons
+        // from `check.good` and `check.not_good` ("Not good" requires words; never `failed` or
+        // `not_allowed`).
         let active_stage = drv_st
             .as_ref()
             .and_then(|st| st.frames.last())
@@ -1772,9 +1784,9 @@ pub fn persist_app_card_for_outcome(
                     s.get("stage_id").and_then(Value::as_str) == Some(top.stage_id.as_str())
                 })
             });
-        let good_opt = active_stage
-            .and_then(|s| s.pointer("/check/good"))
-            .and_then(Value::as_str);
+        let Some(check_obj) = active_stage.and_then(|s| s.get("check")) else {
+            return Ok(None);
+        };
         let options: Vec<String> = active_stage
             .and_then(|s| s.get("options"))
             .and_then(Value::as_array)
@@ -1785,32 +1797,123 @@ pub fn persist_app_card_for_outcome(
                     .collect()
             })
             .unwrap_or_default();
-        let saved_buttons: Vec<SavedCardButton> = options
-            .iter()
-            .map(|opt| {
-                let is_good = good_opt == Some(opt.as_str());
-                SavedCardButton {
-                    id: opt.clone(),
-                    is_yes: is_good,
-                    is_no: !is_good,
-                    is_handover: false,
-                    takes_words: "may_stay_empty".to_owned(),
-                    next_step: String::new(),
-                    app_word: if is_good {
-                        "Yes".to_owned()
-                    } else {
-                        "No".to_owned()
-                    },
-                    label: opt.clone(),
-                }
+        let good_opt = check_obj
+            .get("good")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                options
+                    .iter()
+                    .find(|o| !matches!(o.as_str(), "failed" | "not_allowed"))
+                    .cloned()
             })
-            .collect();
+            .unwrap_or_else(|| "ok".to_owned());
+        let not_good_opt = check_obj
+            .get("not_good")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                options
+                    .iter()
+                    .find(|o| {
+                        o.as_str() != good_opt.as_str()
+                            && !matches!(o.as_str(), "failed" | "not_allowed")
+                    })
+                    .cloned()
+            })
+            .unwrap_or_else(|| "needs_changes".to_owned());
+
+        let stage_reads: Vec<String> = active_stage
+            .and_then(|s| s.get("reads"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut work_items_json: Vec<Value> = Vec::new();
+        let mut not_made_steps: Vec<String> = Vec::new();
+        let mut resolved_reads: Vec<String> = Vec::new();
+        if work_showable {
+            let all_latest = safety::list_all_latest_versions_oldest_first(conn, &block.run_id)?;
+            if stage_reads.is_empty() {
+                for saved in all_latest {
+                    resolved_reads.push(saved.step_id.clone());
+                    work_items_json.push(json!({
+                        "step_id": saved.step_id,
+                        "title": saved.step_id,
+                        "content": saved.text,
+                        "version": saved.version,
+                        "is_only_a_part": saved.is_only_a_part,
+                    }));
+                }
+            } else {
+                let block_prefix = block.definition["stage_id"].as_str().unwrap_or("block");
+                for step in &stage_reads {
+                    let bare = step.rsplit('/').next().unwrap_or(step.as_str());
+                    let prefixed = format!("{block_prefix}/{step}");
+                    let found = all_latest
+                        .iter()
+                        .find(|s| s.step_id == *step)
+                        .or_else(|| all_latest.iter().find(|s| s.step_id == prefixed))
+                        .or_else(|| all_latest.iter().find(|s| s.step_id == bare))
+                        .or_else(|| {
+                            if step.contains('/') {
+                                None
+                            } else {
+                                all_latest
+                                    .iter()
+                                    .rev()
+                                    .find(|s| s.step_id.rsplit('/').next() == Some(bare))
+                            }
+                        })
+                        .cloned();
+                    if let Some(saved) = found {
+                        resolved_reads.push(saved.step_id.clone());
+                        work_items_json.push(json!({
+                            "step_id": saved.step_id,
+                            "title": saved.step_id,
+                            "content": saved.text,
+                            "version": saved.version,
+                            "is_only_a_part": saved.is_only_a_part,
+                        }));
+                    } else {
+                        not_made_steps.push(step.clone());
+                    }
+                }
+            }
+        }
+
+        let saved_buttons = vec![
+            SavedCardButton {
+                id: good_opt.clone(),
+                is_yes: true,
+                is_no: false,
+                is_handover: false,
+                takes_words: "may_stay_empty".to_owned(),
+                next_step: String::new(),
+                app_word: "Yes".to_owned(),
+                label: format!("Yes — {good_opt}"),
+            },
+            SavedCardButton {
+                id: not_good_opt.clone(),
+                is_yes: false,
+                is_no: true,
+                is_handover: false,
+                takes_words: "must_be_filled".to_owned(),
+                next_step: String::new(),
+                app_word: "No".to_owned(),
+                label: format!("No — {not_good_opt}"),
+            },
+        ];
         let buttons_disp: Vec<Value> = saved_buttons
             .iter()
             .map(|b| {
                 json!({
                     "id": b.id,
-                    "label": b.id,
+                    "label": b.label,
                     "is_yes": b.is_yes,
                     "is_no": b.is_no,
                     "takes_words": b.takes_words,
@@ -1820,12 +1923,14 @@ pub fn persist_app_card_for_outcome(
         let display = safety::clean_json_value_everywhere(
             &json!({
                 "card_kind": "flow_question",
-                "checked_by": "person",
+                "checked_by": who_checks::CheckedByKind::NotCheckedBySecondAi.as_str(),
                 "question": active_stage
                     .and_then(|s| s.get("title"))
                     .and_then(Value::as_str)
                     .unwrap_or("Check this work yourself"),
-                "status_line": "You chose to check this work yourself.",
+                "status_line": "You chose to check this work yourself (not checked by a second AI).",
+                "work_items": work_items_json,
+                "not_made_steps": not_made_steps,
                 "buttons": buttons_disp,
             }),
             private_values,
@@ -1842,7 +1947,7 @@ pub fn persist_app_card_for_outcome(
                 computer: block.computer.clone(),
                 flow: block.flow.clone(),
                 version: block.version.clone(),
-                reads: Vec::new(),
+                reads: resolved_reads,
                 tracked_files: tracked_files.to_vec(),
                 work_showable,
                 offers_tick: false,
@@ -2103,6 +2208,7 @@ pub fn persist_app_card_for_outcome(
                 reason,
                 is_check_step,
                 project_id,
+                subject_version_key,
             }) => {
                 let mut btns = vec![json!({
                     "id": "same_model_fresh",
@@ -2156,6 +2262,7 @@ pub fn persist_app_card_for_outcome(
                         "status_line": reason,
                         "project_id": project_id,
                         "is_check_step": is_check_step,
+                        "subject_version_key": subject_version_key,
                     }),
                 )
             }
@@ -2783,6 +2890,7 @@ pub type SaveExpectationBlockResult =
 
 /// Outcome of [`Workflows::blocks_v1_prepare_step_with_faults`] (U2).
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum PreparedBlockStep {
     Completed(DriverOutcome, Option<String>),
     RunAi(driver::PreparedAiStep),
@@ -3699,10 +3807,9 @@ impl Workflows {
                             ("action_applied", 1)
                         }
                         AppCardAction::AlwaysInProject => {
+                            let display =
+                                serde_json::from_str::<Value>(&saved_card.card_display_json).ok();
                             if saved_card.card_kind == "before_ai_start" {
-                                let display =
-                                    serde_json::from_str::<Value>(&saved_card.card_display_json)
-                                        .ok();
                                 let proj = display
                                     .as_ref()
                                     .and_then(|v| v.get("project_id"))
@@ -3727,15 +3834,93 @@ impl Workflows {
                                 } else {
                                     ("action_queued", 0)
                                 }
+                            } else if saved_card.card_kind == "who_checks" {
+                                // CC11: persist "Always in this project" as an explicit,
+                                // inspectable and revocable project setting (never offered
+                                // without a project).
+                                let Some(proj) = display
+                                    .as_ref()
+                                    .and_then(|v| v.get("project_id"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                else {
+                                    return Ok(json!({
+                                        "run_id": saved_card.run_id,
+                                        "card_id": saved_card.card_id,
+                                        "status": "unknown_button",
+                                        "message": "Always in this project is not available without a project.",
+                                    }));
+                                };
+                                who_checks::set_project_allow_same_model_fresh(
+                                    &tx, proj, true, &now,
+                                )?;
+                                ("action_applied", 1)
+                            } else {
+                                ("action_queued", 0)
+                            }
+                        }
+                        AppCardAction::UseSameModelFresh | AppCardAction::LetSameAiCheck => {
+                            if saved_card.card_kind == "who_checks" {
+                                let display =
+                                    serde_json::from_str::<Value>(&saved_card.card_display_json)
+                                        .ok();
+                                let svk = display
+                                    .as_ref()
+                                    .and_then(|v| v.get("subject_version_key"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                who_checks::record_who_checks_once_in_tx(
+                                    &tx,
+                                    &saved_card.run_id,
+                                    &saved_card.step_id,
+                                    svk,
+                                    "use_same_model_fresh",
+                                    &now,
+                                )?;
+                                ("action_applied", 1)
+                            } else {
+                                ("action_queued", 0)
+                            }
+                        }
+                        AppCardAction::ICheckMyself => {
+                            if saved_card.card_kind == "who_checks" {
+                                let display =
+                                    serde_json::from_str::<Value>(&saved_card.card_display_json)
+                                        .ok();
+                                let is_check_step = display
+                                    .as_ref()
+                                    .and_then(|v| v.get("is_check_step"))
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                if !is_check_step {
+                                    return Ok(json!({
+                                        "run_id": saved_card.run_id,
+                                        "card_id": saved_card.card_id,
+                                        "status": "unknown_button",
+                                        "message": "I check it myself is only offered for check steps.",
+                                    }));
+                                }
+                                let svk = display
+                                    .as_ref()
+                                    .and_then(|v| v.get("subject_version_key"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                who_checks::record_who_checks_once_in_tx(
+                                    &tx,
+                                    &saved_card.run_id,
+                                    &saved_card.step_id,
+                                    svk,
+                                    "i_check_myself",
+                                    &now,
+                                )?;
+                                ("action_applied", 1)
                             } else {
                                 ("action_queued", 0)
                             }
                         }
                         AppCardAction::LookAgain
                         | AppCardAction::ChooseAnotherAi
-                        | AppCardAction::UseSameModelFresh
-                        | AppCardAction::LetSameAiCheck
-                        | AppCardAction::ICheckMyself
                         | AppCardAction::WaitForAi => ("action_queued", 0),
                     };
                     tx.execute(
@@ -3990,6 +4175,46 @@ impl Workflows {
                             }
                             driver::save_driver_state_in_tx(&tx, &drv_st, &now)?;
                         }
+                        // CC3: when the person answers their own `"I check it myself"` check card,
+                        // record the check result in the SAME transaction as `"not checked by a
+                        // second AI"` (opening an `OpenPointKind::Check` on `not_good`).
+                        if saved_card.card_id.starts_with("person_check:") {
+                            let good_word = saved_card
+                                .buttons
+                                .iter()
+                                .find(|b| b.is_yes)
+                                .map(|b| b.id.as_str())
+                                .unwrap_or("ok");
+                            let targets: Vec<String> = if saved_card.reads.is_empty() {
+                                vec![saved_card.step_id.clone()]
+                            } else {
+                                saved_card.reads.clone()
+                            };
+                            for item_key in targets {
+                                let live =
+                                    safety::latest_version(&tx, &saved_card.run_id, &item_key)?;
+                                let (ver, digest) = live
+                                    .map(|s| (s.version, s.sha256))
+                                    .unwrap_or((saved_card.shown_version.max(1), saved_card.shown_digest.clone()));
+                                let _ = who_checks::record_check_result_in_tx(
+                                    &tx,
+                                    &saved_card.run_id,
+                                    &item_key,
+                                    &saved_card.step_id,
+                                    who_checks::WhoMayCheck::PersonOnly,
+                                    None,
+                                    who_checks::CheckedByKind::NotCheckedBySecondAi,
+                                    saved_card.work_showable,
+                                    ver,
+                                    &digest,
+                                    ver,
+                                    &digest,
+                                    &btn.id,
+                                    good_word,
+                                    &now,
+                                )?;
+                            }
+                        }
                         // T3 (CONTRACT lines 56 & 209): lift an active handover in the SAME write
                         // when the person answers a flow question (including one originally
                         // `by_level`).
@@ -4166,12 +4391,15 @@ impl Workflows {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             };
+            let (checks, checked_by) = who_checks::summarize_run_checks(conn, &p.run_id)?;
             Ok(json!({
                 "run_id": p.run_id,
                 "outcome": local_state.as_str(),
                 "partial_steps": partial_steps,
                 "open_points": open_pts,
                 "outside_changes": outside_changes,
+                "checked_by": checked_by,
+                "checks": checks,
             }))
         })
     }
@@ -5450,26 +5678,35 @@ pub fn count_choose_another_ai_readonly(db_path: &Path, run_id: &str) -> Result<
     Ok(count.max(0) as usize)
 }
 
-/// Read-only snapshot of `"who_checks"` grants and recorded author models for `reviewed_steps`
-/// on a single independent read-only connection (AA3).
+/// Read-only snapshot of `"who_checks"` grants, `subject_version_key`, and recorded author models
+/// for `(run_id, check_step_id, reviewed_steps)` on a single independent read-only connection (AA3/CC1/CC11).
 #[derive(Debug, Clone, Default)]
 pub struct WhoChecksReadonlySnapshot {
     pub grant_action: Option<String>,
     pub author_models: Vec<String>,
+    pub subject_version_key: String,
 }
 
-/// Checks whether the person has explicitly granted `"use_same_model_fresh"` / `"always_in_project"`
-/// / `"i_check_myself"` on a `"who_checks"` card for this run (or for `project_id` across runs),
-/// and collects the recorded author models for `reviewed_steps` using ONE independent read-only
-/// connection (AA3).
+/// Checks whether the person has explicitly granted a one-check choice (`use_same_model_fresh` /
+/// `i_check_myself`) for `(run_id, check_step_id, subject_version_key)` or enabled the project
+/// setting (`blocks_v1_project_who_checks`) for `project_id`, and collects the recorded author
+/// models for `reviewed_steps` using ONE independent read-only connection (AA3/CC1/CC11).
 pub fn load_who_checks_grant_readonly(
     db_path: &Path,
     run_id: &str,
+    check_step_id: &str,
     project_id: Option<&str>,
     reviewed_steps: &[String],
 ) -> Result<WhoChecksReadonlySnapshot> {
     let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut snap = WhoChecksReadonlySnapshot::default();
+    let mut snap = WhoChecksReadonlySnapshot {
+        subject_version_key: who_checks::compute_subject_version_key(
+            &conn,
+            run_id,
+            reviewed_steps,
+        )?,
+        ..WhoChecksReadonlySnapshot::default()
+    };
     for step_id in reviewed_steps {
         let bare = step_id.rsplit('/').next().unwrap_or(step_id.as_str());
         if let Ok(mut stmt) = conn.prepare(
@@ -5487,39 +5724,79 @@ pub fn load_who_checks_grant_readonly(
             }
         }
     }
-    let run_choice: Option<String> = conn
-        .query_row(
-            "SELECT action FROM blocks_v1_card_actions
-             WHERE run_id = ?1
-               AND card_kind = 'who_checks'
-               AND action IN ('use_same_model_fresh', 'let_same_ai_check', 'always_in_project', 'i_check_myself')
-             ORDER BY rowid DESC LIMIT 1",
-            params![run_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if run_choice.is_some() {
-        snap.grant_action = run_choice;
+    if let Some(once_action) =
+        who_checks::lookup_who_checks_once(&conn, run_id, check_step_id, &snap.subject_version_key)?
+    {
+        snap.grant_action = Some(once_action);
         return Ok(snap);
     }
     if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let project_granted: bool = conn
-            .query_row(
-                "SELECT 1
-                 FROM blocks_v1_card_actions ca
-                 JOIN blocks_v1_open_cards oc ON oc.card_id = ca.card_id
-                 WHERE ca.card_kind = 'who_checks'
-                   AND ca.action = 'always_in_project'
-                   AND json_extract(oc.card_display_json, '$.project_id') = ?1
-                 LIMIT 1",
-                params![pid],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
-        if project_granted {
+        if who_checks::get_project_allow_same_model_fresh(&conn, pid)? {
             snap.grant_action = Some("always_in_project".to_owned());
         }
     }
     Ok(snap)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectWhoChecksGetParams {
+    project_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectWhoChecksSetParams {
+    project_id: String,
+    allow_same_model_fresh: bool,
+}
+
+impl Workflows {
+    /// `blocks_v1.project_who_checks_get`: reads the explicit project-level setting for letting
+    /// the same model check in a fresh start (CC11).
+    pub fn blocks_v1_project_who_checks_get(&self, raw: Value) -> Result<Value> {
+        let p: ProjectWhoChecksGetParams = serde_json::from_value(raw).map_err(|e| {
+            WorkflowError::invalid(format!(
+                "invalid blocks_v1.project_who_checks_get params: {e}"
+            ))
+        })?;
+        let pid = p.project_id.trim();
+        if pid.is_empty() {
+            return Err(WorkflowError::invalid("missing `project_id`"));
+        }
+        self.read(|conn| {
+            let allow = who_checks::get_project_allow_same_model_fresh(conn, pid)?;
+            Ok(json!({
+                "project_id": pid,
+                "allow_same_model_fresh": allow,
+            }))
+        })
+    }
+
+    /// `blocks_v1.project_who_checks_set`: updates or revokes the explicit project-level setting
+    /// for letting the same model check in a fresh start (CC11).
+    pub fn blocks_v1_project_who_checks_set(&self, raw: Value) -> Result<Value> {
+        let p: ProjectWhoChecksSetParams = serde_json::from_value(raw).map_err(|e| {
+            WorkflowError::invalid(format!(
+                "invalid blocks_v1.project_who_checks_set params: {e}"
+            ))
+        })?;
+        let pid = p.project_id.trim();
+        if pid.is_empty() {
+            return Err(WorkflowError::invalid("missing `project_id`"));
+        }
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            who_checks::set_project_allow_same_model_fresh(
+                conn,
+                pid,
+                p.allow_same_model_fresh,
+                &now,
+            )?;
+            Ok(json!({
+                "project_id": pid,
+                "allow_same_model_fresh": p.allow_same_model_fresh,
+            }))
+        })
+    }
 }
