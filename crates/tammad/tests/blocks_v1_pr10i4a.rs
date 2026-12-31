@@ -363,7 +363,7 @@ async fn single_connected_ai_opens_who_checks_card_and_completes_flow() {
         .unwrap();
     assert_eq!(wc["card"]["card_kind"], "who_checks");
     let wc_cid = wc["card"]["card_id"].as_str().unwrap().to_owned();
-    let btn_ids: Vec<&str> = wc["card"]["buttons"]
+    let btn_ids: Vec<&str> = wc["card"]["display"]["buttons"]
         .as_array()
         .unwrap()
         .iter()
