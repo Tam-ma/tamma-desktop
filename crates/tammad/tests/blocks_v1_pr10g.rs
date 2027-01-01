@@ -416,9 +416,15 @@ async fn u3_u6_caretaker_retries_lost_start_with_same_run_id_and_drives_open_run
         .unwrap();
     assert_eq!(second_id, run_id);
 
-    // 3. Server comes back online -> caretaker sweep retries the SAME run_id and drives it to the
+    // 3. Server comes back online -> Retry-After deadline was recorded from the 503; clearing
+    // deadlines on reconnect lets caretaker retry the SAME run_id immediately and drive it to the
     // person card!
+    assert!(
+        run_loop.is_in_retry_backoff(run_id),
+        "X8: 503 with Retry-After: 1 must record a per-run retry deadline"
+    );
     server_ready.store(true, Ordering::SeqCst);
+    run_loop.clear_retry_deadlines();
     let results = run_loop
         .drive_open_runs_once(|_| {
             DaemonDriverPort::new(wf.blocks_v1_db_path(), Vec::new(), Box::new(SimpleExecutor))

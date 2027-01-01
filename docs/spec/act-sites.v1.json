@@ -422,7 +422,7 @@
       "file": "crates/tamma-brain-client/src/blocks_v1.rs",
       "function": "apply_headers",
       "kind": "network",
-      "site": ") -> Result<reqwest::RequestBuilder, ()> {"
+      "site": ") -> Result<(reqwest::RequestBuilder, Option<String>), ()> {"
     },
     {
       "count": 1,
