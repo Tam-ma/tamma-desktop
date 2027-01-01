@@ -1334,9 +1334,22 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
         }
     };
 
-    let mut all_paths: std::collections::BTreeSet<String> = tracked_files.iter().cloned().collect();
+    // Preserve caller `tracked_files` order first, then append any additional baseline or live
+    // folder paths in deterministic sorted order so existing ordering guarantees stay intact while
+    // deletions and newly created files are never missed (W4).
+    let mut all_paths: Vec<String> = Vec::with_capacity(tracked_files.len());
+    let mut seen_paths: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(tracked_files.len());
+    for p in tracked_files {
+        if seen_paths.insert(p.clone()) {
+            all_paths.push(p.clone());
+        }
+    }
+    let mut extra_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for base_path in list_all_baseline_paths(conn, run_id)? {
-        all_paths.insert(base_path);
+        if !seen_paths.contains(&base_path) {
+            extra_paths.insert(base_path);
+        }
     }
     if let Some(rf) = load_run_folder_in_tx(conn, run_id)? {
         let rf_path = Path::new(&rf);
@@ -1344,7 +1357,9 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
             let (live_files, live_complete) =
                 collect_run_folder_files_git_aware(rf_path, MAX_FOLDER_SCAN_FILES);
             for p in live_files {
-                all_paths.insert(p);
+                if !seen_paths.contains(&p) {
+                    extra_paths.insert(p);
+                }
             }
             if !live_complete {
                 mark_unshowable(
@@ -1361,6 +1376,7 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
             digest_input.push_str("run_folder:missing\n");
         }
     }
+    all_paths.extend(extra_paths);
 
     let mut changed_files = Vec::with_capacity(all_paths.len());
     for file_path in &all_paths {

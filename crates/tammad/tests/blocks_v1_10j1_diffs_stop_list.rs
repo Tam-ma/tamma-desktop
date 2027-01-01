@@ -128,6 +128,16 @@ async fn w4_x11_z4_diffs_baselines_deleted_binary_oversized_and_answer_rescan() 
     std::fs::create_dir_all(&dir2).unwrap();
     let f1 = dir2.join("a.txt");
     std::fs::write(&f1, "v1\n").unwrap();
+    {
+        let mut conn = rusqlite::Connection::open(wf.blocks_v1_db_path()).unwrap();
+        tamma_workflows::blocks_v1::restart_recovery::upsert_local_run(
+            &mut conn,
+            run2,
+            tamma_workflows::blocks_v1::restart_recovery::LocalRunState::Open,
+            "2027-01-01T00:00:00Z",
+        )
+        .unwrap();
+    }
     wf.blocks_v1_save_run_local_meta(run2, Some("proj-w4"), Some(&dir2.to_string_lossy()))
         .unwrap();
     wf.blocks_v1_capture_file_baselines_once(run2, Some(&dir2), &[])
