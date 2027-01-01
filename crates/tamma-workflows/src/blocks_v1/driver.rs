@@ -47,6 +47,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             last_chosen_option TEXT,
             last_partial_option TEXT,
             last_app_action TEXT,
+            known_state_declarations_json TEXT NOT NULL DEFAULT '{}',
             updated_at TEXT NOT NULL
         );",
     )?;
@@ -54,6 +55,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
     let mut has_last_choice = false;
     let mut has_last_partial = false;
     let mut has_last_app_action = false;
+    let mut has_known_state_decls = false;
     {
         let mut stmt = conn.prepare("PRAGMA table_info(blocks_v1_driver_state)")?;
         let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -63,6 +65,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
                 "last_chosen_option" => has_last_choice = true,
                 "last_partial_option" => has_last_partial = true,
                 "last_app_action" => has_last_app_action = true,
+                "known_state_declarations_json" => has_known_state_decls = true,
                 _ => {}
             }
         }
@@ -88,6 +91,12 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
     if !has_last_app_action {
         conn.execute(
             "ALTER TABLE blocks_v1_driver_state ADD COLUMN last_app_action TEXT",
+            [],
+        )?;
+    }
+    if !has_known_state_decls {
+        conn.execute(
+            "ALTER TABLE blocks_v1_driver_state ADD COLUMN known_state_declarations_json TEXT NOT NULL DEFAULT '{}'",
             [],
         )?;
     }
@@ -127,6 +136,10 @@ pub struct PersistedDriverState {
     /// kept separate from `last_chosen_option` so flow option names can never collide with app words.
     #[serde(default)]
     pub last_app_action: Option<String>,
+    /// Accumulated state field declarations seen across earlier and current blocks of the run so
+    /// `reads_state` tasks in later blocks receive the real declaration (Test D).
+    #[serde(default)]
+    pub known_state_declarations: std::collections::BTreeMap<String, Value>,
 }
 
 /// A block handed out by the server (`start`, `report`, or `where`).
@@ -361,11 +374,13 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
         Option<String>,
         Option<String>,
         Option<String>,
+        String,
     );
     let row: Option<DriverStateRow> = conn
         .query_row(
             "SELECT block_number, block_id, frames_json, loops_json, state_json,
-                    pending_end_result, last_chosen_option, last_partial_option, last_app_action
+                    pending_end_result, last_chosen_option, last_partial_option, last_app_action,
+                    known_state_declarations_json
              FROM blocks_v1_driver_state
              WHERE run_id = ?1",
             params![run_id],
@@ -380,6 +395,7 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
                     r.get(6)?,
                     r.get(7)?,
                     r.get(8)?,
+                    r.get(9)?,
                 ))
             },
         )
@@ -394,6 +410,7 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
         last_chosen_option,
         last_partial_option,
         last_app_action,
+        known_state_decls_raw,
     )) = row
     else {
         return Ok(None);
@@ -404,6 +421,8 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
         .map_err(|e| WorkflowError::invalid(format!("corrupt driver loops: {e}")))?;
     let state: Map<String, Value> = serde_json::from_str(&state_raw)
         .map_err(|e| WorkflowError::invalid(format!("corrupt driver state: {e}")))?;
+    let known_state_declarations: std::collections::BTreeMap<String, Value> =
+        serde_json::from_str(&known_state_decls_raw).unwrap_or_default();
     Ok(Some(PersistedDriverState {
         run_id: run_id.to_owned(),
         block_number: u64::try_from(num).unwrap_or(0),
@@ -415,6 +434,7 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
         last_chosen_option,
         last_partial_option,
         last_app_action,
+        known_state_declarations,
     }))
 }
 
@@ -431,12 +451,14 @@ pub fn save_driver_state_in_tx(
         .map_err(|e| WorkflowError::invalid(format!("serialize loops: {e}")))?;
     let state_json = serde_json::to_string(&st.state)
         .map_err(|e| WorkflowError::invalid(format!("serialize state: {e}")))?;
+    let known_state_declarations_json = serde_json::to_string(&st.known_state_declarations)
+        .map_err(|e| WorkflowError::invalid(format!("serialize known_state_declarations: {e}")))?;
     tx.execute(
         "INSERT OR REPLACE INTO blocks_v1_driver_state (
             run_id, block_number, block_id, frames_json, loops_json, state_json,
             pending_end_result, last_chosen_option, last_partial_option, last_app_action,
-            updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            known_state_declarations_json, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             st.run_id,
             i64::try_from(st.block_number).unwrap_or(i64::MAX),
@@ -448,6 +470,7 @@ pub fn save_driver_state_in_tx(
             st.last_chosen_option,
             st.last_partial_option,
             st.last_app_action,
+            known_state_declarations_json,
             now,
         ],
     )?;
@@ -655,6 +678,15 @@ impl<'a> BlockDriver<'a> {
             .ok_or_else(|| WorkflowError::invalid("block definition missing inside.stages[0]"))?
             .to_owned();
 
+        let mut known_state_declarations = std::collections::BTreeMap::new();
+        if let Some(prev) = load_driver_state(tx, &block.run_id)? {
+            known_state_declarations.extend(prev.known_state_declarations);
+        }
+        if let Some(decls) = block.definition.get("state").and_then(Value::as_object) {
+            for (k, v) in decls {
+                known_state_declarations.insert(k.clone(), v.clone());
+            }
+        }
         let st = PersistedDriverState {
             run_id: block.run_id.clone(),
             block_number: block.number,
@@ -669,6 +701,7 @@ impl<'a> BlockDriver<'a> {
             last_chosen_option: None,
             last_partial_option: None,
             last_app_action: None,
+            known_state_declarations,
         };
         save_driver_state_in_tx(tx, &st, now)?;
         Ok(Ok(st))
@@ -1877,6 +1910,25 @@ impl<'a> BlockDriver<'a> {
                     .collect()
             })
             .unwrap_or_default();
+        let state_entries: Vec<(String, Value, Value)> = stage
+            .get("reads_state")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                let decls = block.definition.get("state").and_then(Value::as_object);
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|field| {
+                        let decl = decls
+                            .and_then(|d| d.get(field))
+                            .or_else(|| st.known_state_declarations.get(field))
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        let val = st.state.get(field).cloned().unwrap_or(Value::Null);
+                        (field.to_owned(), decl, val)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let extra_brief = step_progress::ExtraBriefInputs {
             stage_brief,
             role,
@@ -1890,6 +1942,7 @@ impl<'a> BlockDriver<'a> {
             may_read_project,
             stage_options: &stage_options,
             partly_options: &partly_options,
+            state_entries: &state_entries,
         };
 
         let prep = {
@@ -2730,7 +2783,7 @@ impl<'a> BlockDriver<'a> {
             })
             .collect();
 
-        let question_text = text_entry
+        let raw_question_text = text_entry
             .and_then(|t| {
                 t.get("text")
                     .or_else(|| t.get("question"))
@@ -2738,6 +2791,35 @@ impl<'a> BlockDriver<'a> {
             })
             .or_else(|| stage.get("title").and_then(Value::as_str))
             .unwrap_or(raw_qid);
+        // Tests A & G: parse `{place}` spans ONCE on the raw flow text before cleaning/filling,
+        // fill live values (including `{who_checked}` after checks pass) at card-show time, and
+        // clean AFTER substitution so braces in filled values are never treated as placeholders.
+        let mut place_values = std::collections::BTreeMap::new();
+        for (k, v) in &block.inputs {
+            if let Some(s) = v.as_str() {
+                place_values.insert(k.clone(), s.to_owned());
+            } else if !v.is_null() {
+                place_values.insert(k.clone(), v.to_string());
+            }
+        }
+        for (k, v) in &st.state {
+            if let Some(s) = v.as_str() {
+                place_values.insert(k.clone(), s.to_owned());
+            } else if !v.is_null() {
+                place_values.insert(k.clone(), v.to_string());
+            }
+        }
+        if let Ok((_, overall_checked_by)) =
+            super::who_checks::summarize_run_checks(self.conn, &block.run_id)
+        {
+            place_values.insert("who_checked".to_owned(), overall_checked_by.to_owned());
+        }
+        let question_template = super::placeholders::parse_flow_template(raw_question_text);
+        let question_text = super::placeholders::render_flow_template(
+            &question_template,
+            &place_values,
+            private_values,
+        )?;
         let buttons = Self::classify_ask_buttons(
             block,
             st,
@@ -3312,6 +3394,26 @@ impl<'a> BlockDriver<'a> {
                     })
                     .unwrap_or_default();
 
+                let state_entries: Vec<(String, Value, Value)> = stage
+                    .get("reads_state")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        let decls = block.definition.get("state").and_then(Value::as_object);
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|field| {
+                                let decl = decls
+                                    .and_then(|d| d.get(field))
+                                    .or_else(|| st.known_state_declarations.get(field))
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({}));
+                                let val = st.state.get(field).cloned().unwrap_or(Value::Null);
+                                (field.to_owned(), decl, val)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
                 let extra_brief = step_progress::ExtraBriefInputs {
                     stage_brief,
                     role,
@@ -3325,6 +3427,7 @@ impl<'a> BlockDriver<'a> {
                     may_read_project,
                     stage_options: &stage_options,
                     partly_options: &partly_options,
+                    state_entries: &state_entries,
                 };
 
                 let split_fault = self.faults.split_driver_state_write;

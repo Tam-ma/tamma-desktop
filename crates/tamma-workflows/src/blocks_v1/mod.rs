@@ -11,6 +11,7 @@ pub mod one_move;
 pub mod open_points;
 pub mod open_wish;
 pub mod orchestrator_boundary;
+pub mod placeholders;
 pub mod pre_start;
 pub mod project_areas;
 pub mod refusals;

@@ -530,6 +530,16 @@ fn expectation_from_persisted(p: &PersistedRunExpectation) -> LocalRunExpectatio
     let exhausted_outer_counters =
         serde_json::from_str::<BTreeSet<String>>(&p.exhausted_outer_counters_json)
             .unwrap_or_default();
+    let reported_block_name = p
+        .current_block_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| {
+            v.get("block")
+                .or_else(|| v.pointer("/definition/stage_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
     LocalRunExpectation {
         reported_result: None,
         reported_block_routes,
@@ -538,6 +548,8 @@ fn expectation_from_persisted(p: &PersistedRunExpectation) -> LocalRunExpectatio
         reported_state,
         exhausted_outer_counters,
         known_outer_counters_in_block: BTreeSet::new(),
+        reported_block_name,
+        picture: Default::default(),
     }
 }
 
@@ -599,6 +611,9 @@ pub struct BlocksV1RunLoop {
     retry_not_before: Mutex<HashMap<String, std::time::Instant>>,
     /// Bounded concurrency permit pool for simultaneous AI steps across runs (X5).
     ai_concurrency: Arc<tokio::sync::Semaphore>,
+    /// Per-run accumulated `FlowPicture` across ticks so cross-block reachability and 3,000-step
+    /// limits persist across every report/where round-trip (Tests B, H, I, J).
+    run_pictures: Mutex<HashMap<String, tamma_brain_client::blocks_v1::FlowPicture>>,
     /// Active signed-in Brain account ID (X4). When set, starts are tagged with this account and
     /// caretaker sweeps skip runs owned by another account; changing accounts clears `where` cache.
     active_account_id: Mutex<Option<String>>,
@@ -661,6 +676,7 @@ impl BlocksV1RunLoop {
             waiting_reasons: Mutex::new(HashMap::new()),
             retry_not_before: Mutex::new(HashMap::new()),
             ai_concurrency: Arc::new(tokio::sync::Semaphore::new(4)),
+            run_pictures: Mutex::new(HashMap::new()),
             active_account_id: Mutex::new(None),
         }
     }
@@ -1014,6 +1030,10 @@ impl BlocksV1RunLoop {
                     &local,
                     Some(fp),
                 )?;
+                self.run_pictures
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(req.run_id.clone(), local.picture.clone());
                 match self
                     .wf
                     .blocks_v1_save_expectation_and_block(
@@ -1250,6 +1270,15 @@ impl BlocksV1RunLoop {
             .map_err(|e| e.message)?
             .ok_or_else(|| format!("no persisted expectation for run `{run_id}`"))?;
         let mut local = expectation_from_persisted(&persisted_exp);
+        if let Some(saved_pic) = self
+            .run_pictures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(run_id)
+            .cloned()
+        {
+            local.picture = saved_pic;
+        }
 
         // X1, X2, Z3 & Z6: check the open-card waiting gate BEFORE `/where` so an unanswered
         // mismatch/refusal/question card is never replaced at every sweep, while `SendEnd` and
@@ -1345,6 +1374,10 @@ impl BlocksV1RunLoop {
                         &local,
                         Some(raw_fingerprint),
                     )?;
+                    self.run_pictures
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(run_id.to_owned(), local.picture.clone());
                     // If a saved pending report exists for an earlier block number (`< blk.number`),
                     // the server already accepted that report before the restart — clear it
                     // atomically with block initialization so we never resend an accepted report.
@@ -1573,6 +1606,10 @@ impl BlocksV1RunLoop {
                             &local,
                             Some(raw_fingerprint),
                         )?;
+                        self.run_pictures
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(run_id.to_owned(), local.picture.clone());
                         match self
                             .wf
                             .blocks_v1_save_expectation_and_block(

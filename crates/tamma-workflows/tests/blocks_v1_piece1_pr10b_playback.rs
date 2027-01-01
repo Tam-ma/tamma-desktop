@@ -522,6 +522,7 @@ fn piece1_pr10b_two_block_reopen_and_s1_to_s10_proof() {
             last_chosen_option: None,
             last_partial_option: None,
             last_app_action: None,
+            known_state_declarations: Default::default(),
         };
         let map = blk.definition.get("inside").unwrap();
         let btns = BlockDriver::classify_ask_buttons(

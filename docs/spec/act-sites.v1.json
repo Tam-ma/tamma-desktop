@@ -6869,7 +6869,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 4,
+      "count": 5,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/driver.rs",
       "function": "ensure_tables",
