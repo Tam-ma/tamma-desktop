@@ -148,7 +148,7 @@ fn hub_turn_result_structural_waiting_vs_failure_classification() {
             "suspension": {
                 "reason": "all_candidates_unavailable",
                 "detail": "All accounts are cooling down",
-                "waiting_on": [{ "instance_id": "acct-1" }]
+                "waiting_on": ["acct-1"]
             }
         }),
         &opts,
