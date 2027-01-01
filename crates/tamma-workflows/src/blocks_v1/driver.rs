@@ -23,9 +23,10 @@ use super::one_move::global_run_locks;
 use super::open_points;
 use super::pre_start::{PreStartDecision, PreStartInput, StartCard, StartCardButton};
 use super::restart_recovery::{RestartDecision, ServerCapabilitiesState};
+#[cfg(any(test, feature = "test-fixtures"))]
+use super::runner::RunnerFaults;
 use super::runner::{
-    AiStepReply, BlockReportMeta, BlockRunner, PreparedAiRunnerStep, RunnerFaults,
-    RunnerStepOutcome,
+    AiStepReply, BlockReportMeta, BlockRunner, PreparedAiRunnerStep, RunnerStepOutcome,
 };
 use super::safety;
 use super::step_progress;
@@ -535,6 +536,7 @@ pub enum PreparedStepOutcome {
 pub struct BlockDriver<'a> {
     conn: &'a mut Connection,
     supported_piece: u32,
+    #[cfg(any(test, feature = "test-fixtures"))]
     faults: RunnerFaults,
     observed: Vec<ObservedEvent>,
     start_seq: u64,
@@ -543,17 +545,23 @@ pub struct BlockDriver<'a> {
 impl<'a> BlockDriver<'a> {
     /// Creates a production driver using `SUPPORTED_BLOCKS_V1_PIECE` and no injected faults.
     pub fn new(conn: &'a mut Connection) -> Self {
+        Self::with_piece(conn, SUPPORTED_BLOCKS_V1_PIECE)
+    }
+
+    /// Creates a production driver with explicit `supported_piece` and no fault switches (V7).
+    pub fn with_piece(conn: &'a mut Connection, supported_piece: u32) -> Self {
         Self {
             conn,
-            supported_piece: SUPPORTED_BLOCKS_V1_PIECE,
+            supported_piece,
+            #[cfg(any(test, feature = "test-fixtures"))]
             faults: RunnerFaults::none(),
             observed: Vec::new(),
             start_seq: 0,
         }
     }
 
-    /// Creates a driver with explicit `supported_piece` and optional faults (for playback tests
-    /// while `SUPPORTED_BLOCKS_V1_PIECE` remains `0`).
+    /// Creates a driver with explicit `supported_piece` and optional faults (test-only, V7).
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn with_piece_and_faults(
         conn: &'a mut Connection,
         supported_piece: u32,
@@ -568,8 +576,75 @@ impl<'a> BlockDriver<'a> {
         }
     }
 
+    fn make_runner(&mut self) -> BlockRunner<'_> {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            BlockRunner::with_piece_and_faults(self.conn, self.supported_piece, self.faults)
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            BlockRunner::with_piece(self.conn, self.supported_piece)
+        }
+    }
+
+    #[inline]
+    fn fault_skip_late_no_hold(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            self.faults.skip_late_no_hold
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn fault_split_driver_state_write(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            self.faults.split_driver_state_write
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn fault_skip_unshowable_yes_strip(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            self.faults.skip_unshowable_yes_strip
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn fault_send_report_before_persisting_in_flight(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            self.faults.send_report_before_persisting_in_flight
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            false
+        }
+    }
+
     pub fn observed_events(&self) -> &[ObservedEvent] {
         &self.observed
+    }
+
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        self.conn
+    }
+
+    pub(crate) fn into_conn(self) -> &'a mut Connection {
+        self.conn
     }
 
     /// Initializes durable driver state for `block` (or resumes an existing persisted state for
@@ -1718,8 +1793,8 @@ impl<'a> BlockDriver<'a> {
             where_checked_this_session,
             old_ai_confirmed_gone,
         )?;
-        let skip_gate_for_fault =
-            self.faults.skip_late_no_hold && matches!(gate_dec, RestartDecision::WaitForLateNoCard);
+        let skip_gate_for_fault = self.fault_skip_late_no_hold()
+            && matches!(gate_dec, RestartDecision::WaitForLateNoCard);
         if gate_dec != RestartDecision::ContinueRun && !skip_gate_for_fault {
             return Ok(PreparedStepOutcome::Completed(
                 DriverOutcome::BlockedByGate(gate_dec),
@@ -1946,8 +2021,7 @@ impl<'a> BlockDriver<'a> {
         };
 
         let prep = {
-            let mut runner =
-                BlockRunner::with_piece_and_faults(self.conn, self.supported_piece, self.faults);
+            let mut runner = self.make_runner();
             let out = runner.prepare_ai_task_step(
                 &block.run_id,
                 &start_id,
@@ -2260,13 +2334,12 @@ impl<'a> BlockDriver<'a> {
             Self::normalize_ai_step_reply(stage, &prepared.valid_options, reply, chosen_opt);
 
         let reads_refs: Vec<&str> = prepared.reads_owned.iter().map(String::as_str).collect();
-        let split_fault = self.faults.split_driver_state_write;
+        let split_fault = self.fault_split_driver_state_write();
         let mut committed_transition: Option<(PersistedDriverState, TransitionTarget)> = None;
         let mut partial_st_saved: Option<PersistedDriverState> = None;
 
         let step_out = {
-            let mut runner =
-                BlockRunner::with_piece_and_faults(self.conn, self.supported_piece, self.faults);
+            let mut runner = self.make_runner();
             let out = runner.commit_ai_task_reply(
                 &prepared.run_id,
                 &prepared.start_id,
@@ -2553,7 +2626,7 @@ impl<'a> BlockDriver<'a> {
             private_values,
         )?;
         let tracked_files_showable = single_snapshot.all_showable;
-        let work_showable_for_stage = self.faults.skip_unshowable_yes_strip
+        let work_showable_for_stage = self.fault_skip_unshowable_yes_strip()
             || (port.work_is_showable(&block.run_id, stage) && tracked_files_showable);
 
         // M5 + Item 11: check for an already-open matching card BEFORE re-asking Level or the
@@ -2665,8 +2738,7 @@ impl<'a> BlockDriver<'a> {
         }
 
         let gate_blocked = {
-            let mut runner =
-                BlockRunner::with_piece_and_faults(self.conn, self.supported_piece, self.faults);
+            let mut runner = self.make_runner();
             let out = runner.check_pre_step_gate(
                 &block.run_id,
                 &canonical_step,
@@ -2869,29 +2941,38 @@ impl<'a> BlockDriver<'a> {
             .map_err(|e| WorkflowError::invalid(format!("serialize block: {e}")))?;
         let display_json = cleaned_display.to_string();
 
+        let open_card_spec = super::service_ipc::OpenCardSpec {
+            card_id: card_id.clone(),
+            run_id: block.run_id.clone(),
+            card_kind: "flow_question".into(),
+            question_id: qid.clone(),
+            step_id: canonical_step,
+            computer: block.computer.clone(),
+            flow: block.flow.clone(),
+            version: block.version.clone(),
+            reads: reads_owned,
+            tracked_files: tracked_files.to_vec(),
+            work_showable: work_showable_for_stage,
+            offers_tick,
+            buttons,
+            block_json: Some(block_json),
+            card_display_json: Some(display_json),
+        };
+        #[cfg(any(test, feature = "test-fixtures"))]
         super::service_ipc::persist_open_card_on_conn_with_faults(
             self.conn,
-            super::service_ipc::OpenCardSpec {
-                card_id: card_id.clone(),
-                run_id: block.run_id.clone(),
-                card_kind: "flow_question".into(),
-                question_id: qid.clone(),
-                step_id: canonical_step,
-                computer: block.computer.clone(),
-                flow: block.flow.clone(),
-                version: block.version.clone(),
-                reads: reads_owned,
-                tracked_files: tracked_files.to_vec(),
-                work_showable: work_showable_for_stage,
-                offers_tick,
-                buttons,
-                block_json: Some(block_json),
-                card_display_json: Some(display_json),
-            },
+            open_card_spec,
             private_values,
             self.faults,
             now,
             None,
+        )?;
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        super::service_ipc::persist_open_card_on_conn(
+            self.conn,
+            open_card_spec,
+            private_values,
+            now,
         )?;
         Ok(DriverOutcome::WaitingForCard {
             card_id,
@@ -3019,8 +3100,7 @@ impl<'a> BlockDriver<'a> {
             ends_as_done,
         };
         let rep_out = {
-            let mut runner =
-                BlockRunner::with_piece_and_faults(self.conn, self.supported_piece, self.faults);
+            let mut runner = self.make_runner();
             let out =
                 runner.prepare_block_report(&block.run_id, &meta, vec![], private_values, now)?;
             self.observed
@@ -3115,11 +3195,7 @@ impl<'a> BlockDriver<'a> {
         // resume straight to `finish_block_with_result` (never re-running earlier stages).
         if let Some(pending_res) = st.pending_end_result.clone() {
             let gate_blocked = {
-                let mut runner = BlockRunner::with_piece_and_faults(
-                    self.conn,
-                    self.supported_piece,
-                    self.faults,
-                );
+                let mut runner = self.make_runner();
                 let out = runner.check_pre_step_gate(
                     &block.run_id,
                     &st.block_id,
@@ -3146,11 +3222,7 @@ impl<'a> BlockDriver<'a> {
         // Check if this stage invokes a named sub-part (`"part": "<name>"`).
         if let Some(part_name) = stage.get("part").and_then(Value::as_str) {
             let gate_blocked = {
-                let mut runner = BlockRunner::with_piece_and_faults(
-                    self.conn,
-                    self.supported_piece,
-                    self.faults,
-                );
+                let mut runner = self.make_runner();
                 let out = runner.check_pre_step_gate(
                     &block.run_id,
                     &top_frame.stage_id,
@@ -3430,7 +3502,7 @@ impl<'a> BlockDriver<'a> {
                     state_entries: &state_entries,
                 };
 
-                let split_fault = self.faults.split_driver_state_write;
+                let split_fault = self.fault_split_driver_state_write();
                 let chosen_override: std::cell::RefCell<Option<String>> =
                     std::cell::RefCell::new(None);
                 let mut committed_transition: Option<(PersistedDriverState, TransitionTarget)> =
@@ -3481,11 +3553,7 @@ impl<'a> BlockDriver<'a> {
                 }
 
                 let step_out = {
-                    let mut runner = BlockRunner::with_piece_and_faults(
-                        self.conn,
-                        self.supported_piece,
-                        self.faults,
-                    );
+                    let mut runner = self.make_runner();
                     let out = runner.run_ai_task_step_with_tx_hook(
                         &block.run_id,
                         &start_id,
@@ -3710,11 +3778,7 @@ impl<'a> BlockDriver<'a> {
             "ask" => {
                 // Single pre-step gate MUST run BEFORE presenting the card or collecting an answer.
                 let gate_blocked = {
-                    let mut runner = BlockRunner::with_piece_and_faults(
-                        self.conn,
-                        self.supported_piece,
-                        self.faults,
-                    );
+                    let mut runner = self.make_runner();
                     let out = runner.check_pre_step_gate(
                         &block.run_id,
                         &canonical_step,
@@ -3976,13 +4040,9 @@ impl<'a> BlockDriver<'a> {
                 )
                 .map_err(|e| WorkflowError::invalid(format!("serialize shown points: {e}")))?;
                 let is_no_choice = no_opts.iter().any(|n| n == &ans.choice);
-                let split_fault = self.faults.split_driver_state_write;
+                let split_fault = self.fault_split_driver_state_write();
                 let ask_out = {
-                    let mut runner = BlockRunner::with_piece_and_faults(
-                        self.conn,
-                        self.supported_piece,
-                        self.faults,
-                    );
+                    let mut runner = self.make_runner();
                     let out = runner.run_ask_step_with_tx_hook(
                         &card,
                         &no_opts,
@@ -4165,11 +4225,7 @@ impl<'a> BlockDriver<'a> {
             "look" => {
                 // Single pre-step gate check before local look.
                 let gate_blocked = {
-                    let mut runner = BlockRunner::with_piece_and_faults(
-                        self.conn,
-                        self.supported_piece,
-                        self.faults,
-                    );
+                    let mut runner = self.make_runner();
                     let out = runner.check_pre_step_gate(
                         &block.run_id,
                         &canonical_step,
@@ -4218,7 +4274,7 @@ impl<'a> BlockDriver<'a> {
                     stage,
                     &opt,
                 )?;
-                let split_fault = self.faults.split_driver_state_write;
+                let split_fault = self.fault_split_driver_state_write();
                 global_run_locks().with_lock(&block.run_id, || -> Result<()> {
                     let tx = self
                         .conn
@@ -4256,11 +4312,7 @@ impl<'a> BlockDriver<'a> {
             "record" => {
                 // Single pre-step gate check before local record.
                 let gate_blocked = {
-                    let mut runner = BlockRunner::with_piece_and_faults(
-                        self.conn,
-                        self.supported_piece,
-                        self.faults,
-                    );
+                    let mut runner = self.make_runner();
                     let out = runner.check_pre_step_gate(
                         &block.run_id,
                         &canonical_step,
@@ -4329,7 +4381,7 @@ impl<'a> BlockDriver<'a> {
                     stage,
                     &opt,
                 )?;
-                let split_fault = self.faults.split_driver_state_write;
+                let split_fault = self.fault_split_driver_state_write();
                 global_run_locks().with_lock(&block.run_id, || -> Result<()> {
                     let tx = self
                         .conn
@@ -4535,7 +4587,7 @@ impl<'a> BlockDriver<'a> {
     where
         F: FnOnce(&str) -> ReportTransportReply,
     {
-        if self.faults.send_report_before_persisting_in_flight {
+        if self.fault_send_report_before_persisting_in_flight() {
             let st = super::one_move::load_state(self.conn, run_id)?;
             let Some(payload) = st.pending_report else {
                 return Ok(ReportSendOutcome::NothingToSend);

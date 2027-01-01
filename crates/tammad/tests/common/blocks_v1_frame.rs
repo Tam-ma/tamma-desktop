@@ -312,15 +312,10 @@ impl BlocksV1TestFrame {
                 credential: None,
             })
             .unwrap();
-        self.record_passed_trial("claudeAgent", "claude 2.1.358");
-    }
-
-    #[cfg(unix)]
-    pub fn record_passed_trial(&self, program: &str, version: &str) {
-        let wf = self.workflows();
-        let conn = rusqlite::Connection::open(wf.blocks_v1_db_path()).unwrap();
-        pre_start::record_program_trial(&conn, program, version, true, "2026-12-31T00:00:00Z")
-            .unwrap();
+        tammad::blocks_v1_executor::ensure_verified_program_trials_recorded(
+            &self.workflows(),
+            &self.providers(),
+        );
     }
 
     #[cfg(unix)]

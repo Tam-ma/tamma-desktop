@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,7 +30,9 @@ use tamma_workflows::blocks_v1::driver::{DriverOutcome, DriverPort, ServerBlock}
 use tamma_workflows::blocks_v1::one_move::{self, OutboundAction};
 use tamma_workflows::blocks_v1::pre_start::PreStartInput;
 use tamma_workflows::blocks_v1::restart_recovery::RestartDecision;
-use tamma_workflows::blocks_v1::runner::{AiStepReply, RunnerFaults};
+use tamma_workflows::blocks_v1::runner::AiStepReply;
+#[cfg(any(test, feature = "test-fixtures"))]
+use tamma_workflows::blocks_v1::runner::RunnerFaults;
 use tamma_workflows::blocks_v1::safety;
 use tamma_workflows::blocks_v1::service_ipc::{
     compute_live_work_snapshot_readonly, PersistedRunExpectation, PreparedBlockStep,
@@ -600,6 +603,7 @@ pub struct BlocksV1RunLoop {
     wf: Arc<Workflows>,
     client: BlocksV1Client,
     supported_piece: u32,
+    #[cfg(any(test, feature = "test-fixtures"))]
     faults: RunnerFaults,
     process_control: Arc<dyn ProcessControl>,
     run_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -639,14 +643,29 @@ impl BlocksV1RunLoop {
         Self::with_piece(wf, client, SUPPORTED_BLOCKS_V1_PIECE)
     }
 
-    /// Constructor with explicit `supported_piece` (used by tests while production
-    /// `SUPPORTED_BLOCKS_V1_PIECE` stays `0`).
+    /// Constructor with explicit `supported_piece` and no fault switches (V7).
     pub fn with_piece(wf: Arc<Workflows>, client: BlocksV1Client, supported_piece: u32) -> Self {
-        Self::with_piece_and_faults(wf, client, supported_piece, RunnerFaults::none())
+        Self {
+            wf,
+            client,
+            supported_piece,
+            #[cfg(any(test, feature = "test-fixtures"))]
+            faults: RunnerFaults::none(),
+            process_control: Arc::new(OsProcesses),
+            run_locks: Mutex::new(HashMap::new()),
+            where_checked_runs: Mutex::new(HashSet::new()),
+            active_cancels: Arc::new(Mutex::new(HashMap::new())),
+            waiting_reasons: Mutex::new(HashMap::new()),
+            retry_not_before: Mutex::new(HashMap::new()),
+            ai_concurrency: Arc::new(tokio::sync::Semaphore::new(4)),
+            run_pictures: Mutex::new(HashMap::new()),
+            active_account_id: Mutex::new(None),
+        }
     }
 
-    /// Constructor with explicit `supported_piece` and test-only [`RunnerFaults`] for rule-removal
-    /// mutation verification (T4).
+    /// Test-only constructor with explicit `supported_piece` and [`RunnerFaults`] for rule-removal
+    /// mutation verification (T4, V7).
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn with_piece_and_faults(
         wf: Arc<Workflows>,
         client: BlocksV1Client,
@@ -656,7 +675,9 @@ impl BlocksV1RunLoop {
         Self::with_process_control(wf, client, supported_piece, faults, Arc::new(OsProcesses))
     }
 
-    /// Constructor accepting an explicit [`ProcessControl`] for deterministic U4 restart tests.
+    /// Test-only constructor accepting an explicit [`ProcessControl`] and [`RunnerFaults`] for
+    /// deterministic U4 restart tests (V7).
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn with_process_control(
         wf: Arc<Workflows>,
         client: BlocksV1Client,
@@ -678,6 +699,30 @@ impl BlocksV1RunLoop {
             ai_concurrency: Arc::new(tokio::sync::Semaphore::new(4)),
             run_pictures: Mutex::new(HashMap::new()),
             active_account_id: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    fn fault_skip_late_no_hold(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            self.faults.skip_late_no_hold
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn fault_skip_where_check_after_restart(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            self.faults.skip_where_check_after_restart
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            false
         }
     }
 
@@ -1286,7 +1331,7 @@ impl BlocksV1RunLoop {
         if !matches!(
             initial_outbound,
             OutboundAction::SendEnd | OutboundAction::SendStoppedReport
-        ) && !self.faults.skip_late_no_hold
+        ) && !self.fault_skip_late_no_hold()
         {
             if let Some(open_cid) = self
                 .wf
@@ -1302,7 +1347,7 @@ impl BlocksV1RunLoop {
         // 1. After a restart (fresh `BlocksV1RunLoop` instance), ALWAYS check `where` first,
         // passing any saved pending report so counter resets from an already-accepted report are
         // validated and applied identically to 409 recovery (U5).
-        if !self.is_where_checked(run_id) && !self.faults.skip_where_check_after_restart {
+        if !self.is_where_checked(run_id) && !self.fault_skip_where_check_after_restart() {
             let (expected_seat, _) = match self.expected_seat_for_run(run_id) {
                 Ok(c) => c,
                 Err(outcome) => return Ok(outcome),
@@ -1480,7 +1525,7 @@ impl BlocksV1RunLoop {
         if !matches!(
             outbound,
             OutboundAction::SendEnd | OutboundAction::SendStoppedReport
-        ) && !self.faults.skip_late_no_hold
+        ) && !self.fault_skip_late_no_hold()
         {
             if let Some(open_cid) = self
                 .wf
@@ -1540,7 +1585,7 @@ impl BlocksV1RunLoop {
                 }
             }
             OutboundAction::HoldForLateNoCard => {
-                if !self.faults.skip_late_no_hold {
+                if !self.fault_skip_late_no_hold() {
                     return Ok(LoopTickOutcome::WaitingForCard { card_id: None });
                 }
             }
@@ -1864,6 +1909,7 @@ impl BlocksV1RunLoop {
                     tracked_after.push(p.clone());
                 }
             }
+            #[cfg(any(test, feature = "test-fixtures"))]
             let (finish_outcome, finish_card_id) = self
                 .wf
                 .blocks_v1_finish_ai_step_with_faults(
@@ -1875,6 +1921,19 @@ impl BlocksV1RunLoop {
                     &tracked_after,
                     self.supported_piece,
                     self.faults,
+                )
+                .map_err(|e| e.message)?;
+            #[cfg(not(any(test, feature = "test-fixtures")))]
+            let (finish_outcome, finish_card_id) = self
+                .wf
+                .blocks_v1_finish_ai_step(
+                    &block,
+                    &held.prepared,
+                    held.reply,
+                    held.chosen_opt,
+                    held.author_record,
+                    &tracked_after,
+                    self.supported_piece,
                 )
                 .map_err(|e| e.message)?;
             if !matches!(
@@ -1919,7 +1978,8 @@ impl BlocksV1RunLoop {
                 run_id: run_id.to_owned(),
             };
 
-            match self
+            #[cfg(any(test, feature = "test-fixtures"))]
+            let prep_res = self
                 .wf
                 .blocks_v1_prepare_step_with_faults(
                     &block,
@@ -1930,8 +1990,20 @@ impl BlocksV1RunLoop {
                     true,
                     effective_old_ai_gone,
                 )
-                .map_err(|e| e.message)?
-            {
+                .map_err(|e| e.message)?;
+            #[cfg(not(any(test, feature = "test-fixtures")))]
+            let prep_res = self
+                .wf
+                .blocks_v1_prepare_step(
+                    &block,
+                    port,
+                    &tracked,
+                    self.supported_piece,
+                    true,
+                    effective_old_ai_gone,
+                )
+                .map_err(|e| e.message)?;
+            match prep_res {
                 PreparedBlockStep::Completed(out, cid) => (out, cid),
                 PreparedBlockStep::RunAi(prepared) => {
                     // Snapshot which tracked files exist on disk BEFORE the AI runs so any file
@@ -1950,9 +2022,10 @@ impl BlocksV1RunLoop {
                         .map_err(|e| e.message)?;
                     let stopped_before_launch = cancel.is_cancelled()
                         || move_before_launch.stopped_by_person
-                        || (move_before_launch.late_no_hold && !self.faults.skip_late_no_hold);
+                        || (move_before_launch.late_no_hold && !self.fault_skip_late_no_hold());
 
                     let spawned_pid: Arc<Mutex<Option<(u32, u64)>>> = Arc::new(Mutex::new(None));
+                    let pid_save_failed = Arc::new(AtomicBool::new(false));
                     let (reply, chosen_opt, author_record, worker_process_still_alive) =
                         if stopped_before_launch {
                             (
@@ -1976,20 +2049,34 @@ impl BlocksV1RunLoop {
                             let wf_for_pid = self.wf.clone();
                             let start_id_for_pid = prepared.start_id.clone();
                             let spawned_pid_cb = spawned_pid.clone();
+                            let pid_save_failed_cb = pid_save_failed.clone();
                             let stage_for_ai = prepared.cleaned_stage.clone();
                             let brief_for_ai = prepared.scrubbed_brief.clone();
                             let reads_for_ai = prepared.review_reads.clone();
                             let cancel_for_ai = cancel.clone();
+                            let cancel_for_pid = cancel.clone();
                             match tokio::task::spawn_blocking(move || {
                                 let on_pid: Arc<dyn Fn(u32, u64) + Send + Sync> =
                                     Arc::new(move |pid: u32, start_time: u64| {
                                         *spawned_pid_cb.lock().unwrap_or_else(|p| p.into_inner()) =
                                             Some((pid, start_time));
-                                        let _ = wf_for_pid.blocks_v1_record_ai_start_process(
-                                            &start_id_for_pid,
-                                            pid,
-                                            start_time,
-                                        );
+                                        // W10: if saving the process record fails, stop the AI
+                                        // immediately so the step counts as not started.
+                                        if let Err(err) = wf_for_pid
+                                            .blocks_v1_record_ai_start_process(
+                                                &start_id_for_pid,
+                                                pid,
+                                                start_time,
+                                            )
+                                        {
+                                            tracing::warn!(
+                                                start_id = %start_id_for_pid,
+                                                error = %err.message,
+                                                "blocks.v1 failed to persist AI process record; stopping AI"
+                                            );
+                                            pid_save_failed_cb.store(true, Ordering::SeqCst);
+                                            cancel_for_pid.cancel();
+                                        }
                                     });
                                 let mut exec = exec_arc.lock().unwrap_or_else(|p| p.into_inner());
                                 let (r, opt) = exec.run_task_cancellable(
@@ -2013,7 +2100,7 @@ impl BlocksV1RunLoop {
                                     if let Some((pid, start_time)) =
                                         *spawned_pid.lock().unwrap_or_else(|p| p.into_inner())
                                     {
-                                        if pid != std::process::id() {
+                                        if pid > 0 && pid != std::process::id() {
                                             let needs_kill = !self
                                                 .process_control
                                                 .seen(pid)
@@ -2097,6 +2184,65 @@ impl BlocksV1RunLoop {
                             }
                         };
 
+                    // W10: if persisting `(pid, start_time)` failed, stop any spawned AI process
+                    // group and treat the step as NOT started (do not accept output or consume a
+                    // try). Close the start row only when the process group is confirmed gone.
+                    if pid_save_failed.load(Ordering::SeqCst) {
+                        cancel.cancel();
+                        let mut still_alive = false;
+                        if let Some((pid, start_time)) =
+                            *spawned_pid.lock().unwrap_or_else(|p| p.into_inner())
+                        {
+                            if pid > 0 && pid != std::process::id() {
+                                let needs_kill =
+                                    !self.process_control.seen(pid).gone_for(start_time)
+                                        || self.process_control.group_alive(pid) == Some(true);
+                                if needs_kill {
+                                    if self.process_control.group_started_since(pid, start_time)
+                                        != Some(false)
+                                    {
+                                        let _ =
+                                            self.process_control.signal_group(pid, Signal::Term);
+                                        if !self
+                                            .process_control
+                                            .wait_group_gone(pid, Duration::from_millis(500))
+                                        {
+                                            let _ = self
+                                                .process_control
+                                                .signal_group(pid, Signal::Kill);
+                                            let _ = self
+                                                .process_control
+                                                .wait_group_gone(pid, Duration::from_secs(2));
+                                        }
+                                    }
+                                    if !self.process_control.seen(pid).gone_for(start_time) {
+                                        let _ = self.process_control.signal(
+                                            Target { pid, group: false },
+                                            start_time,
+                                            Signal::Kill,
+                                        );
+                                        let _ = self.process_control.wait_gone(
+                                            pid,
+                                            start_time,
+                                            Duration::from_secs(2),
+                                        );
+                                    }
+                                }
+                                #[cfg(unix)]
+                                let group_not_confirmed_gone =
+                                    self.process_control.group_alive(pid) != Some(false);
+                                #[cfg(not(unix))]
+                                let group_not_confirmed_gone = false;
+                                still_alive = !self.process_control.seen(pid).gone_for(start_time)
+                                    || group_not_confirmed_gone;
+                            }
+                        }
+                        if !still_alive {
+                            let _ = self.wf.blocks_v1_mark_ai_start_finished(&prepared.start_id);
+                        }
+                        return Ok(LoopTickOutcome::WaitingForCard { card_id: None });
+                    }
+
                     // CC12: if the crashed worker's AI process group could not be confirmed gone,
                     // leave the AI start open so `old_ai_running` blocks any next try.
                     if worker_process_still_alive {
@@ -2115,14 +2261,11 @@ impl BlocksV1RunLoop {
                                 author_record: author_record.clone(),
                                 existing_before: existing_before.clone(),
                             };
-                        if self
-                            .wf
-                            .blocks_v1_save_held_ai_result_if_held(
-                                run_id,
-                                &held_candidate,
-                                self.faults.skip_late_no_hold,
-                            )
-                            .map_err(|e| e.message)?
+                        if !self.fault_skip_late_no_hold()
+                            && self
+                                .wf
+                                .blocks_v1_save_held_ai_result_if_held(run_id, &held_candidate)
+                                .map_err(|e| e.message)?
                         {
                             let open_cid = self
                                 .wf
@@ -2142,6 +2285,7 @@ impl BlocksV1RunLoop {
 
                     // Phase 3 (U2): re-acquire SQLite briefly to verify no stop/withdrawal/message/
                     // block move occurred while the AI ran, and commit the result atomically.
+                    #[cfg(any(test, feature = "test-fixtures"))]
                     let (finish_outcome, finish_card_id) = self
                         .wf
                         .blocks_v1_finish_ai_step_with_faults(
@@ -2153,6 +2297,19 @@ impl BlocksV1RunLoop {
                             &tracked_after,
                             self.supported_piece,
                             self.faults,
+                        )
+                        .map_err(|e| e.message)?;
+                    #[cfg(not(any(test, feature = "test-fixtures")))]
+                    let (finish_outcome, finish_card_id) = self
+                        .wf
+                        .blocks_v1_finish_ai_step(
+                            &block,
+                            &prepared,
+                            reply,
+                            chosen_opt,
+                            author_record,
+                            &tracked_after,
+                            self.supported_piece,
                         )
                         .map_err(|e| e.message)?;
 
