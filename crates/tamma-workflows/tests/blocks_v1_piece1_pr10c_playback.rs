@@ -5,7 +5,6 @@
 //! mutation proofs, and end-to-end R4–R8 integration tests.
 #![allow(clippy::disallowed_types, clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
@@ -1262,42 +1261,61 @@ fn play_five_file_case(
     }
 }
 
-#[test]
-fn piece1_pr10c_first_five_files_honest_case_by_case_playback() {
+fn play_one_fixture_file(file: &str) {
+    assert!(
+        FIVE_FILES.contains(&file),
+        "fixture file {file} must be listed in FIVE_FILES"
+    );
     let dir = fixtures_messages_dir();
-    let mut played_by_file: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    let mut not_played_by_file: BTreeMap<&str, Vec<(String, &'static str)>> = BTreeMap::new();
+    let raw = std::fs::read_to_string(dir.join(file)).unwrap();
+    let doc: Value = serde_json::from_str(&raw).unwrap();
+    let cases = doc["cases"].as_array().unwrap();
+    let mut played = 0usize;
+    let mut not_played = 0usize;
 
-    for &file in FIVE_FILES {
-        let raw = std::fs::read_to_string(dir.join(file)).unwrap();
-        let doc: Value = serde_json::from_str(&raw).unwrap();
-        let cases = doc["cases"].as_array().unwrap();
-        for case in cases {
-            let name = case["name"].as_str().unwrap_or("<unnamed>").to_owned();
-            match play_five_file_case(file, case, RuleMutation::None)
-                .unwrap_or_else(|e| panic!("{file} / `{name}` failed: {e}"))
-            {
-                CaseDisposition::Played => {
-                    played_by_file.entry(file).or_default().push(name);
-                }
-                CaseDisposition::NotPlayed { reason } => {
-                    not_played_by_file
-                        .entry(file)
-                        .or_default()
-                        .push((name, reason));
-                }
+    for case in cases {
+        let name = case["name"].as_str().unwrap_or("<unnamed>").to_owned();
+        match play_five_file_case(file, case, RuleMutation::None)
+            .unwrap_or_else(|e| panic!("{file} / `{name}` failed: {e}"))
+        {
+            CaseDisposition::Played => {
+                played += 1;
+            }
+            CaseDisposition::NotPlayed { .. } => {
+                not_played += 1;
             }
         }
     }
 
-    for &file in FIVE_FILES {
-        let played = played_by_file.get(file).map(Vec::len).unwrap_or(0);
-        let not_played = not_played_by_file.get(file).map(Vec::len).unwrap_or(0);
-        assert!(
-            played >= 4,
-            "expected at least 4 genuinely played cases in {file}, got {played} (not_played: {not_played})"
-        );
-    }
+    assert!(
+        played >= 4,
+        "expected at least 4 genuinely played cases in {file}, got {played} (not_played: {not_played})"
+    );
+}
+
+#[test]
+fn piece1_pr10c_playback_one_move() {
+    play_one_fixture_file("one-move.json");
+}
+
+#[test]
+fn piece1_pr10c_playback_open_points() {
+    play_one_fixture_file("open-points.json");
+}
+
+#[test]
+fn piece1_pr10c_playback_step_broke_off() {
+    play_one_fixture_file("step-broke-off.json");
+}
+
+#[test]
+fn piece1_pr10c_playback_yes_to_what_was_shown() {
+    play_one_fixture_file("yes-to-what-was-shown.json");
+}
+
+#[test]
+fn piece1_pr10c_playback_after_a_restart() {
+    play_one_fixture_file("after-a-restart.json");
 }
 
 #[test]

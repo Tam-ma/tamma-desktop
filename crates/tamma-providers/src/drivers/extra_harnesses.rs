@@ -2887,7 +2887,7 @@ mod tests {
                     driver: "opencode".into(),
                     config: Some(json!({
                         "transport": "serve_bridge",
-                        "bridge_command": "/bin/true",
+                        "bridge_command": dir.path().join("bridge"),
                     })),
                     ..crate::registry::InstanceSpec::default()
                 },
