@@ -28,6 +28,17 @@ use tamma_providers::chains::ChainEntry;
 #[cfg(unix)]
 use tamma_providers::hub::{RoleRanking, RolesSetSpec};
 
+#[cfg(unix)]
+fn chain_entry(instance_id: &str, model: &str) -> ChainEntry {
+    ChainEntry {
+        instance_id: instance_id.to_owned(),
+        model: model.to_owned(),
+        tier: None,
+        allow_roles: Vec::new(),
+        deny_roles: Vec::new(),
+    }
+}
+
 #[test]
 fn bb1_bb2_bb12_structural_hub_result_classification() {
     let opts = vec!["done".to_owned()];
@@ -288,20 +299,22 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
     frame
         .providers()
         .set_roles(RolesSetSpec {
-            project_id: None,
             roles: vec![
                 RoleRanking {
                     role: "developer".to_owned(),
                     entries: vec![
-                        ChainEntry::model("acct-1", "claude-opus-4-6"),
-                        ChainEntry::model("acct-2", "claude-sonnet-4-6"),
+                        chain_entry("acct-1", "claude-opus-4-6"),
+                        chain_entry("acct-2", "claude-sonnet-4-6"),
                     ],
+                    rules: None,
                 },
                 RoleRanking {
                     role: "reviewer".to_owned(),
-                    entries: vec![ChainEntry::model("acct-2", "claude-sonnet-4-6")],
+                    entries: vec![chain_entry("acct-2", "claude-sonnet-4-6")],
+                    rules: None,
                 },
             ],
+            expected_revision: None,
         })
         .unwrap();
 
@@ -554,14 +567,15 @@ sys.exit(1)
     frame
         .providers()
         .set_roles(RolesSetSpec {
-            project_id: None,
             roles: vec![RoleRanking {
                 role: "developer".to_owned(),
                 entries: vec![
-                    ChainEntry::model("acct-a", "claude-opus-4-6"),
-                    ChainEntry::model("acct-b", "claude-sonnet-4-6"),
+                    chain_entry("acct-a", "claude-opus-4-6"),
+                    chain_entry("acct-b", "claude-sonnet-4-6"),
                 ],
+                rules: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
 
