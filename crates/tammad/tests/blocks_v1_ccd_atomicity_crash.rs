@@ -10,15 +10,16 @@
 //! - CC12: after a worker crash, any spawned process group is terminated before the next try
 //!   begins.
 
-mod common;
+#[cfg(unix)]
+#[path = "common/blocks_v1_frame.rs"]
+mod blocks_v1_frame;
 
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[cfg(unix)]
-use common::blocks_v1_frame::{
-    self, make_threat_model_block, BlocksV1TestFrame, RecordedHttpRequest,
-};
+use blocks_v1_frame::{make_threat_model_block, BlocksV1TestFrame, RecordedHttpRequest};
 use serde_json::{json, Value};
 use tamma_brain_client::blocks_v1::{BlocksV1Client, RunsStartRequest};
 use tamma_brain_client::HttpSettings;
@@ -31,6 +32,14 @@ use tammad::blocks_v1_loop::{BlocksV1RunLoop, DaemonDriverPort, LoopTickOutcome,
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(unix)]
 use tokio_util::sync::CancellationToken;
+
+fn open_wf(dir: &Path) -> Arc<Workflows> {
+    let cfg = WorkflowsConfig::new(
+        dir.to_path_buf(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    Arc::new(Workflows::open(cfg, Arc::new(|_| {})).unwrap())
+}
 
 async fn spawn_single_task_server(run_id: &str) -> String {
     let start_resp = json!({
@@ -140,13 +149,7 @@ impl StepExecutor for SecretPanickingExecutor {
 #[tokio::test]
 async fn cc10_worker_panic_shows_only_fixed_sentence_without_raw_panic_details() {
     let tmp = tempfile::tempdir().unwrap();
-    let wf = Arc::new(
-        Workflows::open(WorkflowsConfig {
-            state_dir: tmp.path().to_path_buf(),
-            ..WorkflowsConfig::default()
-        })
-        .unwrap(),
-    );
+    let wf = open_wf(tmp.path());
     let run_id = "run-cc10-fixed-crash-sentence";
     let base_url = spawn_single_task_server(run_id).await;
     let client = BlocksV1Client::with_http_settings(
@@ -536,13 +539,7 @@ async fn cc12_worker_panic_terminates_process_group_before_next_try() {
     use tamma_workflows::processes::{OsProcesses, ProcessControl};
 
     let tmp = tempfile::tempdir().unwrap();
-    let wf = Arc::new(
-        Workflows::open(WorkflowsConfig {
-            state_dir: tmp.path().to_path_buf(),
-            ..WorkflowsConfig::default()
-        })
-        .unwrap(),
-    );
+    let wf = open_wf(tmp.path());
     let run_id = "run-cc12-pgrp-kill";
     let base_url = spawn_single_task_server(run_id).await;
     let client = BlocksV1Client::with_http_settings(
