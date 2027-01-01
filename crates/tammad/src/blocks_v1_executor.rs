@@ -344,9 +344,7 @@ fn grep_glob_could_match_secret(glob: &str) -> bool {
     // single shared closed list.
     if let Some(ext_idx) = lower.rfind('.') {
         let ext = &lower[ext_idx..];
-        if SECRET_EXTENSIONS.iter().any(|e| *e == ext)
-            || SECRET_EXACT_NAMES.iter().any(|n| n.ends_with(ext))
-        {
+        if SECRET_EXTENSIONS.contains(&ext) || SECRET_EXACT_NAMES.iter().any(|n| n.ends_with(ext)) {
             return true;
         }
     }
