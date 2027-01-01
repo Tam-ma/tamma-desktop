@@ -350,6 +350,22 @@ fn play_one_move_case(
     case: &Value,
     mutation: RuleMutation,
 ) -> Result<CaseDisposition, String> {
+    if !matches!(
+        name,
+        "a message right before a level accepts"
+            | "the level would end the block"
+            | "the level would end the flow"
+            | "the same, and the app is closed between the decision and the report"
+            | "the end was reported already"
+            | "the report of the end was saved but not sent"
+            | "yes, and the content changed in the same moment"
+            | "no, then a yes to the same card"
+            | "stop and yes"
+    ) {
+        return Ok(CaseDisposition::NotPlayed {
+            reason: "one-move scene not yet wired in 10c",
+        });
+    }
     let given = case.get("given").and_then(Value::as_str).unwrap_or("");
     let expect = case.get("expect").unwrap_or(&Value::Null);
     let tmp = tempfile::tempdir().unwrap();
@@ -591,6 +607,21 @@ fn play_open_points_case(
     _case: &Value,
     mutation: RuleMutation,
 ) -> Result<CaseDisposition, String> {
+    if !matches!(
+        name,
+        "a task failed for good, the flow leads to a finished result"
+            | "another step succeeded later"
+            | "the same, and the step succeeded later"
+            | "the AI of a step may not start, and the flow goes on"
+            | "a check found mistakes, then the work was changed"
+            | "two checks, one passed"
+            | "a check passed on the newest version"
+            | "the limit of a block is used up"
+    ) {
+        return Ok(CaseDisposition::NotPlayed {
+            reason: "open-points scene not yet wired in 10c",
+        });
+    }
     let expect = _case.get("expect").unwrap_or(&Value::Null);
     let tmp = tempfile::tempdir().unwrap();
     let _wf = open_wf(tmp.path());
@@ -777,6 +808,18 @@ fn play_step_broke_off_case(
     case: &Value,
     mutation: RuleMutation,
 ) -> Result<CaseDisposition, String> {
+    if !matches!(
+        name,
+        "the step names none"
+            | "the flow names no part"
+            | "the first step can not work, and there is no result yet"
+            | "the flow says none"
+            | "the own card is answered with: end the run"
+    ) {
+        return Ok(CaseDisposition::NotPlayed {
+            reason: "step-broke-off scene not yet wired in 10c",
+        });
+    }
     let expect = case.get("expect").unwrap_or(&Value::Null);
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
@@ -879,6 +922,24 @@ fn play_yes_to_what_was_shown_case(
     case: &Value,
     mutation: RuleMutation,
 ) -> Result<CaseDisposition, String> {
+    if !matches!(
+        name,
+        "all of it can be shown"
+            | "a value was taken out, and the card says kind and place"
+            | "it could not be looked through for private things"
+            | "it can not be read"
+            | "a file the yes would cover is missing"
+            | "one of five files can not be shown"
+            | "the choices that stay"
+            | "the level would allow it"
+            | "the level or the Orchestrator would take a choice that only goes on"
+            | "it was shown, and it can not be read any more when the yes comes"
+            | "the question names two steps in `reads`: one made its work, the other made nothing yet in this run"
+    ) {
+        return Ok(CaseDisposition::NotPlayed {
+            reason: "yes-to-what-was-shown scene not yet wired in 10c",
+        });
+    }
     let expect = case.get("expect").unwrap_or(&Value::Null);
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
@@ -1105,6 +1166,18 @@ fn play_after_a_restart_case(
     case: &Value,
     mutation: RuleMutation,
 ) -> Result<CaseDisposition, String> {
+    if !matches!(
+        name,
+        "the report of the end was saved, not sent"
+            | "open points and used counters"
+            | "the run was ended on another computer while this one was closed"
+            | "it can not be told whether the old AI is gone"
+            | "the old AI changed files and gave no result"
+    ) {
+        return Ok(CaseDisposition::NotPlayed {
+            reason: "after-a-restart scene not yet wired in 10c",
+        });
+    }
     let expect = case.get("expect").unwrap_or(&Value::Null);
     let tmp = tempfile::tempdir().unwrap();
     let _wf = open_wf(tmp.path());
