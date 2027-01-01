@@ -452,6 +452,12 @@ impl DynamicRequestAuth for MockDynamicAuth {
             Some((format!("seat-tok-{n}"), format!("dpop-{method}-{path}-{n}")))
         })
     }
+
+    fn signed_in_identity(&self) -> Option<String> {
+        self.signed_in
+            .load(Ordering::SeqCst)
+            .then(|| "mock-u7-acct".to_owned())
+    }
 }
 
 /// U7: Dynamic per-request auth sends fresh `Authorization: Bearer` and `x-tamma-dpop` headers

@@ -3318,7 +3318,14 @@ impl Workflows {
                 // also allows `"end_the_run"` to acknowledge and close the card.
                 let is_broken_form_ack = saved_card.card_kind == "broken_form_ended"
                     && app_action_preview == Some(AppCardAction::EndTheRun);
+                let is_refused_end_ack = saved_card.card_kind == "run_refused"
+                    && app_action_preview == Some(AppCardAction::EndTheRun)
+                    && serde_json::from_str::<Value>(&saved_card.card_display_json)
+                        .ok()
+                        .and_then(|v| v.get("end_refused").and_then(Value::as_bool))
+                        .unwrap_or(false);
                 let is_terminal = !is_broken_form_ack
+                    && !is_refused_end_ack
                     && (matches!(local_state, None | Some(LocalRunState::Ended))
                         || move_state.stopped_by_person
                         || move_state.late_no_stop_pressed);
@@ -3393,7 +3400,7 @@ impl Workflows {
                                 || load_run_expectation(&tx, &saved_card.run_id)?
                                     .and_then(|e| e.current_block_json)
                                     .is_some();
-                            if !has_block || saved_card.card_kind == "run_refused" {
+                            if !has_block || is_refused_end_ack {
                                 let _ = promote_report_messages_in_tx(
                                     &tx, &mut st, true, &privs, &now,
                                 )?;
@@ -5045,6 +5052,72 @@ impl Workflows {
         })
     }
 
+    /// Persists a `run_refused` card specifically for a refused `POST /v1/runs/end` (BB5),
+    /// tagging `"end_refused": true` and offering ONLY `"end_the_run"` so the person's explicit
+    /// click can end the run locally while ordinary report refusals still require `/end`.
+    pub fn blocks_v1_record_end_refused_card(
+        &self,
+        run_id: &str,
+        computer: &str,
+        flow: &str,
+        version: &str,
+        reason: &str,
+        block_json: Option<String>,
+    ) -> Result<String> {
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            let cleaned_reason = safety::scan_and_clean(reason, &privs)
+                .map(|c| c.text)
+                .unwrap_or_else(|_| {
+                    "The server refused to end this run. The server may not know the run ended here."
+                        .to_owned()
+                });
+            if restart_recovery::get_local_run_state(conn, run_id)?.is_none() {
+                restart_recovery::upsert_local_run(conn, run_id, LocalRunState::Open, &now)?;
+            }
+            let card_id = format!("app:{run_id}:run_refused:{}", uuid::Uuid::new_v4());
+            let display = json!({
+                "card_kind": "run_refused",
+                "title": "Run end refused",
+                "status_line": cleaned_reason,
+                "reason": cleaned_reason,
+                "end_refused": true,
+                "buttons": [{
+                    "id": "end_the_run",
+                    "label": "End the run",
+                    "app_word": "End the run",
+                    "is_yes": false,
+                    "is_no": true,
+                    "takes_words": "none"
+                }]
+            });
+            persist_open_card_on_conn(
+                conn,
+                OpenCardSpec {
+                    card_id: card_id.clone(),
+                    run_id: run_id.to_owned(),
+                    card_kind: "run_refused".to_owned(),
+                    question_id: "run_refused".to_owned(),
+                    step_id: "run".to_owned(),
+                    computer: computer.to_owned(),
+                    flow: flow.to_owned(),
+                    version: version.to_owned(),
+                    reads: Vec::new(),
+                    tracked_files: Vec::new(),
+                    work_showable: true,
+                    offers_tick: false,
+                    buttons: Vec::new(),
+                    block_json,
+                    card_display_json: Some(display.to_string()),
+                },
+                &privs,
+                &now,
+            )?;
+            Ok(card_id)
+        })
+    }
+
     /// Persists a visible `run_refused` card so server/step refusals are never silent (U8).
     pub fn blocks_v1_record_refusal_card(
         &self,
@@ -5277,9 +5350,13 @@ impl Workflows {
         self.read(|conn| {
             let row = conn
                 .query_row(
-                    "SELECT work_key, flow, run_id, request_json
-                     FROM blocks_v1_sent_starts
-                     WHERE work_key = ?1 AND flow = ?2 AND account_id = ?3 AND cleared = 0",
+                    "SELECT s.work_key, s.flow, s.run_id, s.request_json
+                     FROM blocks_v1_sent_starts s
+                     WHERE s.work_key = ?1 AND s.flow = ?2 AND s.account_id = ?3 AND s.cleared = 0
+                       AND NOT EXISTS (
+                           SELECT 1 FROM blocks_v1_run_expectations e
+                           WHERE e.run_id = s.run_id AND e.current_block_json IS NOT NULL
+                       )",
                     params![work_key, flow, acct],
                     |r| {
                         Ok(restart_recovery::PendingSentStart {

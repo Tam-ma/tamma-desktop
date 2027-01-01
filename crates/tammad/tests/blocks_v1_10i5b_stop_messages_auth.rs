@@ -325,8 +325,7 @@ async fn bb8_multiple_messages_during_report_promoted_on_refusal_and_draft_shown
         .unwrap();
     {
         let conn = rusqlite::Connection::open(frame.workflows().blocks_v1_db_path()).unwrap();
-        let wishes =
-            tamma_workflows::blocks_v1::open_wish::list_open_wishes(&conn, run_id_1).unwrap();
+        let wishes = tamma_workflows::blocks_v1::open_wish::list_wishes(&conn, run_id_1).unwrap();
         let texts: Vec<&str> = wishes.iter().map(|w| w.words.as_str()).collect();
         assert!(
             texts.contains(&"First report-time note") && texts.contains(&"Second report-time note"),

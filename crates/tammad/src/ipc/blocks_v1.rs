@@ -42,9 +42,16 @@ impl DynamicRequestAuth for BrainDynamicAuth {
                 return None;
             }
             let bearer = self.0.seat_bearer().await.ok()?;
+            // Verify the returned bearer token's own subject matches both the live identity and
+            // `expected_account` so even an A->B->A account switch across the await can never
+            // attach another account's bearer token.
+            let token_subject =
+                tamma_brain_client::device::unverified_seat_subject(bearer.as_str())?;
+            if token_subject != identity || expected_account.is_some_and(|exp| exp != token_subject)
+            {
+                return None;
+            }
             let device = self.0.device().ok()?;
-            // Re-verify live identity after awaiting the token so a concurrent account switch
-            // can never attach another account's bearer token.
             let identity_after = self.0.signed_in_identity()?;
             if identity_after != identity
                 || expected_account.is_some_and(|exp| exp != identity_after)

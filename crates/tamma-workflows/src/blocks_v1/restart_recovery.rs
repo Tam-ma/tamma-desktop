@@ -75,15 +75,23 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
         )?;
     } else if !existing_cols.contains("account_id") {
         let has_req = existing_cols.contains("request_json");
-        let copy_sql = if has_req {
-            "INSERT INTO blocks_v1_sent_starts_new (work_key, flow, account_id, run_id, cleared, request_json, sent_at)
-             SELECT work_key, flow, '', run_id, cleared, request_json, sent_at FROM blocks_v1_sent_starts;"
+        let has_meta_table: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'blocks_v1_run_local_meta'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        let acct_expr = if has_meta_table {
+            "COALESCE((SELECT m.account_id FROM blocks_v1_run_local_meta m WHERE m.run_id = blocks_v1_sent_starts.run_id), '')"
         } else {
-            "INSERT INTO blocks_v1_sent_starts_new (work_key, flow, account_id, run_id, cleared, request_json, sent_at)
-             SELECT work_key, flow, '', run_id, cleared, NULL, sent_at FROM blocks_v1_sent_starts;"
+            "''"
         };
+        let req_expr = if has_req { "request_json" } else { "NULL" };
         conn.execute_batch(&format!(
-            "CREATE TABLE blocks_v1_sent_starts_new (
+            "BEGIN IMMEDIATE;
+            CREATE TABLE blocks_v1_sent_starts_new (
                 work_key TEXT NOT NULL,
                 flow TEXT NOT NULL,
                 account_id TEXT NOT NULL DEFAULT '',
@@ -93,9 +101,11 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
                 sent_at TEXT NOT NULL,
                 PRIMARY KEY (work_key, flow, account_id)
             );
-            {copy_sql}
+            INSERT INTO blocks_v1_sent_starts_new (work_key, flow, account_id, run_id, cleared, request_json, sent_at)
+            SELECT work_key, flow, {acct_expr}, run_id, cleared, {req_expr}, sent_at FROM blocks_v1_sent_starts;
             DROP TABLE blocks_v1_sent_starts;
-            ALTER TABLE blocks_v1_sent_starts_new RENAME TO blocks_v1_sent_starts;"
+            ALTER TABLE blocks_v1_sent_starts_new RENAME TO blocks_v1_sent_starts;
+            COMMIT;"
         ))?;
     } else if !existing_cols.contains("request_json") {
         let _ = conn.execute(
