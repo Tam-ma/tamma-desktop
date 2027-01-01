@@ -522,10 +522,11 @@ async fn u7_dynamic_auth_sends_fresh_headers_and_signed_out_waits() {
         inputs: json!({}),
     };
 
-    // Signed out -> RetryLater (waiting, never ended).
+    // Signed out -> RetryLater (waiting, never ended) without attempting HTTP send (BB9).
     let out_signed_out = run_loop.start_run(&req, "work-u7").await.unwrap();
     assert!(matches!(out_signed_out, LoopTickOutcome::RetryLater { .. }));
     assert!(!saw_auth.load(Ordering::SeqCst));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     // Signed in -> sends fresh Bearer + DPoP and succeeds!
     signed_in.store(true, Ordering::SeqCst);
@@ -536,7 +537,7 @@ async fn u7_dynamic_auth_sends_fresh_headers_and_signed_out_waits() {
     ));
     assert!(saw_auth.load(Ordering::SeqCst));
     assert!(saw_dpop.load(Ordering::SeqCst));
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 /// U8 + V4 + V8:
