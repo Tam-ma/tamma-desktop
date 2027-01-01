@@ -139,7 +139,7 @@ pub struct PersistedDriverState {
     /// Accumulated state field declarations seen across earlier and current blocks of the run so
     /// `reads_state` tasks in later blocks receive the real declaration (Test D).
     #[serde(default)]
-    pub known_state_declarations: BTreeMap<String, Value>,
+    pub known_state_declarations: std::collections::BTreeMap<String, Value>,
 }
 
 /// A block handed out by the server (`start`, `report`, or `where`).
@@ -421,7 +421,7 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
         .map_err(|e| WorkflowError::invalid(format!("corrupt driver loops: {e}")))?;
     let state: Map<String, Value> = serde_json::from_str(&state_raw)
         .map_err(|e| WorkflowError::invalid(format!("corrupt driver state: {e}")))?;
-    let known_state_declarations: BTreeMap<String, Value> =
+    let known_state_declarations: std::collections::BTreeMap<String, Value> =
         serde_json::from_str(&known_state_decls_raw).unwrap_or_default();
     Ok(Some(PersistedDriverState {
         run_id: run_id.to_owned(),
