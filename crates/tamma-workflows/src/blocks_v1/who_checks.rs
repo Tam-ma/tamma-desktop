@@ -312,6 +312,33 @@ pub struct AuthorRecord {
 
 /// Records an AI author for `(run_id, item_key, version)`. Earlier authors are never overwritten:
 /// every AI of the run that wrote an earlier version stays an author.
+/// Records an author row inside an existing transaction so result text and author provenance
+/// commit atomically (CC7).
+pub fn record_work_author_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    item_key: &str,
+    version: u32,
+    author: &AuthorRecord,
+    now: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO blocks_v1_work_authors (
+            run_id, item_key, version, conversation_id, model, provider, recorded_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            run_id,
+            item_key,
+            i64::from(version),
+            author.conversation_id,
+            author.model,
+            author.provider,
+            now,
+        ],
+    )?;
+    Ok(())
+}
+
 pub fn record_work_author(
     conn: &mut Connection,
     run_id: &str,
@@ -322,20 +349,7 @@ pub fn record_work_author(
 ) -> Result<()> {
     global_run_locks().with_lock(run_id, || -> Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO blocks_v1_work_authors (
-                run_id, item_key, version, conversation_id, model, provider, recorded_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                run_id,
-                item_key,
-                i64::from(version),
-                author.conversation_id,
-                author.model,
-                author.provider,
-                now,
-            ],
-        )?;
+        record_work_author_in_tx(&tx, run_id, item_key, version, author, now)?;
         tx.commit()?;
         Ok(())
     })

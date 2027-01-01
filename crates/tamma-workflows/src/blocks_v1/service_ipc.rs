@@ -1565,17 +1565,20 @@ pub fn persist_open_card_on_conn(
         private_values,
         super::runner::RunnerFaults::none(),
         now,
+        None,
     )
 }
 
 /// Internal variant supporting test-only [`super::runner::RunnerFaults`] for rule-removal
-/// mutation proofs (T4). Production paths always use [`persist_open_card_on_conn`].
+/// mutation proofs (T4) and optional atomic `blocks_v1_ai_starts` completion (CC6).
+/// Production paths always use [`persist_open_card_on_conn`] or pass `RunnerFaults::none()`.
 pub(crate) fn persist_open_card_on_conn_with_faults(
     conn: &mut Connection,
     spec: OpenCardSpec,
     private_values: &[String],
     faults: super::runner::RunnerFaults,
     now: &str,
+    finish_start_id: Option<&str>,
 ) -> Result<String> {
     let live_open_points: Vec<StoredOpenPointSnapshot> =
         open_points::list_points(conn, &spec.run_id)?
@@ -1727,6 +1730,9 @@ pub(crate) fn persist_open_card_on_conn_with_faults(
                 i64::try_from(card_block_number).unwrap_or(i64::MAX),
             ],
         )?;
+        if let Some(sid) = finish_start_id {
+            pre_start::mark_ai_start_finished(&tx, sid, now)?;
+        }
         tx.commit()?;
         Ok(spec.card_id)
     })
@@ -1746,6 +1752,29 @@ pub fn persist_app_card_for_outcome(
     private_values: &[String],
     work_showable: bool,
     now: &str,
+) -> Result<Option<String>> {
+    persist_app_card_for_outcome_with_start_finish(
+        conn,
+        block,
+        outcome,
+        tracked_files,
+        private_values,
+        work_showable,
+        now,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_app_card_for_outcome_with_start_finish(
+    conn: &mut Connection,
+    block: &ServerBlock,
+    outcome: &DriverOutcome,
+    tracked_files: &[String],
+    private_values: &[String],
+    work_showable: bool,
+    now: &str,
+    finish_start_id: Option<&str>,
 ) -> Result<Option<String>> {
     let block_json = serde_json::to_string(block)
         .map_err(|e| WorkflowError::invalid(format!("serialize block: {e}")))?;
@@ -2394,7 +2423,7 @@ pub fn persist_app_card_for_outcome(
         card_kind,
         uuid::Uuid::new_v4()
     );
-    persist_open_card_on_conn(
+    persist_open_card_on_conn_with_faults(
         conn,
         OpenCardSpec {
             card_id: card_id.clone(),
@@ -2414,7 +2443,9 @@ pub fn persist_app_card_for_outcome(
             card_display_json: Some(cleaned_display.to_string()),
         },
         private_values,
+        super::runner::RunnerFaults::none(),
         now,
+        finish_start_id,
     )?;
     Ok(Some(card_id))
 }
@@ -5194,15 +5225,36 @@ impl Workflows {
 
     /// Checks whether every unfinished AI start for `run_id` is confirmed gone using `control`
     /// (both PID and start time), marking confirmed-gone rows finished (U4).
+    /// Checks whether any unfinished AI start for `run_id` is confirmed gone (U4/CC6).
+    ///
+    /// If there are no unfinished AI starts, returns `Ok(true)`. Otherwise, an unfinished AI start
+    /// NEVER auto-closes on a background sweep or restart by itself; only after the person
+    /// explicitly clicks `"look_again"` on `old_ai_running` do we verify the OS process and close
+    /// the start if confirmed gone.
     pub fn blocks_v1_confirm_old_ai_gone(
         &self,
         run_id: &str,
         control: &dyn crate::processes::ProcessControl,
     ) -> Result<bool> {
         let now = now_iso();
-        self.with_conn_mut(|conn| {
+        let pending = self.blocks_v1_pending_card_actions(run_id)?;
+        let look_again_action = pending
+            .into_iter()
+            .find(|a| a.card_kind == "old_ai_running" && a.action == "look_again");
+        let confirmed = self.with_conn_mut(|conn| {
+            let unfinished = super::pre_start::list_unfinished_ai_starts(conn, run_id)?;
+            if unfinished.is_empty() {
+                return Ok(true);
+            }
+            if look_again_action.is_none() {
+                return Ok(false);
+            }
             super::pre_start::check_unfinished_ai_starts_gone(conn, run_id, control, &now)
-        })
+        })?;
+        if let Some(act) = look_again_action {
+            let _ = self.blocks_v1_consume_card_action(&act.action_id);
+        }
+        Ok(confirmed)
     }
 
     /// OS-backed helper for [`Self::blocks_v1_confirm_old_ai_gone`] using `OsProcesses` (U4).
@@ -5303,6 +5355,7 @@ impl Workflows {
         prepared: &driver::PreparedAiStep,
         reply: super::runner::AiStepReply,
         chosen_opt: Option<String>,
+        author_record: Option<super::who_checks::AuthorRecord>,
         tracked_files: &[String],
         supported_piece: u32,
         faults: super::runner::RunnerFaults,
@@ -5320,9 +5373,15 @@ impl Workflows {
             };
             let mut drv = BlockDriver::with_piece_and_faults(conn, supported_piece, faults);
             let mut recovered_from_save_error = false;
-            let outcome = match drv
-                .finish_ai_step_interactive(block, prepared, reply, chosen_opt, &privs, &now)
-            {
+            let outcome = match drv.finish_ai_step_interactive(
+                block,
+                prepared,
+                reply,
+                chosen_opt,
+                author_record.as_ref(),
+                &privs,
+                &now,
+            ) {
                 Ok(out) => out,
                 Err(err) if !faults.split_driver_state_write => {
                     // Never allow a save error on any AI reply to restart the AI on the next
@@ -5389,7 +5448,9 @@ impl Workflows {
                 }
                 _ => true,
             };
-            let cid = persist_app_card_for_outcome(
+            let finish_start_in_card_tx =
+                recovered_from_save_error.then_some(prepared.start_id.as_str());
+            let cid = persist_app_card_for_outcome_with_start_finish(
                 conn,
                 block,
                 &outcome,
@@ -5397,10 +5458,8 @@ impl Workflows {
                 &privs,
                 work_showable,
                 &now,
+                finish_start_in_card_tx,
             )?;
-            if recovered_from_save_error {
-                pre_start::mark_ai_start_finished(conn, &prepared.start_id, &now)?;
-            }
             Ok((outcome, cid))
         })
     }
@@ -5617,38 +5676,6 @@ impl Workflows {
                 .optional()?
                 .flatten();
             Ok(acc)
-        })
-    }
-
-    /// Records the author `(account_id, model, provider)` of a completed task step in
-    /// `blocks_v1_work_authors` so later checks compare against the actual recorded author model
-    /// rather than a mutable account default (AA3).
-    pub fn blocks_v1_record_work_author(
-        &self,
-        run_id: &str,
-        step_id: &str,
-        account_id: &str,
-        model: &str,
-        provider: &str,
-    ) -> Result<()> {
-        let now = now_iso();
-        self.with_conn_mut(|conn| {
-            let ver = safety::latest_version(conn, run_id, step_id)?
-                .map(|v| v.version.saturating_add(1))
-                .unwrap_or(1);
-            let conv_key = format!("{account_id}::{model}");
-            super::who_checks::record_work_author(
-                conn,
-                run_id,
-                step_id,
-                ver,
-                &super::who_checks::AuthorRecord {
-                    conversation_id: conv_key,
-                    model: model.to_owned(),
-                    provider: provider.to_owned(),
-                },
-                &now,
-            )
         })
     }
 

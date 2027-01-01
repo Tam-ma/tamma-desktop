@@ -1056,6 +1056,7 @@ pub struct DaemonStepExecutor {
         tamma_workflows::blocks_v1::who_checks::CheckedByKind,
     )>,
     allow_same_account_fresh: bool,
+    pending_author_record: Option<tamma_workflows::blocks_v1::who_checks::AuthorRecord>,
 }
 
 impl std::fmt::Debug for DaemonStepExecutor {
@@ -1091,6 +1092,7 @@ impl DaemonStepExecutor {
             pending_who_checks_card: None,
             selected_checker_info: None,
             allow_same_account_fresh: false,
+            pending_author_record: None,
         }
     }
 
@@ -2384,18 +2386,41 @@ impl StepExecutor for DaemonStepExecutor {
             }
         });
 
-        let result = hub.run_turn_streaming(spec, &exec);
-        done.store(true, Ordering::SeqCst);
-        let _ = watcher.join();
-
-        if let Some(pa) = anchor.get() {
-            let prev = *last_pid.lock().unwrap_or_else(|p| p.into_inner());
-            if prev != Some(pa.pid) {
-                if let Seen::Alive(start_time) = OsProcesses.seen(pa.pid) {
-                    on_pid(pa.pid, start_time);
+        struct PidWatcherGuard {
+            done: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+            anchor: TurnAnchorSlot,
+            last_pid: Arc<std::sync::Mutex<Option<u32>>>,
+            on_pid: Arc<dyn Fn(u32, u64) + Send + Sync>,
+        }
+        impl Drop for PidWatcherGuard {
+            fn drop(&mut self) {
+                self.done.store(true, Ordering::SeqCst);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                if let Some(pa) = self.anchor.get() {
+                    let prev = *self.last_pid.lock().unwrap_or_else(|p| p.into_inner());
+                    if prev != Some(pa.pid) {
+                        if let Seen::Alive(start_time) = OsProcesses.seen(pa.pid) {
+                            (self.on_pid)(pa.pid, start_time);
+                        }
+                    }
                 }
             }
         }
+
+        let _watcher_guard = PidWatcherGuard {
+            done,
+            handle: Some(watcher),
+            anchor,
+            last_pid,
+            on_pid,
+        };
+
+        self.pending_author_record = None;
+        let result = hub.run_turn_streaming(spec, &exec);
+        drop(_watcher_guard);
 
         if cancel.is_cancelled() {
             return (
@@ -2409,9 +2434,10 @@ impl StepExecutor for DaemonStepExecutor {
         match result {
             Ok(val) => {
                 let parsed = Self::interpret_hub_turn_result(&val, &valid_options, &partly_options);
-                // AA3 & CC4: record the actual author model the hub really used (`model_reported`
-                // / `model_resolved`) under the full canonical step name (`block/step`) for both
-                // complete (`Done`) and partial (`OnlyAPart`) outputs.
+                // AA3, CC4 & CC7: capture the actual author model the hub really used
+                // (`model_reported` / `model_resolved`) for both complete (`Done`) and partial
+                // (`OnlyAPart`) outputs, to be committed atomically in the SAME transaction as
+                // the saved result text in Phase 3 (`blocks_v1_finish_ai_step_with_faults`).
                 if !is_check
                     && matches!(
                         parsed.0,
@@ -2419,10 +2445,6 @@ impl StepExecutor for DaemonStepExecutor {
                     )
                 {
                     if let Some(ref pin) = self.selected_pin {
-                        let canonical_step = stage
-                            .get("__canonical_step")
-                            .and_then(Value::as_str)
-                            .unwrap_or(&stage_id);
                         fn non_empty_str(v: Option<&Value>) -> Option<&str> {
                             v.and_then(Value::as_str)
                                 .map(str::trim)
@@ -2441,23 +2463,12 @@ impl StepExecutor for DaemonStepExecutor {
                             .pointer("/selected/driver")
                             .and_then(Value::as_str)
                             .unwrap_or("unknown");
-                        if let Err(err) = self.workflows.blocks_v1_record_work_author(
-                            &self.run_id,
-                            canonical_step,
-                            &pin.instance_id,
-                            used_model,
-                            used_provider,
-                        ) {
-                            return (
-                                AiStepReply::Failed {
-                                    maybe_text: Some(format!(
-                                        "failed to record work author: {}",
-                                        err.message
-                                    )),
-                                },
-                                None,
-                            );
-                        }
+                        self.pending_author_record =
+                            Some(tamma_workflows::blocks_v1::who_checks::AuthorRecord {
+                                conversation_id: format!("{}::{used_model}", pin.instance_id),
+                                model: used_model.to_owned(),
+                                provider: used_provider.to_owned(),
+                            });
                     }
                 }
                 parsed
@@ -2469,6 +2480,12 @@ impl StepExecutor for DaemonStepExecutor {
                 None,
             ),
         }
+    }
+
+    fn take_pending_author_record(
+        &mut self,
+    ) -> Option<tamma_workflows::blocks_v1::who_checks::AuthorRecord> {
+        self.pending_author_record.take()
     }
 
     fn answer_question(&mut self, _stage: &Value, card: &ShownCard) -> CardAnswer {

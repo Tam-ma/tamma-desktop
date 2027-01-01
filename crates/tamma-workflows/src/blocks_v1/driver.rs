@@ -1649,6 +1649,23 @@ impl<'a> BlockDriver<'a> {
         }
 
         let canonical_step = Self::canonical_step_name(st, &top_frame);
+        // Check restart / unfinished-AI / stop / late-no / pending-report gates BEFORE probing
+        // ProviderHub (`pre_start_input_with_reads`) so an open earlier AI start never even
+        // probes provider binaries before returning `WaitForOldAiCard` (CC6).
+        let gate_dec = super::restart_recovery::decide_after_restart(
+            self.conn,
+            &block.run_id,
+            server_caps,
+            where_checked_this_session,
+            old_ai_confirmed_gone,
+        )?;
+        let skip_gate_for_fault =
+            self.faults.skip_late_no_hold && matches!(gate_dec, RestartDecision::WaitForLateNoCard);
+        if gate_dec != RestartDecision::ContinueRun && !skip_gate_for_fault {
+            return Ok(PreparedStepOutcome::Completed(
+                DriverOutcome::BlockedByGate(gate_dec),
+            ));
+        }
         let is_check = kind == "check" || stage.get("check").is_some();
         self.start_seq += 1;
         let start_id = format!(
@@ -2082,6 +2099,7 @@ impl<'a> BlockDriver<'a> {
         prepared: &PreparedAiStep,
         reply: AiStepReply,
         chosen_opt: Option<String>,
+        author_record: Option<&super::who_checks::AuthorRecord>,
         private_values: &[String],
         now: &str,
     ) -> Result<DriverOutcome> {
@@ -2152,6 +2170,23 @@ impl<'a> BlockDriver<'a> {
                         default_route_key
                     };
                     if default_route_key == "a_part" {
+                        if let Some(author) = author_record {
+                            let saved_ver = super::safety::latest_version(
+                                tx,
+                                &prepared.run_id,
+                                &prepared.canonical_step,
+                            )?
+                            .map(|v| v.version)
+                            .unwrap_or(1);
+                            super::who_checks::record_work_author_in_tx(
+                                tx,
+                                &prepared.run_id,
+                                &prepared.canonical_step,
+                                saved_ver,
+                                author,
+                                now,
+                            )?;
+                        }
                         let mut stayed_st = st.clone();
                         stayed_st.last_partial_option =
                             Some(format!("{}::{opt}", prepared.canonical_step));
@@ -2160,6 +2195,25 @@ impl<'a> BlockDriver<'a> {
                         }
                         partial_st_saved = Some(stayed_st);
                         return Ok(());
+                    }
+                    if default_route_key == "done" {
+                        if let Some(author) = author_record {
+                            let saved_ver = super::safety::latest_version(
+                                tx,
+                                &prepared.run_id,
+                                &prepared.canonical_step,
+                            )?
+                            .map(|v| v.version)
+                            .unwrap_or(1);
+                            super::who_checks::record_work_author_in_tx(
+                                tx,
+                                &prepared.run_id,
+                                &prepared.canonical_step,
+                                saved_ver,
+                                author,
+                                now,
+                            )?;
+                        }
                     }
                     let (mut next_st, _label, target) = Self::compute_transition(
                         block,
@@ -2689,6 +2743,7 @@ impl<'a> BlockDriver<'a> {
             private_values,
             self.faults,
             now,
+            None,
         )?;
         Ok(DriverOutcome::WaitingForCard {
             card_id,

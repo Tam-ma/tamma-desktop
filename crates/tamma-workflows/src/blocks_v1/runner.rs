@@ -518,15 +518,15 @@ impl<'a> BlockRunner<'a> {
     where
         H: FnOnce(&Connection, &str) -> Result<()>,
     {
-        // Mark AI start finished now that the invocation returned.
-        let _ = pre_start::mark_ai_start_finished(self.conn, start_id, now);
-
         // Race check against withdrawals recorded while the AI was running (`taken-back`).
+        // CC6: do NOT mark the AI start finished before the result/try/card transaction commits;
+        // only mark it finished inside the saving transaction (or here once withdrawal is confirmed).
         if !self.faults.skip_pre_ai_refusal_check {
             if let TakenBackOutcome::LateResultIgnored {
                 saved_artifacts_summary,
             } = taken_back::try_accept_ai_result(self.conn, run_id, start_id, now)?
             {
+                let _ = pre_start::mark_ai_start_finished(self.conn, start_id, now);
                 return Ok(RunnerStepOutcome::ResultIgnoredAfterWithdrawal {
                     saved_artifacts_summary,
                 });
@@ -552,6 +552,7 @@ impl<'a> BlockRunner<'a> {
                                 max_tries,
                                 now,
                             )?;
+                            pre_start::mark_ai_start_finished(&tx, start_id, now)?;
                             tx.commit()?;
                             Ok(attempt)
                         })?;
@@ -606,6 +607,7 @@ impl<'a> BlockRunner<'a> {
                             now,
                         )?;
                         after_save_in_tx(&tx, "done")?;
+                        pre_start::mark_ai_start_finished(&tx, start_id, now)?;
                         tx.commit()?;
                         Ok(saved)
                     })?;
@@ -730,6 +732,7 @@ impl<'a> BlockRunner<'a> {
                             now,
                         )?;
                         after_save_in_tx(&tx, "a_part")?;
+                        pre_start::mark_ai_start_finished(&tx, start_id, now)?;
                         tx.commit()?;
                         Ok((saved, attempt))
                     },
@@ -768,6 +771,7 @@ impl<'a> BlockRunner<'a> {
                         now,
                     )?;
                     after_save_in_tx(&tx, "blocked")?;
+                    pre_start::mark_ai_start_finished(&tx, start_id, now)?;
                     tx.commit()?;
                     Ok(cleaned)
                 })?;
@@ -804,6 +808,7 @@ impl<'a> BlockRunner<'a> {
                             max_tries,
                             now,
                         )?;
+                        pre_start::mark_ai_start_finished(&tx, start_id, now)?;
                         tx.commit()?;
                         Ok(attempt)
                     })?;
@@ -851,6 +856,7 @@ impl<'a> BlockRunner<'a> {
                             max_tries,
                             now,
                         )?;
+                        pre_start::mark_ai_start_finished(&tx, start_id, now)?;
                         tx.commit()?;
                         Ok(attempt)
                     })?;
@@ -867,10 +873,19 @@ impl<'a> BlockRunner<'a> {
                 })
             }
             AiStepReply::Waiting { reason } => {
-                // W11: transient provider/network/quota/sign-out conditions never burn a try.
+                // W11: transient provider/network/quota/sign-out conditions never burn a try, but
+                // this AI invocation itself has returned so mark its start row finished atomically.
                 let cleaned = safety::scan_and_clean(&reason, private_values)
                     .map(|c| c.text)
                     .unwrap_or_else(|_| "AI provider is temporarily unavailable".to_owned());
+                global_run_locks().with_lock(run_id, || -> Result<()> {
+                    let tx = self
+                        .conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    pre_start::mark_ai_start_finished(&tx, start_id, now)?;
+                    tx.commit()?;
+                    Ok(())
+                })?;
                 Ok(RunnerStepOutcome::WaitingForProvider { reason: cleaned })
             }
         }

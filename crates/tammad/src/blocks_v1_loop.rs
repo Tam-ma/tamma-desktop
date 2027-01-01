@@ -16,6 +16,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Map, Value};
 use tamma_brain_client::blocks_v1::{
@@ -29,11 +30,13 @@ use tamma_workflows::blocks_v1::one_move::{self, OutboundAction};
 use tamma_workflows::blocks_v1::pre_start::PreStartInput;
 use tamma_workflows::blocks_v1::restart_recovery::RestartDecision;
 use tamma_workflows::blocks_v1::runner::{AiStepReply, RunnerFaults};
+use tamma_workflows::blocks_v1::safety;
 use tamma_workflows::blocks_v1::service_ipc::{
     compute_live_work_snapshot_readonly, PersistedRunExpectation, PreparedBlockStep,
 };
+use tamma_workflows::blocks_v1::who_checks::AuthorRecord;
 use tamma_workflows::blocks_v1::SUPPORTED_BLOCKS_V1_PIECE;
-use tamma_workflows::processes::{OsProcesses, ProcessControl};
+use tamma_workflows::processes::{OsProcesses, ProcessControl, Signal, Target};
 use tamma_workflows::Workflows;
 use tokio_util::sync::CancellationToken;
 
@@ -103,6 +106,11 @@ pub trait StepExecutor: Send + std::fmt::Debug {
         _on_pid: Arc<dyn Fn(u32, u64) + Send + Sync>,
     ) -> (AiStepReply, Option<String>) {
         self.run_task(stage, brief)
+    }
+    /// Returns the work author captured during the most recent `run_task_cancellable` call so
+    /// Phase 3 can commit result text and author provenance in one transaction (CC7).
+    fn take_pending_author_record(&mut self) -> Option<AuthorRecord> {
+        None
     }
     fn answer_question(&mut self, stage: &Value, card: &ShownCard) -> CardAnswer;
     fn check_look_supported(&mut self, _stage: &Value) -> std::result::Result<(), String> {
@@ -560,6 +568,7 @@ struct HeldAiResult {
     prepared: tamma_workflows::blocks_v1::driver::PreparedAiStep,
     reply: AiStepReply,
     chosen_opt: Option<String>,
+    author_record: Option<AuthorRecord>,
     existing_before: Vec<String>,
 }
 
@@ -1511,6 +1520,7 @@ impl BlocksV1RunLoop {
                     &held.prepared,
                     held.reply,
                     held.chosen_opt,
+                    held.author_record,
                     &tracked_after,
                     self.supported_piece,
                     self.faults,
@@ -1591,53 +1601,149 @@ impl BlocksV1RunLoop {
                         || move_before_launch.stopped_by_person
                         || (move_before_launch.late_no_hold && !self.faults.skip_late_no_hold);
 
-                    let (reply, chosen_opt) = if stopped_before_launch {
-                        (
-                            AiStepReply::Failed {
-                                maybe_text: Some("stopped before AI launch".to_owned()),
-                            },
-                            None,
-                        )
-                    } else {
-                        // Phase 2 (U2): run the AI on its own blocking thread with NO SQLite lock held!
-                        let exec_arc = port.executor_arc();
-                        let wf_for_pid = self.wf.clone();
-                        let start_id_for_pid = prepared.start_id.clone();
-                        let stage_for_ai = prepared.cleaned_stage.clone();
-                        let brief_for_ai = prepared.scrubbed_brief.clone();
-                        let reads_for_ai = prepared.review_reads.clone();
-                        let cancel_for_ai = cancel.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            let on_pid: Arc<dyn Fn(u32, u64) + Send + Sync> =
-                                Arc::new(move |pid: u32, start_time: u64| {
-                                    let _ = wf_for_pid.blocks_v1_record_ai_start_process(
-                                        &start_id_for_pid,
-                                        pid,
-                                        start_time,
-                                    );
-                                });
-                            let mut exec = exec_arc.lock().unwrap_or_else(|p| p.into_inner());
-                            exec.run_task_cancellable(
-                                &stage_for_ai,
-                                &brief_for_ai,
-                                &reads_for_ai,
-                                cancel_for_ai,
-                                on_pid,
-                            )
-                        })
-                        .await
-                        {
-                            Ok(pair) => pair,
-                            Err(join_err) => (
-                                // AA6: a worker panic counts as a failed try instead of leaving
-                                // the step uncounted.
+                    let spawned_pid: Arc<Mutex<Option<(u32, u64)>>> = Arc::new(Mutex::new(None));
+                    let (reply, chosen_opt, author_record, worker_process_still_alive) =
+                        if stopped_before_launch {
+                            (
                                 AiStepReply::Failed {
-                                    maybe_text: Some(format!("AI worker panicked: {join_err}")),
+                                    maybe_text: Some("stopped before AI launch".to_owned()),
                                 },
                                 None,
-                            ),
-                        }
-                    };
+                                None,
+                                false,
+                            )
+                        } else {
+                            // Phase 2 (U2): run the AI on its own blocking thread with NO SQLite lock held!
+                            let exec_arc = port.executor_arc();
+                            let wf_for_pid = self.wf.clone();
+                            let start_id_for_pid = prepared.start_id.clone();
+                            let spawned_pid_cb = spawned_pid.clone();
+                            let stage_for_ai = prepared.cleaned_stage.clone();
+                            let brief_for_ai = prepared.scrubbed_brief.clone();
+                            let reads_for_ai = prepared.review_reads.clone();
+                            let cancel_for_ai = cancel.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                let on_pid: Arc<dyn Fn(u32, u64) + Send + Sync> =
+                                    Arc::new(move |pid: u32, start_time: u64| {
+                                        *spawned_pid_cb.lock().unwrap_or_else(|p| p.into_inner()) =
+                                            Some((pid, start_time));
+                                        let _ = wf_for_pid.blocks_v1_record_ai_start_process(
+                                            &start_id_for_pid,
+                                            pid,
+                                            start_time,
+                                        );
+                                    });
+                                let mut exec = exec_arc.lock().unwrap_or_else(|p| p.into_inner());
+                                let (r, opt) = exec.run_task_cancellable(
+                                    &stage_for_ai,
+                                    &brief_for_ai,
+                                    &reads_for_ai,
+                                    cancel_for_ai,
+                                    on_pid,
+                                );
+                                let author = exec.take_pending_author_record();
+                                (r, opt, author)
+                            })
+                            .await
+                            {
+                                Ok((r, opt, author)) => (r, opt, author, false),
+                                Err(join_err) => {
+                                    // CC12: cancel and ensure any spawned AI process group has
+                                    // fully exited before a next try can begin.
+                                    cancel.cancel();
+                                    let mut still_alive = false;
+                                    if let Some((pid, start_time)) =
+                                        *spawned_pid.lock().unwrap_or_else(|p| p.into_inner())
+                                    {
+                                        if pid != std::process::id() {
+                                            let needs_kill = !self
+                                                .process_control
+                                                .seen(pid)
+                                                .gone_for(start_time)
+                                                || self.process_control.group_alive(pid)
+                                                    == Some(true);
+                                            if needs_kill {
+                                                if self
+                                                    .process_control
+                                                    .group_started_since(pid, start_time)
+                                                    != Some(false)
+                                                {
+                                                    let _ = self
+                                                        .process_control
+                                                        .signal_group(pid, Signal::Term);
+                                                    if !self.process_control.wait_group_gone(
+                                                        pid,
+                                                        Duration::from_millis(500),
+                                                    ) {
+                                                        let _ = self
+                                                            .process_control
+                                                            .signal_group(pid, Signal::Kill);
+                                                        let _ =
+                                                            self.process_control.wait_group_gone(
+                                                                pid,
+                                                                Duration::from_secs(2),
+                                                            );
+                                                    }
+                                                }
+                                                if !self
+                                                    .process_control
+                                                    .seen(pid)
+                                                    .gone_for(start_time)
+                                                {
+                                                    let _ = self.process_control.signal(
+                                                        Target { pid, group: false },
+                                                        start_time,
+                                                        Signal::Kill,
+                                                    );
+                                                    let _ = self.process_control.wait_gone(
+                                                        pid,
+                                                        start_time,
+                                                        Duration::from_secs(2),
+                                                    );
+                                                }
+                                            }
+                                            #[cfg(unix)]
+                                            let group_not_confirmed_gone =
+                                                self.process_control.group_alive(pid)
+                                                    != Some(false);
+                                            #[cfg(not(unix))]
+                                            let group_not_confirmed_gone = false;
+                                            still_alive = !self
+                                                .process_control
+                                                .seen(pid)
+                                                .gone_for(start_time)
+                                                || group_not_confirmed_gone;
+                                        }
+                                    }
+                                    // CC10: log cleaned crash detail locally; send ONLY the single
+                                    // fixed sentence to the card and next brief.
+                                    let raw_err = format!("{join_err}");
+                                    let privs = self.wf.blocks_v1_private_values();
+                                    let cleaned_detail = safety::scan_and_clean(&raw_err, &privs)
+                                        .map(|c| c.text)
+                                        .unwrap_or_else(|_| "worker panic".to_owned());
+                                    tracing::warn!(
+                                        run_id = %run_id,
+                                        detail = %cleaned_detail,
+                                        "blocks.v1 AI worker panicked"
+                                    );
+                                    (
+                                        AiStepReply::Failed {
+                                            maybe_text: Some("The AI's work broke off.".to_owned()),
+                                        },
+                                        None,
+                                        None,
+                                        still_alive,
+                                    )
+                                }
+                            }
+                        };
+
+                    // CC12: if the crashed worker's AI process group could not be confirmed gone,
+                    // leave the AI start open so `old_ai_running` blocks any next try.
+                    if worker_process_still_alive {
+                        return Ok(LoopTickOutcome::WaitingForCard { card_id: None });
+                    }
 
                     // Z2: if a `late_no` card is currently open (person has NOT yet chosen
                     // "Stop it" or "Let it finish"), keep the finished AI result instead of
@@ -1661,6 +1767,7 @@ impl BlocksV1RunLoop {
                                     prepared,
                                     reply,
                                     chosen_opt,
+                                    author_record,
                                     existing_before,
                                 },
                             );
@@ -1688,6 +1795,7 @@ impl BlocksV1RunLoop {
                             &prepared,
                             reply,
                             chosen_opt,
+                            author_record,
                             &tracked_after,
                             self.supported_piece,
                             self.faults,

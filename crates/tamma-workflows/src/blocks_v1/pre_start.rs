@@ -365,6 +365,30 @@ fn check_and_record_ai_start_inner(
             }
         }
 
+        // 1c. CC6: an unfinished AI start from an earlier attempt whose outcome was never saved
+        // blocks any new AI start and shows a card — never start a second AI by itself.
+        let has_unfinished_start: bool = tx
+            .query_row(
+                "SELECT 1 FROM blocks_v1_ai_starts WHERE run_id = ?1 AND finished_at IS NULL LIMIT 1",
+                params![&input.run_id],
+                |_| Ok(true),
+            )
+            .ok()
+            .unwrap_or(false);
+        if has_unfinished_start {
+            return Ok(if input.is_orchestrator {
+                PreStartDecision::UseOrchestratorHandover {
+                    reason: "an earlier AI start did not finish saving".to_owned(),
+                }
+            } else {
+                PreStartDecision::ShowStartCard(StartCard::simple(
+                    "an earlier AI start did not finish saving".to_owned(),
+                    vec![StartCardButton::TryAgain, StartCardButton::EndTheRun],
+                    false,
+                ))
+            });
+        }
+
         // Helper: for Orchestrator, any unmet prerequisite takes its `handover`.
         let block = |reason: String, buttons: Vec<StartCardButton>, cannot_be_allowed: bool| {
             if input.is_orchestrator {
@@ -630,7 +654,7 @@ pub fn check_unfinished_ai_starts_gone(
         let (Some(pid), Some(start_time)) = (row.process_pid, row.process_start_time) else {
             return Ok(false);
         };
-        if !control.seen(pid).gone_for(start_time) {
+        if !control.seen(pid).gone_for(start_time) || control.group_alive(pid) == Some(true) {
             return Ok(false);
         }
     }
