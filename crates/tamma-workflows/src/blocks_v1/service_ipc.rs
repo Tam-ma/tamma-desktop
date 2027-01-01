@@ -5927,54 +5927,54 @@ impl Workflows {
         held: &PersistedHeldAiResult,
         skip_late_no_hold: bool,
     ) -> Result<bool> {
+        if skip_late_no_hold {
+            return Ok(false);
+        }
         let now = now_iso();
         let privs = self.daemon_private_values();
-        let clean_json_val = |val: Value| -> Result<String> {
-            let cleaned = safety::clean_json_value_everywhere(&val, &privs)?;
-            serde_json::to_string(&cleaned)
-                .map_err(|e| WorkflowError::invalid(format!("serialize cleaned held json: {e}")))
-        };
-        let prepared_json =
-            clean_json_val(serde_json::to_value(&held.prepared).map_err(|e| {
-                WorkflowError::invalid(format!("serialize held prepared step: {e}"))
-            })?)?;
-        let reply_json = clean_json_val(
-            serde_json::to_value(&held.reply)
-                .map_err(|e| WorkflowError::invalid(format!("serialize held reply: {e}")))?,
-        )?;
-        let chosen_opt_cleaned = held
-            .chosen_opt
-            .as_deref()
-            .map(|s| {
-                safety::scan_and_clean(s, &privs)
-                    .map(|c| c.text)
-                    .map_err(|e| WorkflowError::invalid(e.reason))
-            })
-            .transpose()?;
-        let author_json =
-            held.author_record
-                .as_ref()
-                .map(|a| {
-                    clean_json_val(serde_json::to_value(a).map_err(|e| {
-                        WorkflowError::invalid(format!("serialize held author: {e}"))
-                    })?)
-                })
-                .transpose()?;
-        let existing_json = clean_json_val(
-            serde_json::to_value(&held.existing_before)
-                .map_err(|e| WorkflowError::invalid(format!("serialize held files: {e}")))?,
-        )?;
         self.with_conn_mut(|conn| {
             global_run_locks().with_lock(run_id, || {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let mv = one_move::load_state(&tx, run_id)?;
-                if skip_late_no_hold
-                    || !mv.late_no_hold
-                    || mv.stopped_by_person
-                    || mv.late_no_stop_pressed
-                {
+                if !mv.late_no_hold || mv.stopped_by_person || mv.late_no_stop_pressed {
                     return Ok(false);
                 }
+                let clean_json_val = |val: Value| -> Result<String> {
+                    let cleaned = safety::clean_json_value_everywhere(&val, &privs)?;
+                    serde_json::to_string(&cleaned).map_err(|e| {
+                        WorkflowError::invalid(format!("serialize cleaned held json: {e}"))
+                    })
+                };
+                let prepared_json =
+                    clean_json_val(serde_json::to_value(&held.prepared).map_err(|e| {
+                        WorkflowError::invalid(format!("serialize held prepared step: {e}"))
+                    })?)?;
+                let reply_json =
+                    clean_json_val(serde_json::to_value(&held.reply).map_err(|e| {
+                        WorkflowError::invalid(format!("serialize held reply: {e}"))
+                    })?)?;
+                let chosen_opt_cleaned = held
+                    .chosen_opt
+                    .as_deref()
+                    .map(|s| {
+                        safety::scan_and_clean(s, &privs)
+                            .map(|c| c.text)
+                            .map_err(|e| WorkflowError::invalid(e.reason))
+                    })
+                    .transpose()?;
+                let author_json = held
+                    .author_record
+                    .as_ref()
+                    .map(|a| {
+                        clean_json_val(serde_json::to_value(a).map_err(|e| {
+                            WorkflowError::invalid(format!("serialize held author: {e}"))
+                        })?)
+                    })
+                    .transpose()?;
+                let existing_json =
+                    clean_json_val(serde_json::to_value(&held.existing_before).map_err(|e| {
+                        WorkflowError::invalid(format!("serialize held files: {e}"))
+                    })?)?;
                 tx.execute(
                     "INSERT INTO blocks_v1_held_ai_results (
                         run_id, start_id, canonical_step, prepared_json, reply_json,

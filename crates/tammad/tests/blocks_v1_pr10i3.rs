@@ -141,11 +141,15 @@ async fn spawn_scripted_server(handler: ScriptedHandler) -> String {
 fn hub_turn_result_structural_waiting_vs_failure_classification() {
     let opts = vec!["done".to_owned()];
 
-    // Real hub `status: "suspended"` shape -> Waiting.
+    // Real hub `status: "suspended"` shape with an active `waiting_on` entry -> Waiting.
     let (r, _) = DaemonStepExecutor::interpret_hub_turn_result(
         &json!({
             "status": "suspended",
-            "suspension": { "detail": "All accounts are cooling down" }
+            "suspension": {
+                "reason": "all_candidates_unavailable",
+                "detail": "All accounts are cooling down",
+                "waiting_on": [{ "instance_id": "acct-1" }]
+            }
         }),
         &opts,
         &[],
