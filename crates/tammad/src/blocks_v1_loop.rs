@@ -1518,7 +1518,7 @@ impl BlocksV1RunLoop {
             && !move_before_held.late_no_stop_pressed
         {
             self.wf
-                .blocks_v1_take_held_ai_result(run_id)
+                .blocks_v1_load_held_ai_result(run_id)
                 .map_err(|e| e.message)?
         } else {
             None
@@ -1762,37 +1762,34 @@ impl BlocksV1RunLoop {
                         return Ok(LoopTickOutcome::WaitingForCard { card_id: None });
                     }
 
-                    // Z2: if a `late_no` card is currently open (person has NOT yet chosen
-                    // "Stop it" or "Let it finish"), keep the finished AI result instead of
-                    // discarding it so "Let it finish" commits it without starting a new AI!
-                    let move_after_ai = self
-                        .wf
-                        .blocks_v1_load_move_state(run_id)
-                        .map_err(|e| e.message)?;
-                    if !stopped_before_launch
-                        && move_after_ai.late_no_hold
-                        && !move_after_ai.stopped_by_person
-                        && !move_after_ai.late_no_stop_pressed
-                        && !self.faults.skip_late_no_hold
-                    {
-                        self.wf
-                            .blocks_v1_save_held_ai_result(
-                                run_id,
-                                &tamma_workflows::blocks_v1::service_ipc::PersistedHeldAiResult {
-                                    prepared,
-                                    reply,
-                                    chosen_opt,
-                                    author_record,
-                                    existing_before,
-                                },
-                            )
-                            .map_err(|e| e.message)?;
-                        let open_cid = self
+                    // Z2 & BB4: atomically check `late_no_hold && !stopped_by_person &&
+                    // !late_no_stop_pressed` and persist the scrubbed held AI result inside ONE
+                    // `IMMEDIATE` transaction so a concurrent Stop can never be overwritten.
+                    if !stopped_before_launch {
+                        let held_candidate =
+                            tamma_workflows::blocks_v1::service_ipc::PersistedHeldAiResult {
+                                prepared: prepared.clone(),
+                                reply: reply.clone(),
+                                chosen_opt: chosen_opt.clone(),
+                                author_record: author_record.clone(),
+                                existing_before: existing_before.clone(),
+                            };
+                        if self
                             .wf
-                            .blocks_v1_unanswered_open_card_id(run_id)
-                            .ok()
-                            .flatten();
-                        return Ok(LoopTickOutcome::WaitingForCard { card_id: open_cid });
+                            .blocks_v1_save_held_ai_result_if_held(
+                                run_id,
+                                &held_candidate,
+                                self.faults.skip_late_no_hold,
+                            )
+                            .map_err(|e| e.message)?
+                        {
+                            let open_cid = self
+                                .wf
+                                .blocks_v1_unanswered_open_card_id(run_id)
+                                .ok()
+                                .flatten();
+                            return Ok(LoopTickOutcome::WaitingForCard { card_id: open_cid });
+                        }
                     }
 
                     let mut tracked_after = port.effective_tracked_files(run_id, &block.definition);

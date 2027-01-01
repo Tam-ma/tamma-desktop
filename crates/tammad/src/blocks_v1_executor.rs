@@ -2213,10 +2213,13 @@ impl DaemonStepExecutor {
                 .pointer("/suspension/reason")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            // `hub.rs` omits empty `waiting_on` arrays during serialization
+            // (`skip_serializing_if = "Vec::is_empty"`), so absent OR empty `waiting_on` means
+            // nothing is waited on and the suspension will not end by itself.
             let waiting_on_empty = val
                 .pointer("/suspension/waiting_on")
                 .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty);
+                .is_none_or(Vec::is_empty);
             let detail = val
                 .pointer("/suspension/detail")
                 .or_else(|| val.pointer("/error/message"))

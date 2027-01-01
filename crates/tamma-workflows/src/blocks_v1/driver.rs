@@ -305,6 +305,9 @@ pub enum DriverOutcome {
     BriefTooLong {
         total_bytes: usize,
         max_bytes: usize,
+        has_other_ai: bool,
+        account_id: Option<String>,
+        model: Option<String>,
     },
     /// AI returned after a withdrawal was saved -> result ignored, saved work kept.
     ResultIgnoredAfterWithdrawal {
@@ -1938,12 +1941,19 @@ impl<'a> BlockDriver<'a> {
             PreparedAiRunnerStep::Early(RunnerStepOutcome::BriefTooLong {
                 total_bytes,
                 max_bytes,
-            }) => Ok(PreparedStepOutcome::Completed(
-                DriverOutcome::BriefTooLong {
-                    total_bytes,
-                    max_bytes,
-                },
-            )),
+            }) => {
+                let has_other_ai = port.has_other_ai_to_choose(&block.run_id, &cleaned_stage);
+                let selected_ai = port.selected_ai_identity(&block.run_id, &cleaned_stage);
+                Ok(PreparedStepOutcome::Completed(
+                    DriverOutcome::BriefTooLong {
+                        total_bytes,
+                        max_bytes,
+                        has_other_ai,
+                        account_id: selected_ai.as_ref().map(|(a, _)| a.clone()),
+                        model: selected_ai.as_ref().map(|(_, m)| m.clone()),
+                    },
+                ))
+            }
             PreparedAiRunnerStep::Early(other) => Err(WorkflowError::invalid(format!(
                 "unexpected early prepare outcome: {other:?}"
             ))),
@@ -2322,6 +2332,9 @@ impl<'a> BlockDriver<'a> {
             } => Ok(DriverOutcome::BriefTooLong {
                 total_bytes,
                 max_bytes,
+                has_other_ai: prepared.has_other_ai,
+                account_id: prepared.selected_ai.as_ref().map(|(a, _)| a.clone()),
+                model: prepared.selected_ai.as_ref().map(|(_, m)| m.clone()),
             }),
             RunnerStepOutcome::ResultIgnoredAfterWithdrawal {
                 saved_artifacts_summary,
@@ -3482,10 +3495,18 @@ impl<'a> BlockDriver<'a> {
                     RunnerStepOutcome::BriefTooLong {
                         total_bytes,
                         max_bytes,
-                    } => Ok(DriverOutcome::BriefTooLong {
-                        total_bytes,
-                        max_bytes,
-                    }),
+                    } => {
+                        let has_other_ai =
+                            port.has_other_ai_to_choose(&block.run_id, &cleaned_stage);
+                        let selected_ai = port.selected_ai_identity(&block.run_id, &cleaned_stage);
+                        Ok(DriverOutcome::BriefTooLong {
+                            total_bytes,
+                            max_bytes,
+                            has_other_ai,
+                            account_id: selected_ai.as_ref().map(|(a, _)| a.clone()),
+                            model: selected_ai.as_ref().map(|(_, m)| m.clone()),
+                        })
+                    }
                     RunnerStepOutcome::ResultIgnoredAfterWithdrawal {
                         saved_artifacts_summary,
                     } => Ok(DriverOutcome::ResultIgnoredAfterWithdrawal {

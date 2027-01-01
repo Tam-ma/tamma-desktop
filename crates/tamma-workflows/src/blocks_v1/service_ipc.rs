@@ -2268,36 +2268,45 @@ fn persist_app_card_for_outcome_with_start_finish(
             DriverOutcome::BriefTooLong {
                 total_bytes,
                 max_bytes,
-            } => (
-                "before_ai_start",
-                "brief_too_long".to_owned(),
-                step_id,
-                Vec::new(),
-                true,
-                vec![
-                    json!({
+                has_other_ai,
+                account_id,
+                model,
+            } => {
+                let mut btns = Vec::new();
+                if *has_other_ai {
+                    btns.push(json!({
                         "id": "choose_another_ai",
                         "label": "Choose another AI",
                         "is_yes": false,
                         "is_no": false,
                         "takes_words": "none",
-                    }),
+                    }));
+                }
+                btns.push(json!({
+                    "id": "end_the_run",
+                    "label": "End the run",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none",
+                }));
+                (
+                    "before_ai_start",
+                    "brief_too_long".to_owned(),
+                    step_id,
+                    Vec::new(),
+                    true,
+                    btns,
                     json!({
-                        "id": "end_the_run",
-                        "label": "End the run",
-                        "is_yes": false,
-                        "is_no": false,
-                        "takes_words": "none",
+                        "card_kind": "before_ai_start",
+                        "question": "The input for this step is too long for this AI",
+                        "status_line": format!(
+                            "Prepared brief is {total_bytes} bytes (limit {max_bytes} bytes)."
+                        ),
+                        "account_id": account_id,
+                        "model": model,
                     }),
-                ],
-                json!({
-                    "card_kind": "before_ai_start",
-                    "question": "The input for this step is too long for this AI",
-                    "status_line": format!(
-                        "Prepared brief is {total_bytes} bytes (limit {max_bytes} bytes)."
-                    ),
-                }),
-            ),
+                )
+            }
             DriverOutcome::PreStartBlocked(PreStartDecision::ShowWhoChecksCard {
                 reason,
                 is_check_step,
@@ -3160,13 +3169,21 @@ impl Workflows {
             .map_err(|e| WorkflowError::invalid(format!("invalid blocks_v1.stop params: {e}")))?;
         let now = now_iso();
         let st = self.with_conn_mut(|conn| {
-            let st = one_move::record_person_stop(conn, &p.run_id, &now)?;
-            // BB4: Stop drops any persisted held AI result.
-            conn.execute(
-                "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1",
-                params![&p.run_id],
-            )?;
-            Ok(st)
+            global_run_locks().with_lock(&p.run_id, || {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut st = one_move::load_state(&tx, &p.run_id)?;
+                st.stopped_by_person = true;
+                st.pending_report = None;
+                st.report_in_flight = false;
+                one_move::save_state(&tx, &st, &now)?;
+                // BB4: Stop drops any persisted held AI result in the SAME transaction.
+                tx.execute(
+                    "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1",
+                    params![&p.run_id],
+                )?;
+                tx.commit()?;
+                Ok(st)
+            })
         })?;
         let outbound = match one_move::next_outbound_action(&st) {
             OutboundAction::SendEnd => "end",
@@ -5101,6 +5118,10 @@ impl Workflows {
                 "DELETE FROM blocks_v1_waiting_reasons WHERE run_id = ?1",
                 params![run_id],
             )?;
+            conn.execute(
+                "DELETE FROM blocks_v1_step_excluded_ais WHERE run_id = ?1",
+                params![run_id],
+            )?;
             let cleaned_reason = safety::scan_and_clean(reason, &privs)
                 .map(|c| c.text)
                 .unwrap_or_else(|_| "The flow block could not be read and the run ended.".to_owned());
@@ -5619,7 +5640,7 @@ impl Workflows {
             )?;
             if matches!(
                 outcome,
-                DriverOutcome::Stepped { .. } | DriverOutcome::BlockFinished { .. }
+                DriverOutcome::Stepped { .. } | DriverOutcome::BlockReportReady { .. }
             ) {
                 let _ = conn.execute(
                     "DELETE FROM blocks_v1_step_excluded_ais
@@ -5627,6 +5648,10 @@ impl Workflows {
                     params![&block.run_id, &prepared.canonical_step],
                 );
             }
+            let _ = conn.execute(
+                "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1 AND start_id = ?2",
+                params![&block.run_id, &prepared.start_id],
+            );
             Ok((outcome, cid))
         })
     }
@@ -5894,102 +5919,101 @@ impl Workflows {
         })
     }
 
-    /// Persists a held AI result (behind a `late_no` hold card) in SQLite after cleaning all
-    /// reply text with the same scrubber used for every saved result (BB4).
-    pub fn blocks_v1_save_held_ai_result(
+    /// Persists a held AI result (behind a `late_no` hold card) in SQLite inside ONE `IMMEDIATE`
+    /// transaction after verifying the run is still in `late_no_hold` and not stopped (so a
+    /// concurrent Stop can never be overwritten), scrubbing ALL serialized fields with the same
+    /// private-value cleaner used for every saved result (BB4). Returns `Ok(true)` if persisted
+    /// or `Ok(false)` if the hold was already cleared or stopped.
+    pub fn blocks_v1_save_held_ai_result_if_held(
         &self,
         run_id: &str,
         held: &PersistedHeldAiResult,
-    ) -> Result<()> {
+        skip_late_no_hold: bool,
+    ) -> Result<bool> {
         let now = now_iso();
         let privs = self.daemon_private_values();
-        let clean_str = |s: &str| -> Result<String> { Ok(safety::scan_and_clean(s, &privs)?.text) };
-        let cleaned_reply = match &held.reply {
-            super::runner::AiStepReply::Done { text, has_document } => {
-                super::runner::AiStepReply::Done {
-                    text: clean_str(text)?,
-                    has_document: *has_document,
-                }
-            }
-            super::runner::AiStepReply::OnlyAPart { text } => {
-                super::runner::AiStepReply::OnlyAPart {
-                    text: clean_str(text)?,
-                }
-            }
-            super::runner::AiStepReply::Blocked { explanation } => {
-                super::runner::AiStepReply::Blocked {
-                    explanation: clean_str(explanation)?,
-                }
-            }
-            super::runner::AiStepReply::Failed { maybe_text } => {
-                super::runner::AiStepReply::Failed {
-                    maybe_text: maybe_text.as_deref().map(clean_str).transpose()?,
-                }
-            }
-            super::runner::AiStepReply::Unusable { maybe_text, reason } => {
-                super::runner::AiStepReply::Unusable {
-                    maybe_text: maybe_text.as_deref().map(clean_str).transpose()?,
-                    reason: clean_str(reason)?,
-                }
-            }
-            super::runner::AiStepReply::Waiting { reason } => super::runner::AiStepReply::Waiting {
-                reason: clean_str(reason)?,
-            },
-            super::runner::AiStepReply::NeedsCard { reason } => {
-                super::runner::AiStepReply::NeedsCard {
-                    reason: clean_str(reason)?,
-                }
-            }
+        let clean_json_val = |val: Value| -> Result<String> {
+            let cleaned = safety::clean_json_value_everywhere(&val, &privs)?;
+            serde_json::to_string(&cleaned)
+                .map_err(|e| WorkflowError::invalid(format!("serialize cleaned held json: {e}")))
         };
-        let prepared_json = serde_json::to_string(&held.prepared)
-            .map_err(|e| WorkflowError::invalid(format!("serialize held prepared step: {e}")))?;
-        let reply_json = serde_json::to_string(&cleaned_reply)
-            .map_err(|e| WorkflowError::invalid(format!("serialize held reply: {e}")))?;
-        let author_json = held
-            .author_record
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|e| WorkflowError::invalid(format!("serialize held author: {e}")))?;
-        let existing_json = serde_json::to_string(&held.existing_before)
-            .map_err(|e| WorkflowError::invalid(format!("serialize held files: {e}")))?;
+        let prepared_json =
+            clean_json_val(serde_json::to_value(&held.prepared).map_err(|e| {
+                WorkflowError::invalid(format!("serialize held prepared step: {e}"))
+            })?)?;
+        let reply_json = clean_json_val(
+            serde_json::to_value(&held.reply)
+                .map_err(|e| WorkflowError::invalid(format!("serialize held reply: {e}")))?,
+        )?;
+        let chosen_opt_cleaned = held
+            .chosen_opt
+            .as_deref()
+            .map(|s| Ok::<_, WorkflowError>(safety::scan_and_clean(s, &privs)?.text))
+            .transpose()?;
+        let author_json =
+            held.author_record
+                .as_ref()
+                .map(|a| {
+                    clean_json_val(serde_json::to_value(a).map_err(|e| {
+                        WorkflowError::invalid(format!("serialize held author: {e}"))
+                    })?)
+                })
+                .transpose()?;
+        let existing_json = clean_json_val(
+            serde_json::to_value(&held.existing_before)
+                .map_err(|e| WorkflowError::invalid(format!("serialize held files: {e}")))?,
+        )?;
         self.with_conn_mut(|conn| {
-            conn.execute(
-                "INSERT INTO blocks_v1_held_ai_results (
-                    run_id, start_id, canonical_step, prepared_json, reply_json,
-                    chosen_opt, author_record_json, existing_before_json, saved_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                ON CONFLICT(run_id) DO UPDATE SET
-                    start_id = excluded.start_id,
-                    canonical_step = excluded.canonical_step,
-                    prepared_json = excluded.prepared_json,
-                    reply_json = excluded.reply_json,
-                    chosen_opt = excluded.chosen_opt,
-                    author_record_json = excluded.author_record_json,
-                    existing_before_json = excluded.existing_before_json,
-                    saved_at = excluded.saved_at",
-                params![
-                    run_id,
-                    &held.prepared.start_id,
-                    &held.prepared.canonical_step,
-                    prepared_json,
-                    reply_json,
-                    &held.chosen_opt,
-                    author_json,
-                    existing_json,
-                    now,
-                ],
-            )?;
-            Ok(())
+            global_run_locks().with_lock(run_id, || {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mv = one_move::load_state(&tx, run_id)?;
+                if skip_late_no_hold
+                    || !mv.late_no_hold
+                    || mv.stopped_by_person
+                    || mv.late_no_stop_pressed
+                {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "INSERT INTO blocks_v1_held_ai_results (
+                        run_id, start_id, canonical_step, prepared_json, reply_json,
+                        chosen_opt, author_record_json, existing_before_json, saved_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        start_id = excluded.start_id,
+                        canonical_step = excluded.canonical_step,
+                        prepared_json = excluded.prepared_json,
+                        reply_json = excluded.reply_json,
+                        chosen_opt = excluded.chosen_opt,
+                        author_record_json = excluded.author_record_json,
+                        existing_before_json = excluded.existing_before_json,
+                        saved_at = excluded.saved_at",
+                    params![
+                        run_id,
+                        &held.prepared.start_id,
+                        &held.prepared.canonical_step,
+                        prepared_json,
+                        reply_json,
+                        &chosen_opt_cleaned,
+                        author_json,
+                        existing_json,
+                        now,
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(true)
+            })
         })
     }
 
-    /// Loads and removes any persisted held AI result for `run_id` (BB4).
-    pub fn blocks_v1_take_held_ai_result(
+    /// Loads any persisted held AI result for `run_id` WITHOUT deleting it (deletion happens
+    /// only after `blocks_v1_finish_ai_step_with_faults` commits, or on Stop / "Stop it" / run
+    /// end) so a crash or commit error never loses completed work (BB4).
+    pub fn blocks_v1_load_held_ai_result(
         &self,
         run_id: &str,
     ) -> Result<Option<PersistedHeldAiResult>> {
-        self.with_conn_mut(|conn| {
+        self.read(|conn| {
             let row: Option<(String, String, Option<String>, Option<String>, String)> = conn
                 .query_row(
                     "SELECT prepared_json, reply_json, chosen_opt, author_record_json, existing_before_json
@@ -6002,10 +6026,6 @@ impl Workflows {
             let Some((prep_s, rep_s, chosen_opt, auth_s, exist_s)) = row else {
                 return Ok(None);
             };
-            conn.execute(
-                "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1",
-                params![run_id],
-            )?;
             let prepared: driver::PreparedAiStep = serde_json::from_str(&prep_s)
                 .map_err(|e| WorkflowError::invalid(format!("corrupt held prepared_json: {e}")))?;
             let reply: super::runner::AiStepReply = serde_json::from_str(&rep_s)

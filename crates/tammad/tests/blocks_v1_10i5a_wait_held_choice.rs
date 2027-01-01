@@ -51,22 +51,29 @@ fn bb1_bb2_bb12_structural_hub_result_classification() {
         "expected Failed for empty_reply, got {reply:?}"
     );
 
-    // BB2: non-transient suspensions (`context_too_small`, `disk_full`, empty `waiting_on`) get a
-    // card (`NeedsCard`), not an infinite wait.
+    // BB2: non-transient suspensions (`context_too_small`, `disk_full`, omitted OR empty
+    // `waiting_on` — matching `hub.rs`'s `skip_serializing_if = "Vec::is_empty"` wire shape)
+    // get a card (`NeedsCard`), not an infinite wait.
     for susp in [
         json!({
             "status": "suspended",
             "suspension": {
                 "reason": "context_too_small",
-                "detail": "prompt exceeds model context window",
-                "waiting_on": []
+                "detail": "prompt exceeds model context window"
             }
         }),
         json!({
             "status": "suspended",
             "suspension": {
                 "reason": "all_candidates_unavailable",
-                "detail": "no candidate can take this turn",
+                "detail": "no candidate can take this turn"
+            }
+        }),
+        json!({
+            "status": "suspended",
+            "suspension": {
+                "reason": "all_candidates_unavailable",
+                "detail": "explicit empty waiting_on",
                 "waiting_on": []
             }
         }),
@@ -416,38 +423,63 @@ async fn bb4_held_ai_result_persists_across_restart_and_drops_on_stop() {
         author_record: None,
         existing_before: Vec::new(),
     };
-    frame
+    // Put the run into `late_no_hold` (simulating a `late_no` card open when the AI finished),
+    // save the held result atomically, and verify a concurrent Stop cannot be overwritten.
+    {
+        let conn = rusqlite::Connection::open(frame.workflows().blocks_v1_db_path()).unwrap();
+        let mut mv = tamma_workflows::blocks_v1::one_move::load_state(&conn, run_id).unwrap();
+        mv.late_no_hold = true;
+        tamma_workflows::blocks_v1::one_move::save_state(&conn, &mv, "2027-01-01T12:00:00Z")
+            .unwrap();
+    }
+    let saved = frame
         .workflows()
-        .blocks_v1_save_held_ai_result(run_id, &held)
+        .blocks_v1_save_held_ai_result_if_held(run_id, &held, false)
         .unwrap();
+    assert!(
+        saved,
+        "expected held AI result to persist while late_no_hold is active"
+    );
 
     // Restart the daemon completely (new ServerState, new Workflows handle, same SQLite DB).
     frame.restart();
 
-    // Held result survived restart!
+    // Held result survived restart (and peek does not delete it before commit)!
     let loaded = frame
         .workflows()
-        .blocks_v1_take_held_ai_result(run_id)
+        .blocks_v1_load_held_ai_result(run_id)
         .unwrap();
     assert!(
         loaded.is_some(),
         "expected held AI result to survive restart"
     );
     assert_eq!(loaded.unwrap().prepared.start_id, "start-bb4-1");
+    assert!(
+        frame
+            .workflows()
+            .blocks_v1_load_held_ai_result(run_id)
+            .unwrap()
+            .is_some(),
+        "loading held result must not delete it before commit"
+    );
 
-    // Save again and verify `blocks_v1.stop` drops it atomically.
-    frame
-        .workflows()
-        .blocks_v1_save_held_ai_result(run_id, &held)
-        .unwrap();
+    // Stop drops it atomically AND prevents any subsequent re-save!
     let _ = frame.stop_run(run_id).await;
-    let after_stop = frame
+    assert!(
+        frame
+            .workflows()
+            .blocks_v1_load_held_ai_result(run_id)
+            .unwrap()
+            .is_none(),
+        "expected Stop to drop persisted held AI result"
+    );
+    let saved_after_stop = frame
         .workflows()
-        .blocks_v1_take_held_ai_result(run_id)
+        .blocks_v1_save_held_ai_result_if_held(run_id, &held, false)
         .unwrap();
     assert!(
-        after_stop.is_none(),
-        "expected Stop to drop persisted held AI result"
+        !saved_after_stop,
+        "expected save_held_ai_result_if_held to refuse reinsertion after Stop"
     );
 }
 
