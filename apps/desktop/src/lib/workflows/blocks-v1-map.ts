@@ -93,6 +93,7 @@ export function mapDaemonOpenCard(raw: unknown): BlocksV1CardModel | null {
       open_points?: { point_id: string; kind: string; reason?: string; showable?: boolean }[];
       partial_steps?: string[];
       reason?: string;
+      unshowable_reason?: string;
     };
   };
   if (typeof c.card_id !== "string") return null;
@@ -203,19 +204,28 @@ export function mapDaemonOpenCard(raw: unknown): BlocksV1CardModel | null {
           };
         })
     : [];
+  const questionText =
+    (typeof display.question === "string" && display.question) ||
+    (typeof display.title === "string" && display.title) ||
+    c.question_id ||
+    "";
+  const questionKey =
+    (typeof c.question_id === "string" && c.question_id.length > 0 && c.question_id) ||
+    (typeof c.step_id === "string" && c.step_id.length > 0 && c.step_id) ||
+    questionText;
   return {
     cardId: c.card_id,
+    questionKey,
     kind: (c.card_kind as BlocksV1CardKind) ?? "flow_question",
-    question:
-      (typeof display.question === "string" && display.question) ||
-      (typeof display.title === "string" && display.title) ||
-      c.question_id ||
-      "",
+    question: questionText,
     statusLine:
       (typeof display.status_line === "string" && display.status_line) ||
       (typeof display.reason === "string" && display.reason) ||
       "",
     ...(typeof display.more === "string" ? { more: display.more } : {}),
+    ...(typeof display.unshowable_reason === "string" && display.unshowable_reason.length > 0
+      ? { unshowableReason: display.unshowable_reason }
+      : {}),
     ...(mappedWorkItems.length > 0 ? { workItems: mappedWorkItems } : {}),
     ...(mappedChangedFiles.length > 0 ? { changedFiles: mappedChangedFiles } : {}),
     sections: Array.isArray(display.sections)

@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::blocks_v1_loop::StepExecutor;
 
-const MAX_TRACKED_FILES: usize = 2_000;
+const MAX_TRACKED_FILES: usize = 10_000;
 
 type BinaryVersionCacheKey = (String, u64, u64);
 
@@ -1632,41 +1632,7 @@ impl DaemonStepExecutor {
     }
 
     fn collect_run_files(root: &Path) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            if out.len() >= MAX_TRACKED_FILES {
-                break;
-            }
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut children: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-            children.sort_by_key(|e| e.file_name());
-            for entry in children {
-                if out.len() >= MAX_TRACKED_FILES {
-                    break;
-                }
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if matches!(
-                    name_str.as_ref(),
-                    ".git" | "target" | "node_modules" | ".tamma" | "dist"
-                ) {
-                    continue;
-                }
-                let path = entry.path();
-                if let Ok(ft) = entry.file_type() {
-                    if ft.is_dir() {
-                        stack.push(path);
-                    } else if ft.is_file() {
-                        out.push(path.to_string_lossy().into_owned());
-                    }
-                }
-            }
-        }
-        out.sort();
-        out
+        service_ipc::collect_run_folder_files_git_aware(root, MAX_TRACKED_FILES).0
     }
 
     /// Resolves author account IDs that must be excluded when checking/reviewing `stage` (W2).

@@ -70,6 +70,8 @@ export interface BlocksV1OpenPointItem {
 
 export interface BlocksV1CardModel {
   cardId: string;
+  /** Stable question identity across replaced cards for the same question (Z9). */
+  questionKey?: string;
   kind: BlocksV1CardKind;
   question: string;
   /** App-generated unfolded status line ("Still open: …", "Nothing is open", or "It can't be read what is open"). */
