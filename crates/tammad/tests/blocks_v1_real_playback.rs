@@ -665,6 +665,8 @@ fn make_write_check_block(run_id: &str) -> ServerBlock {
 fn extract_button_ids(oc: &Value) -> Vec<String> {
     oc["card"]["buttons"]
         .as_array()
+        .filter(|arr| !arr.is_empty())
+        .or_else(|| oc["card"]["display"]["buttons"].as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(|b| b["id"].as_str().map(str::to_owned))
@@ -961,6 +963,12 @@ async fn play_yes_file_presence_scene(
         .is_some_and(|s| !s.trim().is_empty())
         || oc["card"]["unshowable_reason"]
             .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        || oc["card"]["display"]["status_line"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        || oc["card"]["display"]["unshowable_reason"]
+            .as_str()
             .is_some_and(|s| !s.trim().is_empty());
     let covers_non_empty = oc["card"]["reads"]
         .as_array()
@@ -969,6 +977,9 @@ async fn play_yes_file_presence_scene(
             .as_array()
             .is_some_and(|a| !a.is_empty())
         || oc["card"]["tracked_files"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        || oc["card"]["display"]["changed_files"]
             .as_array()
             .is_some_and(|a| !a.is_empty());
     RealObservation {

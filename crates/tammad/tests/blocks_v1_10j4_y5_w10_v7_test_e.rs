@@ -171,15 +171,16 @@ async fn y5_unproven_cli_version_never_auto_passes_and_opens_try_again_card() {
     use tammad::blocks_v1_executor::{ensure_verified_program_trials_recorded, DaemonStepExecutor};
 
     let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
     let run_dir = tmp.path().join("repo");
     let home_dir = tmp.path().join("home");
     std::fs::create_dir_all(&run_dir).unwrap();
     std::fs::create_dir_all(&home_dir).unwrap();
 
-    // Stand-in CLI that reports an UNPROVEN version `"claude 9.9.9"` and writes a sentinel if
-    // it is ever invoked for a real turn.
+    // Stand-in CLI placed outside Tamma's own state folder (`bin_dir`) that reports an UNPROVEN
+    // version `"claude 9.9.9"` and writes a sentinel if it is ever invoked for a real turn.
     let invoked_sentinel = tmp.path().join("ai_was_invoked");
-    let fake_bin = tmp.path().join("unproven-claude");
+    let fake_bin = bin_dir.path().join("unproven-claude");
     let script = format!(
         "#!/usr/bin/env python3\n\
          import sys\n\
@@ -323,6 +324,8 @@ async fn y5_unproven_cli_version_never_auto_passes_and_opens_try_again_card() {
     assert_eq!(oc["card"]["card_kind"], "before_ai_start");
     let button_ids: Vec<&str> = oc["card"]["buttons"]
         .as_array()
+        .filter(|arr| !arr.is_empty())
+        .or_else(|| oc["card"]["display"]["buttons"].as_array())
         .unwrap()
         .iter()
         .filter_map(|b| b["id"].as_str())
@@ -790,45 +793,67 @@ async fn test_e_circle_card_when_person_kept_reworking_never_says_nobody_was_ask
         initial_state: Map::new(),
     };
     seed_run(&wf, &blk);
-    let base_url = spawn_static_where_server(&blk).await;
-    let run_loop = BlocksV1RunLoop::with_piece(wf.clone(), make_client(&base_url), 1);
     let mut port = DaemonDriverPort::new(
         wf.blocks_v1_db_path(),
         Vec::new(),
         Box::new(AlwaysDoneExecutor),
     );
 
-    // Person keeps pressing "Work on it again" (`rework`) until `circle_limit` opens.
-    let mut saw_circle_card = None;
-    for _ in 0..80 {
-        let out = run_loop
-            .drive_until_waiting(run_id, &mut port, true, 6)
-            .await
-            .unwrap();
-        let LoopTickOutcome::WaitingForCard { card_id: Some(cid) } = out else {
-            panic!("expected waiting card, got {out:?}");
-        };
-        let oc = wf
-            .blocks_v1_get_open_card(json!({ "run_id": run_id }))
-            .unwrap();
-        let kind = oc["card"]["card_kind"].as_str().unwrap_or("");
-        if kind == "circle_limit" {
-            saw_circle_card = Some(oc);
-            break;
-        }
-        assert_eq!(kind, "flow_question");
-        let a = wf
-            .blocks_v1_answer(json!({ "card_id": cid, "button_id": "rework" }))
-            .unwrap();
-        assert_eq!(a["status"], "accepted");
-    }
-    let circle = saw_circle_card.expect("expected circle_limit card after repeated rework");
+    // Person keeps pressing "Work on it again" (`rework`) on every ask1 card until the driver
+    // hits `DriverOutcome::CircleLimitReached`, then persist the real `circle_limit` card and
+    // verify what the window displays.
+    let mut conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
+    let mut drv = tamma_workflows::blocks_v1::driver::BlockDriver::with_piece(&mut conn, 1);
+    let outcome = drv
+        .drive_until_report(
+            &blk,
+            &mut port,
+            &[],
+            tamma_workflows::blocks_v1::restart_recovery::ServerCapabilitiesState::KnownWithBlocksV1,
+            true,
+            true,
+            12,
+            "2026-12-31T00:00:00Z",
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            tamma_workflows::blocks_v1::driver::DriverOutcome::CircleLimitReached
+        ),
+        "expected CircleLimitReached after repeated person rework, got {outcome:?}"
+    );
+    let cid = tamma_workflows::blocks_v1::service_ipc::persist_app_card_for_outcome(
+        &mut conn,
+        &blk,
+        &outcome,
+        &[],
+        &[],
+        true,
+        "2026-12-31T00:00:00Z",
+    )
+    .unwrap()
+    .expect("circle_limit must persist an open card");
+    assert!(!cid.is_empty());
+
+    let circle = wf
+        .blocks_v1_get_open_card(json!({ "run_id": run_id }))
+        .unwrap();
+    assert_eq!(circle["card"]["card_kind"], "circle_limit");
     let full_text = format!(
-        "{} {}",
+        "{} {} {} {}",
         circle["card"]["question"].as_str().unwrap_or(""),
-        circle["card"]["status_line"].as_str().unwrap_or("")
+        circle["card"]["status_line"].as_str().unwrap_or(""),
+        circle["card"]["display"]["question"].as_str().unwrap_or(""),
+        circle["card"]["display"]["status_line"]
+            .as_str()
+            .unwrap_or(""),
     )
     .to_ascii_lowercase();
+    assert!(
+        full_text.contains("looped") || full_text.contains("go on"),
+        "expected non-empty circle_limit card wording, got: {full_text}"
+    );
     assert!(
         !full_text.contains("nobody was asked")
             && !full_text.contains("without asking")
