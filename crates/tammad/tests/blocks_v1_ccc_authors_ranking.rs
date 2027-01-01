@@ -155,12 +155,21 @@ async fn cc4_unknown_author_opens_who_checks_even_when_second_model_is_ranked() 
         blocks_v1_frame::write_tool_asking_standin_claude(frame.bin_dir.path(), &readme, &tool_log);
 
     frame.sign_in("acct-cc4").await;
+    // Author account with no configured model (`models: vec![]`, ranked with empty model) so the
+    // stand-in's unreported-model reply genuinely records `"__unknown_author__"` for `b1/draft`.
+    frame.register_claude_account("acct-author-nomodel", &standin, Vec::new());
     frame.register_claude_account(
         "acct-two",
         &standin,
         vec!["claude-opus-4-6".to_owned(), "claude-sonnet-4-6".to_owned()],
     );
-    // Rank TWO distinct models for `reviewer`.
+    let nomodel = tamma_providers::chains::ChainEntry {
+        instance_id: "acct-author-nomodel".to_owned(),
+        model: String::new(),
+        tier: None,
+        allow_roles: Vec::new(),
+        deny_roles: Vec::new(),
+    };
     let opus = tamma_providers::chains::ChainEntry {
         instance_id: "acct-two".to_owned(),
         model: "claude-opus-4-6".to_owned(),
@@ -181,7 +190,7 @@ async fn cc4_unknown_author_opens_who_checks_even_when_second_model_is_ranked() 
             roles: vec![
                 tamma_providers::hub::RoleRanking {
                     role: "developer".to_owned(),
-                    entries: vec![opus.clone()],
+                    entries: vec![nomodel],
                     rules: None,
                 },
                 tamma_providers::hub::RoleRanking {
@@ -211,21 +220,21 @@ async fn cc4_unknown_author_opens_who_checks_even_when_second_model_is_ranked() 
         .unwrap()
         .to_owned();
     let _ = frame.click(&start_cid, "always_in_project", None).await;
-    // Run `draft`.
+    // Sweep runs `draft` (on `acct-author-nomodel`, recording `"__unknown_author__"`) and then
+    // reaches `review`, which must open `who_checks` with unknown-author reason even though
+    // `reviewer` has a distinct account with two ranked models!
     let _ = frame.sweep().await;
-
-    // Simulate missing/unknown author record for `b1/draft` -> `review` must open `who_checks`
-    // with unknown-author reason even though a second model is ranked!
     {
         let conn = rusqlite::Connection::open(frame.workflows().blocks_v1_db_path()).unwrap();
-        conn.execute(
-            "DELETE FROM blocks_v1_work_authors WHERE run_id = ?1",
-            rusqlite::params![run_id],
-        )
-        .unwrap();
+        let recorded: String = conn
+            .query_row(
+                "SELECT model FROM blocks_v1_work_authors WHERE run_id = ?1 AND step_id = 'b1/draft' LIMIT 1",
+                rusqlite::params![run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded, "__unknown_author__");
     }
-
-    let _ = frame.sweep().await;
     let wc = frame.open_card(run_id).await;
     assert_eq!(wc["card"]["card_kind"], "who_checks");
     let status_line = wc["card"]["display"]["status_line"].as_str().unwrap_or("");
