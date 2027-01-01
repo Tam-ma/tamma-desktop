@@ -81,10 +81,10 @@ describe('blocks.v1 screens (PR 6)', () => {
     expect(screen.queryByTestId('blocks-v1-option-yes')).toBeNull();
   });
 
-  it('resets tick and typed words when cardId changes without remounting', async () => {
+  it('resets tick and typed words when moving to a new question without remounting', async () => {
     const { rerender } = render(BlocksV1Card, {
       props: {
-        card: sampleQuestionCard({ cardId: 'card-a', offersTick: true }),
+        card: sampleQuestionCard({ cardId: 'card-a', questionKey: 'q-a', offersTick: true }),
       },
     });
 
@@ -97,7 +97,7 @@ describe('blocks.v1 screens (PR 6)', () => {
     expect(input.value).toBe('Old card direction');
 
     await rerender({
-      card: sampleQuestionCard({ cardId: 'card-b', offersTick: true }),
+      card: sampleQuestionCard({ cardId: 'card-b', questionKey: 'q-b', offersTick: true }),
     });
 
     expect((screen.getByTestId('blocks-v1-tick') as HTMLInputElement).checked).toBe(false);
