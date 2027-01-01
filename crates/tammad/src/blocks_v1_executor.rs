@@ -2292,17 +2292,21 @@ impl StepExecutor for DaemonStepExecutor {
         };
 
         let strict_pin = pinned_model.is_some();
+        let turn_cwd = self
+            .run_folder
+            .as_ref()
+            .map(|p| tamma_core::paths::canonicalize(p).unwrap_or_else(|_| p.clone()));
         let approval_policy = ReadPolicy {
             workflow_step: true,
             sandbox_read_only: !resolved_tools.allow_edits,
             worktree_edits: resolved_tools.allow_edits,
             ..Default::default()
         };
-        let repo_slug = detect_repo_slug(self.run_folder.as_deref());
+        let repo_slug = detect_repo_slug(turn_cwd.as_deref());
         let private_values = self.workflows.blocks_v1_private_values();
         let approval_handler = BlocksV1StepApprovalHandler::with_scope(
             resolved_tools.clone(),
-            self.run_folder.clone(),
+            turn_cwd.clone(),
             repo_slug,
             private_values,
             approval_policy.clone(),
@@ -2319,7 +2323,7 @@ impl StepExecutor for DaemonStepExecutor {
             required_session: None,
             resume_session_if_same: None,
             approval_policy,
-            cwd: self.run_folder.clone(),
+            cwd: turn_cwd,
             workflow_id: self.run_id.clone(),
             input: brief.to_owned(),
             project_id: self.project_id.clone(),
