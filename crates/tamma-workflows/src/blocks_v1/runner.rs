@@ -873,10 +873,19 @@ impl<'a> BlockRunner<'a> {
                 })
             }
             AiStepReply::Waiting { reason } => {
-                // W11: transient provider/network/quota/sign-out conditions never burn a try.
+                // W11: transient provider/network/quota/sign-out conditions never burn a try, but
+                // this AI invocation itself has returned so mark its start row finished atomically.
                 let cleaned = safety::scan_and_clean(&reason, private_values)
                     .map(|c| c.text)
                     .unwrap_or_else(|_| "AI provider is temporarily unavailable".to_owned());
+                global_run_locks().with_lock(run_id, || -> Result<()> {
+                    let tx = self
+                        .conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    pre_start::mark_ai_start_finished(&tx, start_id, now)?;
+                    tx.commit()?;
+                    Ok(())
+                })?;
                 Ok(RunnerStepOutcome::WaitingForProvider { reason: cleaned })
             }
         }

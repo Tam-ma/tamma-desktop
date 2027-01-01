@@ -315,14 +315,14 @@ pub struct AuthorRecord {
 /// Records an author row inside an existing transaction so result text and author provenance
 /// commit atomically (CC7).
 pub fn record_work_author_in_tx(
-    conn: &Connection,
+    tx: &Connection,
     run_id: &str,
     item_key: &str,
     version: u32,
     author: &AuthorRecord,
     now: &str,
 ) -> Result<()> {
-    conn.execute(
+    tx.execute(
         "INSERT OR IGNORE INTO blocks_v1_work_authors (
             run_id, item_key, version, conversation_id, model, provider, recorded_at
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",

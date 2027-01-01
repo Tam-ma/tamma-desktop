@@ -2386,19 +2386,41 @@ impl StepExecutor for DaemonStepExecutor {
             }
         });
 
-        self.pending_author_record = None;
-        let result = hub.run_turn_streaming(spec, &exec);
-        done.store(true, Ordering::SeqCst);
-        let _ = watcher.join();
-
-        if let Some(pa) = anchor.get() {
-            let prev = *last_pid.lock().unwrap_or_else(|p| p.into_inner());
-            if prev != Some(pa.pid) {
-                if let Seen::Alive(start_time) = OsProcesses.seen(pa.pid) {
-                    on_pid(pa.pid, start_time);
+        struct PidWatcherGuard {
+            done: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+            anchor: TurnAnchorSlot,
+            last_pid: Arc<std::sync::Mutex<Option<u32>>>,
+            on_pid: Arc<dyn Fn(u32, u64) + Send + Sync>,
+        }
+        impl Drop for PidWatcherGuard {
+            fn drop(&mut self) {
+                self.done.store(true, Ordering::SeqCst);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                if let Some(pa) = self.anchor.get() {
+                    let prev = *self.last_pid.lock().unwrap_or_else(|p| p.into_inner());
+                    if prev != Some(pa.pid) {
+                        if let Seen::Alive(start_time) = OsProcesses.seen(pa.pid) {
+                            (self.on_pid)(pa.pid, start_time);
+                        }
+                    }
                 }
             }
         }
+
+        let _watcher_guard = PidWatcherGuard {
+            done,
+            handle: Some(watcher),
+            anchor,
+            last_pid,
+            on_pid,
+        };
+
+        self.pending_author_record = None;
+        let result = hub.run_turn_streaming(spec, &exec);
+        drop(_watcher_guard);
 
         if cancel.is_cancelled() {
             return (

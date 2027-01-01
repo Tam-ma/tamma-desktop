@@ -654,7 +654,7 @@ pub fn check_unfinished_ai_starts_gone(
         let (Some(pid), Some(start_time)) = (row.process_pid, row.process_start_time) else {
             return Ok(false);
         };
-        if !control.seen(pid).gone_for(start_time) {
+        if !control.seen(pid).gone_for(start_time) || control.group_alive(pid) == Some(true) {
             return Ok(false);
         }
     }

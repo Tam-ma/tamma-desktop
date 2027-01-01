@@ -2726,6 +2726,7 @@ impl<'a> BlockDriver<'a> {
             private_values,
             self.faults,
             now,
+            None,
         )?;
         Ok(DriverOutcome::WaitingForCard {
             card_id,

@@ -1692,6 +1692,7 @@ impl BlocksV1RunLoop {
                                                 {
                                                     let _ = self.process_control.signal(
                                                         Target { pid, group: false },
+                                                        start_time,
                                                         Signal::Kill,
                                                     );
                                                     let _ = self.process_control.wait_gone(
@@ -1700,12 +1701,17 @@ impl BlocksV1RunLoop {
                                                         Duration::from_secs(2),
                                                     );
                                                 }
+                                                #[cfg(unix)]
+                                                let group_not_confirmed_gone =
+                                                    self.process_control.group_alive(pid)
+                                                        != Some(false);
+                                                #[cfg(not(unix))]
+                                                let group_not_confirmed_gone = false;
                                                 still_alive = !self
                                                     .process_control
                                                     .seen(pid)
                                                     .gone_for(start_time)
-                                                    || self.process_control.group_alive(pid)
-                                                        == Some(true);
+                                                    || group_not_confirmed_gone;
                                             }
                                         }
                                     }

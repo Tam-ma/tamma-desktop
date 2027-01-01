@@ -1565,29 +1565,14 @@ pub fn persist_open_card_on_conn(
         private_values,
         super::runner::RunnerFaults::none(),
         now,
-    )
-}
-
-/// Internal variant supporting test-only [`super::runner::RunnerFaults`] for rule-removal
-/// mutation proofs (T4). Production paths always use [`persist_open_card_on_conn`].
-pub(crate) fn persist_open_card_on_conn_with_faults(
-    conn: &mut Connection,
-    spec: OpenCardSpec,
-    private_values: &[String],
-    faults: super::runner::RunnerFaults,
-    now: &str,
-) -> Result<String> {
-    persist_open_card_on_conn_with_faults_and_start_finish(
-        conn,
-        spec,
-        private_values,
-        faults,
-        now,
         None,
     )
 }
 
-fn persist_open_card_on_conn_with_faults_and_start_finish(
+/// Internal variant supporting test-only [`super::runner::RunnerFaults`] for rule-removal
+/// mutation proofs (T4) and optional atomic `blocks_v1_ai_starts` completion (CC6).
+/// Production paths always use [`persist_open_card_on_conn`] or pass `RunnerFaults::none()`.
+pub(crate) fn persist_open_card_on_conn_with_faults(
     conn: &mut Connection,
     spec: OpenCardSpec,
     private_values: &[String],
@@ -2438,7 +2423,7 @@ fn persist_app_card_for_outcome_with_start_finish(
         card_kind,
         uuid::Uuid::new_v4()
     );
-    persist_open_card_on_conn_with_faults_and_start_finish(
+    persist_open_card_on_conn_with_faults(
         conn,
         OpenCardSpec {
             card_id: card_id.clone(),
@@ -5463,9 +5448,8 @@ impl Workflows {
                 }
                 _ => true,
             };
-            let finish_start_in_card_tx = (recovered_from_save_error
-                || matches!(outcome, DriverOutcome::WaitingForProvider { .. }))
-            .then_some(prepared.start_id.as_str());
+            let finish_start_in_card_tx =
+                recovered_from_save_error.then_some(prepared.start_id.as_str());
             let cid = persist_app_card_for_outcome_with_start_finish(
                 conn,
                 block,
