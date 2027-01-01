@@ -843,10 +843,18 @@ async fn play_open_points_check_scene(check_passes: bool, faults: RunnerFaults) 
             events,
         )),
     );
-    let tick = run_loop
-        .drive_until_waiting(run_id, &mut port, true, 8)
-        .await
-        .unwrap();
+    let mut last_tick = LoopTickOutcome::WaitingForCard { card_id: None };
+    for _ in 0..8 {
+        last_tick = run_loop.tick_run(run_id, &mut port, true).await.unwrap();
+        if matches!(
+            last_tick,
+            LoopTickOutcome::WaitingForCard { .. }
+                | LoopTickOutcome::ReportSaved { .. }
+                | LoopTickOutcome::RunEnded { .. }
+        ) {
+            break;
+        }
+    }
     let oc = wf
         .blocks_v1_get_open_card(json!({ "run_id": run_id }))
         .unwrap();
@@ -854,7 +862,7 @@ async fn play_open_points_check_scene(check_passes: bool, faults: RunnerFaults) 
     RealObservation {
         open_card_kind: oc["card"]["card_kind"].as_str().map(str::to_owned),
         open_card_button_ids: extract_button_ids(&oc),
-        report_saved: matches!(tick, LoopTickOutcome::ReportSaved { .. })
+        report_saved: matches!(last_tick, LoopTickOutcome::ReportSaved { .. })
             || mst.pending_report.is_some(),
         task_call_count: task_calls.load(Ordering::SeqCst),
         ..Default::default()
