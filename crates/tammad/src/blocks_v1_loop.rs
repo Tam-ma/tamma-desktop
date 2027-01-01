@@ -78,6 +78,12 @@ pub trait StepExecutor: Send + std::fmt::Debug {
     fn no_ai_usable_reason(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
         None
     }
+    fn has_other_ai_to_choose(&mut self, _run_id: &str, _stage: &Value) -> bool {
+        false
+    }
+    fn selected_ai_identity(&mut self, _run_id: &str, _stage: &Value) -> Option<(String, String)> {
+        None
+    }
     fn work_is_showable(&mut self, _run_id: &str, _stage: &Value) -> bool {
         true
     }
@@ -311,6 +317,20 @@ impl DriverPort for DaemonDriverPort {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .no_ai_usable_reason(run_id, stage)
+    }
+
+    fn has_other_ai_to_choose(&mut self, run_id: &str, stage: &Value) -> bool {
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .has_other_ai_to_choose(run_id, stage)
+    }
+
+    fn selected_ai_identity(&mut self, run_id: &str, stage: &Value) -> Option<(String, String)> {
+        self.executor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .selected_ai_identity(run_id, stage)
     }
 
     fn live_work_snapshot(&mut self, run_id: &str, stage: &Value) -> Option<LiveWorkSnapshot> {
@@ -560,18 +580,6 @@ fn expectation_to_persisted(
 
 /// Daemon-side `blocks.v1` run loop (R1).
 ///
-/// AI result completed while a `late_no` hold card ("Stop it" / "Let it finish") was open (Z2).
-/// Kept in memory so clicking "Let it finish" commits the exact finished result without starting
-/// the AI a second time, while "Stop it" or Stop discards it.
-#[derive(Debug)]
-struct HeldAiResult {
-    prepared: tamma_workflows::blocks_v1::driver::PreparedAiStep,
-    reply: AiStepReply,
-    chosen_opt: Option<String>,
-    author_record: Option<AuthorRecord>,
-    existing_before: Vec<String>,
-}
-
 /// Serializes all work per `run_id` ("one run = one loop"), checks `where` first on a fresh
 /// process session, persists `LocalRunExpectation` alongside every accepted block/report, and
 /// drives `BlockDriver::step_once_interactive` through [`DaemonDriverPort`].
@@ -589,8 +597,6 @@ pub struct BlocksV1RunLoop {
     /// Active signed-in Brain account ID (X4). When set, starts are tagged with this account and
     /// caretaker sweeps skip runs owned by another account; changing accounts clears `where` cache.
     active_account_id: Mutex<Option<String>>,
-    /// Completed AI results held while a `late_no` decision card is open (Z2).
-    held_ai_results: Mutex<HashMap<String, HeldAiResult>>,
 }
 
 struct ActiveCancelGuard {
@@ -649,7 +655,6 @@ impl BlocksV1RunLoop {
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
             waiting_reasons: Mutex::new(HashMap::new()),
             active_account_id: Mutex::new(None),
-            held_ai_results: Mutex::new(HashMap::new()),
         }
     }
 
@@ -711,14 +716,20 @@ impl BlocksV1RunLoop {
             .waiting_reasons
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        match reason {
+        match reason.as_deref() {
             Some(r) => {
-                map.insert(run_id.to_owned(), r);
+                map.insert(run_id.to_owned(), r.to_owned());
             }
             None => {
                 map.remove(run_id);
             }
         }
+        drop(map);
+        // BB2: persist waiting_reason in SQLite so `blocks_v1.list`, `blocks_v1.open_card`,
+        // and the Desktop window always show why a run is waiting.
+        let _ = self
+            .wf
+            .blocks_v1_set_waiting_reason(run_id, reason.as_deref());
     }
 
     /// Marks a broken-form run for `SendEnd` + visible `broken_form_ended` card and sends
@@ -762,10 +773,7 @@ impl BlocksV1RunLoop {
     /// (`blocks_v1.stop`, `blocks_v1.late_no`, `blocks_v1.answer`) without waiting on the run
     /// lock or SQLite mutex.
     pub fn cancel_run(&self, run_id: &str) {
-        self.held_ai_results
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(run_id);
+        let _ = self.wf.blocks_v1_clear_held_ai_result(run_id);
         if let Some(tok) = self
             .active_cancels
             .lock()
@@ -1498,14 +1506,23 @@ impl BlocksV1RunLoop {
             .blocks_v1_capture_file_baselines_once(run_id, run_folder.as_deref(), &tracked)
             .map_err(|e| e.message)?;
 
-        // Z2: if an AI step finished while a `late_no` hold card was open and the person has now
-        // clicked "Let it finish" (clearing `late_no_hold`), commit that exact held result now
-        // without starting the AI a second time!
-        let held_ready = self
-            .held_ai_results
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(run_id);
+        // Z2 & BB4: if an AI step finished while a `late_no` hold card was open and the person has
+        // now clicked "Let it finish" (clearing `late_no_hold`), commit that exact persisted held
+        // result from SQLite without starting the AI a second time (survives daemon restarts).
+        let move_before_held = self
+            .wf
+            .blocks_v1_load_move_state(run_id)
+            .map_err(|e| e.message)?;
+        let held_ready = if !move_before_held.late_no_hold
+            && !move_before_held.stopped_by_person
+            && !move_before_held.late_no_stop_pressed
+        {
+            self.wf
+                .blocks_v1_load_held_ai_result(run_id)
+                .map_err(|e| e.message)?
+        } else {
+            None
+        };
         let (outcome, persisted_card_id) = if let Some(held) = held_ready {
             let mut tracked_after = port.effective_tracked_files(run_id, &block.definition);
             for p in &held.existing_before {
@@ -1745,38 +1762,34 @@ impl BlocksV1RunLoop {
                         return Ok(LoopTickOutcome::WaitingForCard { card_id: None });
                     }
 
-                    // Z2: if a `late_no` card is currently open (person has NOT yet chosen
-                    // "Stop it" or "Let it finish"), keep the finished AI result instead of
-                    // discarding it so "Let it finish" commits it without starting a new AI!
-                    let move_after_ai = self
-                        .wf
-                        .blocks_v1_load_move_state(run_id)
-                        .map_err(|e| e.message)?;
-                    if !stopped_before_launch
-                        && move_after_ai.late_no_hold
-                        && !move_after_ai.stopped_by_person
-                        && !move_after_ai.late_no_stop_pressed
-                        && !self.faults.skip_late_no_hold
-                    {
-                        self.held_ai_results
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .insert(
-                                run_id.to_owned(),
-                                HeldAiResult {
-                                    prepared,
-                                    reply,
-                                    chosen_opt,
-                                    author_record,
-                                    existing_before,
-                                },
-                            );
-                        let open_cid = self
+                    // Z2 & BB4: atomically check `late_no_hold && !stopped_by_person &&
+                    // !late_no_stop_pressed` and persist the scrubbed held AI result inside ONE
+                    // `IMMEDIATE` transaction so a concurrent Stop can never be overwritten.
+                    if !stopped_before_launch {
+                        let held_candidate =
+                            tamma_workflows::blocks_v1::service_ipc::PersistedHeldAiResult {
+                                prepared: prepared.clone(),
+                                reply: reply.clone(),
+                                chosen_opt: chosen_opt.clone(),
+                                author_record: author_record.clone(),
+                                existing_before: existing_before.clone(),
+                            };
+                        if self
                             .wf
-                            .blocks_v1_unanswered_open_card_id(run_id)
-                            .ok()
-                            .flatten();
-                        return Ok(LoopTickOutcome::WaitingForCard { card_id: open_cid });
+                            .blocks_v1_save_held_ai_result_if_held(
+                                run_id,
+                                &held_candidate,
+                                self.faults.skip_late_no_hold,
+                            )
+                            .map_err(|e| e.message)?
+                        {
+                            let open_cid = self
+                                .wf
+                                .blocks_v1_unanswered_open_card_id(run_id)
+                                .ok()
+                                .flatten();
+                            return Ok(LoopTickOutcome::WaitingForCard { card_id: open_cid });
+                        }
                     }
 
                     let mut tracked_after = port.effective_tracked_files(run_id, &block.definition);
@@ -1845,6 +1858,7 @@ impl BlocksV1RunLoop {
             | DriverOutcome::NeedsFailedStepCard { .. }
             | DriverOutcome::CircleLimitReached
             | DriverOutcome::BriefTooLong { .. }
+            | DriverOutcome::StepNeedsCard { .. }
             | DriverOutcome::PreStartBlocked(_)
             | DriverOutcome::BlockedByGate(RestartDecision::WaitForOldAiCard { .. }) => {
                 Ok(LoopTickOutcome::WaitingForCard {
@@ -1882,6 +1896,7 @@ impl BlocksV1RunLoop {
                     .await)
             }
             DriverOutcome::WaitingForProvider { reason } => {
+                self.set_waiting_reason(run_id, Some(reason.clone()));
                 Ok(LoopTickOutcome::RetryLater { reason })
             }
             other => Ok(LoopTickOutcome::RetryLater {

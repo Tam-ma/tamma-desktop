@@ -10311,7 +10311,8 @@ impl ProviderHub {
                 let mut err = ProviderError::new(
                     ErrorKind::Unavailable,
                     "provider completed with an empty reply",
-                );
+                )
+                .with_code(crate::driver::ReasonCode::EmptyReply);
                 err.outcome_uncertain = !empty_no_work;
                 (Err(err), result.ok())
             } else {

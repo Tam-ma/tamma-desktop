@@ -18,6 +18,7 @@
 use std::collections::HashSet;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{Result, WorkflowError};
@@ -91,7 +92,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
 }
 
 /// One of the three user-visible check-provenance labels (CONTRACT "Who may check" / CC3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckedByKind {
     AnotherModel,
     SameModelFreshStart,
@@ -303,7 +304,7 @@ pub struct CheckerIdentity {
 }
 
 /// Recorded author of one version of a work item.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorRecord {
     pub conversation_id: String,
     pub model: String,

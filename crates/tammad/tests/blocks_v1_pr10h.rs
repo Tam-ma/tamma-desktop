@@ -254,6 +254,8 @@ fn w1a_w9_always_in_project_grant_and_program_trials() {
             project_id: Some("proj-real-1".into()),
             program: Some("claudeAgent".into()),
             program_version: Some("2.1.358".into()),
+            account_id: None,
+            model: None,
         }),
     );
     let cid = {

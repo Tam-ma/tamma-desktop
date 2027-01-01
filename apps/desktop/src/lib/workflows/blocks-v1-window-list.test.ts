@@ -110,4 +110,30 @@ describe("blocks.v1 window list projection (CC8)", () => {
       expect(blocksV1Cards.inProject("proj-a")).toHaveLength(0);
     });
   });
+
+  it("renders waiting_reason in the window when no card is open (BB2)", async () => {
+    const callSpy = vi.spyOn(daemon, "call");
+    callSpy.mockResolvedValueOnce({
+      runs: [
+        {
+          run_id: "run-waiting-1",
+          local_state: "open",
+          display_status: "Open",
+          updated_at: "2027-01-01T12:00:00Z",
+          project_id: "proj-a",
+          open_card: null,
+          waiting_reason: "Waiting: AI account `acct-1` is signed out",
+          last_answer: { has_last_answer: false, run_ended: false, effect: "default" },
+        },
+      ],
+    });
+
+    await blocksV1Cards.refresh();
+    const items = blocksV1Cards.inProject("proj-a");
+    expect(items).toHaveLength(1);
+    const waitItem = items[0]!;
+    expect(waitItem.runId).toBe("run-waiting-1");
+    expect(waitItem.card.kind).toBe("waiting_for_provider");
+    expect(waitItem.card.statusLine).toContain("signed out");
+  });
 });

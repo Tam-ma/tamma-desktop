@@ -254,6 +254,7 @@ export interface DaemonBlocksV1ListRun {
   project_id?: string | null;
   open_card?: { created_at?: string } & Record<string, unknown> | null;
   last_answer?: unknown;
+  waiting_reason?: string | null;
 }
 
 function parseTimestampMs(raw: unknown, fallback: number): number {
@@ -281,10 +282,37 @@ export function mapBlocksV1ListToCardItems(
         ? run.project_id.trim()
         : null;
     if (projectId && runProject && runProject !== projectId) continue;
-    if (!run.open_card) continue;
+    const lastAnswerState = mapDaemonLastAnswer(run.last_answer) ?? undefined;
+    if (!run.open_card) {
+      // BB2: surface any active waiting_reason in the window even when no card is open.
+      const wait =
+        typeof run.waiting_reason === "string" ? run.waiting_reason.trim() : "";
+      if (wait.length === 0) continue;
+      const at = parseTimestampMs(run.updated_at, now);
+      out.push({
+        kind: "blocks_v1_card",
+        id: `blocks_v1:${run.run_id}:waiting`,
+        runId: run.run_id,
+        card: {
+          cardId: `waiting:${run.run_id}`,
+          kind: "waiting_for_provider",
+          question: "Waiting to continue",
+          statusLine: wait,
+          sections: [],
+          openPointsUnreadable: false,
+          workShowable: true,
+          openPoints: [],
+          partialSteps: [],
+          offersTick: false,
+          options: [],
+        },
+        ...(lastAnswerState ? { lastAnswerState } : {}),
+        at,
+      });
+      continue;
+    }
     const card = mapDaemonOpenCard(run.open_card);
     if (!card) continue;
-    const lastAnswerState = mapDaemonLastAnswer(run.last_answer) ?? undefined;
     const at = parseTimestampMs(
       run.open_card.created_at,
       parseTimestampMs(run.updated_at, now),

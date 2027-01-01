@@ -208,6 +208,16 @@ pub trait DriverPort {
     fn no_ai_usable_reason(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
         None
     }
+    /// Whether at least one OTHER eligible AI exists for this step besides the currently
+    /// selected/blocked one (BB13: omit `"Choose another AI"` when nothing else to choose).
+    fn has_other_ai_to_choose(&mut self, _run_id: &str, _stage: &Value) -> bool {
+        false
+    }
+    /// Returns `(account_id, model)` of the currently selected/blocked AI for this step so
+    /// clicking `"Choose another AI"` names the exact AI left out (BB13).
+    fn selected_ai_identity(&mut self, _run_id: &str, _stage: &Value) -> Option<(String, String)> {
+        None
+    }
     /// Supplies the live work snapshot right after `answer_question` returns (to detect unshown
     /// changes — including files changed from outside — between card display and answer).
     /// Returning `None` (unknown) fails closed and prevents accepting `yes`.
@@ -276,6 +286,14 @@ pub enum DriverOutcome {
     StepRetryScheduled { stage_id: String, try_count: u32 },
     /// Transient provider/network/quota/sign-out condition: wait without burning a failed try (W11).
     WaitingForProvider { reason: String },
+    /// Non-transient provider condition that will not end by itself (e.g. `context_too_small`,
+    /// `disk_full`, empty `waiting_on`): open a card without burning a try (BB2).
+    StepNeedsCard {
+        reason: String,
+        has_other_ai: bool,
+        account_id: Option<String>,
+        model: Option<String>,
+    },
     /// A `task` exhausted its retry cap -> show the app's own failed-step card with the last
     /// cleaned failure reason.
     NeedsFailedStepCard {
@@ -287,6 +305,9 @@ pub enum DriverOutcome {
     BriefTooLong {
         total_bytes: usize,
         max_bytes: usize,
+        has_other_ai: bool,
+        account_id: Option<String>,
+        model: Option<String>,
     },
     /// AI returned after a withdrawal was saved -> result ignored, saved work kept.
     ResultIgnoredAfterWithdrawal {
@@ -450,7 +471,7 @@ pub fn save_driver_state(
 /// AFTER Phase 1 durably persisted `blocks_v1_ai_starts` + `BegunState::AiStartWritten` and
 /// scrubbed the outbound brief. The caller releases the SQLite lock, executes the AI on its own
 /// thread, and then commits the reply via [`BlockDriver::finish_ai_step_interactive`] (U2).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedAiStep {
     pub run_id: String,
     pub block_number: u64,
@@ -470,6 +491,10 @@ pub struct PreparedAiStep {
     pub open_wish_count_at_start: usize,
     pub checker_info: Option<(String, String, super::who_checks::CheckedByKind)>,
     pub check_started_subjects: Vec<(String, u32, String)>,
+    #[serde(default)]
+    pub has_other_ai: bool,
+    #[serde(default)]
+    pub selected_ai: Option<(String, String)>,
 }
 
 /// Outcome of [`BlockDriver::prepare_step_interactive`] (U2).
@@ -825,7 +850,7 @@ impl<'a> BlockDriver<'a> {
                 AiStepReply::Failed { maybe_text } | AiStepReply::Unusable { maybe_text, .. } => {
                     maybe_text
                 }
-                AiStepReply::Waiting { reason } => Some(reason),
+                AiStepReply::Waiting { reason } | AiStepReply::NeedsCard { reason } => Some(reason),
             };
             return (
                 AiStepReply::Unusable {
@@ -1890,18 +1915,45 @@ impl<'a> BlockDriver<'a> {
             PreparedAiRunnerStep::Early(RunnerStepOutcome::BlockedByGate(dec)) => Ok(
                 PreparedStepOutcome::Completed(DriverOutcome::BlockedByGate(dec)),
             ),
-            PreparedAiRunnerStep::Early(RunnerStepOutcome::PreStartBlocked(dec)) => Ok(
-                PreparedStepOutcome::Completed(DriverOutcome::PreStartBlocked(dec)),
-            ),
+            PreparedAiRunnerStep::Early(RunnerStepOutcome::PreStartBlocked(mut dec)) => {
+                // BB13: attach selected AI identity and omit `"Choose another AI"` when there is
+                // no other eligible AI to choose for this step.
+                if let PreStartDecision::ShowStartCard(ref mut card) = dec {
+                    if let Some((aid, mdl)) =
+                        port.selected_ai_identity(&block.run_id, &cleaned_stage)
+                    {
+                        if card.account_id.is_none() {
+                            card.account_id = Some(aid);
+                        }
+                        if card.model.is_none() {
+                            card.model = Some(mdl);
+                        }
+                    }
+                    if !port.has_other_ai_to_choose(&block.run_id, &cleaned_stage) {
+                        card.buttons
+                            .retain(|b| !matches!(b, StartCardButton::ChooseAnotherAi));
+                    }
+                }
+                Ok(PreparedStepOutcome::Completed(
+                    DriverOutcome::PreStartBlocked(dec),
+                ))
+            }
             PreparedAiRunnerStep::Early(RunnerStepOutcome::BriefTooLong {
                 total_bytes,
                 max_bytes,
-            }) => Ok(PreparedStepOutcome::Completed(
-                DriverOutcome::BriefTooLong {
-                    total_bytes,
-                    max_bytes,
-                },
-            )),
+            }) => {
+                let has_other_ai = port.has_other_ai_to_choose(&block.run_id, &cleaned_stage);
+                let selected_ai = port.selected_ai_identity(&block.run_id, &cleaned_stage);
+                Ok(PreparedStepOutcome::Completed(
+                    DriverOutcome::BriefTooLong {
+                        total_bytes,
+                        max_bytes,
+                        has_other_ai,
+                        account_id: selected_ai.as_ref().map(|(a, _)| a.clone()),
+                        model: selected_ai.as_ref().map(|(_, m)| m.clone()),
+                    },
+                ))
+            }
             PreparedAiRunnerStep::Early(other) => Err(WorkflowError::invalid(format!(
                 "unexpected early prepare outcome: {other:?}"
             ))),
@@ -1956,6 +2008,8 @@ impl<'a> BlockDriver<'a> {
                         }
                     }
                 }
+                let has_other_ai = port.has_other_ai_to_choose(&block.run_id, &cleaned_stage);
+                let selected_ai = port.selected_ai_identity(&block.run_id, &cleaned_stage);
                 Ok(PreparedStepOutcome::RunAi(PreparedAiStep {
                     run_id: block.run_id.clone(),
                     block_number: block.number,
@@ -1975,6 +2029,8 @@ impl<'a> BlockDriver<'a> {
                     open_wish_count_at_start,
                     checker_info,
                     check_started_subjects,
+                    has_other_ai,
+                    selected_ai,
                 }))
             }
         }
@@ -2276,6 +2332,9 @@ impl<'a> BlockDriver<'a> {
             } => Ok(DriverOutcome::BriefTooLong {
                 total_bytes,
                 max_bytes,
+                has_other_ai: prepared.has_other_ai,
+                account_id: prepared.selected_ai.as_ref().map(|(a, _)| a.clone()),
+                model: prepared.selected_ai.as_ref().map(|(_, m)| m.clone()),
             }),
             RunnerStepOutcome::ResultIgnoredAfterWithdrawal {
                 saved_artifacts_summary,
@@ -2312,6 +2371,12 @@ impl<'a> BlockDriver<'a> {
             RunnerStepOutcome::WaitingForProvider { reason } => {
                 Ok(DriverOutcome::WaitingForProvider { reason })
             }
+            RunnerStepOutcome::StepNeedsCard { reason } => Ok(DriverOutcome::StepNeedsCard {
+                reason,
+                has_other_ai: prepared.has_other_ai,
+                account_id: prepared.selected_ai.as_ref().map(|(a, _)| a.clone()),
+                model: prepared.selected_ai.as_ref().map(|(_, m)| m.clone()),
+            }),
             RunnerStepOutcome::StepRetryOrFailedCard {
                 try_count,
                 cap_reached,
@@ -3408,16 +3473,40 @@ impl<'a> BlockDriver<'a> {
 
                 match step_out {
                     RunnerStepOutcome::BlockedByGate(dec) => Ok(DriverOutcome::BlockedByGate(dec)),
-                    RunnerStepOutcome::PreStartBlocked(dec) => {
+                    RunnerStepOutcome::PreStartBlocked(mut dec) => {
+                        if let PreStartDecision::ShowStartCard(ref mut card) = dec {
+                            if let Some((aid, mdl)) =
+                                port.selected_ai_identity(&block.run_id, &cleaned_stage)
+                            {
+                                if card.account_id.is_none() {
+                                    card.account_id = Some(aid);
+                                }
+                                if card.model.is_none() {
+                                    card.model = Some(mdl);
+                                }
+                            }
+                            if !port.has_other_ai_to_choose(&block.run_id, &cleaned_stage) {
+                                card.buttons
+                                    .retain(|b| !matches!(b, StartCardButton::ChooseAnotherAi));
+                            }
+                        }
                         Ok(DriverOutcome::PreStartBlocked(dec))
                     }
                     RunnerStepOutcome::BriefTooLong {
                         total_bytes,
                         max_bytes,
-                    } => Ok(DriverOutcome::BriefTooLong {
-                        total_bytes,
-                        max_bytes,
-                    }),
+                    } => {
+                        let has_other_ai =
+                            port.has_other_ai_to_choose(&block.run_id, &cleaned_stage);
+                        let selected_ai = port.selected_ai_identity(&block.run_id, &cleaned_stage);
+                        Ok(DriverOutcome::BriefTooLong {
+                            total_bytes,
+                            max_bytes,
+                            has_other_ai,
+                            account_id: selected_ai.as_ref().map(|(a, _)| a.clone()),
+                            model: selected_ai.as_ref().map(|(_, m)| m.clone()),
+                        })
+                    }
                     RunnerStepOutcome::ResultIgnoredAfterWithdrawal {
                         saved_artifacts_summary,
                     } => Ok(DriverOutcome::ResultIgnoredAfterWithdrawal {
@@ -3451,6 +3540,17 @@ impl<'a> BlockDriver<'a> {
                     }
                     RunnerStepOutcome::WaitingForProvider { reason } => {
                         Ok(DriverOutcome::WaitingForProvider { reason })
+                    }
+                    RunnerStepOutcome::StepNeedsCard { reason } => {
+                        let has_other_ai =
+                            port.has_other_ai_to_choose(&block.run_id, &cleaned_stage);
+                        let selected_ai = port.selected_ai_identity(&block.run_id, &cleaned_stage);
+                        Ok(DriverOutcome::StepNeedsCard {
+                            reason,
+                            has_other_ai,
+                            account_id: selected_ai.as_ref().map(|(a, _)| a.clone()),
+                            model: selected_ai.as_ref().map(|(_, m)| m.clone()),
+                        })
                     }
                     RunnerStepOutcome::StepRetryOrFailedCard {
                         try_count,

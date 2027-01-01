@@ -93,7 +93,7 @@ pub struct BlockReportMeta<'a> {
 }
 
 /// Outcome of a mock or real AI step attempt handed back to the runner.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AiStepReply {
     /// Step finished cleanly with text/document.
     Done { text: String, has_document: bool },
@@ -114,6 +114,9 @@ pub enum AiStepReply {
     /// Transient provider/network/quota/sign-out condition: waits without burning a failed try
     /// (W11).
     Waiting { reason: String },
+    /// Non-transient provider condition that will not end by itself (e.g. `context_too_small`,
+    /// `disk_full`, or empty `waiting_on`): opens a card without burning a try (BB2).
+    NeedsCard { reason: String },
 }
 
 /// Outcome of a single runner tick through the unified pre-step gate.
@@ -126,6 +129,8 @@ pub enum RunnerStepOutcome {
     PreStartBlocked(PreStartDecision),
     /// Transient provider/network/quota/sign-out condition: wait without counting a failed try (W11).
     WaitingForProvider { reason: String },
+    /// Non-transient provider condition that will not end by itself: open a card without burning a try (BB2).
+    StepNeedsCard { reason: String },
     /// Step brief exceeded AI context window without silent truncation.
     BriefTooLong {
         total_bytes: usize,
@@ -887,6 +892,22 @@ impl<'a> BlockRunner<'a> {
                     Ok(())
                 })?;
                 Ok(RunnerStepOutcome::WaitingForProvider { reason: cleaned })
+            }
+            AiStepReply::NeedsCard { reason } => {
+                // BB2: non-transient provider condition (e.g. context_too_small, disk_full, empty
+                // waiting_on) that will not end by itself opens a card without burning a try.
+                let cleaned = safety::scan_and_clean(&reason, private_values)
+                    .map(|c| c.text)
+                    .unwrap_or_else(|_| "This AI cannot run this step".to_owned());
+                global_run_locks().with_lock(run_id, || -> Result<()> {
+                    let tx = self
+                        .conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    pre_start::mark_ai_start_finished(&tx, start_id, now)?;
+                    tx.commit()?;
+                    Ok(())
+                })?;
+                Ok(RunnerStepOutcome::StepNeedsCard { reason: cleaned })
             }
         }
     }

@@ -949,6 +949,9 @@ fn r2_r9_r10_r11b_t1_t2_t3_authoritative_daemon_rules() {
         DriverOutcome::BriefTooLong {
             total_bytes: 99999,
             max_bytes: 40000,
+            has_other_ai: false,
+            account_id: None,
+            model: None,
         },
         DriverOutcome::PreStartBlocked(PreStartDecision::ShowStartCard(StartCard::simple(
             "needs approval".into(),

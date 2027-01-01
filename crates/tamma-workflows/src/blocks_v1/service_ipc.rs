@@ -144,6 +144,30 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             run_folder TEXT,
             account_id TEXT,
             updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_waiting_reasons (
+            run_id TEXT PRIMARY KEY,
+            reason TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_held_ai_results (
+            run_id TEXT PRIMARY KEY,
+            start_id TEXT NOT NULL,
+            canonical_step TEXT NOT NULL,
+            prepared_json TEXT NOT NULL,
+            reply_json TEXT NOT NULL,
+            chosen_opt TEXT,
+            author_record_json TEXT,
+            existing_before_json TEXT NOT NULL,
+            saved_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_step_excluded_ais (
+            run_id TEXT NOT NULL,
+            canonical_step TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            excluded_at TEXT NOT NULL,
+            PRIMARY KEY (run_id, canonical_step, account_id, model)
         );",
     )?;
     // Upgrade older databases that created `blocks_v1_open_cards` before PR 9c.
@@ -2199,39 +2223,90 @@ fn persist_app_card_for_outcome_with_start_finish(
                     ),
                 }),
             ),
-            DriverOutcome::BriefTooLong {
-                total_bytes,
-                max_bytes,
-            } => (
-                "before_ai_start",
-                "brief_too_long".to_owned(),
-                step_id,
-                Vec::new(),
-                true,
-                vec![
-                    json!({
+            DriverOutcome::StepNeedsCard {
+                reason,
+                has_other_ai,
+                account_id,
+                model,
+            } => {
+                // BB2 & BB13: non-transient provider condition (e.g. context_too_small, disk_full,
+                // empty waiting_on) gets a card immediately; omit `"Choose another AI"` when there
+                // is nothing else to choose.
+                let mut btns = Vec::new();
+                if *has_other_ai {
+                    btns.push(json!({
                         "id": "choose_another_ai",
                         "label": "Choose another AI",
                         "is_yes": false,
                         "is_no": false,
                         "takes_words": "none",
-                    }),
+                    }));
+                }
+                btns.push(json!({
+                    "id": "end_the_run",
+                    "label": "End the run",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none",
+                }));
+                (
+                    "before_ai_start",
+                    "step_needs_card".to_owned(),
+                    step_id,
+                    Vec::new(),
+                    true,
+                    btns,
                     json!({
-                        "id": "end_the_run",
-                        "label": "End the run",
+                        "card_kind": "before_ai_start",
+                        "question": "This AI cannot run this step",
+                        "status_line": reason,
+                        "account_id": account_id,
+                        "model": model,
+                    }),
+                )
+            }
+            DriverOutcome::BriefTooLong {
+                total_bytes,
+                max_bytes,
+                has_other_ai,
+                account_id,
+                model,
+            } => {
+                let mut btns = Vec::new();
+                if *has_other_ai {
+                    btns.push(json!({
+                        "id": "choose_another_ai",
+                        "label": "Choose another AI",
                         "is_yes": false,
                         "is_no": false,
                         "takes_words": "none",
+                    }));
+                }
+                btns.push(json!({
+                    "id": "end_the_run",
+                    "label": "End the run",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none",
+                }));
+                (
+                    "before_ai_start",
+                    "brief_too_long".to_owned(),
+                    step_id,
+                    Vec::new(),
+                    true,
+                    btns,
+                    json!({
+                        "card_kind": "before_ai_start",
+                        "question": "The input for this step is too long for this AI",
+                        "status_line": format!(
+                            "Prepared brief is {total_bytes} bytes (limit {max_bytes} bytes)."
+                        ),
+                        "account_id": account_id,
+                        "model": model,
                     }),
-                ],
-                json!({
-                    "card_kind": "before_ai_start",
-                    "question": "The input for this step is too long for this AI",
-                    "status_line": format!(
-                        "Prepared brief is {total_bytes} bytes (limit {max_bytes} bytes)."
-                    ),
-                }),
-            ),
+                )
+            }
             DriverOutcome::PreStartBlocked(PreStartDecision::ShowWhoChecksCard {
                 reason,
                 is_check_step,
@@ -2378,6 +2453,8 @@ fn persist_app_card_for_outcome_with_start_finish(
                         "project_id": card.project_id,
                         "program": card.program,
                         "program_version": card.program_version,
+                        "account_id": card.account_id,
+                        "model": card.model,
                     }),
                 )
             }
@@ -3052,10 +3129,18 @@ impl Workflows {
         self.read(|conn| {
             let last_answer = derive_last_answer_state(conn, &p.run_id)?;
             let card = Self::load_latest_open_card_json(conn, &p.run_id)?;
+            let waiting_reason: Option<String> = conn
+                .query_row(
+                    "SELECT reason FROM blocks_v1_waiting_reasons WHERE run_id = ?1",
+                    params![&p.run_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
             Ok(json!({
                 "run_id": p.run_id,
                 "last_answer": last_answer,
                 "card": card.unwrap_or(Value::Null),
+                "waiting_reason": waiting_reason,
             }))
         })
     }
@@ -3083,7 +3168,23 @@ impl Workflows {
         let p: StopParams = serde_json::from_value(raw)
             .map_err(|e| WorkflowError::invalid(format!("invalid blocks_v1.stop params: {e}")))?;
         let now = now_iso();
-        let st = self.with_conn_mut(|conn| one_move::record_person_stop(conn, &p.run_id, &now))?;
+        let st = self.with_conn_mut(|conn| {
+            global_run_locks().with_lock(&p.run_id, || {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut st = one_move::load_state(&tx, &p.run_id)?;
+                st.stopped_by_person = true;
+                st.pending_report = None;
+                st.report_in_flight = false;
+                one_move::save_state(&tx, &st, &now)?;
+                // BB4: Stop drops any persisted held AI result in the SAME transaction.
+                tx.execute(
+                    "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1",
+                    params![&p.run_id],
+                )?;
+                tx.commit()?;
+                Ok(st)
+            })
+        })?;
         let outbound = match one_move::next_outbound_action(&st) {
             OutboundAction::SendEnd => "end",
             OutboundAction::SendStoppedReport => "stopped_report",
@@ -3243,6 +3344,15 @@ impl Workflows {
                             st.stopped_by_person = true;
                             st.late_no_hold = false;
                             st.pending_report = None;
+                            // BB4: End the run drops any persisted held AI result and waiting reason.
+                            tx.execute(
+                                "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1",
+                                params![&saved_card.run_id],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM blocks_v1_waiting_reasons WHERE run_id = ?1",
+                                params![&saved_card.run_id],
+                            )?;
                             // Z6: when the run has no server block (e.g. a refused `/runs/start`
                             // card), end the run locally right away and clear any pending start
                             // so it stays ended across sweeps.
@@ -3268,6 +3378,11 @@ impl Workflows {
                             ("action_applied", 1)
                         }
                         AppCardAction::LateNoStopIt => {
+                            // BB4: "Stop it" drops any persisted held AI result atomically.
+                            tx.execute(
+                                "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1",
+                                params![&saved_card.run_id],
+                            )?;
                             let mut st = one_move::load_state(&tx, &saved_card.run_id)?;
                             let display_val = serde_json::from_str::<Value>(
                                 &saved_card.card_display_json,
@@ -3952,9 +4067,39 @@ impl Workflows {
                                 ("action_queued", 0)
                             }
                         }
-                        AppCardAction::LookAgain
-                        | AppCardAction::ChooseAnotherAi
-                        | AppCardAction::WaitForAi => ("action_queued", 0),
+                        AppCardAction::ChooseAnotherAi => {
+                            // BB13: record per-step excluded AI `(account_id, model)` atomically.
+                            let display =
+                                serde_json::from_str::<Value>(&saved_card.card_display_json).ok();
+                            let acct = display
+                                .as_ref()
+                                .and_then(|v| v.get("account_id"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("");
+                            let mdl = display
+                                .as_ref()
+                                .and_then(|v| v.get("model"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("");
+                            if !acct.is_empty() {
+                                tx.execute(
+                                    "INSERT OR REPLACE INTO blocks_v1_step_excluded_ais (
+                                        run_id, canonical_step, account_id, model, excluded_at
+                                    ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                                    params![
+                                        &saved_card.run_id,
+                                        &saved_card.step_id,
+                                        acct,
+                                        mdl,
+                                        &now,
+                                    ],
+                                )?;
+                            }
+                            ("action_queued", 0)
+                        }
+                        AppCardAction::LookAgain | AppCardAction::WaitForAi => ("action_queued", 0),
                     };
                     tx.execute(
                         "INSERT INTO blocks_v1_card_actions (
@@ -4372,6 +4517,13 @@ impl Workflows {
                 let st = LocalRunState::from_str_checked(&state_str);
                 let open_card = Self::load_latest_open_card_json(conn, &run_id)?;
                 let last_answer = derive_last_answer_state(conn, &run_id)?;
+                let waiting_reason: Option<String> = conn
+                    .query_row(
+                        "SELECT reason FROM blocks_v1_waiting_reasons WHERE run_id = ?1",
+                        params![&run_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
                 rows.push(json!({
                     "run_id": run_id,
                     "local_state": st.as_str(),
@@ -4380,6 +4532,7 @@ impl Workflows {
                     "project_id": project_id,
                     "open_card": open_card.unwrap_or(Value::Null),
                     "last_answer": last_answer,
+                    "waiting_reason": waiting_reason,
                 }));
             }
             Ok(json!({ "runs": rows }))
@@ -4842,6 +4995,18 @@ impl Workflows {
                 one_move::save_state(&tx, &move_st, &now)?;
                 restart_recovery::upsert_local_run_in_tx(&tx, run_id, LocalRunState::Ended, &now)?;
                 restart_recovery::clear_sent_start_by_run_id_in_tx(&tx, run_id, &now)?;
+                tx.execute(
+                    "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1",
+                    params![run_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM blocks_v1_waiting_reasons WHERE run_id = ?1",
+                    params![run_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM blocks_v1_step_excluded_ais WHERE run_id = ?1",
+                    params![run_id],
+                )?;
                 tx.commit()?;
                 Ok(())
             })
@@ -4945,6 +5110,18 @@ impl Workflows {
                 restart_recovery::upsert_local_run(conn, run_id, LocalRunState::Open, &now)?;
             }
             restart_recovery::clear_sent_start_by_run_id_in_tx(conn, run_id, &now)?;
+            conn.execute(
+                "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1",
+                params![run_id],
+            )?;
+            conn.execute(
+                "DELETE FROM blocks_v1_waiting_reasons WHERE run_id = ?1",
+                params![run_id],
+            )?;
+            conn.execute(
+                "DELETE FROM blocks_v1_step_excluded_ais WHERE run_id = ?1",
+                params![run_id],
+            )?;
             let cleaned_reason = safety::scan_and_clean(reason, &privs)
                 .map(|c| c.text)
                 .unwrap_or_else(|_| "The flow block could not be read and the run ended.".to_owned());
@@ -5369,7 +5546,8 @@ impl Workflows {
                 | super::runner::AiStepReply::Blocked { explanation: text } => Some(text.clone()),
                 super::runner::AiStepReply::Failed { maybe_text }
                 | super::runner::AiStepReply::Unusable { maybe_text, .. } => maybe_text.clone(),
-                super::runner::AiStepReply::Waiting { reason } => Some(reason.clone()),
+                super::runner::AiStepReply::Waiting { reason }
+                | super::runner::AiStepReply::NeedsCard { reason } => Some(reason.clone()),
             };
             let mut drv = BlockDriver::with_piece_and_faults(conn, supported_piece, faults);
             let mut recovered_from_save_error = false;
@@ -5460,6 +5638,20 @@ impl Workflows {
                 &now,
                 finish_start_in_card_tx,
             )?;
+            if matches!(
+                outcome,
+                DriverOutcome::Stepped { .. } | DriverOutcome::BlockReportReady { .. }
+            ) {
+                let _ = conn.execute(
+                    "DELETE FROM blocks_v1_step_excluded_ais
+                     WHERE run_id = ?1 AND canonical_step = ?2",
+                    params![&block.run_id, &prepared.canonical_step],
+                );
+            }
+            let _ = conn.execute(
+                "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1 AND start_id = ?2",
+                params![&block.run_id, &prepared.start_id],
+            );
             Ok((outcome, cid))
         })
     }
@@ -5690,6 +5882,216 @@ impl Workflows {
             pre_start::has_passed_program_trial(conn, program, program_version)
         })
     }
+
+    /// Persists or clears the visible waiting reason for `run_id` (BB2). Cleaned before saving so
+    /// no private value can ever appear in `blocks_v1.list` or the window.
+    pub fn blocks_v1_set_waiting_reason(&self, run_id: &str, reason: Option<&str>) -> Result<()> {
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        let cleaned = reason.map(str::trim).filter(|s| !s.is_empty()).map(|r| {
+            safety::scan_and_clean(r, &privs)
+                .map(|c| c.text)
+                .unwrap_or_else(|_| "Waiting to continue".to_owned())
+        });
+        self.with_conn_mut(|conn| {
+            match cleaned {
+                Some(r) => {
+                    conn.execute(
+                        "INSERT INTO blocks_v1_waiting_reasons (run_id, reason, updated_at)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(run_id) DO UPDATE SET
+                             reason = excluded.reason,
+                             updated_at = excluded.updated_at",
+                        params![run_id, r, now],
+                    )?;
+                }
+                None => {
+                    conn.execute(
+                        "DELETE FROM blocks_v1_waiting_reasons WHERE run_id = ?1",
+                        params![run_id],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Persists a held AI result (behind a `late_no` hold card) in SQLite inside ONE `IMMEDIATE`
+    /// transaction after verifying the run is still in `late_no_hold` and not stopped (so a
+    /// concurrent Stop can never be overwritten), scrubbing ALL serialized fields with the same
+    /// private-value cleaner used for every saved result (BB4). Returns `Ok(true)` if persisted
+    /// or `Ok(false)` if the hold was already cleared or stopped.
+    pub fn blocks_v1_save_held_ai_result_if_held(
+        &self,
+        run_id: &str,
+        held: &PersistedHeldAiResult,
+        skip_late_no_hold: bool,
+    ) -> Result<bool> {
+        if skip_late_no_hold {
+            return Ok(false);
+        }
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            global_run_locks().with_lock(run_id, || {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mv = one_move::load_state(&tx, run_id)?;
+                if !mv.late_no_hold || mv.stopped_by_person || mv.late_no_stop_pressed {
+                    return Ok(false);
+                }
+                let clean_json_val = |val: Value| -> Result<String> {
+                    let cleaned = safety::clean_json_value_everywhere(&val, &privs)?;
+                    serde_json::to_string(&cleaned).map_err(|e| {
+                        WorkflowError::invalid(format!("serialize cleaned held json: {e}"))
+                    })
+                };
+                let prepared_json =
+                    clean_json_val(serde_json::to_value(&held.prepared).map_err(|e| {
+                        WorkflowError::invalid(format!("serialize held prepared step: {e}"))
+                    })?)?;
+                let reply_json =
+                    clean_json_val(serde_json::to_value(&held.reply).map_err(|e| {
+                        WorkflowError::invalid(format!("serialize held reply: {e}"))
+                    })?)?;
+                let chosen_opt_cleaned = held
+                    .chosen_opt
+                    .as_deref()
+                    .map(|s| {
+                        safety::scan_and_clean(s, &privs)
+                            .map(|c| c.text)
+                            .map_err(|e| WorkflowError::invalid(e.reason))
+                    })
+                    .transpose()?;
+                let author_json = held
+                    .author_record
+                    .as_ref()
+                    .map(|a| {
+                        clean_json_val(serde_json::to_value(a).map_err(|e| {
+                            WorkflowError::invalid(format!("serialize held author: {e}"))
+                        })?)
+                    })
+                    .transpose()?;
+                let existing_json =
+                    clean_json_val(serde_json::to_value(&held.existing_before).map_err(|e| {
+                        WorkflowError::invalid(format!("serialize held files: {e}"))
+                    })?)?;
+                tx.execute(
+                    "INSERT INTO blocks_v1_held_ai_results (
+                        run_id, start_id, canonical_step, prepared_json, reply_json,
+                        chosen_opt, author_record_json, existing_before_json, saved_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        start_id = excluded.start_id,
+                        canonical_step = excluded.canonical_step,
+                        prepared_json = excluded.prepared_json,
+                        reply_json = excluded.reply_json,
+                        chosen_opt = excluded.chosen_opt,
+                        author_record_json = excluded.author_record_json,
+                        existing_before_json = excluded.existing_before_json,
+                        saved_at = excluded.saved_at",
+                    params![
+                        run_id,
+                        &held.prepared.start_id,
+                        &held.prepared.canonical_step,
+                        prepared_json,
+                        reply_json,
+                        &chosen_opt_cleaned,
+                        author_json,
+                        existing_json,
+                        now,
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(true)
+            })
+        })
+    }
+
+    /// Loads any persisted held AI result for `run_id` WITHOUT deleting it (deletion happens
+    /// only after `blocks_v1_finish_ai_step_with_faults` commits, or on Stop / "Stop it" / run
+    /// end) so a crash or commit error never loses completed work (BB4).
+    pub fn blocks_v1_load_held_ai_result(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<PersistedHeldAiResult>> {
+        self.read(|conn| {
+            #[allow(clippy::type_complexity)]
+            let row: Option<(String, String, Option<String>, Option<String>, String)> = conn
+                .query_row(
+                    "SELECT prepared_json, reply_json, chosen_opt, author_record_json, existing_before_json
+                     FROM blocks_v1_held_ai_results
+                     WHERE run_id = ?1",
+                    params![run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((prep_s, rep_s, chosen_opt, auth_s, exist_s)) = row else {
+                return Ok(None);
+            };
+            let prepared: driver::PreparedAiStep = serde_json::from_str(&prep_s)
+                .map_err(|e| WorkflowError::invalid(format!("corrupt held prepared_json: {e}")))?;
+            let reply: super::runner::AiStepReply = serde_json::from_str(&rep_s)
+                .map_err(|e| WorkflowError::invalid(format!("corrupt held reply_json: {e}")))?;
+            let author_record: Option<who_checks::AuthorRecord> = auth_s
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| WorkflowError::invalid(format!("corrupt held author_json: {e}")))?;
+            let existing_before: Vec<String> = serde_json::from_str(&exist_s)
+                .map_err(|e| WorkflowError::invalid(format!("corrupt held files_json: {e}")))?;
+            Ok(Some(PersistedHeldAiResult {
+                prepared,
+                reply,
+                chosen_opt,
+                author_record,
+                existing_before,
+            }))
+        })
+    }
+
+    /// Drops any persisted held AI result for `run_id` (BB4).
+    pub fn blocks_v1_clear_held_ai_result(&self, run_id: &str) -> Result<()> {
+        self.with_conn_mut(|conn| {
+            conn.execute(
+                "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1",
+                params![run_id],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+/// Durable representation of an AI step result held while a `late_no` card is open (BB4).
+#[derive(Debug, Clone)]
+pub struct PersistedHeldAiResult {
+    pub prepared: driver::PreparedAiStep,
+    pub reply: super::runner::AiStepReply,
+    pub chosen_opt: Option<String>,
+    pub author_record: Option<who_checks::AuthorRecord>,
+    pub existing_before: Vec<String>,
+}
+
+/// Lists `(account_id, model)` pairs explicitly excluded by `"Choose another AI"` for
+/// `(run_id, canonical_step)` using an independent read-only connection (BB13).
+pub fn list_excluded_step_ais_readonly(
+    db_path: &Path,
+    run_id: &str,
+    canonical_step: &str,
+) -> Result<Vec<(String, String)>> {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT account_id, model FROM blocks_v1_step_excluded_ais
+         WHERE run_id = ?1 AND canonical_step = ?2
+         ORDER BY excluded_at ASC",
+    ) else {
+        return Ok(Vec::new());
+    };
+    let rows = stmt
+        .query_map(params![run_id, canonical_step], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 /// Counts how many times the person clicked `"Choose another AI"` for `run_id` using an

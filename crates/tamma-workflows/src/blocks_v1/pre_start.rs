@@ -133,6 +133,10 @@ pub struct StartCard {
     pub program: Option<String>,
     /// Optional AI program binary version for `"Always in this project"` local-read grants.
     pub program_version: Option<String>,
+    /// Optional AI account ID named by `"Choose another AI"` (BB13).
+    pub account_id: Option<String>,
+    /// Optional AI model named by `"Choose another AI"` (BB13).
+    pub model: Option<String>,
 }
 
 impl StartCard {
@@ -144,6 +148,8 @@ impl StartCard {
             project_id: None,
             program: None,
             program_version: None,
+            account_id: None,
+            model: None,
         }
     }
 }
@@ -502,6 +508,8 @@ fn check_and_record_ai_start_inner(
                 project_id: can_grant_project.then(|| input.project_id.trim().to_owned()),
                 program: Some(prog.program.clone()),
                 program_version: Some(prog.version.clone()),
+                account_id: input.account_id.clone(),
+                model: None,
             }));
         }
 

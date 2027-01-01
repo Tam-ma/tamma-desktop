@@ -7181,12 +7181,12 @@
       "site": "tx.execute("
     },
     {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
       "function": "clear_sent_start",
       "kind": "durable_state",
-      "site": "tx.execute(",
-      "count": 1,
-      "events": []
+      "site": "tx.execute("
     },
     {
       "count": 1,
@@ -7301,7 +7301,7 @@
       "site": "conn.execute("
     },
     {
-      "count": 13,
+      "count": 17,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "blocks_v1_answer",
@@ -7320,6 +7320,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_clear_held_ai_result",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "blocks_v1_consume_card_action",
       "kind": "durable_state",
       "site": "conn.execute("
@@ -7328,7 +7336,39 @@
       "count": 2,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_finish_ai_step_with_faults",
+      "kind": "durable_state",
+      "site": "let _ = conn.execute("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "blocks_v1_late_no",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 3,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_mark_broken_form_ended",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 3,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_on_end_accepted",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_save_held_ai_result_if_held",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7347,6 +7387,22 @@
       "function": "blocks_v1_save_run_local_meta",
       "kind": "durable_state",
       "site": "conn.execute("
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_set_waiting_reason",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_stop",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 1,
@@ -7401,6 +7457,14 @@
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "list_deleted_files_readonly",
+      "kind": "durable_state",
+      "site": "let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "list_excluded_step_ais_readonly",
       "kind": "durable_state",
       "site": "let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;"
     },
@@ -7573,12 +7637,12 @@
       "site": "tx.execute("
     },
     {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/who_checks.rs",
       "function": "ensure_tables",
       "kind": "durable_state",
-      "site": "conn.execute(",
-      "count": 1,
-      "events": []
+      "site": "conn.execute("
     },
     {
       "count": 1,
@@ -7589,12 +7653,12 @@
       "site": "conn.execute_batch("
     },
     {
+      "count": 3,
+      "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/who_checks.rs",
       "function": "record_check_result_in_tx",
       "kind": "durable_state",
-      "site": "tx.execute(",
-      "count": 3,
-      "events": []
+      "site": "tx.execute("
     },
     {
       "count": 1,
@@ -7605,12 +7669,12 @@
       "site": "tx.execute("
     },
     {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/who_checks.rs",
       "function": "record_who_checks_once_in_tx",
       "kind": "durable_state",
-      "site": "tx.execute(",
-      "count": 1,
-      "events": []
+      "site": "tx.execute("
     },
     {
       "count": 1,
@@ -7621,12 +7685,12 @@
       "site": "tx.execute("
     },
     {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/who_checks.rs",
       "function": "set_project_allow_same_model_fresh",
       "kind": "durable_state",
-      "site": "conn.execute(",
-      "count": 1,
-      "events": []
+      "site": "conn.execute("
     },
     {
       "count": 1,
