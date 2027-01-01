@@ -1610,10 +1610,18 @@ impl BlocksV1RunLoop {
                             let _ = self
                                 .wf
                                 .blocks_v1_stop(serde_json::json!({ "run_id": run_id }));
-                            match run_client
-                                .end_run(&RunsEndRequest {
-                                    run_id: run_id.to_owned(),
-                                })
+                            let (end_seat, _) = match self.expected_seat_for_run(run_id) {
+                                Ok(c) => c,
+                                Err(outcome) => return Ok(outcome),
+                            };
+                            match self
+                                .client
+                                .end_run_for_seat(
+                                    &RunsEndRequest {
+                                        run_id: run_id.to_owned(),
+                                    },
+                                    end_seat.as_deref(),
+                                )
                                 .await
                             {
                                 RunsCallOutcome::Ok(v) => {
