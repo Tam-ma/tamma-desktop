@@ -1248,7 +1248,10 @@ pub fn validate_blocks_v1_tool_request(
                     None => {
                         let mut updated = req.input.clone();
                         if let Some(obj) = updated.as_object_mut() {
-                            obj.insert("glob".to_owned(), json!(secret_grep_negation_glob()));
+                            obj.insert(
+                                "glob".to_owned(),
+                                Value::String(secret_grep_negation_glob()),
+                            );
                             return ApprovalDecision::allow_with_updated_input(updated);
                         }
                     }
@@ -1371,7 +1374,7 @@ pub fn validate_blocks_v1_tool_request(
                     let safe_cmd = build_safe_git_command(&argv, canonical_root.as_deref());
                     let mut updated = req.input.clone();
                     if let Some(obj) = updated.as_object_mut() {
-                        obj.insert("command".to_owned(), json!(safe_cmd));
+                        obj.insert("command".to_owned(), Value::String(safe_cmd));
                         return ApprovalDecision::allow_with_updated_input(updated);
                     }
                     return ApprovalDecision::AllowOnce;
