@@ -5948,7 +5948,11 @@ impl Workflows {
         let chosen_opt_cleaned = held
             .chosen_opt
             .as_deref()
-            .map(|s| Ok::<_, WorkflowError>(safety::scan_and_clean(s, &privs)?.text))
+            .map(|s| {
+                safety::scan_and_clean(s, &privs)
+                    .map(|c| c.text)
+                    .map_err(|e| WorkflowError::invalid(e.reason))
+            })
             .transpose()?;
         let author_json =
             held.author_record
