@@ -5888,14 +5888,11 @@ impl Workflows {
     pub fn blocks_v1_set_waiting_reason(&self, run_id: &str, reason: Option<&str>) -> Result<()> {
         let now = now_iso();
         let privs = self.daemon_private_values();
-        let cleaned = match reason.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(r) => Some(
-                safety::scan_and_clean(r, &privs)
-                    .map(|c| c.text)
-                    .unwrap_or_else(|_| "Waiting to continue".to_owned()),
-            ),
-            None => None,
-        };
+        let cleaned = reason.map(str::trim).filter(|s| !s.is_empty()).map(|r| {
+            safety::scan_and_clean(r, &privs)
+                .map(|c| c.text)
+                .unwrap_or_else(|_| "Waiting to continue".to_owned())
+        });
         self.with_conn_mut(|conn| {
             match cleaned {
                 Some(r) => {
@@ -6018,6 +6015,7 @@ impl Workflows {
         run_id: &str,
     ) -> Result<Option<PersistedHeldAiResult>> {
         self.read(|conn| {
+            #[allow(clippy::type_complexity)]
             let row: Option<(String, String, Option<String>, Option<String>, String)> = conn
                 .query_row(
                     "SELECT prepared_json, reply_json, chosen_opt, author_record_json, existing_before_json
