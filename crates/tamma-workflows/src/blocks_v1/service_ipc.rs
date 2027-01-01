@@ -5352,7 +5352,17 @@ impl Workflows {
                 .query_row(
                     "SELECT s.work_key, s.flow, s.run_id, s.request_json
                      FROM blocks_v1_sent_starts s
-                     WHERE s.work_key = ?1 AND s.flow = ?2 AND s.account_id = ?3 AND s.cleared = 0
+                     WHERE s.work_key = ?1 AND s.flow = ?2 AND s.cleared = 0
+                       AND (
+                           s.account_id = ?3
+                           OR (
+                               s.account_id = ''
+                               AND EXISTS (
+                                   SELECT 1 FROM blocks_v1_run_local_meta m
+                                   WHERE m.run_id = s.run_id AND m.account_id = ?3
+                               )
+                           )
+                       )
                        AND NOT EXISTS (
                            SELECT 1 FROM blocks_v1_run_expectations e
                            WHERE e.run_id = s.run_id AND e.current_block_json IS NOT NULL

@@ -45,9 +45,9 @@ async fn bb5_refused_report_after_stop_it_sends_stopped_then_end_and_refused_end
             (200, block.clone())
         } else if req.path.ends_with("/runs/report") {
             report_calls_bg.fetch_add(1, Ordering::SeqCst);
-            (400, json!({ "error": "report_rejected" }))
+            (400, json!({ "code": "invalid_result" }))
         } else if req.path.ends_with("/runs/end") {
-            (400, json!({ "error": "end_rejected" }))
+            (400, json!({ "code": "invalid_result" }))
         } else {
             (200, json!({}))
         }
@@ -198,7 +198,8 @@ async fn bb7_look_again_at_start_mismatch_retries_start_with_same_run_id() {
     let run_id = "run-10i5b-bb7";
     let valid_block = make_threat_model_block(run_id);
     let mut mismatch_block = valid_block.clone();
-    mismatch_block["run_id"] = json!("wrong-run-id-from-server");
+    // State key colliding with a run input triggers `RunsStartCheckedErr::MismatchCard`.
+    mismatch_block["state"] = json!({ "topic": "auth" });
 
     let start_calls = Arc::new(AtomicUsize::new(0));
     let start_calls_bg = Arc::clone(&start_calls);
@@ -222,7 +223,7 @@ async fn bb7_look_again_at_start_mismatch_retries_start_with_same_run_id() {
             run_id,
             "threat-model",
             "wk-bb7",
-            json!({}),
+            json!({ "topic": "auth" }),
             Some("proj-bb7"),
         )
         .await
