@@ -19,16 +19,38 @@ use tamma_workflows::blocks_v1::{
 use super::router::ServerState;
 use super::rpc::RpcError;
 
-/// Dynamic per-request auth provider backed by `BrainService` (U7): fetches a fresh seat Bearer
-/// token and signs a fresh `(method, path)`-bound DPoP proof on every HTTP call. Returning `None`
-/// signals signed-out (`ReauthRequired`, waiting, never ending the run).
+/// Dynamic per-request auth provider backed by `BrainService` (U7 & BB9): on EVERY send, reads
+/// the live signed-in identity, verifies it matches `expected_account` (when set), takes the
+/// token of that exact identity in one step, and signs a fresh `(method, path)`-bound DPoP proof.
+/// No identity or identity mismatch returns `None` (no send).
 struct BrainDynamicAuth(Arc<tamma_brain_client::BrainService>);
 
 impl DynamicRequestAuth for BrainDynamicAuth {
     fn auth_headers<'a>(&'a self, method: &'a str, path: &'a str) -> AuthHeadersFuture<'a> {
+        self.auth_headers_for_account(method, path, None)
+    }
+
+    fn auth_headers_for_account<'a>(
+        &'a self,
+        method: &'a str,
+        path: &'a str,
+        expected_account: Option<&'a str>,
+    ) -> AuthHeadersFuture<'a> {
         Box::pin(async move {
+            let identity = self.0.signed_in_identity()?;
+            if expected_account.is_some_and(|exp| exp != identity) {
+                return None;
+            }
             let bearer = self.0.seat_bearer().await.ok()?;
             let device = self.0.device().ok()?;
+            // Re-verify live identity after awaiting the token so a concurrent account switch
+            // can never attach another account's bearer token.
+            let identity_after = self.0.signed_in_identity()?;
+            if identity_after != identity
+                || expected_account.is_some_and(|exp| exp != identity_after)
+            {
+                return None;
+            }
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
@@ -38,6 +60,10 @@ impl DynamicRequestAuth for BrainDynamicAuth {
                 .ok()?;
             Some((bearer.as_str().to_owned(), proof))
         })
+    }
+
+    fn signed_in_identity(&self) -> Option<String> {
+        self.0.signed_in_identity()
     }
 }
 
@@ -327,10 +353,16 @@ pub async fn dispatch_with_piece(
                     "Tamma AI server is not configured for blocks.v1",
                 )
             })?;
-        // U6 & Z5: read-only lookup for an existing pending start for `(work_key, flow)` scoped
-        // to the active signed-in account so a second account never adopts the first account's
-        // pending `run_id` and `inputs`.
+        // U6, Z5 & BB10: starting while signed out is refused with a clear sentence; when signed
+        // in, read-only lookup for an existing pending start is scoped to the live signed-in
+        // account so another account's pending start never blocks or is adopted.
         let signed_in_account = state.brain.as_ref().and_then(|b| b.signed_in_identity());
+        if signed_in_account.is_none() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidRequest,
+                "Sign in to Tamma before starting a flow.",
+            ));
+        }
         let existing_pending = wf
             .blocks_v1_find_pending_sent_start_for_account(
                 &work_key,

@@ -64,6 +64,21 @@ pub type AuthHeadersFuture<'a> =
 /// never ending the run).
 pub trait DynamicRequestAuth: Send + Sync {
     fn auth_headers<'a>(&'a self, method: &'a str, path: &'a str) -> AuthHeadersFuture<'a>;
+    /// Per-send live identity + token fetch in one step (BB9): when `expected_account` is `Some`,
+    /// implementations must read the live signed-in identity, verify it matches `expected_account`,
+    /// and take the token of that exact identity; no identity or mismatch returns `None` (no send).
+    fn auth_headers_for_account<'a>(
+        &'a self,
+        method: &'a str,
+        path: &'a str,
+        _expected_account: Option<&'a str>,
+    ) -> AuthHeadersFuture<'a> {
+        self.auth_headers(method, path)
+    }
+    /// Reads the live signed-in identity directly from the auth store (no remembered cache).
+    fn signed_in_identity(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Optional seat `Bearer` token and per-request `(method, path)`-bound DPoP signer matching the
@@ -980,6 +995,7 @@ pub struct BlocksV1Client {
     client_capabilities_header: Option<String>,
     supported_piece: u32,
     auth: RequestAuth,
+    expected_account: Option<String>,
 }
 
 impl BlocksV1Client {
@@ -1014,6 +1030,7 @@ impl BlocksV1Client {
             client_capabilities_header,
             supported_piece,
             auth: RequestAuth::default(),
+            expected_account: None,
         })
     }
 
@@ -1022,6 +1039,28 @@ impl BlocksV1Client {
     pub fn with_auth(mut self, auth: RequestAuth) -> Self {
         self.auth = auth;
         self
+    }
+
+    /// Returns a cloned client bound to `expected_account` so per-request `dynamic_auth` verifies
+    /// live signed-in identity and takes that exact identity's token in one step (BB9).
+    #[must_use]
+    pub fn with_expected_account(&self, expected_account: Option<String>) -> Self {
+        let mut cloned = self.clone();
+        cloned.expected_account = expected_account;
+        cloned
+    }
+
+    /// Returns whether a live `dynamic_auth` provider is attached.
+    pub fn has_dynamic_auth(&self) -> bool {
+        self.auth.dynamic_auth.is_some()
+    }
+
+    /// Reads the live signed-in identity from the attached `dynamic_auth` provider, if any (BB9).
+    pub fn live_signed_in_identity(&self) -> Option<String> {
+        self.auth
+            .dynamic_auth
+            .as_ref()
+            .and_then(|d| d.signed_in_identity())
     }
 
     /// Applies capability and fresh per-request auth headers (U7). Returns `Err(())` when a
@@ -1046,7 +1085,10 @@ impl BlocksV1Client {
             }
         }
         if let Some(dyn_auth) = &self.auth.dynamic_auth {
-            match dyn_auth.auth_headers(method, path).await {
+            match dyn_auth
+                .auth_headers_for_account(method, path, self.expected_account.as_deref())
+                .await
+            {
                 Some((bearer, dpop)) => {
                     req = req.header("authorization", format!("Bearer {bearer}"));
                     req = req.header(DPOP_HEADER, dpop);

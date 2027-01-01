@@ -6917,6 +6917,14 @@
       "site": "tx.execute("
     },
     {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/one_move.rs",
+      "function": "drain_report_messages_in_tx",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
       "count": 2,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/one_move.rs",
@@ -6936,7 +6944,15 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/one_move.rs",
-      "function": "on_report_clearly_refused",
+      "function": "on_report_clearly_refused_in_tx",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/one_move.rs",
+      "function": "record_message_during_report",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7218,6 +7234,14 @@
       "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
       "function": "ensure_tables",
       "kind": "durable_state",
+      "site": "conn.execute_batch(&format!("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
+      "function": "ensure_tables",
+      "kind": "durable_state",
       "site": "let _ = conn.execute("
     },
     {
@@ -7256,7 +7280,7 @@
       "count": 2,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/restart_recovery.rs",
-      "function": "record_start_sent_with_request",
+      "function": "record_start_sent_with_request_for_account",
       "kind": "durable_state",
       "site": "tx.execute("
     },

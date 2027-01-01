@@ -41,15 +41,16 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS blocks_v1_sent_starts (
             work_key TEXT NOT NULL,
             flow TEXT NOT NULL,
+            account_id TEXT NOT NULL DEFAULT '',
             run_id TEXT NOT NULL,
             cleared INTEGER NOT NULL DEFAULT 0,
             request_json TEXT,
             sent_at TEXT NOT NULL,
-            PRIMARY KEY (work_key, flow)
+            PRIMARY KEY (work_key, flow, account_id)
         );",
     )?;
-    // Migrate earlier installations whose `blocks_v1_sent_starts` lacked `work_key` / `cleared`
-    // or `request_json` (safe while `SUPPORTED_BLOCKS_V1_PIECE == 0` with no production rows).
+    // Migrate earlier installations whose `blocks_v1_sent_starts` lacked `work_key`, `request_json`,
+    // or per-account `account_id` scoping (BB10).
     let mut existing_cols = std::collections::HashSet::new();
     {
         let mut stmt = conn.prepare("PRAGMA table_info(blocks_v1_sent_starts)")?;
@@ -64,13 +65,38 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             CREATE TABLE blocks_v1_sent_starts (
                 work_key TEXT NOT NULL,
                 flow TEXT NOT NULL,
+                account_id TEXT NOT NULL DEFAULT '',
                 run_id TEXT NOT NULL,
                 cleared INTEGER NOT NULL DEFAULT 0,
                 request_json TEXT,
                 sent_at TEXT NOT NULL,
-                PRIMARY KEY (work_key, flow)
+                PRIMARY KEY (work_key, flow, account_id)
             );",
         )?;
+    } else if !existing_cols.contains("account_id") {
+        let has_req = existing_cols.contains("request_json");
+        let copy_sql = if has_req {
+            "INSERT INTO blocks_v1_sent_starts_new (work_key, flow, account_id, run_id, cleared, request_json, sent_at)
+             SELECT work_key, flow, '', run_id, cleared, request_json, sent_at FROM blocks_v1_sent_starts;"
+        } else {
+            "INSERT INTO blocks_v1_sent_starts_new (work_key, flow, account_id, run_id, cleared, request_json, sent_at)
+             SELECT work_key, flow, '', run_id, cleared, NULL, sent_at FROM blocks_v1_sent_starts;"
+        };
+        conn.execute_batch(&format!(
+            "CREATE TABLE blocks_v1_sent_starts_new (
+                work_key TEXT NOT NULL,
+                flow TEXT NOT NULL,
+                account_id TEXT NOT NULL DEFAULT '',
+                run_id TEXT NOT NULL,
+                cleared INTEGER NOT NULL DEFAULT 0,
+                request_json TEXT,
+                sent_at TEXT NOT NULL,
+                PRIMARY KEY (work_key, flow, account_id)
+            );
+            {copy_sql}
+            DROP TABLE blocks_v1_sent_starts;
+            ALTER TABLE blocks_v1_sent_starts_new RENAME TO blocks_v1_sent_starts;"
+        ))?;
     } else if !existing_cols.contains("request_json") {
         let _ = conn.execute(
             "ALTER TABLE blocks_v1_sent_starts ADD COLUMN request_json TEXT",
@@ -103,14 +129,37 @@ pub fn record_start_sent_with_request(
     request_json: Option<&str>,
     now: &str,
 ) -> Result<String> {
-    let lock_key = format!("work:{work_key}:{flow}");
+    record_start_sent_with_request_for_account(
+        conn,
+        work_key,
+        flow,
+        None,
+        run_id,
+        request_json,
+        now,
+    )
+}
+
+/// Account-scoped variant of [`record_start_sent_with_request`] (BB10): a pending start of
+/// another account never blocks this account's start and never names another account's `run_id`.
+pub fn record_start_sent_with_request_for_account(
+    conn: &mut Connection,
+    work_key: &str,
+    flow: &str,
+    account_id: Option<&str>,
+    run_id: &str,
+    request_json: Option<&str>,
+    now: &str,
+) -> Result<String> {
+    let acct = account_id.map(str::trim).unwrap_or("");
+    let lock_key = format!("work:{work_key}:{flow}:{acct}");
     global_run_locks().with_lock(&lock_key, || -> Result<String> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<(String, i64, Option<String>)> = tx
             .query_row(
                 "SELECT run_id, cleared, request_json FROM blocks_v1_sent_starts
-                 WHERE work_key = ?1 AND flow = ?2",
-                params![work_key, flow],
+                 WHERE work_key = ?1 AND flow = ?2 AND account_id = ?3",
+                params![work_key, flow, acct],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
@@ -119,9 +168,9 @@ pub fn record_start_sent_with_request(
                 if prev_req.is_none() && request_json.is_some() && prev_run_id == run_id {
                     tx.execute(
                         "UPDATE blocks_v1_sent_starts
-                         SET request_json = ?3, sent_at = ?4
-                         WHERE work_key = ?1 AND flow = ?2 AND run_id = ?5",
-                        params![work_key, flow, request_json, now, run_id],
+                         SET request_json = ?4, sent_at = ?5
+                         WHERE work_key = ?1 AND flow = ?2 AND account_id = ?3 AND run_id = ?6",
+                        params![work_key, flow, acct, request_json, now, run_id],
                     )?;
                     tx.commit()?;
                 }
@@ -129,15 +178,15 @@ pub fn record_start_sent_with_request(
             }
         }
         tx.execute(
-            "INSERT INTO blocks_v1_sent_starts (work_key, flow, run_id, cleared, request_json, sent_at)
-             VALUES (?1, ?2, ?3, 0, ?4, ?5)
-             ON CONFLICT(work_key, flow) DO UPDATE SET
+            "INSERT INTO blocks_v1_sent_starts (work_key, flow, account_id, run_id, cleared, request_json, sent_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)
+             ON CONFLICT(work_key, flow, account_id) DO UPDATE SET
                  run_id = excluded.run_id,
                  cleared = 0,
                  request_json = excluded.request_json,
                  sent_at = excluded.sent_at
              WHERE blocks_v1_sent_starts.cleared = 1",
-            params![work_key, flow, run_id, request_json, now],
+            params![work_key, flow, acct, run_id, request_json, now],
         )?;
         tx.commit()?;
         Ok(run_id.to_owned())
@@ -171,18 +220,37 @@ pub fn find_pending_sent_start(
     Ok(row)
 }
 
-/// Lists unresolved sent starts that have not yet reached `blocks_v1_run_recovery` so the
-/// caretaker can retry them with the EXACT SAME `run_id` (U6).
+/// Lists unresolved sent starts without a saved block so the caretaker can retry them with the
+/// EXACT SAME `run_id` (U6 & BB7: pending starts = those without a saved block, whatever else is
+/// known of the run — e.g. after a start mismatch card is answered with `"Look again"`).
 pub fn list_pending_sent_starts(conn: &Connection) -> Result<Vec<PendingSentStart>> {
-    let mut stmt = conn.prepare(
+    let has_exp_table: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master
+             WHERE type = 'table' AND name = 'blocks_v1_run_expectations'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let sql = if has_exp_table {
+        "SELECT s.work_key, s.flow, s.run_id, s.request_json
+         FROM blocks_v1_sent_starts s
+         WHERE s.cleared = 0
+           AND NOT EXISTS (
+               SELECT 1 FROM blocks_v1_run_expectations e
+               WHERE e.run_id = s.run_id AND e.current_block_json IS NOT NULL
+           )
+         ORDER BY s.sent_at ASC"
+    } else {
         "SELECT s.work_key, s.flow, s.run_id, s.request_json
          FROM blocks_v1_sent_starts s
          WHERE s.cleared = 0
            AND NOT EXISTS (
                SELECT 1 FROM blocks_v1_run_recovery r WHERE r.run_id = s.run_id
            )
-         ORDER BY s.sent_at ASC",
-    )?;
+         ORDER BY s.sent_at ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |r| {
         Ok(PendingSentStart {
             work_key: r.get(0)?,
@@ -242,14 +310,14 @@ pub fn record_start_sent(
                     return Ok(());
                 }
                 return Err(WorkflowError::invalid(format!(
-                    "unresolved sent start `{prev_run_id}` already exists for ({work_key}, {flow})"
+                    "an unresolved sent start already exists for ({work_key}, {flow})"
                 )));
             }
         }
         tx.execute(
-            "INSERT INTO blocks_v1_sent_starts (work_key, flow, run_id, cleared, sent_at)
-             VALUES (?1, ?2, ?3, 0, ?4)
-             ON CONFLICT(work_key, flow) DO UPDATE SET
+            "INSERT INTO blocks_v1_sent_starts (work_key, flow, account_id, run_id, cleared, sent_at)
+             VALUES (?1, ?2, '', ?3, 0, ?4)
+             ON CONFLICT(work_key, flow, account_id) DO UPDATE SET
                  run_id = excluded.run_id,
                  cleared = 0,
                  sent_at = excluded.sent_at

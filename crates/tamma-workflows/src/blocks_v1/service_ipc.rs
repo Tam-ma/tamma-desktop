@@ -2815,6 +2815,34 @@ fn reopen_card_with_fresh_snapshot_in_tx(
 /// records the durable text refusal, reopens settled points, converts withdrawn words into an
 /// info-only open wish + open point, restores `previous_driver_state_json`, and takes the `no`
 /// (or `handover`) route — or reopens asking for words if that `no` requires them.
+/// Promotes all messages queued during a report inside the active `IMMEDIATE` transaction (BB8):
+/// when `run_ended == true`, moves them to `move_st.draft_message`; when `run_ended == false`,
+/// records each message as an open wish in `blocks_v1_wishes`.
+fn promote_report_messages_in_tx(
+    tx: &Connection,
+    move_st: &mut one_move::RunMoveState,
+    run_ended: bool,
+    privs: &[String],
+    now: &str,
+) -> Result<bool> {
+    let msgs = one_move::drain_report_messages_in_tx(tx, move_st, run_ended)?;
+    let had_any = !msgs.is_empty() || (run_ended && move_st.draft_message.is_some());
+    for (msg_id, text) in msgs {
+        let wish_id = format!("msg:{}:{msg_id}", move_st.run_id);
+        open_wish::record_open_wish_in_tx(
+            tx,
+            &move_st.run_id,
+            &wish_id,
+            &text,
+            None,
+            false,
+            privs,
+            now,
+        )?;
+    }
+    Ok(had_any)
+}
+
 fn revert_last_answered_card_to_no_in_tx(
     tx: &Connection,
     run_id: &str,
@@ -2827,6 +2855,8 @@ fn revert_last_answered_card_to_no_in_tx(
         st.pending_report = None;
     }
     st.begun = BegunState::NotBegun;
+    // BB8: promote any messages queued during the report into open wishes in the SAME tx.
+    let _ = promote_report_messages_in_tx(tx, &mut st, false, privs, now)?;
     st.late_no_hold = false;
     one_move::save_state(tx, &st, now)?;
 
@@ -3136,11 +3166,13 @@ impl Workflows {
                     |r| r.get(0),
                 )
                 .optional()?;
+            let draft_message = one_move::load_state(conn, &p.run_id)?.draft_message;
             Ok(json!({
                 "run_id": p.run_id,
                 "last_answer": last_answer,
                 "card": card.unwrap_or(Value::Null),
                 "waiting_reason": waiting_reason,
+                "draft_message": draft_message,
             }))
         })
     }
@@ -3353,14 +3385,18 @@ impl Workflows {
                                 "DELETE FROM blocks_v1_waiting_reasons WHERE run_id = ?1",
                                 params![&saved_card.run_id],
                             )?;
-                            // Z6: when the run has no server block (e.g. a refused `/runs/start`
-                            // card), end the run locally right away and clear any pending start
-                            // so it stays ended across sweeps.
+                            // Z6 & BB5: when the run has no server block (e.g. a refused `/runs/start`
+                            // card) OR when the person explicitly clicks "End the run" on a
+                            // `run_refused` card (e.g. server refused `/end` and may not know),
+                            // end the run locally right away and clear any pending start.
                             let has_block = saved_card.block_json.is_some()
                                 || load_run_expectation(&tx, &saved_card.run_id)?
                                     .and_then(|e| e.current_block_json)
                                     .is_some();
-                            if !has_block {
+                            if !has_block || saved_card.card_kind == "run_refused" {
+                                let _ = promote_report_messages_in_tx(
+                                    &tx, &mut st, true, &privs, &now,
+                                )?;
                                 st.begun = BegunState::RunAlreadyFinished;
                                 restart_recovery::upsert_local_run_in_tx(
                                     &tx,
@@ -4524,6 +4560,7 @@ impl Workflows {
                         |r| r.get(0),
                     )
                     .optional()?;
+                let draft_message = one_move::load_state(conn, &run_id)?.draft_message;
                 rows.push(json!({
                     "run_id": run_id,
                     "local_state": st.as_str(),
@@ -4533,6 +4570,7 @@ impl Workflows {
                     "open_card": open_card.unwrap_or(Value::Null),
                     "last_answer": last_answer,
                     "waiting_reason": waiting_reason,
+                    "draft_message": draft_message,
                 }));
             }
             Ok(json!({ "runs": rows }))
@@ -4578,6 +4616,7 @@ impl Workflows {
                 rows
             };
             let (checks, checked_by) = who_checks::summarize_run_checks(conn, &p.run_id)?;
+            let draft_message = one_move::load_state(conn, &p.run_id)?.draft_message;
             Ok(json!({
                 "run_id": p.run_id,
                 "outcome": local_state.as_str(),
@@ -4586,6 +4625,7 @@ impl Workflows {
                 "outside_changes": outside_changes,
                 "checked_by": checked_by,
                 "checks": checks,
+                "draft_message": draft_message,
             }))
         })
     }
@@ -4836,11 +4876,10 @@ impl Workflows {
                             one_move::clear_accepted_report_in_tx(&tx, &exp.run_id, &now)?;
                         }
                         let mut move_st = one_move::load_state(&tx, &exp.run_id)?;
-                        // Z7: a message that arrived during a report that ended the run becomes
-                        // a draft message in the same transaction (never auto-starts a new run).
-                        if let Some(msg) = move_st.pending_message.take() {
-                            move_st.draft_message = Some(msg);
-                        }
+                        // Z7 & BB8: all messages that arrived during a report that ended the run
+                        // become `draft_message` in the same transaction (never auto-starts a new run).
+                        let _ =
+                            promote_report_messages_in_tx(&tx, &mut move_st, true, &privs, &now)?;
                         move_st.begun = BegunState::RunAlreadyFinished;
                         move_st.pending_report = None;
                         move_st.report_in_flight = false;
@@ -4867,24 +4906,16 @@ impl Workflows {
                             &now,
                         )? {
                             Ok(st) => {
-                                // Z7: promote any message held during a report into an open wish
-                                // atomically in the same transaction that saves the server's next
-                                // block so subsequent AI starts are never stranded on
-                                // `pending_message`.
+                                // Z7 & BB8: promote ALL messages held during a report into open
+                                // wishes atomically in the same transaction that saves the next block.
                                 let mut move_st = one_move::load_state(&tx, &exp.run_id)?;
-                                if let Some(msg) = move_st.pending_message.take() {
-                                    let wish_id =
-                                        format!("msg:{}:{}", exp.run_id, uuid::Uuid::new_v4());
-                                    open_wish::record_open_wish_in_tx(
-                                        &tx,
-                                        &exp.run_id,
-                                        &wish_id,
-                                        &msg,
-                                        None,
-                                        false,
-                                        &privs,
-                                        &now,
-                                    )?;
+                                if promote_report_messages_in_tx(
+                                    &tx,
+                                    &mut move_st,
+                                    false,
+                                    &privs,
+                                    &now,
+                                )? {
                                     one_move::save_state(&tx, &move_st, &now)?;
                                 }
                                 restart_recovery::upsert_local_run_in_tx(
@@ -4904,18 +4935,7 @@ impl Workflows {
                             one_move::clear_accepted_report_in_tx(&tx, &exp.run_id, &now)?;
                         }
                         let mut move_st = one_move::load_state(&tx, &exp.run_id)?;
-                        if let Some(msg) = move_st.pending_message.take() {
-                            let wish_id = format!("msg:{}:{}", exp.run_id, uuid::Uuid::new_v4());
-                            open_wish::record_open_wish_in_tx(
-                                &tx,
-                                &exp.run_id,
-                                &wish_id,
-                                &msg,
-                                None,
-                                false,
-                                &privs,
-                                &now,
-                            )?;
+                        if promote_report_messages_in_tx(&tx, &mut move_st, false, &privs, &now)? {
                             one_move::save_state(&tx, &move_st, &now)?;
                         }
                         save_run_expectation_in_tx(&tx, exp, &now)?;
@@ -4970,23 +4990,35 @@ impl Workflows {
         })
     }
 
-    /// Handles a clear refusal of a report (4xx other than 409) atomically with late-no card
-    /// rewriting (R5/R6).
+    /// Handles a clear refusal of a report (4xx other than 409, or 401/403/426) atomically with
+    /// late-no card rewriting (R5/R6) and promotion of all report-time messages into open wishes
+    /// in ONE `IMMEDIATE` transaction (BB8).
     pub fn blocks_v1_on_report_clearly_refused(&self, run_id: &str) -> Result<()> {
         let now = now_iso();
+        let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
-            let _ = one_move::on_report_clearly_refused(conn, run_id, &now)?;
-            Ok(())
+            global_run_locks().with_lock(run_id, || {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut move_st = one_move::on_report_clearly_refused_in_tx(&tx, run_id, &now)?;
+                if promote_report_messages_in_tx(&tx, &mut move_st, false, &privs, &now)? {
+                    one_move::save_state(&tx, &move_st, &now)?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
         })
     }
 
-    /// Marks `run_id` ended after `POST /v1/runs/end` is accepted.
+    /// Marks `run_id` ended after `POST /v1/runs/end` is accepted, promoting any queued
+    /// report-time messages to `draft_message` in the SAME transaction (BB8).
     pub fn blocks_v1_on_end_accepted(&self, run_id: &str) -> Result<()> {
         let now = now_iso();
+        let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
             global_run_locks().with_lock(run_id, || {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let mut move_st = one_move::load_state(&tx, run_id)?;
+                let _ = promote_report_messages_in_tx(&tx, &mut move_st, true, &privs, &now)?;
                 move_st.begun = BegunState::RunAlreadyFinished;
                 move_st.pending_report = None;
                 move_st.report_in_flight = false;
@@ -5109,6 +5141,23 @@ impl Workflows {
             if restart_recovery::get_local_run_state(conn, run_id)?.is_none() {
                 restart_recovery::upsert_local_run(conn, run_id, LocalRunState::Open, &now)?;
             }
+            // BB11: persist a minimal run expectation if none exists yet (e.g. broken form on
+            // `/runs/start`) so subsequent caretaker sweeps always retry `POST /v1/runs/end`.
+            if load_run_expectation(conn, run_id)?.is_none() {
+                let minimal_exp = PersistedRunExpectation {
+                    run_id: run_id.to_owned(),
+                    computer: computer.to_owned(),
+                    flow: flow.to_owned(),
+                    version: version.to_owned(),
+                    current_block_json: None,
+                    reported_block_routes_json: None,
+                    run_inputs_json: "{}".to_owned(),
+                    reported_state_json: "{}".to_owned(),
+                    exhausted_outer_counters_json: "[]".to_owned(),
+                    last_server_fingerprint: None,
+                };
+                save_run_expectation_in_tx(conn, &minimal_exp, &now)?;
+            }
             restart_recovery::clear_sent_start_by_run_id_in_tx(conn, run_id, &now)?;
             conn.execute(
                 "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1",
@@ -5183,6 +5232,30 @@ impl Workflows {
         })
     }
 
+    /// Durably records a sent start with its serialized request JSON scoped to `account_id`
+    /// (U6 & BB10), so a pending start of another account never blocks this account's start.
+    pub fn blocks_v1_record_start_sent_with_request_for_account(
+        &self,
+        work_key: &str,
+        flow: &str,
+        account_id: Option<&str>,
+        run_id: &str,
+        request_json: Option<&str>,
+    ) -> Result<String> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            restart_recovery::record_start_sent_with_request_for_account(
+                conn,
+                work_key,
+                flow,
+                account_id,
+                run_id,
+                request_json,
+                &now,
+            )
+        })
+    }
+
     /// Looks up an unresolved sent start for `(work_key, flow)` without mutating state (U6).
     pub fn blocks_v1_find_pending_sent_start(
         &self,
@@ -5192,32 +5265,33 @@ impl Workflows {
         self.read(|conn| restart_recovery::find_pending_sent_start(conn, work_key, flow))
     }
 
-    /// Looks up an unresolved sent start for `(work_key, flow)` scoped to `account_id` (Z5) so a
-    /// second signed-in account never adopts the first account's pending `run_id` and `inputs`.
+    /// Looks up an unresolved sent start for `(work_key, flow)` scoped to `account_id` (Z5 & BB10)
+    /// so a second signed-in account never adopts or is blocked by the first account's pending start.
     pub fn blocks_v1_find_pending_sent_start_for_account(
         &self,
         work_key: &str,
         flow: &str,
         account_id: Option<&str>,
     ) -> Result<Option<restart_recovery::PendingSentStart>> {
+        let acct = account_id.map(str::trim).unwrap_or("");
         self.read(|conn| {
-            let Some(pending) = restart_recovery::find_pending_sent_start(conn, work_key, flow)?
-            else {
-                return Ok(None);
-            };
-            let owner: Option<String> = conn
+            let row = conn
                 .query_row(
-                    "SELECT account_id FROM blocks_v1_run_local_meta WHERE run_id = ?1",
-                    params![&pending.run_id],
-                    |r| r.get(0),
+                    "SELECT work_key, flow, run_id, request_json
+                     FROM blocks_v1_sent_starts
+                     WHERE work_key = ?1 AND flow = ?2 AND account_id = ?3 AND cleared = 0",
+                    params![work_key, flow, acct],
+                    |r| {
+                        Ok(restart_recovery::PendingSentStart {
+                            work_key: r.get(0)?,
+                            flow: r.get(1)?,
+                            run_id: r.get(2)?,
+                            request_json: r.get(3)?,
+                        })
+                    },
                 )
-                .optional()?
-                .flatten();
-            if owner.as_deref() == account_id {
-                Ok(Some(pending))
-            } else {
-                Ok(None)
-            }
+                .optional()?;
+            Ok(row)
         })
     }
 

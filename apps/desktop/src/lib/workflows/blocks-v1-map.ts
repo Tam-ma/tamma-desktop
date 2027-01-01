@@ -255,6 +255,7 @@ export interface DaemonBlocksV1ListRun {
   open_card?: { created_at?: string } & Record<string, unknown> | null;
   last_answer?: unknown;
   waiting_reason?: string | null;
+  draft_message?: string | null;
 }
 
 function parseTimestampMs(raw: unknown, fallback: number): number {
@@ -284,6 +285,36 @@ export function mapBlocksV1ListToCardItems(
     if (projectId && runProject && runProject !== projectId) continue;
     const lastAnswerState = mapDaemonLastAnswer(run.last_answer) ?? undefined;
     if (!run.open_card) {
+      // BB8: after a run ends, surface any saved `draft_message` (messages written while the
+      // final report was in flight) in the window without auto-starting a new run.
+      const draft =
+        run.local_state === "ended" && typeof run.draft_message === "string"
+          ? run.draft_message.trim()
+          : "";
+      if (draft.length > 0) {
+        const at = parseTimestampMs(run.updated_at, now);
+        out.push({
+          kind: "blocks_v1_card",
+          id: `blocks_v1:${run.run_id}:draft_message`,
+          runId: run.run_id,
+          card: {
+            cardId: `draft_message:${run.run_id}`,
+            kind: "flow_question",
+            question: "Saved message from after this run ended",
+            statusLine: draft,
+            sections: [],
+            openPointsUnreadable: false,
+            workShowable: true,
+            openPoints: [],
+            partialSteps: [],
+            offersTick: false,
+            options: [],
+          },
+          ...(lastAnswerState ? { lastAnswerState } : {}),
+          at,
+        });
+        continue;
+      }
       // BB2: surface any active waiting_reason in the window even when no card is open.
       const wait =
         typeof run.waiting_reason === "string" ? run.waiting_reason.trim() : "";
