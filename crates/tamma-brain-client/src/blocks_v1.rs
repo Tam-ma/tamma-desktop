@@ -23,7 +23,7 @@
 //!   - HTTP 404 without an error code -> `FallBackToOldWay` ONLY when `was_ever_sent == false`;
 //!     after a lost answer (`was_ever_sent == true`) it returns `RetryAskAgain`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -429,6 +429,386 @@ pub fn raw_server_fingerprint(value: &Value) -> String {
     hex
 }
 
+/// Maximum total steps allowed in a `blocks.v1` flow (`MOST` in `knows.py`, Test J).
+pub const MAX_FLOW_STEPS: usize = 3_000;
+
+/// Minimal structural summary of one block seen in a run, used by [`check_flow_picture`] /
+/// `can_be_finished` (ported from `knows.py` + frozen-13 Test J tightenings).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PictureBlock {
+    pub stage_id: String,
+    pub stage_count: usize,
+    /// True if any route leaf of this block is the `"next"` keyword (distinct from `{"goto": "next"}`).
+    pub next_open: bool,
+    /// Explicit `{"goto": "<name>"}` targets of this block's outer routes.
+    pub goto_targets: BTreeSet<String>,
+    /// Declared state fields of this block: `field_name -> used_by` block names.
+    pub state_fields: BTreeMap<String, BTreeSet<String>>,
+    /// True if this block asks a person (in piece 1, nothing after a question may declare fields
+    /// or lead back to an earlier block).
+    pub asks: bool,
+    /// All `reads` references across this block's `inside` and `parts` stages.
+    pub reads_refs: BTreeSet<String>,
+    /// Stage IDs declared in this block's `inside.stages`.
+    pub inside_stage_ids: BTreeSet<String>,
+}
+
+/// Accumulated structural picture of blocks seen so far in a run (Tests B, H, I, J A–I).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowPicture {
+    pub first: Option<String>,
+    /// Known `next` edges (`from_block -> to_block`).
+    pub next_edges: BTreeMap<String, String>,
+    pub blocks: BTreeMap<String, PictureBlock>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum OpenSlot {
+    Named(String),
+    After(String),
+}
+
+fn collect_route_goto_and_next(v: &Value, next_open: &mut bool, gotos: &mut BTreeSet<String>) {
+    if v.as_str() == Some("next") {
+        *next_open = true;
+        return;
+    }
+    let Some(obj) = v.as_object() else {
+        return;
+    };
+    if let Some(g) = obj.get("goto").and_then(Value::as_str) {
+        gotos.insert(g.to_owned());
+    }
+    if let Some(t) = obj.get("then") {
+        collect_route_goto_and_next(t, next_open, gotos);
+    }
+    if let Some(e) = obj.get("else") {
+        collect_route_goto_and_next(e, next_open, gotos);
+    }
+}
+
+/// Extracts a [`PictureBlock`] from a wire block JSON object.
+pub fn picture_block_from_wire(block: &Value) -> Option<PictureBlock> {
+    let stage_id = block.get("block").and_then(Value::as_str)?.to_owned();
+    let def = block.get("definition")?;
+    let inside_stages = def
+        .pointer("/inside/stages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let stage_count = inside_stages.len();
+    let mut inside_stage_ids = BTreeSet::new();
+    let mut reads_refs = BTreeSet::new();
+    let mut asks = false;
+
+    let mut inspect_stages = |stages: &[Value], record_inside: bool| {
+        for s in stages {
+            if record_inside {
+                if let Some(id) = s.get("stage_id").and_then(Value::as_str) {
+                    inside_stage_ids.insert(id.to_owned());
+                }
+            }
+            if s.get("kind").and_then(Value::as_str) == Some("ask")
+                && matches!(
+                    s.get("who").and_then(Value::as_str),
+                    Some("person" | "by_level" | "orchestrator")
+                )
+            {
+                asks = true;
+            }
+            if s.get("progress").is_none() {
+                if let Some(reads) = s.get("reads").and_then(Value::as_array) {
+                    for r in reads.iter().filter_map(Value::as_str) {
+                        reads_refs.insert(r.to_owned());
+                    }
+                }
+            }
+        }
+    };
+    inspect_stages(inside_stages, true);
+    if let Some(parts) = block.get("parts").and_then(Value::as_object) {
+        for part in parts.values() {
+            if let Some(stages) = part.get("stages").and_then(Value::as_array) {
+                inspect_stages(stages, false);
+            }
+        }
+    }
+
+    let mut next_open = false;
+    let mut goto_targets = BTreeSet::new();
+    if let Some(routes) = def.get("routes").and_then(Value::as_object) {
+        for w in routes.values() {
+            collect_route_goto_and_next(w, &mut next_open, &mut goto_targets);
+        }
+    }
+
+    let mut state_fields = BTreeMap::new();
+    if let Some(st_decls) = def.get("state").and_then(Value::as_object) {
+        for (fname, decl) in st_decls {
+            let used_by: BTreeSet<String> = decl
+                .get("used_by")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            state_fields.insert(fname.clone(), used_by);
+        }
+    }
+
+    Some(PictureBlock {
+        stage_id,
+        stage_count,
+        next_open,
+        goto_targets,
+        state_fields,
+        asks,
+        reads_refs,
+        inside_stage_ids,
+    })
+}
+
+/// Checks whether `picture` can still be finished into a valid flow within `MAX_FLOW_STEPS`
+/// (ported from `knows.py::can_be_finished` + frozen-13 Test J A–I tightenings).
+pub fn check_flow_picture(
+    picture: &FlowPicture,
+    all_state_fields: &BTreeSet<String>,
+    piece: u32,
+) -> std::result::Result<(), String> {
+    let blocks = &picture.blocks;
+    if blocks.is_empty() {
+        return Ok(());
+    }
+
+    // J-F: validate `reads` references to known blocks regardless of step count.
+    let mut reads_unseen_blocks: BTreeSet<String> = BTreeSet::new();
+    for b in blocks.values() {
+        for r in &b.reads_refs {
+            if let Some((target_block, target_stage)) = r.split_once('/') {
+                if let Some(tb) = blocks.get(target_block) {
+                    if !tb.inside_stage_ids.contains(target_stage) {
+                        return Err(format!(
+                            "stage reads unknown step `{r}` in known block `{target_block}`"
+                        ));
+                    }
+                } else {
+                    reads_unseen_blocks.insert(target_block.to_owned());
+                }
+            }
+        }
+    }
+
+    // Build `leads`: for each known block `b`, both known successors and open slots.
+    let mut known_succs: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut direct_opens: BTreeMap<&str, BTreeSet<OpenSlot>> = BTreeMap::new();
+    for (bname, b) in blocks {
+        let mut succs = BTreeSet::new();
+        let mut opens = BTreeSet::new();
+        for g in &b.goto_targets {
+            if let Some((k, _)) = blocks.get_key_value(g) {
+                succs.insert(k.as_str());
+            } else {
+                opens.insert(OpenSlot::Named(g.clone()));
+            }
+        }
+        if b.next_open {
+            if let Some(nxt) = picture.next_edges.get(bname) {
+                if let Some((k, _)) = blocks.get_key_value(nxt) {
+                    succs.insert(k.as_str());
+                } else {
+                    opens.insert(OpenSlot::Named(nxt.clone()));
+                }
+            } else {
+                opens.insert(OpenSlot::After(bname.clone()));
+            }
+        }
+        known_succs.insert(bname.as_str(), succs);
+        direct_opens.insert(bname.as_str(), opens);
+    }
+
+    // `later(b)`: all known blocks reachable from `b` via `known_succs`.
+    let later = |start: &str| -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![start];
+        while let Some(cur) = todo.pop() {
+            if let Some(nexts) = known_succs.get(cur) {
+                for &n in nexts {
+                    if seen.insert(n.to_owned()) {
+                        todo.push(n);
+                    }
+                }
+            }
+        }
+        seen
+    };
+
+    let opens_of = |bs: &BTreeSet<String>| -> BTreeSet<OpenSlot> {
+        let mut out = BTreeSet::new();
+        for b in bs {
+            if let Some(os) = direct_opens.get(b.as_str()) {
+                out.extend(os.iter().cloned());
+            }
+        }
+        out
+    };
+
+    let all_block_names: BTreeSet<String> = blocks.keys().cloned().collect();
+    let all_open = opens_of(&all_block_names);
+
+    let mut known_fields: BTreeMap<String, (&str, &BTreeSet<String>)> = BTreeMap::new();
+    for (bname, b) in blocks {
+        for (fname, used_by) in &b.state_fields {
+            known_fields.insert(fname.clone(), (bname.as_str(), used_by));
+        }
+    }
+
+    let mut of_owner: BTreeMap<&str, BTreeSet<OpenSlot>> = BTreeMap::new();
+    for &(owner, _) in known_fields.values() {
+        of_owner.entry(owner).or_insert_with(|| {
+            let mut reach = later(owner);
+            reach.insert(owner.to_owned());
+            opens_of(&reach)
+        });
+    }
+
+    // Waiting `(owner, user)` pairs where `user` is not yet reachable from `owner` via seen blocks.
+    let mut wait: Vec<(&str, &str)> = Vec::new();
+    for &(owner, used_by) in known_fields.values() {
+        let mut reach = later(owner);
+        reach.insert(owner.to_owned());
+        for u in used_by {
+            if !reach.contains(u.as_str()) {
+                wait.push((owner, u.as_str()));
+            }
+        }
+    }
+
+    // `late`: open slots forced to come after a question in piece 1 (fixed-point propagation).
+    let mut late: BTreeSet<OpenSlot> = BTreeSet::new();
+    if piece == 1 {
+        for (bname, b) in blocks {
+            if b.asks {
+                let mut reach = later(bname);
+                reach.insert(bname.clone());
+                late.extend(opens_of(&reach));
+            }
+        }
+        loop {
+            let mut added = false;
+            for &(owner, user) in &wait {
+                if !blocks.contains_key(user) {
+                    let slot = OpenSlot::Named(user.to_owned());
+                    let owner_opens = &of_owner[owner];
+                    if !owner_opens.contains(&slot)
+                        && owner_opens.is_subset(&late)
+                        && late.insert(slot)
+                    {
+                        added = true;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+    }
+
+    // Tests B, H, J-H: every waiting `(owner, user)` must have a viable open branch.
+    for &(owner, user) in &wait {
+        let owner_opens = &of_owner[owner];
+        if owner_opens.is_empty() {
+            return Err(format!(
+                "owner `{owner}` cannot reach field user `{user}` over any open block"
+            ));
+        }
+        if blocks.contains_key(user) && owner_opens.is_subset(&late) {
+            return Err(format!(
+                "owner `{owner}` can only reach known field user `{user}` after a question"
+            ));
+        }
+    }
+
+    // Unseen state fields must have a free open block (not forced after a question in piece 1).
+    let has_unseen_fields = all_state_fields
+        .iter()
+        .any(|f| !known_fields.contains_key(f));
+    if has_unseen_fields {
+        if all_open.is_empty() {
+            return Err("unseen state field has no open block".to_owned());
+        }
+        if piece == 1 && all_open.is_subset(&late) {
+            return Err("unseen state field can only stand in a block after a question".to_owned());
+        }
+    }
+
+    // J A–G: 3,000-step limit checked together with `can_be_finished`.
+    let total_steps: usize = blocks.values().map(|b| b.stage_count).sum();
+    let mut names: BTreeSet<String> = all_open
+        .iter()
+        .filter_map(|s| match s {
+            OpenSlot::Named(n) => Some(n.clone()),
+            OpenSlot::After(_) => None,
+        })
+        .collect();
+    for &(_, user) in &wait {
+        if !blocks.contains_key(user) {
+            names.insert(user.to_owned());
+        }
+    }
+    // J-D: a block known only from `reads` counts toward required unseen blocks too.
+    names.extend(reads_unseen_blocks);
+
+    let after_slots: BTreeSet<String> = all_open
+        .iter()
+        .filter_map(|s| match s {
+            OpenSlot::After(b) => Some(b.clone()),
+            OpenSlot::Named(_) => None,
+        })
+        .collect();
+    let next_targets: BTreeSet<&str> = picture.next_edges.values().map(String::as_str).collect();
+    let known_followable: BTreeSet<&str> = blocks
+        .keys()
+        .map(String::as_str)
+        .filter(|&b| picture.first.as_deref() != Some(b) && !next_targets.contains(b))
+        .collect();
+    // J-A & J-E: a block is NEVER its own `next` follower.
+    let usable_known = if known_followable.is_empty() || after_slots.is_empty() {
+        0
+    } else if known_followable.len() == 1
+        && after_slots.len() == 1
+        && known_followable.contains(after_slots.iter().next().map(String::as_str).unwrap_or(""))
+    {
+        0
+    } else {
+        known_followable.len().min(after_slots.len())
+    };
+    let extra_after = after_slots.len().saturating_sub(usable_known);
+    let mut min_new_blocks = names.len().max(extra_after);
+
+    // J-G: if an unseen field needs a free block (not in `late`) and every named unseen block is
+    // already in `late`, at least one additional free unseen block is needed.
+    if has_unseen_fields && piece == 1 {
+        let any_free_named = names
+            .iter()
+            .any(|n| !late.contains(&OpenSlot::Named(n.clone())));
+        if !any_free_named {
+            min_new_blocks = min_new_blocks.max(names.len().saturating_add(1));
+        }
+    }
+
+    if total_steps.saturating_add(min_new_blocks) > MAX_FLOW_STEPS {
+        return Err(format!(
+            "flow picture requires at least {} steps (limit {MAX_FLOW_STEPS})",
+            total_steps.saturating_add(min_new_blocks)
+        ));
+    }
+
+    Ok(())
+}
+
 /// What this computer already knows about the run when judging a valid-form HTTP 200 answer.
 #[derive(Debug, Clone, Default)]
 pub struct LocalRunExpectation {
@@ -448,6 +828,8 @@ pub struct LocalRunExpectation {
     /// Optional set of outer loop counters known to belong to the returned block (when empty,
     /// inferred from the returned block's `definition` / `settings`).
     pub known_outer_counters_in_block: BTreeSet<String>,
+    /// Accumulated structural picture of blocks seen so far (`can_be_finished`, Tests B/H/I/J).
+    pub picture: FlowPicture,
 }
 
 /// Result of comparing a valid-form HTTP 200 server answer against what this computer already
@@ -732,6 +1114,12 @@ pub fn update_exhausted_outer_counters(
                 local.exhausted_outer_counters.remove(&c);
             }
         }
+        if let Some(pb) = picture_block_from_wire(b) {
+            if local.picture.first.is_none() {
+                local.picture.first = Some(pb.stage_id.clone());
+            }
+            local.picture.blocks.insert(pb.stage_id.clone(), pb);
+        }
     }
 }
 
@@ -873,25 +1261,87 @@ pub fn check_server_answer_against_local_record(
         }
     }
 
-    // Check 2: no key in `state` is an input of the run.
+    // Check 2: no key in `state` is an input of the run, and in piece 1 no state field is `null`
+    // (Test C: only an `id` field in piece 2+ may be null).
     let state_obj = match answer {
         Runs200Answer::Block(v) | Runs200Answer::Ended(v) => {
             v.get("state").and_then(Value::as_object)
         }
         _ => None,
     };
+    let answer_piece = match answer {
+        Runs200Answer::Block(v) | Runs200Answer::Ended(v) => {
+            v.get("piece").and_then(Value::as_u64).unwrap_or(1) as u32
+        }
+        _ => 1,
+    };
     if let Some(st) = state_obj {
-        for key in st.keys() {
+        for (key, val) in st {
             if local.run_input_names.contains(key) {
                 return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
                     reason: format!("state key `{key}` collides with a run input name"),
                 };
             }
+            if answer_piece == 1 && val.is_null() {
+                return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
+                    reason: format!("state field `{key}` is null in piece 1"),
+                };
+            }
         }
     }
 
-    // Checks 3 & 4 apply to returned blocks.
+    // Checks 3, 4 & 5 apply to returned blocks.
     if let Runs200Answer::Block(b) = answer {
+        // Test J: words for a button the question doesn't have are refused at once, even while
+        // other blocks are still open.
+        if let Some(texts) = b.get("texts").and_then(Value::as_object) {
+            for (q, t) in texts {
+                let opts: BTreeSet<&str> = t
+                    .get("options")
+                    .and_then(Value::as_object)
+                    .map(|m| m.keys().map(String::as_str).collect())
+                    .or_else(|| {
+                        t.get("options")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    })
+                    .unwrap_or_default();
+                let words_keys: Vec<&str> = t
+                    .get("words")
+                    .and_then(Value::as_object)
+                    .map(|m| m.keys().map(String::as_str).collect())
+                    .or_else(|| {
+                        t.get("words")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    })
+                    .unwrap_or_default();
+                for w in words_keys {
+                    if !opts.contains(w) {
+                        return AnswerConsistencyOutcome::ContradictionShowMismatchCard {
+                            reason: format!(
+                                "question `{q}` has words for button `{w}` not in options"
+                            ),
+                        };
+                    }
+                }
+            }
+        }
+
+        // Ported `can_be_finished` + 3,000-step limit check (Tests B, H, I, J A–I).
+        if let Some(pb) = picture_block_from_wire(b) {
+            let mut candidate_pic = local.picture.clone();
+            if candidate_pic.first.is_none() {
+                candidate_pic.first = Some(pb.stage_id.clone());
+            }
+            candidate_pic.blocks.insert(pb.stage_id.clone(), pb);
+            let all_fields: BTreeSet<String> = state_obj
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            if let Err(reason) = check_flow_picture(&candidate_pic, &all_fields, answer_piece) {
+                return AnswerConsistencyOutcome::ContradictionShowMismatchCard { reason };
+            }
+        }
         if let Some(inside) = b.pointer("/definition/inside") {
             if let Some(sid) = map_missing_partly(inside) {
                 return AnswerConsistencyOutcome::ContradictionShowMismatchCard {

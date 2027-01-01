@@ -538,6 +538,7 @@ fn expectation_from_persisted(p: &PersistedRunExpectation) -> LocalRunExpectatio
         reported_state,
         exhausted_outer_counters,
         known_outer_counters_in_block: BTreeSet::new(),
+        picture: Default::default(),
     }
 }
 

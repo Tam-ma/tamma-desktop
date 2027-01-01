@@ -1877,6 +1877,24 @@ impl<'a> BlockDriver<'a> {
                     .collect()
             })
             .unwrap_or_default();
+        let state_entries: Vec<(String, Value, Value)> = stage
+            .get("reads_state")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                let decls = block.definition.get("state").and_then(Value::as_object);
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|field| {
+                        let decl = decls
+                            .and_then(|d| d.get(field))
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        let val = st.state.get(field).cloned().unwrap_or(Value::Null);
+                        (field.to_owned(), decl, val)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let extra_brief = step_progress::ExtraBriefInputs {
             stage_brief,
             role,
@@ -1890,6 +1908,7 @@ impl<'a> BlockDriver<'a> {
             may_read_project,
             stage_options: &stage_options,
             partly_options: &partly_options,
+            state_entries: &state_entries,
         };
 
         let prep = {
@@ -2730,7 +2749,7 @@ impl<'a> BlockDriver<'a> {
             })
             .collect();
 
-        let question_text = text_entry
+        let raw_question_text = text_entry
             .and_then(|t| {
                 t.get("text")
                     .or_else(|| t.get("question"))
@@ -2738,6 +2757,36 @@ impl<'a> BlockDriver<'a> {
             })
             .or_else(|| stage.get("title").and_then(Value::as_str))
             .unwrap_or(raw_qid);
+        // Tests A & G: parse `{place}` spans ONCE on the raw flow text before cleaning/filling,
+        // fill live values (including `{who_checked}` after checks pass) at card-show time, and
+        // clean AFTER substitution so braces in filled values are never treated as placeholders.
+        let mut place_values = std::collections::BTreeMap::new();
+        for (k, v) in &block.inputs {
+            if let Some(s) = v.as_str() {
+                place_values.insert(k.clone(), s.to_owned());
+            } else if !v.is_null() {
+                place_values.insert(k.clone(), v.to_string());
+            }
+        }
+        for (k, v) in &st.state {
+            if let Some(s) = v.as_str() {
+                place_values.insert(k.clone(), s.to_owned());
+            } else if !v.is_null() {
+                place_values.insert(k.clone(), v.to_string());
+            }
+        }
+        if let Ok((_, overall_checked_by)) =
+            super::who_checks::summarize_run_checks(self.conn, &block.run_id)
+        {
+            place_values.insert("who_checked".to_owned(), overall_checked_by);
+        }
+        let question_template = super::placeholders::parse_flow_template(raw_question_text);
+        let question_text = super::placeholders::render_flow_template(
+            &question_template,
+            &place_values,
+            private_values,
+        )
+        .unwrap_or_else(|_| raw_question_text.to_owned());
         let buttons = Self::classify_ask_buttons(
             block,
             st,
@@ -3312,6 +3361,25 @@ impl<'a> BlockDriver<'a> {
                     })
                     .unwrap_or_default();
 
+                let state_entries: Vec<(String, Value, Value)> = stage
+                    .get("reads_state")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        let decls = block.definition.get("state").and_then(Value::as_object);
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|field| {
+                                let decl = decls
+                                    .and_then(|d| d.get(field))
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({}));
+                                let val = st.state.get(field).cloned().unwrap_or(Value::Null);
+                                (field.to_owned(), decl, val)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
                 let extra_brief = step_progress::ExtraBriefInputs {
                     stage_brief,
                     role,
@@ -3325,6 +3393,7 @@ impl<'a> BlockDriver<'a> {
                     may_read_project,
                     stage_options: &stage_options,
                     partly_options: &partly_options,
+                    state_entries: &state_entries,
                 };
 
                 let split_fault = self.faults.split_driver_state_write;

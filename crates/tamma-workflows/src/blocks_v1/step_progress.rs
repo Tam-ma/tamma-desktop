@@ -564,6 +564,8 @@ pub struct ExtraBriefInputs<'a> {
     pub stage_options: &'a [String],
     /// Subset of `stage_options` that represent a partial result (`stage["partly"]`, W1c/W3).
     pub partly_options: &'a [String],
+    /// State field declarations and current values requested via `reads_state` (Test D).
+    pub state_entries: &'a [(String, serde_json::Value, serde_json::Value)],
 }
 
 /// Assembles a step's full context (`what-a-step-gets`, CONTRACT lines 294–310) including stage
@@ -692,6 +694,22 @@ pub fn assemble_full_step_brief(
         {
             parts.push(format!("[changed files]\n{}", clean(changed)?));
         }
+    }
+
+    // 6b. State fields requested via `reads_state` (Test D): declaration + current value.
+    if !extra.state_entries.is_empty() {
+        let mut lines = Vec::with_capacity(extra.state_entries.len());
+        for (name, decl, val) in extra.state_entries {
+            let decl_str = serde_json::to_string(decl).unwrap_or_else(|_| "{}".to_owned());
+            let val_str = serde_json::to_string(val).unwrap_or_else(|_| "null".to_owned());
+            lines.push(format!(
+                "- {} (declaration: {}): {}",
+                clean(name)?,
+                clean(&decl_str)?,
+                clean(&val_str)?
+            ));
+        }
+        parts.push(format!("[state]\n{}", lines.join("\n")));
     }
 
     // 7. Project areas (for any task/check that may read the project).
