@@ -204,3 +204,59 @@ async fn frame_runs_full_ipc_caretaker_flow_with_tool_request_restart_and_accoun
     assert_eq!(report_reqs.len(), 1, "expected exactly one /report request");
     assert!(report_reqs[0].dpop.is_some());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_run_folder_is_canonicalized_for_provider_turn_root() {
+    let run_id = "run-symlink-root";
+    let block = make_threat_model_block(run_id);
+    let mut frame = BlocksV1TestFrame::new(move |req: &RecordedHttpRequest| {
+        if req.path.ends_with("/runs/start") || req.path.ends_with("/where") {
+            (200, block.clone())
+        } else {
+            (200, json!({}))
+        }
+    })
+    .await;
+
+    let readme = frame.run_dir.join("README.md");
+    std::fs::write(&readme, "# sample\n").unwrap();
+    let symlink_root = frame.state_dir.path().join("repo-symlink");
+    std::os::unix::fs::symlink(&frame.run_dir, &symlink_root).unwrap();
+    frame.run_dir = symlink_root;
+
+    let tool_log = frame.bin_dir.path().join("symlink-tools.jsonl");
+    let standin = blocks_v1_frame::write_tool_asking_standin_claude(
+        frame.bin_dir.path(),
+        &frame.run_dir.join("README.md"),
+        &tool_log,
+    );
+
+    frame.sign_in("acct-symlink").await;
+    frame.register_claude_account("acct-only", &standin, vec!["claude-opus-4-6".to_owned()]);
+    frame.set_single_model_rankings("acct-only", "claude-opus-4-6");
+
+    let _ = frame
+        .start_run(
+            run_id,
+            "threat-model",
+            "wk-symlink",
+            json!({}),
+            Some("proj-symlink"),
+        )
+        .await
+        .unwrap();
+
+    let _ = frame.sweep().await;
+    let start_cid = frame.open_card(run_id).await["card"]["card_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = frame.click(&start_cid, "always_in_project", None).await;
+    let _ = frame.sweep().await;
+
+    // `draft` must succeed through ProviderHub (not fail with `failed_step` / non-canonical cwd)
+    // and reach `review`'s `who_checks` card.
+    let card = frame.open_card(run_id).await;
+    assert_eq!(card["card"]["card_kind"], "who_checks");
+}
