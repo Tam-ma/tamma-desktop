@@ -1701,18 +1701,18 @@ impl BlocksV1RunLoop {
                                                         Duration::from_secs(2),
                                                     );
                                                 }
-                                                #[cfg(unix)]
-                                                let group_not_confirmed_gone =
-                                                    self.process_control.group_alive(pid)
-                                                        != Some(false);
-                                                #[cfg(not(unix))]
-                                                let group_not_confirmed_gone = false;
-                                                still_alive = !self
-                                                    .process_control
-                                                    .seen(pid)
-                                                    .gone_for(start_time)
-                                                    || group_not_confirmed_gone;
                                             }
+                                            #[cfg(unix)]
+                                            let group_not_confirmed_gone =
+                                                self.process_control.group_alive(pid)
+                                                    != Some(false);
+                                            #[cfg(not(unix))]
+                                            let group_not_confirmed_gone = false;
+                                            still_alive = !self
+                                                .process_control
+                                                .seen(pid)
+                                                .gone_for(start_time)
+                                                || group_not_confirmed_gone;
                                         }
                                     }
                                     // CC10: log cleaned crash detail locally; send ONLY the single
