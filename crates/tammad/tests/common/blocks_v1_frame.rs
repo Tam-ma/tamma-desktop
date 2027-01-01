@@ -25,8 +25,6 @@ use tamma_providers::hub::{
     AmbientEnv, HubConfig, ProviderHub, RegisterSpec, RoleRanking, RolesSetSpec,
 };
 use tamma_store::Store;
-#[cfg(unix)]
-use tamma_workflows::blocks_v1::pre_start;
 use tamma_workflows::{Workflows, WorkflowsConfig};
 use tammad::blocks_v1_loop::LoopTickOutcome;
 use tammad::ipc::router::ServerState;
