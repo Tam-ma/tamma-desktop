@@ -790,6 +790,22 @@ impl BlocksV1RunLoop {
                 let _ = self.wf.blocks_v1_on_end_accepted(run_id);
                 LoopTickOutcome::Refused { reason }
             }
+            RunsCallOutcome::Refused { code, .. } => {
+                let cid = self
+                    .wf
+                    .blocks_v1_record_end_refused_card(
+                        run_id,
+                        computer,
+                        flow,
+                        version,
+                        &format!(
+                            "The server refused to end this run ({code}). The server may not know the run ended here."
+                        ),
+                        None,
+                    )
+                    .ok();
+                LoopTickOutcome::WaitingForCard { card_id: cid }
+            }
             other => {
                 let wait = format!("ending broken-form run deferred: {other:?}");
                 self.set_waiting_reason(run_id, Some(wait.clone()));
@@ -1367,6 +1383,22 @@ impl BlocksV1RunLoop {
                             .unwrap_or("cancelled")
                             .to_owned();
                         return Ok(LoopTickOutcome::RunEnded { ended });
+                    }
+                    RunsCallOutcome::Refused { code, .. } => {
+                        let cid = self
+                            .wf
+                            .blocks_v1_record_end_refused_card(
+                                run_id,
+                                &persisted_exp.computer,
+                                &persisted_exp.flow,
+                                &persisted_exp.version,
+                                &format!(
+                                    "The server refused to end this run ({code}). The server may not know the run ended here."
+                                ),
+                                persisted_exp.current_block_json.clone(),
+                            )
+                            .map_err(|e| e.message)?;
+                        return Ok(LoopTickOutcome::WaitingForCard { card_id: Some(cid) });
                     }
                     other => {
                         return Ok(LoopTickOutcome::RetryLater {
