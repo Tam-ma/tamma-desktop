@@ -195,29 +195,45 @@ async fn y5_unproven_cli_version_never_auto_passes_and_opens_try_again_card() {
     perms.set_mode(0o755);
     std::fs::set_permissions(&fake_bin, perms).unwrap();
 
+    let sink: tamma_providers::events::EventSink = Arc::new(|_| {});
+    let mut ambient = vec![
+        (
+            "PATH".to_owned(),
+            "/usr/bin:/bin:/usr/sbin:/sbin".to_owned(),
+        ),
+        ("HOME".to_owned(), home_dir.to_string_lossy().into_owned()),
+    ];
+    if let Ok(path) = std::env::var("PATH") {
+        ambient[0].1 = path;
+    }
+    let cfg = HubConfig {
+        secrets: None,
+        providers_dir: tmp.path().join("providers"),
+        factory: Arc::new(tamma_providers::drivers::OfficialDriverFactory),
+        clock: Arc::new(tamma_providers::clock::SystemClock),
+        ambient: AmbientEnv::Fixed(ambient),
+        default_mcp_servers: Vec::new(),
+        env_secrets: Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default()),
+        sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+    };
     let hub = Arc::new(
-        ProviderHub::open_with_env(
-            HubConfig {
-                data_dir: tmp.path().join("hub"),
-                project_root: None,
-                home_dir: Some(home_dir),
-                extra_path: Vec::new(),
-                ..HubConfig::default()
-            },
-            AmbientEnv::default(),
-        )
-        .unwrap(),
+        ProviderHub::open(cfg, sink, tamma_core::agent_pids::AgentPidRegistry::new()).unwrap(),
     );
     hub.register(RegisterSpec {
-        instance_id: Some("acct-unproven".to_owned()),
-        driver: "claudeAgent".to_owned(),
-        label: Some("Unproven Claude".to_owned()),
-        config: json!({
+        account_home: tamma_providers::registry::AccountHome::Isolated,
+        instance_id: "acct-unproven".to_owned(),
+        driver: "claude".to_owned(),
+        display_name: None,
+        account: Some("acct-unproven".to_owned()),
+        plan: None,
+        billing: None,
+        accent_color: None,
+        enabled: Some(true),
+        models: vec!["claude-opus-5-5".to_owned()],
+        config: Some(json!({
             "binary": fake_bin.to_string_lossy(),
-            "model": "claude-opus-5-5"
-        }),
-        default_model: Some("claude-opus-5-5".to_owned()),
-        enabled: true,
+            "transport": "stream_json",
+        })),
         env: Default::default(),
         plan_limits: Vec::new(),
         credential: None,
@@ -400,6 +416,14 @@ impl StepExecutor for PidSaveFailExecutor {
             answered_by: Answerer::Person,
             opens_new_point: false,
         }
+    }
+
+    fn run_look_with_text(&mut self, _stage: &Value) -> (Option<String>, String) {
+        (Some("look ok".into()), "ok".into())
+    }
+
+    fn run_record(&mut self, _stage: &Value) -> (String, String) {
+        ("note".into(), "saved".into())
     }
 }
 
@@ -704,6 +728,14 @@ impl StepExecutor for AlwaysDoneExecutor {
             answered_by: Answerer::Person,
             opens_new_point: false,
         }
+    }
+
+    fn run_look_with_text(&mut self, _stage: &Value) -> (Option<String>, String) {
+        (Some("look ok".into()), "ok".into())
+    }
+
+    fn run_record(&mut self, _stage: &Value) -> (String, String) {
+        ("note".into(), "saved".into())
     }
 }
 
