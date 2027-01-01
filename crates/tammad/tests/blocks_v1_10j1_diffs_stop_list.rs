@@ -337,8 +337,11 @@ async fn z10_stop_saves_and_ends_run_through_ipc() {
         .unwrap();
 
     // Stop through the real IPC dispatcher (`blocks_v1.stop`), then sweep to send `/end`.
-    let stop_res = frame.stop(run_id).await;
-    assert_eq!(stop_res["stopped"], true, "stop must persist: {stop_res}");
+    let stop_res = frame.stop_run(run_id).await;
+    assert_eq!(
+        stop_res["stopped_by_person"], true,
+        "stop must persist: {stop_res}"
+    );
     let _ = frame.sweep().await;
     assert!(
         end_called.load(std::sync::atomic::Ordering::SeqCst) >= 1,
