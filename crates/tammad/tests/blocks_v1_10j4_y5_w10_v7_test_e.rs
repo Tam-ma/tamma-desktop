@@ -479,30 +479,43 @@ impl ProcessControl for AlwaysAliveProcessControl {
     fn seen(&self, _pid: u32) -> Seen {
         Seen::Alive(99_999)
     }
+    fn group_of(&self, _pid: u32) -> Option<u32> {
+        None
+    }
     fn signal(&self, _target: Target, _start_time: u64, _sig: Signal) -> std::io::Result<()> {
         Ok(())
     }
     fn wait_gone(&self, _pid: u32, _start_time: u64, _timeout: std::time::Duration) -> bool {
         false
     }
+    fn boot_id(&self) -> Option<String> {
+        None
+    }
+    fn group_alive(&self, _group: u32) -> Option<bool> {
+        Some(true)
+    }
+    fn signal_group(&self, _group: u32, _signal: Signal) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn wait_group_gone(&self, _group: u32, _within: std::time::Duration) -> bool {
+        false
+    }
+    fn group_started_since(&self, _group: u32, _start: u64) -> Option<bool> {
+        Some(true)
+    }
+    fn session_of(&self, _pid: u32) -> Option<u32> {
+        None
+    }
+    fn group_in_session(&self, _group: u32, _session: u32) -> Option<bool> {
+        None
+    }
 }
 
 #[test]
 fn w10_direct_http_api_no_process_marker_is_confirmed_gone_after_restart() {
-    let mut conn = Connection::open_in_memory().unwrap();
-    tamma_workflows::blocks_v1::one_move::init_table(&conn).unwrap();
-    tamma_workflows::blocks_v1::refusals::init_table(&conn).unwrap();
-    tamma_workflows::blocks_v1::pre_start::init_tables(&conn).unwrap();
-    tamma_workflows::blocks_v1::approvals::init_tables(&conn).unwrap();
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS blocks_v1_open_cards (
-            card_id TEXT PRIMARY KEY,
-            run_id TEXT NOT NULL,
-            answered INTEGER NOT NULL DEFAULT 0
-        )",
-        [],
-    )
-    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let wf = open_wf(tmp.path());
+    let mut conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
     let input = PreStartInput {
         run_id: "run-w10-http".into(),
         project_id: "proj-w10".into(),

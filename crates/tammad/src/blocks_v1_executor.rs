@@ -1940,71 +1940,74 @@ impl DaemonStepExecutor {
             }
         }
 
-        let build_selected =
-            |acc: &Value, id: &str, model_override: Option<String>| -> SelectedAccount {
-                let driver = acc
-                    .get("driver")
+        let build_selected = |acc: &Value,
+                              id: &str,
+                              model_override: Option<String>|
+         -> SelectedAccount {
+            let driver = acc
+                .get("driver")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            let is_http_api = matches!(
+                driver.as_str(),
+                "anthropicApi" | "openaiApi" | "openrouter" | "ollama" | "lmstudio"
+            );
+            let version = if is_http_api {
+                acc.get("default_model")
                     .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_owned();
-                let is_http_api = matches!(
-                    driver.as_str(),
-                    "anthropicApi" | "openaiApi" | "openrouter" | "ollama" | "lmstudio"
-                );
-                let version = if is_http_api {
-                    acc.get("default_model")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("http-api")
-                        .to_owned()
-                } else {
-                    let binary = acc
-                        .pointer("/config/binary")
-                        .or_else(|| acc.pointer("/config/command"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| default_driver_binary(&driver));
-                    Self::probe_binary_version(binary)
-                };
-                let trial_passed = if is_http_api {
-                    !needs_tools
-                } else {
-                    service_ipc::has_passed_program_trial_readonly(&db_path, &driver, &version)
-                        .unwrap_or(false)
-                };
-                let is_verified_cli = matches!(driver.as_str(), "claudeAgent" | "codex");
-                let enforces_tools = unsupported_tools.is_empty()
-                    && (is_http_api
-                        || is_verified_cli
-                        || matches!(driver.as_str(), "cursor" | "gemini" | "opencode" | "pi")
-                        || driver.starts_with("acpRegistry:"));
-                let disables_builtin_web_tools = is_http_api || is_verified_cli;
-                let has_unseen_egress = !(is_http_api || is_verified_cli);
-                let has_unseen_local_reads = !is_http_api;
-                let default_model = model_override.unwrap_or_else(|| {
-                    acc.get("default_model")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("")
-                        .to_owned()
-                });
-                let prog = ProgramVerification {
-                    program: driver,
-                    version,
-                    version_tried: trial_passed,
-                    enforces_tools,
-                    disables_builtin_web_tools,
-                    has_unseen_egress,
-                    has_unseen_local_reads,
-                };
-                SelectedAccount {
-                    account_id: Some(id.to_owned()),
-                    default_model: Some(default_model),
-                    program: Some(prog),
-                    permission_revoked: false,
-                    over_spending_limit: false,
-                }
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("http-api")
+                    .to_owned()
+            } else {
+                let binary = acc
+                    .pointer("/config/binary")
+                    .or_else(|| acc.pointer("/config/command"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| default_driver_binary(&driver));
+                Self::probe_binary_version(binary)
             };
+            let trial_passed = if is_http_api {
+                !needs_tools
+            } else {
+                is_proven_blocks_v1_program_version(&driver, &version)
+                    && service_ipc::has_passed_program_trial_readonly(&db_path, &driver, &version)
+                        .unwrap_or(false)
+            };
+            let is_verified_cli = matches!(driver.as_str(), "claudeAgent" | "codex");
+            let enforces_tools = unsupported_tools.is_empty()
+                && (is_http_api
+                    || is_verified_cli
+                    || matches!(driver.as_str(), "cursor" | "gemini" | "opencode" | "pi")
+                    || driver.starts_with("acpRegistry:"));
+            let disables_builtin_web_tools = is_http_api || is_verified_cli;
+            let has_unseen_egress = !(is_http_api || is_verified_cli);
+            let has_unseen_local_reads = !is_http_api;
+            let default_model = model_override.unwrap_or_else(|| {
+                acc.get("default_model")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_owned()
+            });
+            let prog = ProgramVerification {
+                program: driver,
+                version,
+                version_tried: trial_passed,
+                enforces_tools,
+                disables_builtin_web_tools,
+                has_unseen_egress,
+                has_unseen_local_reads,
+            };
+            SelectedAccount {
+                account_id: Some(id.to_owned()),
+                default_model: Some(default_model),
+                program: Some(prog),
+                permission_revoked: false,
+                over_spending_limit: false,
+            }
+        };
 
         // BB13: `"Choose another AI"` exclusions are kept PER STEP and name the specific AI left
         // out `(account_id, model)`.
@@ -3012,7 +3015,7 @@ impl StepExecutor for DaemonStepExecutor {
             handle: Some(watcher),
             anchor,
             last_pid,
-            on_pid,
+            on_pid: on_pid.clone(),
         };
 
         if self.selected_is_http_api {

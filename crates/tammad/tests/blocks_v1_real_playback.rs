@@ -448,9 +448,10 @@ struct RealObservation {
     ordered_events: Vec<&'static str>,
 }
 
-/// Evaluates the ACTUAL JSON `expect` value from a fixture case directly against `obs` so
-/// swapping any two fixture `expect` values turns red automatically (V5, V6).
-fn check_fixture_expect(file: &str, expect: &Value, obs: &RealObservation) -> bool {
+/// Evaluates the ACTUAL JSON fixture case (`expect` and case-level `covers`) directly against
+/// `obs` so swapping any two fixture cases turns red automatically (V5, V6).
+fn check_fixture_expect(file: &str, case: &Value, obs: &RealObservation) -> bool {
+    let expect = &case["expect"];
     match file {
         "one-move.json" => {
             let Some(arr) = expect.as_array() else {
@@ -519,7 +520,7 @@ fn check_fixture_expect(file: &str, expect: &Value, obs: &RealObservation) -> bo
                 Some("not_offered") => !obs.has_goes_on_button,
                 _ => true,
             };
-            let covers_ok = match expect.get("covers") {
+            let covers_ok = match case.get("covers") {
                 Some(_) => obs.covers_non_empty,
                 None => true,
             };
@@ -1110,7 +1111,7 @@ async fn t4_real_loop_playback_and_production_fault_mutation_proofs() {
                     Some(1),
                     "played case ({file}, {name}) must be a piece-1 case"
                 );
-                played_expectations.insert((file, name), case["expect"].clone());
+                played_expectations.insert((file, name), case);
             } else {
                 let reason = match case.get("piece").and_then(Value::as_u64) {
                     Some(2) => "piece 2",

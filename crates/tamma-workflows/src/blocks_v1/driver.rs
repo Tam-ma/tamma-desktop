@@ -531,6 +531,20 @@ pub enum PreparedStepOutcome {
     RunAi(PreparedAiStep),
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
+macro_rules! make_runner {
+    ($this:expr) => {
+        BlockRunner::with_piece_and_faults($this.conn, $this.supported_piece, $this.faults)
+    };
+}
+
+#[cfg(not(any(test, feature = "test-fixtures")))]
+macro_rules! make_runner {
+    ($this:expr) => {
+        BlockRunner::with_piece($this.conn, $this.supported_piece)
+    };
+}
+
 /// Full piece-1 block driver walking a [`ServerBlock`] through [`BlockRunner`].
 #[derive(Debug)]
 pub struct BlockDriver<'a> {
@@ -573,17 +587,6 @@ impl<'a> BlockDriver<'a> {
             faults,
             observed: Vec::new(),
             start_seq: 0,
-        }
-    }
-
-    fn make_runner(&mut self) -> BlockRunner<'_> {
-        #[cfg(any(test, feature = "test-fixtures"))]
-        {
-            BlockRunner::with_piece_and_faults(self.conn, self.supported_piece, self.faults)
-        }
-        #[cfg(not(any(test, feature = "test-fixtures")))]
-        {
-            BlockRunner::with_piece(self.conn, self.supported_piece)
         }
     }
 
@@ -2021,7 +2024,7 @@ impl<'a> BlockDriver<'a> {
         };
 
         let prep = {
-            let mut runner = self.make_runner();
+            let mut runner = make_runner!(self);
             let out = runner.prepare_ai_task_step(
                 &block.run_id,
                 &start_id,
@@ -2339,7 +2342,7 @@ impl<'a> BlockDriver<'a> {
         let mut partial_st_saved: Option<PersistedDriverState> = None;
 
         let step_out = {
-            let mut runner = self.make_runner();
+            let mut runner = make_runner!(self);
             let out = runner.commit_ai_task_reply(
                 &prepared.run_id,
                 &prepared.start_id,
@@ -2738,7 +2741,7 @@ impl<'a> BlockDriver<'a> {
         }
 
         let gate_blocked = {
-            let mut runner = self.make_runner();
+            let mut runner = make_runner!(self);
             let out = runner.check_pre_step_gate(
                 &block.run_id,
                 &canonical_step,
@@ -3100,7 +3103,7 @@ impl<'a> BlockDriver<'a> {
             ends_as_done,
         };
         let rep_out = {
-            let mut runner = self.make_runner();
+            let mut runner = make_runner!(self);
             let out =
                 runner.prepare_block_report(&block.run_id, &meta, vec![], private_values, now)?;
             self.observed
@@ -3195,7 +3198,7 @@ impl<'a> BlockDriver<'a> {
         // resume straight to `finish_block_with_result` (never re-running earlier stages).
         if let Some(pending_res) = st.pending_end_result.clone() {
             let gate_blocked = {
-                let mut runner = self.make_runner();
+                let mut runner = make_runner!(self);
                 let out = runner.check_pre_step_gate(
                     &block.run_id,
                     &st.block_id,
@@ -3222,7 +3225,7 @@ impl<'a> BlockDriver<'a> {
         // Check if this stage invokes a named sub-part (`"part": "<name>"`).
         if let Some(part_name) = stage.get("part").and_then(Value::as_str) {
             let gate_blocked = {
-                let mut runner = self.make_runner();
+                let mut runner = make_runner!(self);
                 let out = runner.check_pre_step_gate(
                     &block.run_id,
                     &top_frame.stage_id,
@@ -3553,7 +3556,7 @@ impl<'a> BlockDriver<'a> {
                 }
 
                 let step_out = {
-                    let mut runner = self.make_runner();
+                    let mut runner = make_runner!(self);
                     let out = runner.run_ai_task_step_with_tx_hook(
                         &block.run_id,
                         &start_id,
@@ -3778,7 +3781,7 @@ impl<'a> BlockDriver<'a> {
             "ask" => {
                 // Single pre-step gate MUST run BEFORE presenting the card or collecting an answer.
                 let gate_blocked = {
-                    let mut runner = self.make_runner();
+                    let mut runner = make_runner!(self);
                     let out = runner.check_pre_step_gate(
                         &block.run_id,
                         &canonical_step,
@@ -4042,7 +4045,7 @@ impl<'a> BlockDriver<'a> {
                 let is_no_choice = no_opts.iter().any(|n| n == &ans.choice);
                 let split_fault = self.fault_split_driver_state_write();
                 let ask_out = {
-                    let mut runner = self.make_runner();
+                    let mut runner = make_runner!(self);
                     let out = runner.run_ask_step_with_tx_hook(
                         &card,
                         &no_opts,
@@ -4225,7 +4228,7 @@ impl<'a> BlockDriver<'a> {
             "look" => {
                 // Single pre-step gate check before local look.
                 let gate_blocked = {
-                    let mut runner = self.make_runner();
+                    let mut runner = make_runner!(self);
                     let out = runner.check_pre_step_gate(
                         &block.run_id,
                         &canonical_step,
@@ -4312,7 +4315,7 @@ impl<'a> BlockDriver<'a> {
             "record" => {
                 // Single pre-step gate check before local record.
                 let gate_blocked = {
-                    let mut runner = self.make_runner();
+                    let mut runner = make_runner!(self);
                     let out = runner.check_pre_step_gate(
                         &block.run_id,
                         &canonical_step,

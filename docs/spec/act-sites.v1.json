@@ -7512,7 +7512,7 @@
       "count": 2,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
-      "function": "persist_open_card_on_conn_with_faults",
+      "function": "persist_open_card_on_conn_inner",
       "kind": "durable_state",
       "site": "tx.execute("
     },
