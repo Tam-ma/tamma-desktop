@@ -228,7 +228,7 @@ async fn cc4_unknown_author_opens_who_checks_even_when_second_model_is_ranked() 
         let conn = rusqlite::Connection::open(frame.workflows().blocks_v1_db_path()).unwrap();
         let recorded: String = conn
             .query_row(
-                "SELECT model FROM blocks_v1_work_authors WHERE run_id = ?1 AND step_id = 'b1/draft' LIMIT 1",
+                "SELECT model FROM blocks_v1_work_authors WHERE run_id = ?1 AND item_key = 'b1/draft' LIMIT 1",
                 rusqlite::params![run_id],
                 |r| r.get(0),
             )
