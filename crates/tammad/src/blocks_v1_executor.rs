@@ -320,25 +320,35 @@ pub fn secret_git_pathspec_exclusions() -> Vec<String> {
 }
 
 /// Returns whether a user-supplied `Grep` file `glob` could match any closed file in the shared
-/// list (for example broad wildcards `*`, `**`, `*.*`, `.*`, or `*.json`/`*.yaml`/`*.yml`).
+/// list (`SECRET_EXACT_NAMES`, `SECRET_PREFIXES`, `SECRET_EXTENSIONS`).
 fn grep_glob_could_match_secret(glob: &str) -> bool {
     let lower = glob.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return true;
     }
-    if matches!(
-        lower.as_str(),
-        "*" | "**" | "*.*" | "**/*" | "**/*.*" | ".*"
-    ) || lower.ends_with("/*")
+    if lower.contains('{')
+        || lower.contains('[')
+        || lower.contains('?')
+        || matches!(
+            lower.as_str(),
+            "*" | "**" | "*.*" | "**/*" | "**/*.*" | ".*"
+        )
+        || lower.ends_with("/*")
         || lower.ends_with("/**")
         || lower.ends_with("/*.*")
         || lower.ends_with(".*")
-        || lower.ends_with(".json")
-        || lower.ends_with(".yaml")
-        || lower.ends_with(".yml")
-        || lower.contains("{")
     {
         return true;
+    }
+    // Check whether the glob's suffix could match ANY exact name, prefix, or extension in the
+    // single shared closed list.
+    if let Some(ext_idx) = lower.rfind('.') {
+        let ext = &lower[ext_idx..];
+        if SECRET_EXTENSIONS.iter().any(|e| *e == ext)
+            || SECRET_EXACT_NAMES.iter().any(|n| n.ends_with(ext))
+        {
+            return true;
+        }
     }
     pattern_targets_secret(&lower)
 }
@@ -460,31 +470,11 @@ fn is_secret_path(path: &Path, canonical_root: Option<&Path>) -> bool {
 
 fn pattern_targets_secret(pattern: &str) -> bool {
     let lower = pattern.to_ascii_lowercase();
-    const MARKERS: &[&str] = &[
-        ".env",
-        ".pem",
-        ".key",
-        "id_rsa",
-        "id_ed25519",
-        "id_ecdsa",
-        "id_dsa",
-        ".ssh",
-        ".aws",
-        ".gnupg",
-        ".kube",
-        ".npmrc",
-        ".netrc",
-        ".pypirc",
-        ".git/config",
-        ".git-credentials",
-        "credentials.json",
-        "secrets.json",
-        "secrets.yaml",
-        "secrets.yml",
-        "begin private key",
-        "begin rsa private key",
-    ];
-    MARKERS.iter().any(|m| lower.contains(m))
+    SECRET_EXACT_NAMES.iter().any(|m| lower.contains(m))
+        || SECRET_PREFIXES.iter().any(|m| lower.contains(m))
+        || SECRET_EXTENSIONS.iter().any(|m| lower.contains(m))
+        || lower.contains("begin private key")
+        || lower.contains("begin rsa private key")
 }
 
 /// Resolves `raw_path` (following symlinks) and verifies it stays strictly inside
@@ -876,9 +866,12 @@ pub fn build_safe_git_command(argv: &[String], canonical_root: Option<&Path>) ->
         safe_argv.extend(rest[..=dd_idx].iter().cloned());
         safe_argv.extend(rest[dd_idx + 1..].iter().cloned());
         safe_argv.extend(secret_git_pathspec_exclusions());
-    } else if sub == "show" && rest.iter().any(|a| !a.starts_with('-') && a.contains(':')) {
-        // `git show <rev>:<path>` targets a single already-validated non-secret blob and does not
-        // accept pathspecs.
+    } else if sub == "show" && {
+        let mut positionals = rest.iter().filter(|a| !a.starts_with('-'));
+        matches!((positionals.next(), positionals.next()), (Some(only), None) if only.contains(':'))
+    } {
+        // `git show <rev>:<path>` (single object only) targets one already-validated non-secret
+        // blob and does not accept pathspecs.
         safe_argv.extend(rest.iter().cloned());
     } else {
         // Partition implicit filesystem paths after `--` so `git diff README.md` stays a pathspec
@@ -1398,7 +1391,7 @@ pub fn validate_blocks_v1_tool_request(
                     return ApprovalDecision::AllowOnce;
                 }
                 return ApprovalDecision::deny(
-                    "Refused: gh command must include `--repo <this-project>` with read-only subcommands and no private values or cross-repo search qualifiers.",
+                    "Refused: gh command is outside this project's read-only scope. Pass `--repo <owner/repo>` for this project with a read-only `gh pr` or `gh issue` subcommand and no private values or cross-repo search qualifiers.",
                 );
             }
             ApprovalDecision::deny(
