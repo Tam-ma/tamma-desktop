@@ -631,9 +631,10 @@ fn make_write_check_block(run_id: &str) -> ServerBlock {
                     },
                     {
                         "stage_id": "chk1",
-                        "kind": "check",
+                        "kind": "task",
                         "title": "Check",
                         "work": "review",
+                        "check": { "good": "good", "not_good": "not_good" },
                         "reads": ["b1/t1"],
                         "options": ["good", "not_good"],
                         "routes": {
