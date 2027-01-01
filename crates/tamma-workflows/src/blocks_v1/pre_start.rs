@@ -636,7 +636,7 @@ pub fn record_ai_start_process(
         params![start_id, i64::from(pid), start_time as i64],
     )?;
     if updated == 0 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
+        return Err(rusqlite::Error::QueryReturnedNoRows.into());
     }
     Ok(())
 }
