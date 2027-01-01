@@ -2082,6 +2082,7 @@ impl<'a> BlockDriver<'a> {
         prepared: &PreparedAiStep,
         reply: AiStepReply,
         chosen_opt: Option<String>,
+        author_record: Option<&super::who_checks::AuthorRecord>,
         private_values: &[String],
         now: &str,
     ) -> Result<DriverOutcome> {
@@ -2152,6 +2153,23 @@ impl<'a> BlockDriver<'a> {
                         default_route_key
                     };
                     if default_route_key == "a_part" {
+                        if let Some(author) = author_record {
+                            let saved_ver = super::safety::latest_version(
+                                tx,
+                                &prepared.run_id,
+                                &prepared.canonical_step,
+                            )?
+                            .map(|v| v.version)
+                            .unwrap_or(1);
+                            super::who_checks::record_work_author_in_tx(
+                                tx,
+                                &prepared.run_id,
+                                &prepared.canonical_step,
+                                saved_ver,
+                                author,
+                                now,
+                            )?;
+                        }
                         let mut stayed_st = st.clone();
                         stayed_st.last_partial_option =
                             Some(format!("{}::{opt}", prepared.canonical_step));
@@ -2160,6 +2178,25 @@ impl<'a> BlockDriver<'a> {
                         }
                         partial_st_saved = Some(stayed_st);
                         return Ok(());
+                    }
+                    if default_route_key == "done" {
+                        if let Some(author) = author_record {
+                            let saved_ver = super::safety::latest_version(
+                                tx,
+                                &prepared.run_id,
+                                &prepared.canonical_step,
+                            )?
+                            .map(|v| v.version)
+                            .unwrap_or(1);
+                            super::who_checks::record_work_author_in_tx(
+                                tx,
+                                &prepared.run_id,
+                                &prepared.canonical_step,
+                                saved_ver,
+                                author,
+                                now,
+                            )?;
+                        }
                     }
                     let (mut next_st, _label, target) = Self::compute_transition(
                         block,

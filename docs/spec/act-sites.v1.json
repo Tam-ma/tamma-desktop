@@ -7616,7 +7616,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/who_checks.rs",
-      "function": "record_work_author",
+      "function": "record_work_author_in_tx",
       "kind": "durable_state",
       "site": "tx.execute("
     },
