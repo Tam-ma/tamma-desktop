@@ -125,11 +125,8 @@ fn validate_start_str_no_paths_or_secrets(
             // Check the token itself AND any non-URL `prefix:<rest>` suffix (e.g.
             // `path:/srv/private/repo` or `dir:C:\repo`).
             let check_candidate = |c: &str| -> bool {
-                // Unix absolute path (single-component `/repo` or multi-component `/srv/private/repo`).
-                let is_unix_abs = c.starts_with('/')
-                    && c.len() > 1
-                    && (c.as_bytes()[1].is_ascii_alphanumeric()
-                        || matches!(c.as_bytes()[1], b'.' | b'_' | b'-'));
+                // Unix absolute path (any non-root `/...` including non-ASCII or `@` names).
+                let is_unix_abs = c.starts_with('/') && c.len() > 1 && !c[1..].starts_with('/');
                 // Windows UNC path (e.g. `\\server\share\repo`).
                 let is_unc = c.starts_with("\\\\") && c[2..].contains('\\');
                 // Windows drive path at candidate start (e.g. `C:\repo` or `D:/repo`).
