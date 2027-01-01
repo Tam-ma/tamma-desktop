@@ -245,7 +245,9 @@ for _ in range(2):
     answer = {{"version": "2.1.358"}} if version else {{"effective": settings, "sources": []}}
     print(json.dumps({{"type": "control_response", "response": {{"subtype": "success", "request_id": asked["request_id"], "response": answer}}}}), flush=True)
 
-_ = sys.stdin.readline()
+prompt_line = sys.stdin.readline()
+if not prompt_line:
+    sys.exit(2)
 with open({log_json}, "a", encoding="utf-8") as f:
     f.write("started\n")
 print(json.dumps({{
