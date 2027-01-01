@@ -1337,6 +1337,8 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
     // Preserve caller `tracked_files` order first, then append any additional baseline or live
     // folder paths in deterministic sorted order so existing ordering guarantees stay intact while
     // deletions and newly created files are never missed (W4).
+    let tracked_set: std::collections::HashSet<&str> =
+        tracked_files.iter().map(String::as_str).collect();
     let mut all_paths: Vec<String> = Vec::with_capacity(tracked_files.len());
     let mut seen_paths: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(tracked_files.len());
@@ -1636,10 +1638,13 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let deleted_by_run = is_file_recorded_deleted_by_run(conn, run_id, file_path)?;
-                if let Some(base) = &baseline {
-                    if !base.existed && !deleted_by_run {
-                        // Never existed before and still doesn't exist -> not a change.
-                        continue;
+                let is_explicitly_tracked = tracked_set.contains(file_path.as_str());
+                if !is_explicitly_tracked {
+                    if let Some(base) = &baseline {
+                        if !base.existed && !deleted_by_run {
+                            // Never existed before and still doesn't exist -> not a change.
+                            continue;
+                        }
                     }
                 }
                 let parent_exists = Path::new(file_path)
