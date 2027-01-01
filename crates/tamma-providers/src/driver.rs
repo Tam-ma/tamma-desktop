@@ -118,6 +118,8 @@ pub enum ReasonCode {
     ClaudeCodeDidNotAsk,
     /// The tool was not started because of an entry in its own files. The next account takes the turn; this one is not set aside.
     OwnToolSettings,
+    /// The provider completed a turn with an empty reply (no text and no tool activity).
+    EmptyReply,
     /// A code from a newer build.
     #[serde(other)]
     Other,
@@ -137,6 +139,7 @@ impl ReasonCode {
             ReasonCode::ClaudeCodeNoAnswer => "claude_code_no_answer",
             ReasonCode::ClaudeCodeDidNotAsk => "claude_code_did_not_ask",
             ReasonCode::OwnToolSettings => "own_tool_settings",
+            ReasonCode::EmptyReply => "empty_reply",
             ReasonCode::Other => "other",
         }
     }

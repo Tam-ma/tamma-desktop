@@ -1481,6 +1481,8 @@ pub struct DaemonStepExecutor {
     pending_waiting_reason: Option<String>,
     pending_no_ai_reason: Option<String>,
     pending_who_checks_card: Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest>,
+    pending_has_other_ai: bool,
+    pending_selected_ai: Option<(String, String)>,
     selected_checker_info: Option<(
         String,
         String,
@@ -1521,6 +1523,8 @@ impl DaemonStepExecutor {
             pending_waiting_reason: None,
             pending_no_ai_reason: None,
             pending_who_checks_card: None,
+            pending_has_other_ai: false,
+            pending_selected_ai: None,
             selected_checker_info: None,
             allow_same_account_fresh: false,
             pending_author_record: None,
@@ -1732,6 +1736,7 @@ impl DaemonStepExecutor {
             bool,
             Option<tamma_workflows::blocks_v1::who_checks::CheckedByKind>,
             Vec<String>,
+            bool,
         ),
         String,
     > {
@@ -1746,6 +1751,7 @@ impl DaemonStepExecutor {
                 false,
                 None,
                 Vec::new(),
+                false,
             ));
         };
         let listing = hub.list(false);
@@ -1758,6 +1764,7 @@ impl DaemonStepExecutor {
                 false,
                 None,
                 Vec::new(),
+                false,
             ));
         };
         if accounts.is_empty() {
@@ -1769,6 +1776,7 @@ impl DaemonStepExecutor {
                 false,
                 None,
                 Vec::new(),
+                false,
             ));
         }
         let db_path = self.workflows.blocks_v1_db_path();
@@ -1935,8 +1943,11 @@ impl DaemonStepExecutor {
                 }
             };
 
-        let choose_skips =
-            service_ipc::count_choose_another_ai_readonly(&db_path, &self.run_id).unwrap_or(0);
+        // BB13: `"Choose another AI"` exclusions are kept PER STEP and name the specific AI left
+        // out `(account_id, model)`.
+        let excluded_step_ais =
+            service_ipc::list_excluded_step_ais_readonly(&db_path, &self.run_id, check_step_id)
+                .unwrap_or_default();
         let mut runnable: Vec<SelectedAccount> = Vec::new();
         let mut author_only: Vec<(&Value, String, Option<String>)> = Vec::new();
         let mut waiting_reasons: Vec<String> = Vec::new();
@@ -1955,6 +1966,24 @@ impl DaemonStepExecutor {
             else {
                 continue;
             };
+            // BB2: signed-out accounts (`state == "auth_required"`) are skipped while another
+            // account can work; if all ranked accounts are signed out, `waiting_reasons` tells
+            // the list and window clearly.
+            if state == "auth_required" {
+                waiting_reasons.push(format!("AI account `{id}` is signed out"));
+                continue;
+            }
+            let candidate_model_for_excl = ranked_model.as_deref().unwrap_or_else(|| {
+                acc.get("default_model")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+            });
+            if excluded_step_ais.iter().any(|(ex_id, ex_mdl)| {
+                ex_id == id && (ex_mdl.is_empty() || ex_mdl == candidate_model_for_excl)
+            }) {
+                continue;
+            }
             let driver = acc
                 .get("driver")
                 .and_then(Value::as_str)
@@ -2015,22 +2044,23 @@ impl DaemonStepExecutor {
         }
 
         if !runnable.is_empty() {
-            let idx = choose_skips % runnable.len();
+            let has_other_ai = runnable.len() > 1;
             let checked_by = is_check
                 .then_some(tamma_workflows::blocks_v1::who_checks::CheckedByKind::AnotherModel);
             return Ok((
-                runnable.swap_remove(idx),
+                runnable.remove(0),
                 None,
                 None,
                 None,
                 false,
                 checked_by,
                 who_checks_snap.author_models,
+                has_other_ai,
             ));
         }
 
-        // CC9: if a ranked candidate is currently exhausted or cooling down, wait truthfully with
-        // its reason instead of falling through to "No other AI model is connected".
+        // CC9 & BB2: if a ranked candidate is currently exhausted, cooling down, or signed out,
+        // wait truthfully with its reason instead of falling through to "No other AI model is connected".
         if !waiting_reasons.is_empty() {
             return Ok((
                 SelectedAccount::default(),
@@ -2040,6 +2070,7 @@ impl DaemonStepExecutor {
                 false,
                 None,
                 who_checks_snap.author_models,
+                false,
             ));
         }
 
@@ -2065,28 +2096,34 @@ impl DaemonStepExecutor {
                         tamma_workflows::blocks_v1::who_checks::CheckedByKind::NotCheckedBySecondAi,
                     ),
                     who_checks_snap.author_models,
+                    false,
                 ));
             }
 
             if !who_checks_snap.has_unknown_author {
+                let mut distinct_models: Vec<(&Value, &str, String)> = Vec::new();
                 for (acc, id, ranked_model) in &author_only {
                     if let Some(rm) = ranked_model.as_deref() {
                         if !rm.is_empty()
                             && !who_checks_snap.author_models.iter().any(|am| am == rm)
                         {
-                            return Ok((
-                                build_selected(acc, id, Some(rm.to_owned())),
-                                None,
-                                None,
-                                None,
-                                true,
-                                Some(
-                                    tamma_workflows::blocks_v1::who_checks::CheckedByKind::AnotherModel,
-                                ),
-                                who_checks_snap.author_models,
-                            ));
+                            distinct_models.push((acc, id.as_str(), rm.to_owned()));
                         }
                     }
+                }
+                if !distinct_models.is_empty() {
+                    let has_other_ai = distinct_models.len() > 1;
+                    let (acc, id, rm) = distinct_models.remove(0);
+                    return Ok((
+                        build_selected(acc, id, Some(rm)),
+                        None,
+                        None,
+                        None,
+                        true,
+                        Some(tamma_workflows::blocks_v1::who_checks::CheckedByKind::AnotherModel),
+                        who_checks_snap.author_models,
+                        has_other_ai,
+                    ));
                 }
             }
 
@@ -2094,6 +2131,7 @@ impl DaemonStepExecutor {
                 who_checks_snap.grant_action.as_deref(),
                 Some("use_same_model_fresh" | "let_same_ai_check" | "always_in_project")
             ) {
+                let has_other_ai = author_only.len() > 1;
                 let (acc, id, ranked_model) = &author_only[0];
                 return Ok((
                     build_selected(acc, id, ranked_model.clone()),
@@ -2105,6 +2143,7 @@ impl DaemonStepExecutor {
                         tamma_workflows::blocks_v1::who_checks::CheckedByKind::SameModelFreshStart,
                     ),
                     who_checks_snap.author_models,
+                    has_other_ai,
                 ));
             }
 
@@ -2130,6 +2169,7 @@ impl DaemonStepExecutor {
                 false,
                 None,
                 who_checks_snap.author_models,
+                false,
             ));
         }
 
@@ -2153,6 +2193,7 @@ impl DaemonStepExecutor {
             false,
             None,
             who_checks_snap.author_models,
+            false,
         ))
     }
 
@@ -2168,6 +2209,14 @@ impl DaemonStepExecutor {
     ) -> (AiStepReply, Option<String>) {
         let status = val.get("status").and_then(Value::as_str).unwrap_or("");
         if status == "suspended" {
+            let susp_reason = val
+                .pointer("/suspension/reason")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let waiting_on_empty = val
+                .pointer("/suspension/waiting_on")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty);
             let detail = val
                 .pointer("/suspension/detail")
                 .or_else(|| val.pointer("/error/message"))
@@ -2175,6 +2224,20 @@ impl DaemonStepExecutor {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("AI provider is temporarily suspended");
+            // BB2: conditions that will not end by themselves (`context_too_small`, `disk_full`,
+            // `weaker_model_only`, or a suspension with empty `waiting_on`) get a card, not a wait.
+            if matches!(
+                susp_reason,
+                "context_too_small" | "disk_full" | "weaker_model_only"
+            ) || waiting_on_empty
+            {
+                return (
+                    AiStepReply::NeedsCard {
+                        reason: detail.to_owned(),
+                    },
+                    None,
+                );
+            }
             return (
                 AiStepReply::Waiting {
                     reason: format!("Waiting: {detail}"),
@@ -2191,14 +2254,6 @@ impl DaemonStepExecutor {
                 .pointer("/error/code")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let uncertain = val
-                .get("reconcile_required")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || val
-                    .pointer("/error/outcome_uncertain")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
             let timed_out = val
                 .pointer("/error/timed_out")
                 .and_then(Value::as_bool)
@@ -2210,6 +2265,16 @@ impl DaemonStepExecutor {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("AI turn failed");
+            // BB1: empty reply from the provider (`code == "empty_reply"`) is a failed try, never
+            // a wait, so retry budget counts down and opens `failed_step` after the last try.
+            if code == "empty_reply" {
+                return (
+                    AiStepReply::Failed {
+                        maybe_text: Some(msg.to_owned()),
+                    },
+                    None,
+                );
+            }
             return match kind {
                 "quota_exhausted" => (
                     AiStepReply::Waiting {
@@ -2229,16 +2294,35 @@ impl DaemonStepExecutor {
                     },
                     None,
                 ),
-                "unavailable"
-                    if !uncertain && !timed_out && !msg.eq_ignore_ascii_case("turn timed out") =>
-                {
-                    (
-                        AiStepReply::Waiting {
-                            reason: format!("Waiting: AI provider unavailable ({msg})"),
-                        },
-                        None,
-                    )
-                }
+                // BB12: `cannot_run` and `budget_exceeded` use no try.
+                "cannot_run" => (
+                    AiStepReply::Waiting {
+                        reason: format!("Waiting: AI account cannot run ({msg})"),
+                    },
+                    None,
+                ),
+                "budget_exceeded" => (
+                    AiStepReply::Waiting {
+                        reason: format!("Waiting: AI spending limit reached ({msg})"),
+                    },
+                    None,
+                ),
+                // BB2: non-transient `context_overflow` / `disk_full` opens a card, not a wait.
+                "context_overflow" | "disk_full" => (
+                    AiStepReply::NeedsCard {
+                        reason: msg.to_owned(),
+                    },
+                    None,
+                ),
+                // BB12 (CONTRACT 113): network/provider unavailability — including after a tool
+                // call (`outcome_uncertain == true`) — waits without burning a try. Only timeouts
+                // (and `empty_reply`, handled above) consume a try.
+                "unavailable" if !timed_out && !msg.eq_ignore_ascii_case("turn timed out") => (
+                    AiStepReply::Waiting {
+                        reason: format!("Waiting: AI provider unavailable ({msg})"),
+                    },
+                    None,
+                ),
                 _ => (
                     AiStepReply::Failed {
                         maybe_text: Some(msg.to_owned()),
@@ -2493,6 +2577,7 @@ impl DaemonStepExecutor {
             allow_same_fresh,
             checked_by_kind,
             author_models,
+            has_other_ai,
         ) = match self.select_account_and_program(
             &step_id,
             stage_role,
@@ -2509,9 +2594,14 @@ impl DaemonStepExecutor {
         self.pending_waiting_reason = waiting_reason;
         self.pending_no_ai_reason = no_ai_reason;
         self.pending_who_checks_card = who_checks_card;
+        self.pending_has_other_ai = has_other_ai;
         self.allow_same_account_fresh = allow_same_fresh;
         self.selected_author_models = author_models;
         let selected_model = selected.default_model.clone().unwrap_or_default();
+        self.pending_selected_ai = selected
+            .account_id
+            .as_ref()
+            .map(|id| (id.clone(), selected_model.clone()));
         let selected_provider = selected
             .program
             .as_ref()
@@ -2582,6 +2672,14 @@ impl StepExecutor for DaemonStepExecutor {
 
     fn no_ai_usable_reason(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
         self.pending_no_ai_reason.clone()
+    }
+
+    fn has_other_ai_to_choose(&mut self, _run_id: &str, _stage: &Value) -> bool {
+        self.pending_has_other_ai
+    }
+
+    fn selected_ai_identity(&mut self, _run_id: &str, _stage: &Value) -> Option<(String, String)> {
+        self.pending_selected_ai.clone()
     }
 
     fn run_folder(&mut self, _run_id: &str) -> Option<PathBuf> {
