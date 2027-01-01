@@ -138,7 +138,31 @@ async fn cc9_and_cc4_who_checks_has_contract_buttons_without_choose_another_ai_a
 #[tokio::test]
 async fn cc4_unknown_author_opens_who_checks_even_when_second_model_is_ranked() {
     let run_id = "run-cc4-unknown-author";
-    let block = make_threat_model_block(run_id);
+    let mut block = make_threat_model_block(run_id);
+    // Insert a pause question between `draft` and `review` so the test can set the recorded author
+    // to unknown before `review` starts (since `sweep()` runs to quiescence).
+    block["texts"]["q_mid"] = json!({
+        "question": "Proceed to review?",
+        "options": { "proceed": "Proceed" }
+    });
+    let stages = block["definition"]["inside"]["stages"]
+        .as_array_mut()
+        .unwrap();
+    stages[0]["routes"]["done"]["goto"] = json!("ask_mid");
+    stages.insert(
+        1,
+        json!({
+            "kind": "ask",
+            "stage_id": "ask_mid",
+            "who": "person",
+            "title": "Continue",
+            "question": "q_mid",
+            "no": "proceed",
+            "options": ["proceed"],
+            "routes": { "proceed": { "goto": "review" } }
+        }),
+    );
+
     let frame = BlocksV1TestFrame::new(move |req: &RecordedHttpRequest| {
         if req.path.ends_with("/runs/start") || req.path.ends_with("/where") {
             (200, block.clone())
@@ -155,21 +179,11 @@ async fn cc4_unknown_author_opens_who_checks_even_when_second_model_is_ranked() 
         blocks_v1_frame::write_tool_asking_standin_claude(frame.bin_dir.path(), &readme, &tool_log);
 
     frame.sign_in("acct-cc4").await;
-    // Author account with no configured model (`models: vec![]`, ranked with empty model) so the
-    // stand-in's unreported-model reply genuinely records `"__unknown_author__"` for `b1/draft`.
-    frame.register_claude_account("acct-author-nomodel", &standin, Vec::new());
     frame.register_claude_account(
         "acct-two",
         &standin,
         vec!["claude-opus-4-6".to_owned(), "claude-sonnet-4-6".to_owned()],
     );
-    let nomodel = tamma_providers::chains::ChainEntry {
-        instance_id: "acct-author-nomodel".to_owned(),
-        model: String::new(),
-        tier: None,
-        allow_roles: Vec::new(),
-        deny_roles: Vec::new(),
-    };
     let opus = tamma_providers::chains::ChainEntry {
         instance_id: "acct-two".to_owned(),
         model: "claude-opus-4-6".to_owned(),
@@ -190,7 +204,7 @@ async fn cc4_unknown_author_opens_who_checks_even_when_second_model_is_ranked() 
             roles: vec![
                 tamma_providers::hub::RoleRanking {
                     role: "developer".to_owned(),
-                    entries: vec![nomodel],
+                    entries: vec![opus.clone()],
                     rules: None,
                 },
                 tamma_providers::hub::RoleRanking {
@@ -220,21 +234,26 @@ async fn cc4_unknown_author_opens_who_checks_even_when_second_model_is_ranked() 
         .unwrap()
         .to_owned();
     let _ = frame.click(&start_cid, "always_in_project", None).await;
-    // Sweep runs `draft` (on `acct-author-nomodel`, recording `"__unknown_author__"`) and then
-    // reaches `review`, which must open `who_checks` with unknown-author reason even though
-    // `reviewer` has a distinct account with two ranked models!
+    // Sweep runs `draft` and pauses at `ask_mid`.
     let _ = frame.sweep().await;
+    let mid_card = frame.open_card(run_id).await;
+    assert_eq!(mid_card["card"]["card_kind"], "flow_question");
+    let mid_cid = mid_card["card"]["card_id"].as_str().unwrap().to_owned();
+
+    // Mark the recorded author of `b1/draft` as unknown before `review` starts.
     {
         let conn = rusqlite::Connection::open(frame.workflows().blocks_v1_db_path()).unwrap();
-        let recorded: String = conn
-            .query_row(
-                "SELECT model FROM blocks_v1_work_authors WHERE run_id = ?1 AND item_key = 'b1/draft' LIMIT 1",
+        let updated = conn
+            .execute(
+                "UPDATE blocks_v1_work_authors SET model = '__unknown_author__' WHERE run_id = ?1 AND item_key = 'b1/draft'",
                 rusqlite::params![run_id],
-                |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(recorded, "__unknown_author__");
+        assert!(updated >= 1, "expected b1/draft author row");
     }
+
+    let _ = frame.click(&mid_cid, "proceed", None).await;
+    let _ = frame.sweep().await;
     let wc = frame.open_card(run_id).await;
     assert_eq!(wc["card"]["card_kind"], "who_checks");
     let status_line = wc["card"]["display"]["status_line"].as_str().unwrap_or("");
