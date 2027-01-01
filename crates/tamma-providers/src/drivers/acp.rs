@@ -290,7 +290,10 @@ pub fn acp_permission_outcome(options: &Value, decision: &ApprovalDecision) -> V
     };
     let chosen = match decision {
         ApprovalDecision::AllowOnce => find(&["allow_once"]),
-        ApprovalDecision::Deny { .. } => find(&["reject_once", "reject_always"]),
+        // ACP approval responses cannot apply rewritten `updatedInput`; fail closed.
+        ApprovalDecision::AllowOnceWithUpdatedInput { .. } | ApprovalDecision::Deny { .. } => {
+            find(&["reject_once", "reject_always"])
+        }
     };
     let chosen = match (chosen, decision) {
         (Some(id), _) => Some(id),

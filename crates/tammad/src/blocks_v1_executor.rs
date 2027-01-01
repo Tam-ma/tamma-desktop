@@ -263,37 +263,151 @@ pub fn parse_strict_argv(command: &str) -> Option<Vec<String>> {
     }
 }
 
+/// Single shared closed-list definition used by `is_secret_component`, `is_secret_path`,
+/// `secret_git_pathspec_exclusions`, and `secret_grep_glob_exclusion` (AA2).
+const SECRET_EXACT_NAMES: &[&str] = &[
+    ".env",
+    ".npmrc",
+    ".netrc",
+    ".pypirc",
+    ".dockercfg",
+    ".htpasswd",
+    ".git-credentials",
+    "credentials.json",
+    "secrets.json",
+    "secrets.yaml",
+    "secrets.yml",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".git",
+];
+
+const SECRET_PREFIXES: &[&str] = &[".env.", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
+
+const SECRET_EXTENSIONS: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".jks"];
+
 fn is_secret_component(comp: &str) -> bool {
     let lower = comp.to_ascii_lowercase();
-    lower == ".env"
-        || lower.starts_with(".env.")
-        || lower.ends_with(".pem")
-        || lower.ends_with(".key")
-        || lower.ends_with(".p12")
-        || lower.ends_with(".pfx")
-        || lower.ends_with(".jks")
-        || lower.starts_with("id_rsa")
-        || lower.starts_with("id_ed25519")
-        || lower.starts_with("id_ecdsa")
-        || lower.starts_with("id_dsa")
-        || matches!(
-            lower.as_str(),
-            ".npmrc"
-                | ".netrc"
-                | ".pypirc"
-                | ".dockercfg"
-                | ".htpasswd"
-                | ".git-credentials"
-                | "credentials.json"
-                | "secrets.json"
-                | "secrets.yaml"
-                | "secrets.yml"
-                | ".ssh"
-                | ".aws"
-                | ".gnupg"
-                | ".kube"
-                | ".git"
+    SECRET_EXACT_NAMES.iter().any(|n| lower == *n)
+        || SECRET_PREFIXES.iter().any(|p| lower.starts_with(p))
+        || SECRET_EXTENSIONS.iter().any(|e| lower.ends_with(e))
+}
+
+fn contains_path_wildcard(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('[')
+}
+
+/// Builds git `:(exclude)` pathspecs from the single shared closed list (`SECRET_EXACT_NAMES`,
+/// `SECRET_PREFIXES`, `SECRET_EXTENSIONS`) so `git diff`/`show`/`log` never return closed files.
+pub fn secret_git_pathspec_exclusions() -> Vec<String> {
+    let mut out = Vec::new();
+    for name in SECRET_EXACT_NAMES {
+        if *name == ".git" {
+            continue;
+        }
+        out.push(format!(":(exclude){name}"));
+        out.push(format!(":(exclude)**/{name}"));
+    }
+    for pref in SECRET_PREFIXES {
+        out.push(format!(":(exclude){pref}*"));
+        out.push(format!(":(exclude)**/{pref}*"));
+    }
+    for ext in SECRET_EXTENSIONS {
+        out.push(format!(":(exclude)*{ext}"));
+        out.push(format!(":(exclude)**/*{ext}"));
+    }
+    out
+}
+
+/// Builds a ripgrep-compatible negation glob covering every entry in the single shared closed
+/// list for `Grep` tool `updatedInput` when no explicit `glob` filter is set (AA2).
+fn secret_grep_negation_glob() -> String {
+    let mut pats = Vec::new();
+    for name in SECRET_EXACT_NAMES {
+        if *name == ".git" {
+            continue;
+        }
+        pats.push(format!("**/{name}"));
+        pats.push((*name).to_owned());
+    }
+    for pref in SECRET_PREFIXES {
+        pats.push(format!("**/{pref}*"));
+        pats.push(format!("{pref}*"));
+    }
+    for ext in SECRET_EXTENSIONS {
+        pats.push(format!("**/*{ext}"));
+        pats.push(format!("*{ext}"));
+    }
+    format!("!{{{}}}", pats.join(","))
+}
+
+fn shell_single_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '/' | '.' | '_' | '-' | ':' | '=' | '@' | '+' | '~' | '^')
+        })
+    {
+        return arg.to_owned();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+/// Unwraps a single outer shell wrapper (`/bin/zsh -lc '...'`, `/bin/bash -lc '...'`,
+/// `/bin/sh -c '...'`) such as Codex's `item/commandExecution/requestApproval` command shape so
+/// the inner command is validated by the exact same strict argv parser (AA1).
+fn unwrap_shell_command_argv(cmd: &str) -> Option<Vec<String>> {
+    let argv = parse_strict_argv(cmd)?;
+    if argv.len() == 3
+        && matches!(
+            argv[0].as_str(),
+            "/bin/zsh" | "/bin/bash" | "/bin/sh" | "zsh" | "bash" | "sh"
         )
+        && matches!(argv[1].as_str(), "-c" | "-lc")
+    {
+        return parse_strict_argv(&argv[2]);
+    }
+    Some(argv)
+}
+
+/// Returns whether `tok` looks like a git revision expression (e.g. `HEAD~1`, `HEAD^`,
+/// `origin/main..HEAD`, `main...HEAD`, `v1.0.0`, 7..40 hex sha) rather than a filesystem path.
+fn is_git_revision_expr(tok: &str) -> bool {
+    if tok.is_empty()
+        || tok.starts_with('/')
+        || tok.starts_with('~')
+        || tok.starts_with('-')
+        || tok.contains('\\')
+        || tok.contains(':')
+        || contains_path_wildcard(tok)
+    {
+        return false;
+    }
+    if tok == "HEAD" || tok.starts_with("HEAD~") || tok.starts_with("HEAD^") {
+        return true;
+    }
+    if tok.contains("..") {
+        let parts: Vec<&str> = if let Some((a, b)) = tok.split_once("...") {
+            vec![a, b]
+        } else if let Some((a, b)) = tok.split_once("..") {
+            vec![a, b]
+        } else {
+            return false;
+        };
+        return parts.iter().all(|p| {
+            !p.is_empty()
+                && !p.contains("..")
+                && !p.starts_with('/')
+                && !p.starts_with('.')
+                && p.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '/' | '.' | '_' | '-' | '~' | '^' | '@')
+                })
+        });
+    }
+    false
 }
 
 fn is_secret_path(path: &Path, canonical_root: Option<&Path>) -> bool {
@@ -345,7 +459,11 @@ fn resolve_and_verify_inside_run_folder(
     allow_missing_leaf: bool,
 ) -> bool {
     let trimmed = raw_path.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.starts_with('~') {
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with('~')
+        || contains_path_wildcard(trimmed)
+    {
         return false;
     }
     let path = Path::new(trimmed);
@@ -546,11 +664,22 @@ fn validate_git_read_argv(argv: &[String], canonical_root: Option<&Path>) -> boo
             "-vv",
         ],
         "tag" => &["--list", "-l", "-n"],
+        "blame" => &[
+            "--porcelain",
+            "--line-porcelain",
+            "-e",
+            "-n",
+            "-w",
+            "--no-color",
+            "-L",
+        ],
         _ => return false,
     };
     let allow_positionals = !matches!(sub, "branch" | "tag");
     let mut after_double_dash = false;
     let mut expect_log_count = false;
+    let mut expect_blame_range = false;
+    let mut saw_blame_file = false;
 
     for arg in args {
         let a = arg.as_str();
@@ -559,6 +688,17 @@ fn validate_git_read_argv(argv: &[String], canonical_root: Option<&Path>) -> boo
                 return false;
             }
             expect_log_count = false;
+            continue;
+        }
+        if expect_blame_range {
+            if a.is_empty()
+                || !a
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, ',' | '+' | '-'))
+            {
+                return false;
+            }
+            expect_blame_range = false;
             continue;
         }
         if !after_double_dash && a == "--" {
@@ -573,7 +713,27 @@ fn validate_git_read_argv(argv: &[String], canonical_root: Option<&Path>) -> boo
                 expect_log_count = true;
                 continue;
             }
+            if a == "-L" && sub == "blame" {
+                expect_blame_range = true;
+                continue;
+            }
+            if sub == "blame"
+                && a.strip_prefix("-L").is_some_and(|r| {
+                    !r.is_empty()
+                        && r.chars()
+                            .all(|c| c.is_ascii_digit() || matches!(c, ',' | '+' | '-'))
+                })
+            {
+                continue;
+            }
             if allowed_flags.contains(&a) {
+                continue;
+            }
+            // AA8: allow `git log -20` shorthand as well as `-n20`.
+            if sub == "log"
+                && a.strip_prefix('-')
+                    .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+            {
                 continue;
             }
             if allowed_flags.contains(&"-n")
@@ -587,12 +747,17 @@ fn validate_git_read_argv(argv: &[String], canonical_root: Option<&Path>) -> boo
         if !allow_positionals || a.is_empty() {
             return false;
         }
+        // AA2: refuse glob/wildcard patterns in a place for a path.
+        if contains_path_wildcard(a) {
+            return false;
+        }
         // Inspect `rev:path` object specifiers (e.g. `HEAD:.env`, `main:../outside`).
         if let Some((_, path_part)) = a.split_once(':') {
             if path_part.is_empty()
                 || path_part.starts_with('/')
                 || path_part.starts_with('~')
                 || path_part.contains("..")
+                || contains_path_wildcard(path_part)
                 || is_secret_path(Path::new(path_part), Some(root))
             {
                 return false;
@@ -605,21 +770,105 @@ fn validate_git_read_argv(argv: &[String], canonical_root: Option<&Path>) -> boo
             }
             continue;
         }
+        // AA8: recognize git revision expressions (`HEAD~1`, `origin/main..HEAD`, `main...HEAD`)
+        // before `--` so they are not misclassified as filesystem paths.
+        if !after_double_dash && is_git_revision_expr(a) {
+            continue;
+        }
         // For commands that accept filesystem paths, enforce canonical containment inside
         // `run_folder` and secret-file exclusion whenever a positional looks like a path or
         // follows `--` or exists on disk.
         let looks_like_path = after_double_dash
+            || sub == "blame"
             || a.contains('/')
             || a.contains('\\')
             || a.starts_with('.')
             || is_secret_component(a)
             || std::fs::symlink_metadata(root.join(a)).is_ok()
             || std::fs::symlink_metadata(Path::new(a)).is_ok();
-        if looks_like_path && !resolve_and_verify_inside_run_folder(root, a, false) {
-            return false;
+        if looks_like_path {
+            if !resolve_and_verify_inside_run_folder(root, a, false) {
+                return false;
+            }
+            if sub == "blame" {
+                saw_blame_file = true;
+            }
         }
     }
-    !expect_log_count
+    if sub == "blame" && !saw_blame_file {
+        return false;
+    }
+    !expect_log_count && !expect_blame_range
+}
+
+/// Rewrites a validated read-only `git` command into a safe shell command string (AA2 + AA5):
+/// - Disables user/repo hooks, fsmonitor, pager, external diff, attributesfile, and textconv so
+///   git never executes external programs from folder or user config.
+/// - Single-quotes every argument so no second shell expansion occurs.
+/// - For content-producing subcommands (`diff`, `show`, `log`), appends `:(exclude)` pathspecs
+///   from the single shared closed list (`secret_git_pathspec_exclusions`).
+pub fn build_safe_git_command(argv: &[String]) -> String {
+    let mut safe_argv: Vec<String> = vec![
+        "git".to_owned(),
+        "-c".to_owned(),
+        "core.hooksPath=/dev/null".to_owned(),
+        "-c".to_owned(),
+        "core.fsmonitor=false".to_owned(),
+        "-c".to_owned(),
+        "core.pager=cat".to_owned(),
+        "-c".to_owned(),
+        "diff.external=".to_owned(),
+        "-c".to_owned(),
+        "core.attributesfile=/dev/null".to_owned(),
+        "-c".to_owned(),
+        "diff.textconv=".to_owned(),
+        "--no-pager".to_owned(),
+    ];
+    safe_argv.extend(argv.iter().skip(1).cloned());
+
+    let sub = argv.get(1).map(String::as_str).unwrap_or("");
+    if matches!(sub, "diff" | "show" | "log") {
+        let has_double_dash = argv[2..].iter().any(|a| a == "--");
+        if !has_double_dash {
+            safe_argv.push("--".to_owned());
+            safe_argv.push(".".to_owned());
+        }
+        safe_argv.extend(secret_git_pathspec_exclusions());
+    }
+
+    safe_argv
+        .iter()
+        .map(|a| shell_single_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_allowed_project_github_url(tok: &str, group: &str, repo_slug: &str) -> bool {
+    let expected_kind = match group {
+        "issue" => "issues",
+        "pr" => "pull",
+        _ => return false,
+    };
+    let Some(rest) = tok.strip_prefix("https://github.com/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+    if parts.len() != 4 {
+        return false;
+    }
+    let slug = format!("{}/{}", parts[0], parts[1]);
+    slug.eq_ignore_ascii_case(repo_slug)
+        && parts[2] == expected_kind
+        && !parts[3].is_empty()
+        && parts[3].chars().all(|c| c.is_ascii_digit())
+}
+
+fn search_contains_scope_override(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    lower.split_whitespace().any(|tok| {
+        let clean = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '"' | '\'' | '-'));
+        clean.starts_with("repo:") || clean.starts_with("org:") || clean.starts_with("user:")
+    })
 }
 
 fn validate_gh_read_argv(
@@ -723,6 +972,11 @@ fn validate_gh_read_argv(
         _ => return false,
     };
 
+    // AA4: `--repo` / `-R` is ALWAYS required and must match this project's repo slug.
+    let Some(expected_repo) = repo_slug.filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    let mut saw_repo = false;
     let mut positionals = 0usize;
     let mut i = 3usize;
     while i < argv.len() {
@@ -759,22 +1013,21 @@ fn validate_gh_read_argv(
             if val.is_empty() {
                 return false;
             }
+            // AA4: run outbound private-value cleaning on EVERY outgoing flag value.
+            match tamma_workflows::blocks_v1::safety::scan_and_clean(val, private_values) {
+                Ok(cleaned) if cleaned.redacted_count == 0 => {}
+                _ => return false,
+            }
             // Scope `--repo` / `-R` strictly to this project's repository slug.
             if matches!(flag, "--repo" | "-R") {
-                let Some(expected) = repo_slug else {
-                    return false;
-                };
-                if !val.eq_ignore_ascii_case(expected) {
+                if !val.eq_ignore_ascii_case(expected_repo) {
                     return false;
                 }
+                saw_repo = true;
             }
-            // Run outbound private-value cleaning on `--search` / `-S`; reject if any private
-            // value or secret is detected.
-            if matches!(flag, "--search" | "-S") {
-                match tamma_workflows::blocks_v1::safety::scan_and_clean(val, private_values) {
-                    Ok(cleaned) if cleaned.redacted_count == 0 => {}
-                    _ => return false,
-                }
+            // AA4: reject `repo:`, `org:`, `user:` scope overrides in `--search` / `-S`.
+            if matches!(flag, "--search" | "-S") && search_contains_scope_override(val) {
+                return false;
             }
             continue;
         }
@@ -782,15 +1035,25 @@ fn validate_gh_read_argv(
         if positionals > max_positionals {
             return false;
         }
-        if tok.contains("://") || tok.contains("..") {
+        // AA4: run outbound private-value cleaning on EVERY outgoing positional argument too.
+        match tamma_workflows::blocks_v1::safety::scan_and_clean(tok, private_values) {
+            Ok(cleaned) if cleaned.redacted_count == 0 => {}
+            _ => return false,
+        }
+        if tok.contains("..") {
             return false;
         }
-        if numeric_positional_only && !tok.chars().all(|c| c.is_ascii_digit()) {
+        // AA8: allow a direct link to an issue or PR of THIS project; reject all other URLs.
+        if tok.contains("://") {
+            if !is_allowed_project_github_url(tok, group, expected_repo) {
+                return false;
+            }
+        } else if numeric_positional_only && !tok.chars().all(|c| c.is_ascii_digit()) {
             return false;
         }
         i += 1;
     }
-    true
+    saw_repo
 }
 
 fn extract_path_field(input: &Value) -> Option<&str> {
@@ -847,30 +1110,56 @@ pub fn validate_blocks_v1_tool_request(
             };
             if !allowed {
                 return ApprovalDecision::deny(format!(
-                    "Refused: `{}` is not allowed for this step.",
+                    "Refused: `{}` is not allowed for this step. Use only the tools granted to this step.",
                     name.to_ascii_lowercase()
                 ));
             }
             let Some(root) = canonical_root.as_deref() else {
-                return ApprovalDecision::deny("Refused: run folder cannot be resolved.");
+                return ApprovalDecision::deny(
+                    "Refused: run folder cannot be resolved. Continue using only provided step inputs.",
+                );
             };
             if let Some(target) = extract_path_field(&canonical.input) {
                 if !resolve_and_verify_inside_run_folder(root, target, false) {
                     return ApprovalDecision::deny(
-                        "Refused: search path is outside the run folder, unresolvable, or protected.",
+                        "Refused: search path is outside the run folder, contains wildcards, or is protected. Search a concrete folder inside the project instead.",
                     );
                 }
             }
-            for key in ["pattern", "glob", "include"] {
-                if let Some(val) = canonical.input.get(key).and_then(Value::as_str) {
+            // AA8: for `Grep`, `pattern` is the text being searched (so `process.env`, `obj.key`,
+            // `/api/`, `..` are harmless text!) — apply file-name/path secret rules ONLY to `glob`
+            // and `include` (and to `Glob`'s `pattern`, which IS a file glob).
+            let file_glob_keys: &[&str] = if name == "Grep" {
+                &["glob", "include"]
+            } else {
+                &["pattern", "glob", "include"]
+            };
+            for key in file_glob_keys {
+                if let Some(val) = canonical.input.get(*key).and_then(Value::as_str) {
                     if pattern_targets_secret(val)
                         || val.contains("..")
                         || val.starts_with('/')
                         || val.starts_with('~')
                     {
                         return ApprovalDecision::deny(
-                            "Refused: search pattern targets a protected or out-of-folder path.",
+                            "Refused: file glob targets a protected or out-of-folder path. Search non-secret files inside the project folder instead.",
                         );
+                    }
+                }
+            }
+            // AA2: add app-supplied secret-file exclusions to every `Grep` request when no
+            // explicit `glob` filter is already set so folder-wide searches never return closed files.
+            if name == "Grep" {
+                let has_explicit_glob = canonical
+                    .input
+                    .get("glob")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_explicit_glob {
+                    let mut updated = req.input.clone();
+                    if let Some(obj) = updated.as_object_mut() {
+                        obj.insert("glob".to_owned(), json!(secret_grep_negation_glob()));
+                        return ApprovalDecision::allow_with_updated_input(updated);
                     }
                 }
             }
@@ -917,7 +1206,18 @@ pub fn validate_blocks_v1_tool_request(
                 .or_else(|| canonical.input.get("input"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let paths = extract_apply_patch_paths(patch_text);
+            let mut paths = extract_apply_patch_paths(patch_text);
+            // AA7: Codex sends `changes` (object map of `{ path: ... }`) on `fileChange`.
+            if paths.is_empty() {
+                if let Some(changes) = canonical.input.get("changes").and_then(Value::as_object) {
+                    for k in changes.keys() {
+                        let t = k.trim();
+                        if !t.is_empty() {
+                            paths.push(t.to_owned());
+                        }
+                    }
+                }
+            }
             if paths.is_empty() {
                 return ApprovalDecision::deny("Refused: patch has no resolvable target files.");
             }
@@ -948,32 +1248,44 @@ pub fn validate_blocks_v1_tool_request(
             if resolved.allow_full_shell && !resolved.is_check {
                 return ApprovalDecision::AllowOnce;
             }
-            let Some(argv) = parse_strict_argv(cmd) else {
+            let Some(argv) = unwrap_shell_command_argv(cmd) else {
                 return ApprovalDecision::deny(
-                    "Refused: command uses disallowed shell syntax or cannot be parsed safely.",
+                    "Refused: command uses disallowed shell syntax or cannot be parsed safely. Run a single plain read-only `git` or `gh` command without shell operators.",
                 );
             };
-            let ok = if resolved.allow_git_read && argv[0] == "git" {
-                validate_git_read_argv(&argv, canonical_root.as_deref())
-            } else if (resolved.allow_forge_read || resolved.allow_tracker_read) && argv[0] == "gh"
-            {
-                validate_gh_read_argv(
+            if resolved.allow_git_read && argv[0] == "git" {
+                if validate_git_read_argv(&argv, canonical_root.as_deref()) {
+                    // AA2 + AA5: rewrite every validated git command with safe `-c` config flags,
+                    // single-quoted argv, and closed-list `:(exclude)` pathspecs on diff/show/log.
+                    let safe_cmd = build_safe_git_command(&argv);
+                    let mut updated = req.input.clone();
+                    if let Some(obj) = updated.as_object_mut() {
+                        obj.insert("command".to_owned(), json!(safe_cmd));
+                        return ApprovalDecision::allow_with_updated_input(updated);
+                    }
+                    return ApprovalDecision::AllowOnce;
+                }
+                return ApprovalDecision::deny(
+                    "Refused: git command is outside this step's read-only git scope. Use read-only git commands (status, diff, log, show, blame, rev-parse, ls-files, branch, tag) on in-project non-secret paths.",
+                );
+            }
+            if (resolved.allow_forge_read || resolved.allow_tracker_read) && argv[0] == "gh" {
+                if validate_gh_read_argv(
                     &argv,
                     resolved.allow_forge_read,
                     resolved.allow_tracker_read,
                     repo_slug,
                     private_values,
-                )
-            } else {
-                false
-            };
-            if ok {
-                ApprovalDecision::AllowOnce
-            } else {
-                ApprovalDecision::deny(
-                    "Refused: command is outside this step's allowed read-only tools.",
-                )
+                ) {
+                    return ApprovalDecision::AllowOnce;
+                }
+                return ApprovalDecision::deny(
+                    "Refused: gh command must include `--repo <this-project>` with read-only subcommands and no private values or cross-repo search qualifiers.",
+                );
             }
+            ApprovalDecision::deny(
+                "Refused: command is outside this step's allowed read-only tools. Use only allowed read-only file, git, or gh tools for this step.",
+            )
         }
         other => ApprovalDecision::deny(format!(
             "Refused: tool `{other}` is not allowed for this step."

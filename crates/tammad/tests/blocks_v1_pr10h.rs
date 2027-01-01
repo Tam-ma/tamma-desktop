@@ -72,8 +72,13 @@ fn w1_tool_translation_approval_handler_and_section_k() {
         worktree_edits: false,
         ..Default::default()
     };
-    let handler =
-        BlocksV1StepApprovalHandler::new(resolved, Some(tmp.path().to_path_buf()), policy);
+    let handler = BlocksV1StepApprovalHandler::with_scope(
+        resolved,
+        Some(tmp.path().to_path_buf()),
+        Some("Tam-ma/tamma-desktop".to_owned()),
+        Vec::new(),
+        policy,
+    );
 
     let req = |tool_name: &str, input: Value| ApprovalRequest {
         request_id: "r1".into(),
@@ -101,10 +106,16 @@ fn w1_tool_translation_approval_handler_and_section_k() {
         .decide(&req("Bash", json!({"command": "git status"})))
         .is_allow());
     assert!(handler
-        .decide(&req("Bash", json!({"command": "gh pr list --limit 5"})))
+        .decide(&req(
+            "Bash",
+            json!({"command": "gh pr list --repo Tam-ma/tamma-desktop --limit 5"})
+        ))
         .is_allow());
     assert!(handler
-        .decide(&req("Bash", json!({"command": "gh issue list"})))
+        .decide(&req(
+            "Bash",
+            json!({"command": "gh issue list --repo Tam-ma/tamma-desktop"})
+        ))
         .is_allow());
 
     // Disallowed edits, mutating commands, web flags, shell chaining, and secret files are denied.

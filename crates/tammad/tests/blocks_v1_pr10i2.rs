@@ -153,7 +153,7 @@ fn tool_validator_argv_command_and_repo_scope_rules() {
     assert!(handler
         .decide(&make_req(
             "Bash",
-            json!({"command": "gh pr list --limit 5 --state open --json number,title"})
+            json!({"command": "gh pr list --repo Tam-ma/tamma-desktop --limit 5 --state open --json number,title"})
         ))
         .is_allow());
     assert!(handler
@@ -165,10 +165,17 @@ fn tool_validator_argv_command_and_repo_scope_rules() {
     assert!(handler
         .decide(&make_req(
             "Bash",
-            json!({"command": "gh issue list --label bug --search \"open bug\""})
+            json!({"command": "gh issue list --repo Tam-ma/tamma-desktop --label bug --search \"open bug\""})
         ))
         .is_allow());
     assert!(handler
+        .decide(&make_req(
+            "Bash",
+            json!({"command": "gh issue view --repo Tam-ma/tamma-desktop 42"})
+        ))
+        .is_allow());
+    // AA4: omitting `--repo` must be refused.
+    assert!(!handler
         .decide(&make_req("Bash", json!({"command": "gh issue view 42"})))
         .is_allow());
 

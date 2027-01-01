@@ -1349,7 +1349,10 @@ fn tool_result(item: &Value) -> (String, bool) {
 pub fn codex_decision(decision: &ApprovalDecision) -> &'static str {
     match decision {
         ApprovalDecision::AllowOnce => "accept",
-        ApprovalDecision::Deny { .. } => "decline",
+        // Codex's approval wire does not accept rewritten `updatedInput`; fail closed.
+        ApprovalDecision::AllowOnceWithUpdatedInput { .. } | ApprovalDecision::Deny { .. } => {
+            "decline"
+        }
     }
 }
 
