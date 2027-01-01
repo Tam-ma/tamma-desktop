@@ -300,8 +300,6 @@ print(json.dumps({{
     let _ = frame.sweep().await;
     let _ = frame.sweep().await;
     frame.restart();
-    frame.register_claude_account("acct-only", &standin, vec!["claude-opus-4-6".to_owned()]);
-    frame.set_single_model_rankings("acct-only", "claude-opus-4-6");
     let _ = frame.sweep().await;
 
     let starts_count = std::fs::read_to_string(&starts_log)
