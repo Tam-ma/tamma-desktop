@@ -70,11 +70,13 @@ fn fixture_cases(filename: &str) -> Vec<(String, Value)> {
         .collect()
 }
 
+type ScriptedReplies = Arc<Mutex<std::collections::VecDeque<(AiStepReply, Option<String>)>>>;
+
 struct RealPlaybackExecutor {
     task_reply: AiStepReply,
     task_option: Option<String>,
     /// Optional per-call sequence of `(reply, option)` overrides (used by V5/V6 real scenes).
-    scripted_replies: Arc<Mutex<std::collections::VecDeque<(AiStepReply, Option<String>)>>>,
+    scripted_replies: ScriptedReplies,
     /// Optional side effect run right inside `run_task` (after Phase 1 wrote `AiStartWritten`).
     on_task_run: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     account_id: Option<String>,
@@ -719,7 +721,7 @@ async fn play_one_move_late_no_scene(
     assert_eq!(a["status"], "accepted");
 
     let mut reverted_stage_ran_on_next_tick = false;
-    let mut next_task_ran_after_hold = false;
+    let next_task_ran_after_hold;
     let reverted_to_stage_id;
 
     if next_already_begun {
