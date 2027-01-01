@@ -1547,10 +1547,22 @@ pub struct ApprovalRequest {
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum ApprovalDecision {
     AllowOnce,
-    Deny { reason: String },
+    /// Allow the tool call ONLY with the app-rewritten `updated_input` (for example, adding
+    /// secret-path exclusions or safe git flags). Drivers that cannot send `updatedInput` MUST
+    /// fail closed and deny.
+    AllowOnceWithUpdatedInput {
+        updated_input: serde_json::Value,
+    },
+    Deny {
+        reason: String,
+    },
 }
 
 impl ApprovalDecision {
+    pub fn allow_with_updated_input(updated_input: serde_json::Value) -> Self {
+        ApprovalDecision::AllowOnceWithUpdatedInput { updated_input }
+    }
+
     pub fn deny(reason: impl Into<String>) -> Self {
         ApprovalDecision::Deny {
             reason: reason.into(),

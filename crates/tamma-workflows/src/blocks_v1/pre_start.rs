@@ -472,10 +472,17 @@ fn check_and_record_ai_start_inner(
         if prog.has_unseen_local_reads
             && !has_local_read_grant(&tx, &input.project_id, &prog.program, &prog.version)?
         {
-            let reason = format!(
-                "{} {} can read project files without Tamma seeing each read",
-                prog.program, prog.version
-            );
+            let reason = if prog.program.eq_ignore_ascii_case("codex") {
+                format!(
+                    "Codex {} can read other files of this computer without asking, apart from Tamma's closed list",
+                    prog.version
+                )
+            } else {
+                format!(
+                    "{} {} can read project files without Tamma seeing each read",
+                    prog.program, prog.version
+                )
+            };
             if input.is_orchestrator {
                 return Ok(PreStartDecision::UseOrchestratorHandover { reason });
             }

@@ -157,6 +157,9 @@ fn call(state: &ServerState, mcp: &McpServers, raw: &Value) -> Result<Value, Rpc
         .ok_or_else(|| refused("only a running turn can call an added MCP server"))?;
     match decision {
         ApprovalDecision::AllowOnce => mcp.call(&server, &tool, &arguments).map_err(rpc_error),
+        ApprovalDecision::AllowOnceWithUpdatedInput { updated_input } => {
+            mcp.call(&server, &tool, &updated_input).map_err(rpc_error)
+        }
         ApprovalDecision::Deny { reason } => {
             mcp.note_denied(&server, &tool);
             Ok(json!({

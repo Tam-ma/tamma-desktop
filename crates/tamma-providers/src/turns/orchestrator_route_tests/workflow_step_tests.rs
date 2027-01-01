@@ -241,7 +241,9 @@ fn no_ask_from_a_workflow_step_reaches_the_person() {
         let (turn, decision, asked_person, a) = ask(&run, i, p, true);
         let refusal = match &decision {
             ApprovalDecision::Deny { reason } => reason.clone(),
-            ApprovalDecision::AllowOnce => String::new(),
+            ApprovalDecision::AllowOnce | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+                String::new()
+            }
         };
         let kind = a["routing"]["kind"].as_str();
         let rule = a["routing"]["rule"].as_str().unwrap_or_default();

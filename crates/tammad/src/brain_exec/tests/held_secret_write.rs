@@ -329,7 +329,10 @@ async fn a_held_write_to_a_secret_file_is_refused_with_or_without_a_worktree() {
                         "{at}: refused, but not as a secret file"
                     );
                 }
-                ApprovalDecision::AllowOnce => panic!("{at}: a secret write was allowed"),
+                ApprovalDecision::AllowOnce
+                | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+                    panic!("{at}: a secret write was allowed")
+                }
             }
             let rows = held_decisions(&w);
             let new = &rows[before..];
@@ -373,7 +376,10 @@ async fn a_step_s_own_write_to_a_secret_file_is_refused_with_or_without_a_worktr
                         "{at}: refused, but not as a secret file"
                     );
                 }
-                ApprovalDecision::AllowOnce => panic!("{at}: a secret write was allowed"),
+                ApprovalDecision::AllowOnce
+                | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+                    panic!("{at}: a secret write was allowed")
+                }
             }
         }
     }
@@ -438,7 +444,8 @@ async fn a_general_glob_is_not_taken_for_a_secret() {
             let call = request("Bash", json!({"command": command}));
             let not_secret = |decision: ApprovalDecision| match decision {
                 ApprovalDecision::Deny { reason } => !reason.contains("secret file"),
-                ApprovalDecision::AllowOnce => true,
+                ApprovalDecision::AllowOnce
+                | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => true,
             };
             let step = writing_step(&w, &repo, row.clone(), in_worktree);
             let violation = AllowlistViolation {

@@ -49,7 +49,9 @@ fn never_called(run: &Run) -> (Arc<FakeJudge>, std::sync::mpsc::Sender<()>) {
 fn refusal(decision: &ApprovalDecision) -> &str {
     match decision {
         ApprovalDecision::Deny { reason } => reason,
-        ApprovalDecision::AllowOnce => panic!("allowed: {decision:?}"),
+        ApprovalDecision::AllowOnce | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+            panic!("allowed: {decision:?}")
+        }
     }
 }
 

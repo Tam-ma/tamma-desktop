@@ -1349,7 +1349,10 @@ fn tool_result(item: &Value) -> (String, bool) {
 pub fn codex_decision(decision: &ApprovalDecision) -> &'static str {
     match decision {
         ApprovalDecision::AllowOnce => "accept",
-        ApprovalDecision::Deny { .. } => "decline",
+        // Codex's approval wire does not accept rewritten `updatedInput`; fail closed.
+        ApprovalDecision::AllowOnceWithUpdatedInput { .. } | ApprovalDecision::Deny { .. } => {
+            "decline"
+        }
     }
 }
 
@@ -1839,7 +1842,7 @@ fn verify_thread_has_no_enabled_mcp(
 fn codex_approval_response(method: &str, params: &Value, decision: &ApprovalDecision) -> Value {
     match method {
         "item/permissions/requestApproval" => {
-            let permissions = if decision.is_allow() {
+            let permissions = if matches!(decision, ApprovalDecision::AllowOnce) {
                 params
                     .get("permissions")
                     .filter(|v| v.is_object())

@@ -611,7 +611,9 @@ async fn a_pi_bash_call_is_refused_because_its_command_cannot_be_read() {
                 reason.contains("no command found in the call"),
                 "{case}: refused for another reason"
             ),
-            ApprovalDecision::AllowOnce => panic!("{case}: allowed"),
+            ApprovalDecision::AllowOnce | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+                panic!("{case}: allowed")
+            }
         }
     }
 }

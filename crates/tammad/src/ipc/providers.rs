@@ -910,7 +910,9 @@ mod waiting_work_tests;
 fn approval_decision_name(decision: &tamma_providers::driver::ApprovalDecision) -> &'static str {
     use tamma_providers::driver::ApprovalDecision;
     match decision {
-        ApprovalDecision::AllowOnce => "allow_once",
+        ApprovalDecision::AllowOnce | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+            "allow_once"
+        }
         ApprovalDecision::Deny { .. } => "deny",
     }
 }

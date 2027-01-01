@@ -17,7 +17,7 @@ use tamma_brain_client::HttpSettings;
 use tamma_providers::approvals::ReadPolicy;
 #[cfg(unix)]
 use tamma_providers::chains::ChainEntry;
-use tamma_providers::driver::{ApprovalHandler, ApprovalRequest};
+use tamma_providers::driver::{ApprovalDecision, ApprovalHandler, ApprovalRequest};
 #[cfg(unix)]
 use tamma_providers::hub::{
     AmbientEnv, HubConfig, ProviderHub, RegisterSpec, RoleRanking, RolesSetSpec,
@@ -153,7 +153,7 @@ fn tool_validator_argv_command_and_repo_scope_rules() {
     assert!(handler
         .decide(&make_req(
             "Bash",
-            json!({"command": "gh pr list --limit 5 --state open --json number,title"})
+            json!({"command": "gh pr list --repo Tam-ma/tamma-desktop --limit 5 --state open --json number,title"})
         ))
         .is_allow());
     assert!(handler
@@ -165,10 +165,17 @@ fn tool_validator_argv_command_and_repo_scope_rules() {
     assert!(handler
         .decide(&make_req(
             "Bash",
-            json!({"command": "gh issue list --label bug --search \"open bug\""})
+            json!({"command": "gh issue list --repo Tam-ma/tamma-desktop --label bug --search \"open bug\""})
         ))
         .is_allow());
     assert!(handler
+        .decide(&make_req(
+            "Bash",
+            json!({"command": "gh issue view --repo Tam-ma/tamma-desktop 42"})
+        ))
+        .is_allow());
+    // AA4: omitting `--repo` must be refused.
+    assert!(!handler
         .decide(&make_req("Bash", json!({"command": "gh issue view 42"})))
         .is_allow());
 
@@ -347,9 +354,22 @@ fn tool_validator_canonical_path_and_protected_file_rules() {
     assert!(!handler
         .decide(&make_req(
             "Grep",
-            json!({"path": run_dir.path(), "pattern": ".env"})
+            json!({"path": run_dir.path(), "glob": ".env", "pattern": "x"})
         ))
         .is_allow());
+    match handler.decide(&make_req(
+        "Grep",
+        json!({"path": run_dir.path(), "pattern": ".env"}),
+    )) {
+        ApprovalDecision::AllowOnceWithUpdatedInput { updated_input } => {
+            let glob = updated_input["glob"].as_str().unwrap_or("");
+            assert!(
+                glob.starts_with("!{") && glob.contains("**/.[eE][nN][vV]"),
+                "expected secret negation glob on Grep updatedInput, got {glob:?}"
+            );
+        }
+        other => panic!("expected AllowOnceWithUpdatedInput for Grep search text, got {other:?}"),
+    }
     assert!(!handler
         .decide(&make_req(
             "Glob",

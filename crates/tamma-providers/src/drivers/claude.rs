@@ -902,6 +902,10 @@ impl Wire for StreamJsonWire {
         let input = crate::approvals::without_sandbox_escape(&req.input);
         let response = match decision {
             ApprovalDecision::AllowOnce => json!({"behavior": "allow", "updatedInput": input}),
+            ApprovalDecision::AllowOnceWithUpdatedInput { updated_input } => {
+                let rewritten = crate::approvals::without_sandbox_escape(updated_input);
+                json!({"behavior": "allow", "updatedInput": rewritten})
+            }
             ApprovalDecision::Deny { reason } => json!({"behavior": "deny", "message": reason}),
         };
         json!({
@@ -1307,6 +1311,14 @@ impl Wire for BridgeWire {
                 f["behavior"] = json!("allow");
                 f["scope"] = json!("once");
             }
+            ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+                // BridgeWire cannot supply rewritten `updatedInput`; fail closed instead of
+                // running the original unmodified input.
+                f["behavior"] = json!("deny");
+                f["message"] = json!(
+                    "Refused: this transport cannot apply required path exclusions. Pass explicit in-project paths or use stream_json."
+                );
+            }
             ApprovalDecision::Deny { reason } => {
                 f["behavior"] = json!("deny");
                 f["message"] = json!(reason);
@@ -1315,7 +1327,7 @@ impl Wire for BridgeWire {
         // The bridge runs an allowed tool with the input it asked with. A request carrying the
         // sandbox-off flag runs without it: the bridge itself drops that one key, the same one
         // `without_sandbox_escape` drops on stream-json, and nothing else.
-        if decision.is_allow()
+        if matches!(decision, ApprovalDecision::AllowOnce)
             && req
                 .input
                 .as_object()

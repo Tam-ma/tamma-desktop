@@ -751,7 +751,9 @@ fn each_refusal_names_its_reason() {
             CheckConfinement::Sandboxed,
         ) {
             ApprovalDecision::Deny { reason } => reason,
-            ApprovalDecision::AllowOnce => panic!("a command expected to be refused was allowed"),
+            ApprovalDecision::AllowOnce | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+                panic!("a command expected to be refused was allowed")
+            }
         };
     assert!(reason(&edit, "cat .env").contains("secret file"));
     assert!(reason(&read_only, "cargo test").contains("Outside the approved project"));
@@ -791,7 +793,7 @@ fn each_refusal_names_its_reason() {
             CheckConfinement::Sandboxed,
         ) {
             ApprovalDecision::Deny { reason } => reason,
-            ApprovalDecision::AllowOnce => {
+            ApprovalDecision::AllowOnce | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
                 panic!("a `{tool}` call expected to be refused was allowed")
             }
         }
