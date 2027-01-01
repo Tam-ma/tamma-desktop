@@ -979,18 +979,15 @@ async fn play_yes_file_presence_scene(
         || oc["card"]["display"]["unshowable_reason"]
             .as_str()
             .is_some_and(|s| !s.trim().is_empty());
-    let covers_non_empty = oc["card"]["reads"]
+    let covers_non_empty = oc["card"]["display"]["sections"]
         .as_array()
         .is_some_and(|a| !a.is_empty())
-        || oc["card"]["changed_files"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
-        || oc["card"]["tracked_files"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
         || oc["card"]["display"]["changed_files"]
             .as_array()
-            .is_some_and(|a| !a.is_empty());
+            .is_some_and(|a| !a.is_empty())
+        || oc["card"]["shown_digest"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty());
     RealObservation {
         open_card_kind: oc["card"]["card_kind"].as_str().map(str::to_owned),
         open_card_button_ids: extract_button_ids(&oc),
