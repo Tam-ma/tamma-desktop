@@ -1659,7 +1659,9 @@ impl<'a> BlockDriver<'a> {
             where_checked_this_session,
             old_ai_confirmed_gone,
         )?;
-        if gate_dec != RestartDecision::ContinueRun {
+        let skip_gate_for_fault =
+            self.faults.skip_late_no_hold && matches!(gate_dec, RestartDecision::WaitForLateNoCard);
+        if gate_dec != RestartDecision::ContinueRun && !skip_gate_for_fault {
             return Ok(PreparedStepOutcome::Completed(
                 DriverOutcome::BlockedByGate(gate_dec),
             ));
