@@ -299,46 +299,83 @@ fn contains_path_wildcard(s: &str) -> bool {
     s.contains('*') || s.contains('?') || s.contains('[')
 }
 
-/// Builds git `:(exclude)` pathspecs from the single shared closed list (`SECRET_EXACT_NAMES`,
-/// `SECRET_PREFIXES`, `SECRET_EXTENSIONS`) so `git diff`/`show`/`log` never return closed files.
+/// Builds case-insensitive git `:(icase,exclude)` pathspecs from the single shared closed list
+/// (`SECRET_EXACT_NAMES`, `SECRET_PREFIXES`, `SECRET_EXTENSIONS`) so `git diff`/`show`/`log`
+/// never return closed files regardless of letter case.
 pub fn secret_git_pathspec_exclusions() -> Vec<String> {
     let mut out = Vec::new();
     for name in SECRET_EXACT_NAMES {
-        if *name == ".git" {
-            continue;
-        }
-        out.push(format!(":(exclude){name}"));
-        out.push(format!(":(exclude)**/{name}"));
+        out.push(format!(":(icase,exclude){name}"));
+        out.push(format!(":(icase,exclude)**/{name}"));
     }
     for pref in SECRET_PREFIXES {
-        out.push(format!(":(exclude){pref}*"));
-        out.push(format!(":(exclude)**/{pref}*"));
+        out.push(format!(":(icase,exclude){pref}*"));
+        out.push(format!(":(icase,exclude)**/{pref}*"));
     }
     for ext in SECRET_EXTENSIONS {
-        out.push(format!(":(exclude)*{ext}"));
-        out.push(format!(":(exclude)**/*{ext}"));
+        out.push(format!(":(icase,exclude)*{ext}"));
+        out.push(format!(":(icase,exclude)**/*{ext}"));
     }
     out
 }
 
+/// Returns whether a user-supplied `Grep` file `glob` could match any closed file in the shared
+/// list (for example broad wildcards `*`, `**`, `*.*`, `.*`, or `*.json`/`*.yaml`/`*.yml`).
+fn grep_glob_could_match_secret(glob: &str) -> bool {
+    let lower = glob.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "*" | "**" | "*.*" | "**/*" | "**/*.*" | ".*"
+    ) || lower.ends_with("/*")
+        || lower.ends_with("/**")
+        || lower.ends_with("/*.*")
+        || lower.ends_with(".*")
+        || lower.ends_with(".json")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".yml")
+        || lower.contains("{")
+    {
+        return true;
+    }
+    pattern_targets_secret(&lower)
+}
+
 /// Builds a ripgrep-compatible negation glob covering every entry in the single shared closed
-/// list for `Grep` tool `updatedInput` when no explicit `glob` filter is set (AA2).
+/// list (including `.git` and case-insensitive character classes for ASCII letters) for `Grep`
+/// tool `updatedInput` (AA2).
 fn secret_grep_negation_glob() -> String {
+    fn icase_glob(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() * 4);
+        for c in s.chars() {
+            if c.is_ascii_alphabetic() {
+                out.push('[');
+                out.push(c.to_ascii_lowercase());
+                out.push(c.to_ascii_uppercase());
+                out.push(']');
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
     let mut pats = Vec::new();
     for name in SECRET_EXACT_NAMES {
-        if *name == ".git" {
-            continue;
-        }
-        pats.push(format!("**/{name}"));
-        pats.push((*name).to_owned());
+        let ic = icase_glob(name);
+        pats.push(format!("**/{ic}"));
+        pats.push(ic);
     }
     for pref in SECRET_PREFIXES {
-        pats.push(format!("**/{pref}*"));
-        pats.push(format!("{pref}*"));
+        let ic = icase_glob(pref);
+        pats.push(format!("**/{ic}*"));
+        pats.push(format!("{ic}*"));
     }
     for ext in SECRET_EXTENSIONS {
-        pats.push(format!("**/*{ext}"));
-        pats.push(format!("*{ext}"));
+        let ic = icase_glob(ext);
+        pats.push(format!("**/*{ic}"));
+        pats.push(format!("*{ic}"));
     }
     format!("!{{{}}}", pats.join(","))
 }
@@ -802,12 +839,16 @@ fn validate_git_read_argv(argv: &[String], canonical_root: Option<&Path>) -> boo
 }
 
 /// Rewrites a validated read-only `git` command into a safe shell command string (AA2 + AA5):
-/// - Disables user/repo hooks, fsmonitor, pager, external diff, attributesfile, and textconv so
-///   git never executes external programs from folder or user config.
+/// - Disables user/repo hooks, fsmonitor, pager, external diff, attributesfile, and driver
+///   textconv (`--no-textconv`, `--no-ext-diff`) so git never executes external programs from
+///   folder or user config.
 /// - Single-quotes every argument so no second shell expansion occurs.
-/// - For content-producing subcommands (`diff`, `show`, `log`), appends `:(exclude)` pathspecs
-///   from the single shared closed list (`secret_git_pathspec_exclusions`).
-pub fn build_safe_git_command(argv: &[String]) -> String {
+/// - For content-producing subcommands (`diff`, `show`, `log`), separates implicit filesystem
+///   paths after `--` and appends `:(icase,exclude)` pathspecs from the single shared closed list
+///   (`secret_git_pathspec_exclusions`).
+pub fn build_safe_git_command(argv: &[String], canonical_root: Option<&Path>) -> String {
+    let sub = argv.get(1).map(String::as_str).unwrap_or("");
+    let is_content_sub = matches!(sub, "diff" | "show" | "log");
     let mut safe_argv: Vec<String> = vec![
         "git".to_owned(),
         "-c".to_owned(),
@@ -820,18 +861,66 @@ pub fn build_safe_git_command(argv: &[String]) -> String {
         "diff.external=".to_owned(),
         "-c".to_owned(),
         "core.attributesfile=/dev/null".to_owned(),
-        "-c".to_owned(),
-        "diff.textconv=".to_owned(),
         "--no-pager".to_owned(),
+        sub.to_owned(),
     ];
-    safe_argv.extend(argv.iter().skip(1).cloned());
+    if is_content_sub {
+        safe_argv.push("--no-ext-diff".to_owned());
+        safe_argv.push("--no-textconv".to_owned());
+    }
 
-    let sub = argv.get(1).map(String::as_str).unwrap_or("");
-    if matches!(sub, "diff" | "show" | "log") {
-        let has_double_dash = argv[2..].iter().any(|a| a == "--");
-        if !has_double_dash {
-            safe_argv.push("--".to_owned());
+    let rest = &argv[2..];
+    if !is_content_sub {
+        safe_argv.extend(rest.iter().cloned());
+    } else if let Some(dd_idx) = rest.iter().position(|a| a == "--") {
+        safe_argv.extend(rest[..=dd_idx].iter().cloned());
+        safe_argv.extend(rest[dd_idx + 1..].iter().cloned());
+        safe_argv.extend(secret_git_pathspec_exclusions());
+    } else if sub == "show" && rest.iter().any(|a| !a.starts_with('-') && a.contains(':')) {
+        // `git show <rev>:<path>` targets a single already-validated non-secret blob and does not
+        // accept pathspecs.
+        safe_argv.extend(rest.iter().cloned());
+    } else {
+        // Partition implicit filesystem paths after `--` so `git diff README.md` stays a pathspec
+        // rather than being treated as a revision before `-- .`.
+        let mut non_paths: Vec<String> = Vec::new();
+        let mut paths: Vec<String> = Vec::new();
+        let mut expect_log_count = false;
+        for arg in rest {
+            let a = arg.as_str();
+            if expect_log_count {
+                non_paths.push(arg.clone());
+                expect_log_count = false;
+                continue;
+            }
+            if a.starts_with('-') {
+                if a == "-n" && sub == "log" {
+                    expect_log_count = true;
+                }
+                non_paths.push(arg.clone());
+                continue;
+            }
+            let is_path = !is_git_revision_expr(a)
+                && !a.contains(':')
+                && (a.contains('/')
+                    || a.contains('\\')
+                    || a.starts_with('.')
+                    || is_secret_component(a)
+                    || canonical_root
+                        .is_some_and(|r| std::fs::symlink_metadata(r.join(a)).is_ok())
+                    || std::fs::symlink_metadata(Path::new(a)).is_ok());
+            if is_path {
+                paths.push(arg.clone());
+            } else {
+                non_paths.push(arg.clone());
+            }
+        }
+        safe_argv.extend(non_paths);
+        safe_argv.push("--".to_owned());
+        if paths.is_empty() {
             safe_argv.push(".".to_owned());
+        } else {
+            safe_argv.extend(paths);
         }
         safe_argv.extend(secret_git_pathspec_exclusions());
     }
@@ -1086,19 +1175,25 @@ pub fn validate_blocks_v1_tool_request(
     match name {
         "Read" => {
             if !resolved.allow_read {
-                return ApprovalDecision::deny("Refused: `read` is not allowed for this step.");
+                return ApprovalDecision::deny(
+                    "Refused: `read` is not allowed for this step. Use only the tools granted to this step.",
+                );
             }
             let Some(root) = canonical_root.as_deref() else {
-                return ApprovalDecision::deny("Refused: run folder cannot be resolved.");
+                return ApprovalDecision::deny(
+                    "Refused: run folder cannot be resolved. Continue using only provided step inputs.",
+                );
             };
             let Some(target) = extract_path_field(&canonical.input) else {
-                return ApprovalDecision::deny("Refused: missing target path for `read`.");
+                return ApprovalDecision::deny(
+                    "Refused: missing target path for `read`. Pass a concrete file path inside the project folder.",
+                );
             };
             if resolve_and_verify_inside_run_folder(root, target, false) {
                 ApprovalDecision::AllowOnce
             } else {
                 ApprovalDecision::deny(
-                    "Refused: target path is outside the run folder, unresolvable, or protected.",
+                    "Refused: target path is outside the run folder, unresolvable, or protected. Read a non-secret file inside the project folder instead.",
                 )
             }
         }
@@ -1147,58 +1242,77 @@ pub fn validate_blocks_v1_tool_request(
                     }
                 }
             }
-            // AA2: add app-supplied secret-file exclusions to every `Grep` request when no
-            // explicit `glob` filter is already set so folder-wide searches never return closed files.
+            // AA2: add app-supplied secret-file exclusions to `Grep` requests without an explicit
+            // glob, and refuse broad/secret-overlapping explicit globs (e.g. `*`, `**/*`, `*.json`).
             if name == "Grep" {
-                let has_explicit_glob = canonical
+                let explicit_glob = canonical
                     .input
                     .get("glob")
                     .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-                if !has_explicit_glob {
-                    let mut updated = req.input.clone();
-                    if let Some(obj) = updated.as_object_mut() {
-                        obj.insert("glob".to_owned(), json!(secret_grep_negation_glob()));
-                        return ApprovalDecision::allow_with_updated_input(updated);
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match explicit_glob {
+                    None => {
+                        let mut updated = req.input.clone();
+                        if let Some(obj) = updated.as_object_mut() {
+                            obj.insert("glob".to_owned(), json!(secret_grep_negation_glob()));
+                            return ApprovalDecision::allow_with_updated_input(updated);
+                        }
                     }
+                    Some(g) if grep_glob_could_match_secret(g) => {
+                        return ApprovalDecision::deny(
+                            "Refused: broad or secret-overlapping `glob` cannot be combined with mandatory closed-list exclusions. Omit `glob` or pass a specific non-secret extension such as `*.rs` or `*.md`.",
+                        );
+                    }
+                    Some(_) => {}
                 }
             }
             ApprovalDecision::AllowOnce
         }
         "Edit" | "Write" | "MultiEdit" => {
             if resolved.is_check {
-                return ApprovalDecision::deny("Refused: check steps are strictly read-only.");
+                return ApprovalDecision::deny(
+                    "Refused: check steps are strictly read-only. Report your findings without editing files.",
+                );
             }
             if !resolved.allow_edits {
                 return ApprovalDecision::deny(
-                    "Refused: file edits are not allowed for this step.",
+                    "Refused: file edits are not allowed for this step. Return your text result without modifying files.",
                 );
             }
             let Some(root) = canonical_root.as_deref() else {
-                return ApprovalDecision::deny("Refused: run folder cannot be resolved.");
+                return ApprovalDecision::deny(
+                    "Refused: run folder cannot be resolved. Continue using only provided step inputs.",
+                );
             };
             let Some(target) = extract_path_field(&canonical.input) else {
-                return ApprovalDecision::deny("Refused: missing target path for edit.");
+                return ApprovalDecision::deny(
+                    "Refused: missing target path for edit. Pass a concrete non-secret file path inside the project folder.",
+                );
             };
             if resolve_and_verify_inside_run_folder(root, target, true) {
                 ApprovalDecision::AllowOnce
             } else {
                 ApprovalDecision::deny(
-                    "Refused: write target is outside the run folder, unresolvable, or protected.",
+                    "Refused: write target is outside the run folder, unresolvable, or protected. Edit only non-secret files inside the project folder.",
                 )
             }
         }
         "apply_patch" => {
             if resolved.is_check {
-                return ApprovalDecision::deny("Refused: check steps are strictly read-only.");
+                return ApprovalDecision::deny(
+                    "Refused: check steps are strictly read-only. Report your findings without editing files.",
+                );
             }
             if !resolved.allow_edits {
                 return ApprovalDecision::deny(
-                    "Refused: file edits are not allowed for this step.",
+                    "Refused: file edits are not allowed for this step. Return your text result without modifying files.",
                 );
             }
             let Some(root) = canonical_root.as_deref() else {
-                return ApprovalDecision::deny("Refused: run folder cannot be resolved.");
+                return ApprovalDecision::deny(
+                    "Refused: run folder cannot be resolved. Continue using only provided step inputs.",
+                );
             };
             let patch_text = canonical
                 .input
@@ -1207,19 +1321,20 @@ pub fn validate_blocks_v1_tool_request(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let mut paths = extract_apply_patch_paths(patch_text);
-            // AA7: Codex sends `changes` (object map of `{ path: ... }`) on `fileChange`.
-            if paths.is_empty() {
-                if let Some(changes) = canonical.input.get("changes").and_then(Value::as_object) {
-                    for k in changes.keys() {
-                        let t = k.trim();
-                        if !t.is_empty() {
-                            paths.push(t.to_owned());
-                        }
+            // AA7: ALWAYS also inspect Codex `changes` object keys so a mixed payload cannot
+            // smuggle an unvalidated path alongside `patch`/`input`.
+            if let Some(changes) = canonical.input.get("changes").and_then(Value::as_object) {
+                for k in changes.keys() {
+                    let t = k.trim();
+                    if !t.is_empty() {
+                        paths.push(t.to_owned());
                     }
                 }
             }
             if paths.is_empty() {
-                return ApprovalDecision::deny("Refused: patch has no resolvable target files.");
+                return ApprovalDecision::deny(
+                    "Refused: patch has no resolvable target files. Specify concrete non-secret paths inside the project folder.",
+                );
             }
             if paths
                 .iter()
@@ -1228,7 +1343,7 @@ pub fn validate_blocks_v1_tool_request(
                 ApprovalDecision::AllowOnce
             } else {
                 ApprovalDecision::deny(
-                    "Refused: patch targets a path outside the run folder or a protected file.",
+                    "Refused: patch targets a path outside the run folder or a protected file. Edit only non-secret files inside the project folder.",
                 )
             }
         }
@@ -1236,7 +1351,9 @@ pub fn validate_blocks_v1_tool_request(
             if resolved.allow_web {
                 ApprovalDecision::AllowOnce
             } else {
-                ApprovalDecision::deny("Refused: web tools are not allowed for this step.")
+                ApprovalDecision::deny(
+                    "Refused: web tools are not allowed for this step. Work using only local project files and provided step inputs.",
+                )
             }
         }
         "Bash" | "shell" => {
@@ -1256,8 +1373,9 @@ pub fn validate_blocks_v1_tool_request(
             if resolved.allow_git_read && argv[0] == "git" {
                 if validate_git_read_argv(&argv, canonical_root.as_deref()) {
                     // AA2 + AA5: rewrite every validated git command with safe `-c` config flags,
-                    // single-quoted argv, and closed-list `:(exclude)` pathspecs on diff/show/log.
-                    let safe_cmd = build_safe_git_command(&argv);
+                    // `--no-ext-diff --no-textconv`, single-quoted argv, and `:(icase,exclude)`
+                    // pathspecs on diff/show/log.
+                    let safe_cmd = build_safe_git_command(&argv, canonical_root.as_deref());
                     let mut updated = req.input.clone();
                     if let Some(obj) = updated.as_object_mut() {
                         obj.insert("command".to_owned(), json!(safe_cmd));
@@ -1288,7 +1406,7 @@ pub fn validate_blocks_v1_tool_request(
             )
         }
         other => ApprovalDecision::deny(format!(
-            "Refused: tool `{other}` is not allowed for this step."
+            "Refused: tool `{other}` is not allowed for this step. Use only the tools granted to this step."
         )),
     }
 }

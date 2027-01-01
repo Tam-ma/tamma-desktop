@@ -69,22 +69,38 @@ fn aa1_aa2_aa4_aa5_aa7_aa8_tool_validation_and_rewrites() {
             assert!(cmd.contains("core.pager=cat"), "cmd={cmd}");
             assert!(cmd.contains("diff.external="), "cmd={cmd}");
             assert!(cmd.contains("core.attributesfile=/dev/null"), "cmd={cmd}");
-            assert!(cmd.contains("diff.textconv="), "cmd={cmd}");
+            assert!(cmd.contains("--no-ext-diff"), "cmd={cmd}");
+            assert!(cmd.contains("--no-textconv"), "cmd={cmd}");
             assert!(cmd.contains("--no-pager"), "cmd={cmd}");
-            assert!(cmd.contains(":(exclude).env"), "cmd={cmd}");
-            assert!(cmd.contains(":(exclude)**/.env"), "cmd={cmd}");
-            assert!(cmd.contains(":(exclude)*.pem"), "cmd={cmd}");
+            assert!(cmd.contains(":(icase,exclude).env"), "cmd={cmd}");
+            assert!(cmd.contains(":(icase,exclude)**/.env"), "cmd={cmd}");
+            assert!(cmd.contains(":(icase,exclude).git"), "cmd={cmd}");
+            assert!(cmd.contains(":(icase,exclude)*.pem"), "cmd={cmd}");
         }
         other => panic!("expected AllowOnceWithUpdatedInput for git diff, got {other:?}"),
     }
 
+    // Verify `git diff README.md` moves `README.md` AFTER `--` instead of appending `-- .`.
+    match handler.decide(&make_req("Bash", json!({"command": "git diff README.md"}))) {
+        ApprovalDecision::AllowOnceWithUpdatedInput { updated_input } => {
+            let cmd = updated_input["command"].as_str().unwrap();
+            assert!(
+                cmd.contains("-- README.md ':(icase,exclude).env'"),
+                "expected README.md after --, got cmd={cmd}"
+            );
+        }
+        other => panic!("expected AllowOnceWithUpdatedInput for git diff README.md, got {other:?}"),
+    }
+
     // Verify `secret_git_pathspec_exclusions` & `build_safe_git_command` directly.
     let excl = secret_git_pathspec_exclusions();
-    assert!(excl.iter().any(|e| e == ":(exclude).env"));
-    assert!(excl.iter().any(|e| e == ":(exclude)**/*.key"));
-    let safe = build_safe_git_command(&["git".into(), "show".into(), "HEAD".into()]);
+    assert!(excl.iter().any(|e| e == ":(icase,exclude).env"));
+    assert!(excl.iter().any(|e| e == ":(icase,exclude).git"));
+    assert!(excl.iter().any(|e| e == ":(icase,exclude)**/*.key"));
+    let safe = build_safe_git_command(&["git".into(), "show".into(), "HEAD".into()], None);
     assert!(safe.contains("core.hooksPath=/dev/null"));
-    assert!(safe.contains(":(exclude).env"));
+    assert!(safe.contains("--no-textconv"));
+    assert!(safe.contains(":(icase,exclude).env"));
 
     // AA1: Codex `/bin/zsh -lc '...'` wrapper is unwrapped and validated by the same rules.
     assert!(handler
@@ -139,20 +155,25 @@ fn aa1_aa2_aa4_aa5_aa7_aa8_tool_validation_and_rewrites() {
             ApprovalDecision::AllowOnceWithUpdatedInput { updated_input } => {
                 let glob = updated_input["glob"].as_str().unwrap_or("");
                 assert!(
-                    glob.starts_with("!{") && glob.contains("**/.env"),
-                    "expected secret exclusion glob for pattern `{pat}`, got {glob:?}"
+                    glob.starts_with("!{") && glob.contains("**/.[eE][nN][vV]"),
+                    "expected case-insensitive secret exclusion glob for pattern `{pat}`, got {glob:?}"
                 );
             }
             other => panic!("expected AllowOnceWithUpdatedInput for Grep `{pat}`, got {other:?}"),
         }
     }
-    // `Grep` still refuses secret-targeting file `glob`!
-    assert!(!handler
-        .decide(&make_req(
-            "Grep",
-            json!({"pattern": "API_KEY", "glob": "**/.env*"})
-        ))
-        .is_allow());
+    // `Grep` refuses broad/secret-overlapping explicit globs as well as direct secret globs!
+    for bad_glob in ["**/.env*", "**/*", "*", "*.json"] {
+        assert!(
+            !handler
+                .decide(&make_req(
+                    "Grep",
+                    json!({"pattern": "API_KEY", "glob": bad_glob})
+                ))
+                .is_allow(),
+            "expected Grep glob `{bad_glob}` to be refused"
+        );
+    }
 
     // AA4 + AA8: `gh` requires `--repo <this-project>`, rejects `repo:`/`org:`/`user:` in search,
     // scrubs EVERY outgoing flag/positional, and allows direct links to this project's issues/PRs.
@@ -386,16 +407,16 @@ print(json.dumps({{
         "rewritten_cmd={rewritten_cmd}"
     );
     assert!(
-        rewritten_cmd.contains(":(exclude).env"),
+        rewritten_cmd.contains(":(icase,exclude).env"),
         "rewritten_cmd={rewritten_cmd}"
     );
 
-    // 2. `Grep` (`process.env`) response carries `!{...**/.env...}` in `updatedInput.glob`!
+    // 2. `Grep` (`process.env`) response carries `!{...**/.[eE][nN][vV]...}` in `updatedInput.glob`!
     let grep_resp = &lines[1]["response"]["response"];
     assert_eq!(grep_resp["behavior"], "allow");
     let rewritten_glob = grep_resp["updatedInput"]["glob"].as_str().unwrap();
     assert!(
-        rewritten_glob.starts_with("!{") && rewritten_glob.contains("**/.env"),
+        rewritten_glob.starts_with("!{") && rewritten_glob.contains("**/.[eE][nN][vV]"),
         "rewritten_glob={rewritten_glob}"
     );
 }

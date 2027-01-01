@@ -1842,7 +1842,7 @@ fn verify_thread_has_no_enabled_mcp(
 fn codex_approval_response(method: &str, params: &Value, decision: &ApprovalDecision) -> Value {
     match method {
         "item/permissions/requestApproval" => {
-            let permissions = if decision.is_allow() {
+            let permissions = if matches!(decision, ApprovalDecision::AllowOnce) {
                 params
                     .get("permissions")
                     .filter(|v| v.is_object())

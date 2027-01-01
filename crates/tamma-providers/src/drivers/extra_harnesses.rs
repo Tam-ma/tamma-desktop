@@ -1071,7 +1071,7 @@ impl Codec for OpenCodeCodec {
 
     /// Always `once`: OpenCode stores "always" grants project-wide.
     fn approval_frame(&self, req: &ApprovalRequest, decision: &ApprovalDecision) -> Option<Value> {
-        let reply = if decision.is_allow() {
+        let reply = if matches!(decision, ApprovalDecision::AllowOnce) {
             "once"
         } else {
             "reject"
@@ -1351,7 +1351,7 @@ impl Codec for PiCodec {
         Some(json!({
             "type": "extension_ui_response",
             "id": req.request_id,
-            "confirmed": decision.is_allow(),
+            "confirmed": matches!(decision, ApprovalDecision::AllowOnce),
         }))
     }
 
