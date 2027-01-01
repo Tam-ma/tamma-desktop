@@ -934,12 +934,15 @@ async fn play_yes_file_presence_scene(
     };
     let blk = make_task_ask_block(run_id);
     seed_run(&wf, &blk);
-    // V6: "a missing file was there before" — create the file BEFORE the run starts so the
-    // pre-run baseline records it, then delete it during the step if `remove_file_before_card`.
-    let file_path = tmp.path().join("covered.txt");
+    // V6: "a missing file was there before" — create the file in its own run folder (separate
+    // from `tmp.path()` where `workflows.db` lives) BEFORE the run starts so the pre-run baseline
+    // records it, then delete it if `remove_file_before_card`.
+    let run_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let file_path = run_dir.join("covered.txt");
     std::fs::write(&file_path, "covered content\n").unwrap();
     let tracked = vec![file_path.to_string_lossy().into_owned()];
-    wf.blocks_v1_capture_file_baselines_once(run_id, Some(tmp.path()), &tracked)
+    wf.blocks_v1_capture_file_baselines_once(run_id, Some(&run_dir), &tracked)
         .unwrap();
     if remove_file_before_card {
         std::fs::remove_file(&file_path).unwrap();
