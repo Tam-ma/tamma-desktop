@@ -17,7 +17,7 @@ use tamma_brain_client::HttpSettings;
 use tamma_providers::approvals::ReadPolicy;
 #[cfg(unix)]
 use tamma_providers::chains::ChainEntry;
-use tamma_providers::driver::{ApprovalHandler, ApprovalRequest};
+use tamma_providers::driver::{ApprovalDecision, ApprovalHandler, ApprovalRequest};
 #[cfg(unix)]
 use tamma_providers::hub::{
     AmbientEnv, HubConfig, ProviderHub, RegisterSpec, RoleRanking, RolesSetSpec,
@@ -354,9 +354,22 @@ fn tool_validator_canonical_path_and_protected_file_rules() {
     assert!(!handler
         .decide(&make_req(
             "Grep",
-            json!({"path": run_dir.path(), "pattern": ".env"})
+            json!({"path": run_dir.path(), "glob": ".env", "pattern": "x"})
         ))
         .is_allow());
+    match handler.decide(&make_req(
+        "Grep",
+        json!({"path": run_dir.path(), "pattern": ".env"}),
+    )) {
+        ApprovalDecision::AllowOnceWithUpdatedInput { updated_input } => {
+            let glob = updated_input["glob"].as_str().unwrap_or("");
+            assert!(
+                glob.starts_with("!{") && glob.contains("**/.[eE][nN][vV]"),
+                "expected secret negation glob on Grep updatedInput, got {glob:?}"
+            );
+        }
+        other => panic!("expected AllowOnceWithUpdatedInput for Grep search text, got {other:?}"),
+    }
     assert!(!handler
         .decide(&make_req(
             "Glob",

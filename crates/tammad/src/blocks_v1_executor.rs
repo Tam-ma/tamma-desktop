@@ -242,7 +242,15 @@ pub fn parse_strict_argv(command: &str) -> Option<Vec<String>> {
                         in_token = false;
                     }
                 }
-                '\\' | '*' | '?' | '[' | ']' | '~' | '!' => return None,
+                '\\' | '*' | '?' | '[' | ']' | '!' => return None,
+                '~' => {
+                    // Reject shell tilde-expansion positions (start of word, or after `=`/`:`),
+                    // while allowing mid-word git revision syntax such as `HEAD~1` (AA8).
+                    if !in_token || current.ends_with('=') || current.ends_with(':') {
+                        return None;
+                    }
+                    current.push('~');
+                }
                 c => {
                     current.push(c);
                     in_token = true;
