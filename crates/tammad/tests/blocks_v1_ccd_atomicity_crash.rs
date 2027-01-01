@@ -38,7 +38,7 @@ fn open_wf(dir: &Path) -> Arc<Workflows> {
         dir.to_path_buf(),
         tamma_core::agent_pids::AgentPidRegistry::new(),
     );
-    Arc::new(Workflows::open(cfg, Arc::new(|_| {})).unwrap())
+    Arc::new(Workflows::open(cfg, tamma_workflows::null_sink()).unwrap())
 }
 
 async fn spawn_single_task_server(run_id: &str) -> String {
