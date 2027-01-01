@@ -805,7 +805,7 @@ async fn test_e_circle_card_when_person_kept_reworking_never_says_nobody_was_ask
     let mut conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
     let mut drv = tamma_workflows::blocks_v1::driver::BlockDriver::with_piece(&mut conn, 1);
     let outcome = drv
-        .drive_until_report(
+        .drive_block_to_report(
             &blk,
             &mut port,
             &[],
