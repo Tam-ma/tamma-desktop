@@ -877,7 +877,7 @@ pub fn collect_run_folder_files_git_aware(root: &Path, max_files: usize) -> (Vec
                 ])
                 .run()
             {
-                if out.status.success() {
+                if out.success() {
                     if let Ok(stdout) = String::from_utf8(out.stdout) {
                         let mut files = Vec::new();
                         let mut complete = true;
@@ -1356,6 +1356,9 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                     "The folder scan before the run was incomplete; changes cannot be confirmed.",
                 );
             }
+        } else {
+            mark_unshowable("The run folder no longer exists on disk.");
+            digest_input.push_str("run_folder:missing\n");
         }
     }
 
@@ -1599,7 +1602,22 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                     digest_input.push_str(":unreadable\n");
                 }
             },
-            Ok(_) => {}
+            Ok(_) => {
+                if baseline.as_ref().is_some_and(|b| b.existed) {
+                    ver_sum = ver_sum.saturating_add(1);
+                    mark_unshowable(
+                        "A file was replaced by a directory or special entry and cannot be shown.",
+                    );
+                    digest_input.push_str("file:");
+                    digest_input.push_str(file_path);
+                    digest_input.push_str(":replaced_by_non_file\n");
+                    changed_files.push(json!({
+                        "path": cleaned_path,
+                        "state": "changed",
+                        "summary": "File was replaced by a directory or special entry — cannot be shown",
+                    }));
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let deleted_by_run = is_file_recorded_deleted_by_run(conn, run_id, file_path)?;
                 if let Some(base) = &baseline {

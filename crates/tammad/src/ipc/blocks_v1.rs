@@ -435,7 +435,7 @@ pub async fn dispatch_with_piece(
     // Z10: for `blocks_v1.stop`, preserve W7 ("save first, then cancel") on the normal fast path,
     // but NEVER let a slow or failing save prevent cancelling a live AI — if saving times out or
     // fails, cancel the active AI immediately and retry saving Stop so Stop always stops.
-    if method == "blocks_v1.stop" {
+    let res = if method == "blocks_v1.stop" {
         let stop_run_id = cancel_run_id.clone();
         let wf_save = wf.clone();
         let params_save = params.clone();
@@ -511,61 +511,53 @@ pub async fn dispatch_with_piece(
                 }
             }
         };
-        let res = res_result?;
-        if let Some(run_id) = stop_run_id {
-            if let Some(run_loop) = active_run_loop(state) {
-                spawn_drive_tick(state.clone(), run_loop, wf_for_drive, run_id);
-            }
-        }
-        return Ok(res);
-    }
+        res_result?
+    } else {
+        // W7: persist Late-No in SQLite FIRST, then cancel any live AI step so no in-flight tick
+        // can read the old state and launch an AI after cancellation.
+        let r = tokio::task::spawn_blocking(move || match method_owned.as_str() {
+            "blocks_v1.start" => wf.blocks_v1_start(params),
+            "blocks_v1.answer" => wf.blocks_v1_answer(params),
+            "blocks_v1.message" => wf.blocks_v1_message(params),
+            "blocks_v1.list" => wf.blocks_v1_list(signed_in_account.as_deref()),
+            "blocks_v1.report" => wf.blocks_v1_report(params),
+            "blocks_v1.late_no" => wf.blocks_v1_late_no(params),
+            "blocks_v1.check_text" => wf.blocks_v1_check_text(params),
+            "blocks_v1.open_card" => wf.blocks_v1_get_open_card(params),
+            "blocks_v1.project_who_checks_get" => wf.blocks_v1_project_who_checks_get(params),
+            "blocks_v1.project_who_checks_set" => wf.blocks_v1_project_who_checks_set(params),
+            _ => Err(tamma_workflows::WorkflowError::invalid(
+                "unknown blocks_v1 method",
+            )),
+        })
+        .await
+        .map_err(|e| RpcError::new(ErrorCode::Internal, format!("blocks_v1 worker failed: {e}")))?
+        .map_err(|e| RpcError::new(e.code, e.message))?;
 
-    // W7: persist Late-No in SQLite FIRST, then cancel any live AI step so no in-flight tick can
-    // read the old state and launch an AI after cancellation.
-    let res = tokio::task::spawn_blocking(move || match method_owned.as_str() {
-        "blocks_v1.start" => wf.blocks_v1_start(params),
-        "blocks_v1.answer" => wf.blocks_v1_answer(params),
-        "blocks_v1.message" => wf.blocks_v1_message(params),
-        "blocks_v1.stop" => wf.blocks_v1_stop(params),
-        "blocks_v1.list" => wf.blocks_v1_list(signed_in_account.as_deref()),
-        "blocks_v1.report" => wf.blocks_v1_report(params),
-        "blocks_v1.late_no" => wf.blocks_v1_late_no(params),
-        "blocks_v1.check_text" => wf.blocks_v1_check_text(params),
-        "blocks_v1.open_card" => wf.blocks_v1_get_open_card(params),
-        "blocks_v1.project_who_checks_get" => wf.blocks_v1_project_who_checks_get(params),
-        "blocks_v1.project_who_checks_set" => wf.blocks_v1_project_who_checks_set(params),
-        _ => Err(tamma_workflows::WorkflowError::invalid(
-            "unknown blocks_v1 method",
-        )),
-    })
-    .await
-    .map_err(|e| RpcError::new(ErrorCode::Internal, format!("blocks_v1 worker failed: {e}")))?
-    .map_err(|e| RpcError::new(e.code, e.message))?;
-
-    if let Some(run_id) = cancel_run_id {
-        // W7 & Z2: for `blocks_v1.stop` always cancel after saving; for `blocks_v1.late_no`
-        // cancel ONLY when the step was directly reverted (`reverted_to_question_with_no`), NEVER
-        // on `held_for_person_decision` because the card offers "Let it finish".
-        let should_cancel = method == "blocks_v1.stop"
-            || matches!(
-                res.get("outcome").and_then(Value::as_str),
+        if let Some(run_id) = cancel_run_id {
+            // W7 & Z2: for `blocks_v1.late_no` cancel ONLY when the step was directly reverted
+            // (`reverted_to_question_with_no`), NEVER on `held_for_person_decision` because the
+            // card offers "Let it finish".
+            if matches!(
+                r.get("outcome").and_then(Value::as_str),
                 Some("reverted_to_question_with_no")
-            );
-        if should_cancel {
-            cancel_active_run_on_all_loops(state, &run_id);
-        }
-    } else if method == "blocks_v1.answer" {
-        // Z2: cancel active AI when the person explicitly chooses "Stop it" on a `late_no` card
-        // or "End the run" on any app card.
-        if matches!(
-            res.get("action").and_then(Value::as_str),
-            Some("stop_it" | "end_the_run")
-        ) {
-            if let Some(run_id) = res.get("run_id").and_then(Value::as_str) {
-                cancel_active_run_on_all_loops(state, run_id);
+            ) {
+                cancel_active_run_on_all_loops(state, &run_id);
+            }
+        } else if method == "blocks_v1.answer" {
+            // Z2: cancel active AI when the person explicitly chooses "Stop it" on a `late_no`
+            // card or "End the run" on any app card.
+            if matches!(
+                r.get("action").and_then(Value::as_str),
+                Some("stop_it" | "end_the_run")
+            ) {
+                if let Some(run_id) = r.get("run_id").and_then(Value::as_str) {
+                    cancel_active_run_on_all_loops(state, run_id);
+                }
             }
         }
-    }
+        r
+    };
 
     // When `piece >= 1` and `spawn_bg` is enabled, wake the shared run loop after person answers,
     // messages (W6), stop, or late-no so the run continues driving automatically.

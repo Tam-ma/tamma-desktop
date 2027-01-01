@@ -308,3 +308,40 @@ async fn z8_list_reports_other_account_runs_without_leaking_cards() {
     );
     assert!(others[0].get("open_card").is_none());
 }
+
+#[tokio::test]
+async fn z10_stop_saves_and_ends_run_through_ipc() {
+    let run_id = "run-z10-stop";
+    let end_called = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let end_srv = std::sync::Arc::clone(&end_called);
+    let frame = BlocksV1TestFrame::new(move |req: &RecordedHttpRequest| {
+        if req.path.ends_with("/runs/end") {
+            end_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (200, json!({ "ended": "cancelled" }))
+        } else {
+            (200, blocks_v1_frame::make_threat_model_block(run_id))
+        }
+    })
+    .await;
+
+    frame.sign_in("acct-z10").await;
+    let _ = frame
+        .start_run(
+            run_id,
+            "threat-model",
+            "wk-z10",
+            json!({}),
+            Some("proj-z10"),
+        )
+        .await
+        .unwrap();
+
+    // Stop through the real IPC dispatcher (`blocks_v1.stop`), then sweep to send `/end`.
+    let stop_res = frame.stop(run_id).await;
+    assert_eq!(stop_res["stopped"], true, "stop must persist: {stop_res}");
+    let _ = frame.sweep().await;
+    assert!(
+        end_called.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "Z10: saved stop must drive /runs/end"
+    );
+}
