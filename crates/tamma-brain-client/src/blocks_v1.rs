@@ -64,6 +64,21 @@ pub type AuthHeadersFuture<'a> =
 /// never ending the run).
 pub trait DynamicRequestAuth: Send + Sync {
     fn auth_headers<'a>(&'a self, method: &'a str, path: &'a str) -> AuthHeadersFuture<'a>;
+    /// Per-send live identity + token fetch in one step (BB9): when `expected_account` is `Some`,
+    /// implementations must read the live signed-in identity, verify it matches `expected_account`,
+    /// and take the token of that exact identity; no identity or mismatch returns `None` (no send).
+    fn auth_headers_for_account<'a>(
+        &'a self,
+        method: &'a str,
+        path: &'a str,
+        _expected_account: Option<&'a str>,
+    ) -> AuthHeadersFuture<'a> {
+        self.auth_headers(method, path)
+    }
+    /// Reads the live signed-in identity directly from the auth store (no remembered cache).
+    fn signed_in_identity(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Optional seat `Bearer` token and per-request `(method, path)`-bound DPoP signer matching the
@@ -1024,6 +1039,19 @@ impl BlocksV1Client {
         self
     }
 
+    /// Returns whether a live `dynamic_auth` provider is attached.
+    pub fn has_dynamic_auth(&self) -> bool {
+        self.auth.dynamic_auth.is_some()
+    }
+
+    /// Reads the live signed-in identity from the attached `dynamic_auth` provider, if any (BB9).
+    pub fn live_signed_in_identity(&self) -> Option<String> {
+        self.auth
+            .dynamic_auth
+            .as_ref()
+            .and_then(|d| d.signed_in_identity())
+    }
+
     /// Applies capability and fresh per-request auth headers (U7). Returns `Err(())` when a
     /// `dynamic_auth` provider is attached and reports that the person is signed out.
     async fn apply_headers(
@@ -1033,6 +1061,7 @@ impl BlocksV1Client {
         path: &str,
         advertise_blocks_v1: bool,
         require_dynamic_auth: bool,
+        expected_seat: Option<&str>,
     ) -> Result<reqwest::RequestBuilder, ()> {
         if advertise_blocks_v1 {
             let caps = with_blocks_v1_capability(self.client_capabilities_header.as_deref());
@@ -1046,7 +1075,10 @@ impl BlocksV1Client {
             }
         }
         if let Some(dyn_auth) = &self.auth.dynamic_auth {
-            match dyn_auth.auth_headers(method, path).await {
+            match dyn_auth
+                .auth_headers_for_account(method, path, expected_seat)
+                .await
+            {
                 Some((bearer, dpop)) => {
                     req = req.header("authorization", format!("Bearer {bearer}"));
                     req = req.header(DPOP_HEADER, dpop);
@@ -1077,6 +1109,7 @@ impl BlocksV1Client {
                 runs_paths::CAPABILITIES,
                 self.supported_piece >= 1,
                 false,
+                None,
             )
             .await
         else {
@@ -1153,6 +1186,7 @@ impl BlocksV1Client {
                 runs_paths::ACTIVE,
                 send_blocks,
                 true,
+                None,
             )
             .await
             .map_err(|()| BrainClientError::Api {
@@ -1243,6 +1277,16 @@ impl BlocksV1Client {
 
     /// Calls `POST /v1/runs/start`.
     pub async fn start_run(&self, req: &RunsStartRequest, was_ever_sent: bool) -> RunsStartOutcome {
+        self.start_run_for_seat(req, was_ever_sent, None).await
+    }
+
+    /// Calls `POST /v1/runs/start`, binding per-request `dynamic_auth` to `expected_seat` (BB9).
+    pub async fn start_run_for_seat(
+        &self,
+        req: &RunsStartRequest,
+        was_ever_sent: bool,
+        expected_seat: Option<&str>,
+    ) -> RunsStartOutcome {
         let url = format!("{}{}", self.base_url, runs_paths::START);
         let Ok(http_req) = self
             .apply_headers(
@@ -1251,6 +1295,7 @@ impl BlocksV1Client {
                 runs_paths::START,
                 self.supported_piece >= 1,
                 true,
+                expected_seat,
             )
             .await
         else {
@@ -1316,6 +1361,7 @@ impl BlocksV1Client {
         path: &str,
         endpoint: Runs200Endpoint,
         body: &T,
+        expected_seat: Option<&str>,
     ) -> RunsCallOutcome {
         let url = format!("{}{}", self.base_url, path);
         let Ok(http_req) = self
@@ -1325,6 +1371,7 @@ impl BlocksV1Client {
                 path,
                 self.supported_piece >= 1,
                 true,
+                expected_seat,
             )
             .await
         else {
@@ -1383,14 +1430,42 @@ impl BlocksV1Client {
 
     /// Calls `POST /v1/runs/report`.
     pub async fn report_block(&self, req: &RunsReportRequest) -> RunsCallOutcome {
-        self.post_run_endpoint(runs_paths::REPORT, Runs200Endpoint::Report, req)
-            .await
+        self.report_block_for_seat(req, None).await
+    }
+
+    /// Calls `POST /v1/runs/report`, binding per-request `dynamic_auth` to `expected_seat` (BB9).
+    pub async fn report_block_for_seat(
+        &self,
+        req: &RunsReportRequest,
+        expected_seat: Option<&str>,
+    ) -> RunsCallOutcome {
+        self.post_run_endpoint(
+            runs_paths::REPORT,
+            Runs200Endpoint::Report,
+            req,
+            expected_seat,
+        )
+        .await
     }
 
     /// Calls `POST /v1/runs/where`.
     pub async fn where_is_run(&self, req: &RunsWhereRequest) -> RunsCallOutcome {
-        self.post_run_endpoint(runs_paths::WHERE, Runs200Endpoint::Where, req)
-            .await
+        self.where_is_run_for_seat(req, None).await
+    }
+
+    /// Calls `POST /v1/runs/where`, binding per-request `dynamic_auth` to `expected_seat` (BB9).
+    pub async fn where_is_run_for_seat(
+        &self,
+        req: &RunsWhereRequest,
+        expected_seat: Option<&str>,
+    ) -> RunsCallOutcome {
+        self.post_run_endpoint(
+            runs_paths::WHERE,
+            Runs200Endpoint::Where,
+            req,
+            expected_seat,
+        )
+        .await
     }
 
     /// Calls `POST /v1/runs/start` through the single checked 200-answer gate
@@ -1402,13 +1477,28 @@ impl BlocksV1Client {
         was_ever_sent: bool,
         local: &mut LocalRunExpectation,
     ) -> std::result::Result<(Runs200Answer, String), RunsStartCheckedErr> {
+        self.start_run_checked_for_seat(req, was_ever_sent, local, None)
+            .await
+    }
+
+    /// Variant of [`Self::start_run_checked`] binding per-request `dynamic_auth` to `expected_seat` (BB9).
+    pub async fn start_run_checked_for_seat(
+        &self,
+        req: &RunsStartRequest,
+        was_ever_sent: bool,
+        local: &mut LocalRunExpectation,
+        expected_seat: Option<&str>,
+    ) -> std::result::Result<(Runs200Answer, String), RunsStartCheckedErr> {
         let mut check_local = local.clone();
         check_local.reported_result = None;
         if let Some(obj) = req.inputs.as_object() {
             check_local.run_inputs = obj.clone();
             check_local.run_input_names = obj.keys().cloned().collect();
         }
-        match self.start_run(req, was_ever_sent).await {
+        match self
+            .start_run_for_seat(req, was_ever_sent, expected_seat)
+            .await
+        {
             RunsStartOutcome::Block(raw_val) => {
                 let raw_fingerprint = raw_server_fingerprint(&raw_val);
                 let parsed = Runs200Answer::Block(raw_val);
@@ -1479,12 +1569,28 @@ impl BlocksV1Client {
     where
         F: FnOnce() -> bool,
     {
+        self.send_report_checked_guarded_for_seat(req, local, None, allow_recovery_where)
+            .await
+    }
+
+    /// Variant of [`Self::send_report_checked_guarded`] binding per-request `dynamic_auth` to
+    /// `expected_seat` (BB9).
+    pub async fn send_report_checked_guarded_for_seat<F>(
+        &self,
+        req: &RunsReportRequest,
+        local: &mut LocalRunExpectation,
+        expected_seat: Option<&str>,
+        allow_recovery_where: F,
+    ) -> CheckedServerOutcome
+    where
+        F: FnOnce() -> bool,
+    {
         let mut check_local = local.clone();
         check_local.reported_result = Some(req.result.clone());
         if let Some(obj) = req.state.as_object() {
             check_local.reported_state = obj.clone();
         }
-        match self.report_block(req).await {
+        match self.report_block_for_seat(req, expected_seat).await {
             RunsCallOutcome::Ok(raw_val) => {
                 let raw_fingerprint = raw_server_fingerprint(&raw_val);
                 let Ok(parsed) = parse_blocks_v1_200_answer(Runs200Endpoint::Report, &raw_val)
@@ -1525,7 +1631,7 @@ impl BlocksV1Client {
                 let where_req = RunsWhereRequest {
                     run_id: req.run_id.clone(),
                 };
-                match self.where_is_run(&where_req).await {
+                match self.where_is_run_for_seat(&where_req, expected_seat).await {
                     RunsCallOutcome::Ok(raw_val) => {
                         Self::validate_and_apply_where_answer(raw_val, local, Some(req), Some(code))
                     }
@@ -1619,7 +1725,20 @@ impl BlocksV1Client {
         local: &mut LocalRunExpectation,
         pending_report: Option<&RunsReportRequest>,
     ) -> CheckedServerOutcome {
-        match self.where_is_run(req).await {
+        self.where_is_run_checked_with_pending_report_for_seat(req, local, pending_report, None)
+            .await
+    }
+
+    /// Variant of [`Self::where_is_run_checked_with_pending_report`] binding per-request
+    /// `dynamic_auth` to `expected_seat` (BB9).
+    pub async fn where_is_run_checked_with_pending_report_for_seat(
+        &self,
+        req: &RunsWhereRequest,
+        local: &mut LocalRunExpectation,
+        pending_report: Option<&RunsReportRequest>,
+        expected_seat: Option<&str>,
+    ) -> CheckedServerOutcome {
+        match self.where_is_run_for_seat(req, expected_seat).await {
             RunsCallOutcome::Ok(raw_val) => {
                 Self::validate_and_apply_where_answer(raw_val, local, pending_report, None)
             }
@@ -1639,7 +1758,16 @@ impl BlocksV1Client {
 
     /// Calls `POST /v1/runs/end`.
     pub async fn end_run(&self, req: &RunsEndRequest) -> RunsCallOutcome {
-        self.post_run_endpoint(runs_paths::END, Runs200Endpoint::End, req)
+        self.end_run_for_seat(req, None).await
+    }
+
+    /// Calls `POST /v1/runs/end`, binding per-request `dynamic_auth` to `expected_seat` (BB9).
+    pub async fn end_run_for_seat(
+        &self,
+        req: &RunsEndRequest,
+        expected_seat: Option<&str>,
+    ) -> RunsCallOutcome {
+        self.post_run_endpoint(runs_paths::END, Runs200Endpoint::End, req, expected_seat)
             .await
     }
 }

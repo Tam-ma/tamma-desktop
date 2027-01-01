@@ -675,6 +675,11 @@ impl BlocksV1RunLoop {
     }
 
     fn current_account_id(&self) -> Option<String> {
+        // BB9: when a live `dynamic_auth` provider is attached, ALWAYS read the live signed-in
+        // identity directly instead of relying on a remembered `active_account_id`.
+        if self.client.has_dynamic_auth() {
+            return self.client.live_signed_in_identity();
+        }
         self.active_account_id
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -691,15 +696,37 @@ impl BlocksV1RunLoop {
         )
     }
 
-    /// Single pre-send ownership check called before every server request (`start`, `where`,
-    /// `report`, `end`) so another account's credentials can never be used on this run (Z5).
-    fn check_account_ownership(&self, run_id: &str) -> Result<(), LoopTickOutcome> {
+    /// Single pre-send ownership + live-identity check called before every server request
+    /// (`start`, `where`, `report`, `end`), returning `(expected_seat, active_account)` so
+    /// per-send `dynamic_auth` verifies live identity and takes that exact identity's token in
+    /// one step without mutating or cloning `self.client` (Z5 & BB9: no identity = no send).
+    fn expected_seat_for_run(
+        &self,
+        run_id: &str,
+    ) -> Result<(Option<String>, Option<String>), LoopTickOutcome> {
+        let owner = self.wf.blocks_v1_load_run_account(run_id).ok().flatten();
+        if self.client.has_dynamic_auth() {
+            let Some(live) = self.client.live_signed_in_identity() else {
+                let reason = "Sign in to Tamma to continue this run".to_owned();
+                self.set_waiting_reason(run_id, Some(reason.clone()));
+                return Err(LoopTickOutcome::RetryLater { reason });
+            };
+            if let Some(ref own) = owner {
+                if own != &live {
+                    let reason = "This run belongs to another account".to_owned();
+                    self.set_waiting_reason(run_id, Some(reason.clone()));
+                    return Err(LoopTickOutcome::RetryLater { reason });
+                }
+            }
+            return Ok((Some(live.clone()), Some(live)));
+        }
         if self.is_owned_by_other_account(run_id) {
             let reason = "This run belongs to another account".to_owned();
             self.set_waiting_reason(run_id, Some(reason.clone()));
             return Err(LoopTickOutcome::RetryLater { reason });
         }
-        Ok(())
+        let active = self.current_account_id();
+        Ok((owner, active))
     }
 
     /// Returns the current transient wait reason (e.g. network / sign-in / 429) for `run_id`, if any (U3).
@@ -746,19 +773,39 @@ impl BlocksV1RunLoop {
         let _ = self
             .wf
             .blocks_v1_mark_broken_form_ended(run_id, computer, flow, version, &reason);
-        if let Err(other_acct) = self.check_account_ownership(run_id) {
-            return other_acct;
-        }
+        let (expected_seat, _) = match self.expected_seat_for_run(run_id) {
+            Ok(c) => c,
+            Err(outcome) => return outcome,
+        };
         match self
             .client
-            .end_run(&RunsEndRequest {
-                run_id: run_id.to_owned(),
-            })
+            .end_run_for_seat(
+                &RunsEndRequest {
+                    run_id: run_id.to_owned(),
+                },
+                expected_seat.as_deref(),
+            )
             .await
         {
             RunsCallOutcome::Ok(_) => {
                 let _ = self.wf.blocks_v1_on_end_accepted(run_id);
                 LoopTickOutcome::Refused { reason }
+            }
+            RunsCallOutcome::Refused { code, .. } => {
+                let cid = self
+                    .wf
+                    .blocks_v1_record_end_refused_card(
+                        run_id,
+                        computer,
+                        flow,
+                        version,
+                        &format!(
+                            "The server refused to end this run ({code}). The server may not know the run ended here."
+                        ),
+                        None,
+                    )
+                    .ok();
+                LoopTickOutcome::WaitingForCard { card_id: cid }
             }
             other => {
                 let wait = format!("ending broken-form run deferred: {other:?}");
@@ -818,34 +865,35 @@ impl BlocksV1RunLoop {
         let lock = self.run_lock(&req.run_id);
         let _guard = lock.lock().await;
 
-        // Z5: check ownership before recording or sending `/runs/start`.
-        if let Err(other_acct) = self.check_account_ownership(&req.run_id) {
-            return Ok(other_acct);
-        }
+        // Z5, BB9 & BB10: capture the live signed-in identity ONCE with the bound seat and use
+        // that exact identity for `save_run_account` and `record_start_sent_with_request_for_account`
+        // so a concurrent account switch can never bind the start to a different account.
+        let (expected_seat, active_acc) = match self.expected_seat_for_run(&req.run_id) {
+            Ok(c) => c,
+            Err(outcome) => return Ok(outcome),
+        };
         let was_ever_sent = self
             .wf
             .blocks_v1_was_start_ever_sent(&req.run_id)
             .map_err(|e| e.message)?;
         let req_json =
             serde_json::to_string(req).map_err(|e| format!("serialize start request: {e}"))?;
-        if let Some(acc) = self.current_account_id() {
-            let _ = self.wf.blocks_v1_save_run_account(&req.run_id, &acc);
-        }
-        if let Err(other_acct) = self.check_account_ownership(&req.run_id) {
-            return Ok(other_acct);
+        if let Some(ref acc) = active_acc {
+            let _ = self.wf.blocks_v1_save_run_account(&req.run_id, acc);
         }
         let effective_run_id = self
             .wf
-            .blocks_v1_record_start_sent_with_request(
+            .blocks_v1_record_start_sent_with_request_for_account(
                 work_key,
                 &req.flow,
+                active_acc.as_deref(),
                 &req.run_id,
                 Some(&req_json),
             )
             .map_err(|e| e.message)?;
         if effective_run_id != req.run_id {
             return Ok(LoopTickOutcome::RetryLater {
-                reason: format!("start already pending for run `{effective_run_id}`"),
+                reason: "An unresolved start already exists for this work and flow".to_owned(),
             });
         }
 
@@ -857,7 +905,7 @@ impl BlocksV1RunLoop {
 
         match self
             .client
-            .start_run_checked(req, was_ever_sent, &mut local)
+            .start_run_checked_for_seat(req, was_ever_sent, &mut local, expected_seat.as_deref())
             .await
         {
             Ok((Runs200Answer::Block(wire), fp)) => {
@@ -1018,6 +1066,93 @@ impl BlocksV1RunLoop {
         let lock = self.run_lock(run_id);
         let _guard = lock.lock().await;
 
+        // BB6 & BB11: with a saved Stop (`OutboundAction::SendEnd`), send `/end` BEFORE `/where`
+        // (and even if no expectation/block was saved, e.g. broken form at start) so no mismatch
+        // card ever opens in between.
+        let initial_move = self
+            .wf
+            .blocks_v1_load_move_state(run_id)
+            .map_err(|e| e.message)?;
+        let initial_outbound = one_move::next_outbound_action(&initial_move);
+        if matches!(initial_outbound, OutboundAction::SendEnd) {
+            // If an unanswered `run_refused` card is already open (server previously refused
+            // `/end`), wait for the person's explicit `"End the run"` click on that card (BB5).
+            if let Some(open_cid) = self
+                .wf
+                .blocks_v1_unanswered_open_card_id(run_id)
+                .map_err(|e| e.message)?
+            {
+                if let Ok(card_val) = self
+                    .wf
+                    .blocks_v1_get_open_card(serde_json::json!({ "run_id": run_id }))
+                {
+                    if card_val.pointer("/card/card_kind").and_then(Value::as_str)
+                        == Some("run_refused")
+                    {
+                        return Ok(LoopTickOutcome::WaitingForCard {
+                            card_id: Some(open_cid),
+                        });
+                    }
+                }
+            }
+            let (expected_seat, _) = match self.expected_seat_for_run(run_id) {
+                Ok(c) => c,
+                Err(outcome) => return Ok(outcome),
+            };
+            let end_req = RunsEndRequest {
+                run_id: run_id.to_owned(),
+            };
+            match self
+                .client
+                .end_run_for_seat(&end_req, expected_seat.as_deref())
+                .await
+            {
+                RunsCallOutcome::Ok(v) => {
+                    self.wf
+                        .blocks_v1_on_end_accepted(run_id)
+                        .map_err(|e| e.message)?;
+                    let ended = v
+                        .get("ended")
+                        .and_then(Value::as_str)
+                        .unwrap_or("cancelled")
+                        .to_owned();
+                    return Ok(LoopTickOutcome::RunEnded { ended });
+                }
+                RunsCallOutcome::Refused { code, .. } => {
+                    // BB5: if `/end` is refused, NEVER silently mark the run ended locally;
+                    // open an end-refused card saying the server may not know so the person can
+                    // choose `"End the run"`.
+                    let exp_opt = self.wf.blocks_v1_load_expectation(run_id).ok().flatten();
+                    let comp = exp_opt
+                        .as_ref()
+                        .map(|e| e.computer.as_str())
+                        .unwrap_or("desktop");
+                    let fl = exp_opt.as_ref().map(|e| e.flow.as_str()).unwrap_or("");
+                    let ver = exp_opt.as_ref().map(|e| e.version.as_str()).unwrap_or("");
+                    let blk_json = exp_opt.as_ref().and_then(|e| e.current_block_json.clone());
+                    let cid = self
+                        .wf
+                        .blocks_v1_record_end_refused_card(
+                            run_id,
+                            comp,
+                            fl,
+                            ver,
+                            &format!(
+                                "The server refused to end this run ({code}). The server may not know the run ended here."
+                            ),
+                            blk_json,
+                        )
+                        .map_err(|e| e.message)?;
+                    return Ok(LoopTickOutcome::WaitingForCard { card_id: Some(cid) });
+                }
+                other => {
+                    return Ok(LoopTickOutcome::RetryLater {
+                        reason: format!("end_run deferred: {other:?}"),
+                    });
+                }
+            }
+        }
+
         let mut persisted_exp = self
             .wf
             .blocks_v1_load_expectation(run_id)
@@ -1028,11 +1163,6 @@ impl BlocksV1RunLoop {
         // X1, X2, Z3 & Z6: check the open-card waiting gate BEFORE `/where` so an unanswered
         // mismatch/refusal/question card is never replaced at every sweep, while `SendEnd` and
         // `SendStoppedReport` always proceed.
-        let initial_move = self
-            .wf
-            .blocks_v1_load_move_state(run_id)
-            .map_err(|e| e.message)?;
-        let initial_outbound = one_move::next_outbound_action(&initial_move);
         if !matches!(
             initial_outbound,
             OutboundAction::SendEnd | OutboundAction::SendStoppedReport
@@ -1053,9 +1183,10 @@ impl BlocksV1RunLoop {
         // passing any saved pending report so counter resets from an already-accepted report are
         // validated and applied identically to 409 recovery (U5).
         if !self.is_where_checked(run_id) && !self.faults.skip_where_check_after_restart {
-            if let Err(other_acct) = self.check_account_ownership(run_id) {
-                return Ok(other_acct);
-            }
+            let (expected_seat, _) = match self.expected_seat_for_run(run_id) {
+                Ok(c) => c,
+                Err(outcome) => return Ok(outcome),
+            };
             let where_req = RunsWhereRequest {
                 run_id: run_id.to_owned(),
             };
@@ -1069,10 +1200,11 @@ impl BlocksV1RunLoop {
                 .and_then(|raw| serde_json::from_str::<RunsReportRequest>(raw).ok());
             match self
                 .client
-                .where_is_run_checked_with_pending_report(
+                .where_is_run_checked_with_pending_report_for_seat(
                     &where_req,
                     &mut local,
                     pending_report_req.as_ref(),
+                    expected_seat.as_deref(),
                 )
                 .await
             {
@@ -1241,13 +1373,18 @@ impl BlocksV1RunLoop {
 
         match outbound {
             OutboundAction::SendEnd => {
-                if let Err(other_acct) = self.check_account_ownership(run_id) {
-                    return Ok(other_acct);
-                }
+                let (expected_seat, _) = match self.expected_seat_for_run(run_id) {
+                    Ok(c) => c,
+                    Err(outcome) => return Ok(outcome),
+                };
                 let end_req = RunsEndRequest {
                     run_id: run_id.to_owned(),
                 };
-                match self.client.end_run(&end_req).await {
+                match self
+                    .client
+                    .end_run_for_seat(&end_req, expected_seat.as_deref())
+                    .await
+                {
                     RunsCallOutcome::Ok(v) => {
                         self.wf
                             .blocks_v1_on_end_accepted(run_id)
@@ -1258,6 +1395,22 @@ impl BlocksV1RunLoop {
                             .unwrap_or("cancelled")
                             .to_owned();
                         return Ok(LoopTickOutcome::RunEnded { ended });
+                    }
+                    RunsCallOutcome::Refused { code, .. } => {
+                        let cid = self
+                            .wf
+                            .blocks_v1_record_end_refused_card(
+                                run_id,
+                                &persisted_exp.computer,
+                                &persisted_exp.flow,
+                                &persisted_exp.version,
+                                &format!(
+                                    "The server refused to end this run ({code}). The server may not know the run ended here."
+                                ),
+                                persisted_exp.current_block_json.clone(),
+                            )
+                            .map_err(|e| e.message)?;
+                        return Ok(LoopTickOutcome::WaitingForCard { card_id: Some(cid) });
                     }
                     other => {
                         return Ok(LoopTickOutcome::RetryLater {
@@ -1272,10 +1425,10 @@ impl BlocksV1RunLoop {
                 }
             }
             OutboundAction::SendSavedReport(_) | OutboundAction::SendStoppedReport => {
-                if let Err(other_acct) = self.check_account_ownership(run_id) {
-                    return Ok(other_acct);
-                }
-                let is_stopped_report = matches!(outbound, OutboundAction::SendStoppedReport);
+                let (expected_seat, _) = match self.expected_seat_for_run(run_id) {
+                    Ok(c) => c,
+                    Err(outcome) => return Ok(outcome),
+                };
                 let block_id = persisted_exp
                     .current_block_json
                     .as_deref()
@@ -1296,11 +1449,18 @@ impl BlocksV1RunLoop {
                 };
                 let report_req: RunsReportRequest = serde_json::from_str(&report_json)
                     .map_err(|e| format!("corrupt saved report JSON: {e}"))?;
+                // BB5: check the actual report payload sent over the wire (`report_req.result`),
+                // not the outbound variant, so a refused non-`stopped` report after "Stop it"
+                // sends the newly rewritten `stopped` report next instead of skipping straight to `/end`.
+                let is_stopped_report = report_req.result == "stopped";
                 match self
                     .client
-                    .send_report_checked_guarded(&report_req, &mut local, || {
-                        !self.is_owned_by_other_account(run_id)
-                    })
+                    .send_report_checked_guarded_for_seat(
+                        &report_req,
+                        &mut local,
+                        expected_seat.as_deref(),
+                        || !self.is_owned_by_other_account(run_id),
+                    )
                     .await
                 {
                     CheckedServerOutcome::Accepted {
@@ -1430,19 +1590,77 @@ impl BlocksV1RunLoop {
                         self.wf
                             .blocks_v1_on_report_clearly_refused(run_id)
                             .map_err(|e| e.message)?;
-                        // Z3: when sending a `SendStoppedReport` after Late-No "Stop it", NEVER
-                        // open a `run_refused` card (whose buttons would return `run_not_open`);
-                        // end the run cleanly instead.
-                        if is_stopped_report
-                            || move_st.late_no_stop_pressed
-                            || move_st.stopped_by_person
-                        {
-                            self.wf
-                                .blocks_v1_on_end_accepted(run_id)
-                                .map_err(|e| e.message)?;
-                            return Ok(LoopTickOutcome::RunEnded {
-                                ended: "stopped".to_owned(),
+                        let move_after_refusal = self
+                            .wf
+                            .blocks_v1_load_move_state(run_id)
+                            .map_err(|e| e.message)?;
+                        // BB5: when a non-`stopped` report is refused after Late-No "Stop it"
+                        // (so `on_report_clearly_refused` prepared `result: "stopped"`), do NOT
+                        // mark the run ended locally yet — let the next tick send `stopped`!
+                        if !is_stopped_report && move_after_refusal.late_no_stop_pressed {
+                            return Ok(LoopTickOutcome::ReportSaved {
+                                result: "stopped".to_owned(),
                             });
+                        }
+                        // BB5: when the `stopped` report itself is refused, fall back to
+                        // `POST /v1/runs/end`; mark ended locally ONLY after an answer, or on
+                        // the person's explicit `"End the run"` click on a card that says the
+                        // server may not know it.
+                        if is_stopped_report || move_after_refusal.stopped_by_person {
+                            let _ = self
+                                .wf
+                                .blocks_v1_stop(serde_json::json!({ "run_id": run_id }));
+                            let (end_seat, _) = match self.expected_seat_for_run(run_id) {
+                                Ok(c) => c,
+                                Err(outcome) => return Ok(outcome),
+                            };
+                            match self
+                                .client
+                                .end_run_for_seat(
+                                    &RunsEndRequest {
+                                        run_id: run_id.to_owned(),
+                                    },
+                                    end_seat.as_deref(),
+                                )
+                                .await
+                            {
+                                RunsCallOutcome::Ok(v) => {
+                                    self.wf
+                                        .blocks_v1_on_end_accepted(run_id)
+                                        .map_err(|e| e.message)?;
+                                    let ended = v
+                                        .get("ended")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("stopped")
+                                        .to_owned();
+                                    return Ok(LoopTickOutcome::RunEnded { ended });
+                                }
+                                RunsCallOutcome::Refused { code: end_code, .. } => {
+                                    let cid = self
+                                        .wf
+                                        .blocks_v1_record_end_refused_card(
+                                            run_id,
+                                            &persisted_exp.computer,
+                                            &persisted_exp.flow,
+                                            &persisted_exp.version,
+                                            &format!(
+                                                "The server refused to end this run ({end_code}). The server may not know the run ended here."
+                                            ),
+                                            persisted_exp.current_block_json.clone(),
+                                        )
+                                        .map_err(|e| e.message)?;
+                                    return Ok(LoopTickOutcome::WaitingForCard {
+                                        card_id: Some(cid),
+                                    });
+                                }
+                                other => {
+                                    return Ok(LoopTickOutcome::RetryLater {
+                                        reason: format!(
+                                            "end_run deferred after stopped refusal: {other:?}"
+                                        ),
+                                    });
+                                }
+                            }
                         }
                         let _ = self.wf.blocks_v1_record_refusal_card(
                             run_id,
@@ -1986,6 +2204,24 @@ impl BlocksV1RunLoop {
         };
         for run_id in open_ids {
             if self.is_owned_by_other_account(&run_id) {
+                continue;
+            }
+            // BB7: runs without a saved block (and not stopped) belong to `retry_pending_starts`
+            // so a start mismatch answered with `"Look again"` is retried there instead of
+            // failing `tick_run` on missing expectation/block.
+            let has_block = self
+                .wf
+                .blocks_v1_load_expectation(&run_id)
+                .ok()
+                .flatten()
+                .and_then(|e| e.current_block_json)
+                .is_some();
+            let is_stopped = self
+                .wf
+                .blocks_v1_load_move_state(&run_id)
+                .map(|m| m.stopped_by_person)
+                .unwrap_or(false);
+            if !has_block && !is_stopped {
                 continue;
             }
             let mut port = make_port(&run_id);

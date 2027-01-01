@@ -136,4 +136,31 @@ describe("blocks.v1 window list projection (CC8)", () => {
     expect(waitItem.card.kind).toBe("waiting_for_provider");
     expect(waitItem.card.statusLine).toContain("signed out");
   });
+
+  it("renders draft_message in the window after a run ends (BB8)", async () => {
+    const callSpy = vi.spyOn(daemon, "call");
+    callSpy.mockResolvedValueOnce({
+      runs: [
+        {
+          run_id: "run-ended-draft-1",
+          local_state: "ended",
+          display_status: "Ended",
+          updated_at: "2027-01-01T12:05:00Z",
+          project_id: "proj-a",
+          open_card: null,
+          waiting_reason: null,
+          draft_message: "First follow-up\n\nSecond follow-up",
+          last_answer: { has_last_answer: false, run_ended: true, effect: "default" },
+        },
+      ],
+    });
+
+    await blocksV1Cards.refresh();
+    const items = blocksV1Cards.inProject("proj-a");
+    expect(items).toHaveLength(1);
+    const draftItem = items[0]!;
+    expect(draftItem.runId).toBe("run-ended-draft-1");
+    expect(draftItem.card.statusLine).toContain("First follow-up");
+    expect(draftItem.card.statusLine).toContain("Second follow-up");
+  });
 });

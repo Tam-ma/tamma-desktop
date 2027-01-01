@@ -157,7 +157,15 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             pending_message TEXT,
             draft_message TEXT,
             updated_at TEXT NOT NULL
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_report_messages (
+            msg_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            text TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_blocks_v1_report_messages_run
+            ON blocks_v1_report_messages (run_id, created_at);",
     )?;
     let mut cols = std::collections::HashSet::new();
     {
@@ -409,129 +417,123 @@ pub fn on_report_clearly_refused(
     now: &str,
 ) -> Result<RunMoveState> {
     with_immediate_tx(conn, run_id, |tx| {
-        let mut st = load_state(tx, run_id)?;
-        st.report_in_flight = false;
-        if !st.report_had_uncertain_send {
-            st.begun = BegunState::NotBegun;
-            st.report_may_be_out_block = None;
-        }
-        if st.late_no_stop_pressed {
-            // Ensure the pending report never retains the old non-`stopped` result or state
-            // after refusal (`stopped` reports always carry `"state": {}`).
-            if let Some(raw) = st.pending_report.as_deref() {
-                if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
-                    if let Some(obj) = parsed.as_object_mut() {
-                        obj.insert("result".into(), serde_json::Value::String("stopped".into()));
-                        obj.insert(
-                            "state".into(),
-                            serde_json::Value::Object(serde_json::Map::new()),
-                        );
-                        st.pending_report = Some(parsed.to_string());
-                    }
+        on_report_clearly_refused_in_tx(tx, run_id, now)
+    })
+}
+
+/// Transaction-scoped core of [`on_report_clearly_refused`] so callers can also promote queued
+/// report-time messages in the SAME `IMMEDIATE` transaction (BB8).
+pub fn on_report_clearly_refused_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    now: &str,
+) -> Result<RunMoveState> {
+    let mut st = load_state(tx, run_id)?;
+    st.report_in_flight = false;
+    if !st.report_had_uncertain_send {
+        st.begun = BegunState::NotBegun;
+        st.report_may_be_out_block = None;
+    }
+    if st.late_no_stop_pressed {
+        // Ensure the pending report never retains the old non-`stopped` result or state
+        // after refusal (`stopped` reports always carry `"state": {}`).
+        if let Some(raw) = st.pending_report.as_deref() {
+            if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+                if let Some(obj) = parsed.as_object_mut() {
+                    obj.insert("result".into(), serde_json::Value::String("stopped".into()));
+                    obj.insert(
+                        "state".into(),
+                        serde_json::Value::Object(serde_json::Map::new()),
+                    );
+                    st.pending_report = Some(parsed.to_string());
                 }
             }
         }
-        save_state(tx, &st, now)?;
+    }
+    save_state(tx, &st, now)?;
 
-        // R6: if `!report_had_uncertain_send` and a `late_no` card is open for the SAME block,
-        // rewrite that card in the same transaction so the window immediately reflects that the
-        // report was refused and "Stop it" goes back to the question (not end the run).
-        if !st.report_had_uncertain_send {
-            let has_cards_table: bool = tx
-                .query_row(
-                    "SELECT COUNT(*) > 0 FROM sqlite_master
+    // R6: if `!report_had_uncertain_send` and a `late_no` card is open for the SAME block,
+    // rewrite that card in the same transaction so the window immediately reflects that the
+    // report was refused and "Stop it" goes back to the question (not end the run).
+    if !st.report_had_uncertain_send {
+        let has_cards_table: bool = tx
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master
                      WHERE type = 'table' AND name = 'blocks_v1_open_cards'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if has_cards_table {
-                let open_late_no: Option<(String, String, String)> = tx
-                    .query_row(
-                        "SELECT card_id, card_display_json, buttons_json
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if has_cards_table {
+            let open_late_no: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT card_id, card_display_json, buttons_json
                          FROM blocks_v1_open_cards
                          WHERE run_id = ?1 AND card_kind = 'late_no' AND answered = 0
                          ORDER BY created_at DESC, rowid DESC
                          LIMIT 1",
-                        params![run_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()?;
-                if let Some((card_id, disp_raw, btns_raw)) = open_late_no {
-                    let mut disp_val = serde_json::from_str::<serde_json::Value>(&disp_raw)
-                        .unwrap_or_else(|_| serde_json::json!({}));
-                    let target_block: i64 = disp_val
-                        .get("target_card_id")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|tid| {
-                            tx.query_row(
-                                "SELECT block_number FROM blocks_v1_open_cards WHERE card_id = ?1",
-                                params![tid],
-                                |r| r.get(0),
-                            )
-                            .optional()
-                            .ok()
-                            .flatten()
-                        })
-                        .unwrap_or(0);
-                    let has_driver_table: bool = tx
-                        .query_row(
-                            "SELECT COUNT(*) > 0 FROM sqlite_master
-                             WHERE type = 'table' AND name = 'blocks_v1_driver_state'",
-                            [],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(false);
-                    let current_block: i64 = if has_driver_table {
+                    params![run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((card_id, disp_raw, btns_raw)) = open_late_no {
+                let mut disp_val = serde_json::from_str::<serde_json::Value>(&disp_raw)
+                    .unwrap_or_else(|_| serde_json::json!({}));
+                let target_block: i64 = disp_val
+                    .get("target_card_id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|tid| {
                         tx.query_row(
-                            "SELECT block_number FROM blocks_v1_driver_state WHERE run_id = ?1",
-                            params![run_id],
+                            "SELECT block_number FROM blocks_v1_open_cards WHERE card_id = ?1",
+                            params![tid],
                             |r| r.get(0),
                         )
-                        .optional()?
-                        .unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let in_earlier_block = target_block > 0 && current_block > target_block;
-                    if !in_earlier_block {
-                        if let Some(obj) = disp_val.as_object_mut() {
-                            obj.insert("report_may_be_out".into(), serde_json::Value::Bool(false));
-                            obj.insert(
-                                "question".into(),
-                                serde_json::Value::String(
-                                    "The server did not take the report. What do you want to do?"
-                                        .into(),
-                                ),
-                            );
-                            obj.insert(
+                        .optional()
+                        .ok()
+                        .flatten()
+                    })
+                    .unwrap_or(0);
+                let has_driver_table: bool = tx
+                    .query_row(
+                        "SELECT COUNT(*) > 0 FROM sqlite_master
+                             WHERE type = 'table' AND name = 'blocks_v1_driver_state'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                let current_block: i64 = if has_driver_table {
+                    tx.query_row(
+                        "SELECT block_number FROM blocks_v1_driver_state WHERE run_id = ?1",
+                        params![run_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                let in_earlier_block = target_block > 0 && current_block > target_block;
+                if !in_earlier_block {
+                    if let Some(obj) = disp_val.as_object_mut() {
+                        obj.insert("report_may_be_out".into(), serde_json::Value::Bool(false));
+                        obj.insert(
+                            "question".into(),
+                            serde_json::Value::String(
+                                "The server did not take the report. What do you want to do?"
+                                    .into(),
+                            ),
+                        );
+                        obj.insert(
                                 "status_line".into(),
                                 serde_json::Value::String(
                                     "The server did not take the report. Stop it goes back to the question with No."
                                         .into(),
                                 ),
                             );
-                            if let Some(arr) = obj
-                                .get_mut("buttons")
-                                .and_then(serde_json::Value::as_array_mut)
-                            {
-                                for btn in arr {
-                                    if btn.get("id").and_then(serde_json::Value::as_str)
-                                        == Some("stop_it")
-                                    {
-                                        if let Some(bobj) = btn.as_object_mut() {
-                                            bobj.insert(
-                                                "label".into(),
-                                                serde_json::Value::String("Stop it".into()),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let mut btns_val = serde_json::from_str::<serde_json::Value>(&btns_raw)
-                            .unwrap_or_else(|_| serde_json::json!([]));
-                        if let Some(arr) = btns_val.as_array_mut() {
+                        if let Some(arr) = obj
+                            .get_mut("buttons")
+                            .and_then(serde_json::Value::as_array_mut)
+                        {
                             for btn in arr {
                                 if btn.get("id").and_then(serde_json::Value::as_str)
                                     == Some("stop_it")
@@ -545,19 +547,34 @@ pub fn on_report_clearly_refused(
                                 }
                             }
                         }
-                        tx.execute(
-                            "UPDATE blocks_v1_open_cards
+                    }
+                    let mut btns_val = serde_json::from_str::<serde_json::Value>(&btns_raw)
+                        .unwrap_or_else(|_| serde_json::json!([]));
+                    if let Some(arr) = btns_val.as_array_mut() {
+                        for btn in arr {
+                            if btn.get("id").and_then(serde_json::Value::as_str) == Some("stop_it")
+                            {
+                                if let Some(bobj) = btn.as_object_mut() {
+                                    bobj.insert(
+                                        "label".into(),
+                                        serde_json::Value::String("Stop it".into()),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    tx.execute(
+                        "UPDATE blocks_v1_open_cards
                              SET card_display_json = ?2, buttons_json = ?3
                              WHERE card_id = ?1",
-                            params![card_id, disp_val.to_string(), btns_val.to_string()],
-                        )?;
-                    }
+                        params![card_id, disp_val.to_string(), btns_val.to_string()],
+                    )?;
                 }
             }
         }
+    }
 
-        Ok(st)
-    })
+    Ok(st)
 }
 
 /// Records that a report send attempt ended without a clear answer (network drop / 502 / timeout)
@@ -575,8 +592,10 @@ pub fn mark_report_uncertain_send(
     })
 }
 
-/// Records a message arriving while a report is in flight; when the server answers, call
-/// [`resolve_message_after_report`].
+/// Appends a message arriving while a report is in flight to `blocks_v1_report_messages` (BB8:
+/// a list, never overwriting an earlier queued message). When the report ends (accepted, refused,
+/// 401/403/426, late-no, or `where`), call [`drain_report_messages_in_tx`] inside the same
+/// transaction.
 pub fn record_message_during_report(
     conn: &mut Connection,
     run_id: &str,
@@ -585,10 +604,76 @@ pub fn record_message_during_report(
 ) -> Result<RunMoveState> {
     with_immediate_tx(conn, run_id, |tx| {
         let mut st = load_state(tx, run_id)?;
+        let msg_id = format!("rmsg:{run_id}:{}", uuid::Uuid::new_v4());
+        tx.execute(
+            "INSERT INTO blocks_v1_report_messages (msg_id, run_id, text, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![msg_id, run_id, message, now],
+        )?;
         st.pending_message = Some(message.to_owned());
         save_state(tx, &st, now)?;
         Ok(st)
     })
+}
+
+/// Atomically drains all queued report-time messages for `run_id` inside an existing `IMMEDIATE`
+/// transaction (BB8):
+/// - If `run_ended == true`, appends them to `st.draft_message` (never auto-starts a new run)
+///   and returns `Ok(Vec::new())`.
+/// - If `run_ended == false`, returns every queued `(msg_id, text)` in arrival order so the
+///   caller records each one as an open wish inside the SAME transaction.
+pub fn drain_report_messages_in_tx(
+    tx: &Connection,
+    st: &mut RunMoveState,
+    run_ended: bool,
+) -> Result<Vec<(String, String)>> {
+    let has_table: bool = tx
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master
+             WHERE type = 'table' AND name = 'blocks_v1_report_messages'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let mut messages: Vec<(String, String)> = if has_table {
+        let mut stmt = tx.prepare(
+            "SELECT msg_id, text FROM blocks_v1_report_messages
+             WHERE run_id = ?1
+             ORDER BY rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![&st.run_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.execute(
+            "DELETE FROM blocks_v1_report_messages WHERE run_id = ?1",
+            params![&st.run_id],
+        )?;
+        rows
+    } else {
+        Vec::new()
+    };
+    if let Some(legacy) = st.pending_message.take() {
+        if messages.is_empty() && !legacy.trim().is_empty() {
+            messages.push((format!("rmsg:{}:legacy", st.run_id), legacy));
+        }
+    }
+    if run_ended {
+        if !messages.is_empty() {
+            let joined: String = messages
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            st.draft_message = Some(match st.draft_message.take() {
+                Some(prev) if !prev.trim().is_empty() => format!("{prev}\n\n{joined}"),
+                _ => joined,
+            });
+        }
+        return Ok(Vec::new());
+    }
+    Ok(messages)
 }
 
 /// Resolves a message that arrived while a report was in flight:
