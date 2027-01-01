@@ -122,17 +122,31 @@ fn validate_start_str_no_paths_or_secrets(
             {
                 return false;
             }
-            // Unix absolute path (e.g. `/srv/private/repo`, `/tmp/project`, `/home/user/repo`).
-            let is_unix_abs = t.starts_with('/') && t[1..].contains('/');
-            // Windows UNC path (e.g. `\\server\share\repo`).
-            let is_unc = t.starts_with("\\\\") && t[2..].contains('\\');
-            // Windows drive path at token start (e.g. `C:\repo` or `D:/repo`), never matching `https://`.
-            let b = t.as_bytes();
-            let is_win_drive = b.len() >= 3
-                && b[0].is_ascii_alphabetic()
-                && b[1] == b':'
-                && matches!(b[2], b'\\' | b'/');
-            is_unix_abs || is_unc || is_win_drive
+            // Check the token itself AND any non-URL `prefix:<rest>` suffix (e.g.
+            // `path:/srv/private/repo` or `dir:C:\repo`).
+            let check_candidate = |c: &str| -> bool {
+                // Unix absolute path (single-component `/repo` or multi-component `/srv/private/repo`).
+                let is_unix_abs = c.starts_with('/')
+                    && c.len() > 1
+                    && (c.as_bytes()[1].is_ascii_alphanumeric()
+                        || matches!(c.as_bytes()[1], b'.' | b'_' | b'-'));
+                // Windows UNC path (e.g. `\\server\share\repo`).
+                let is_unc = c.starts_with("\\\\") && c[2..].contains('\\');
+                // Windows drive path at candidate start (e.g. `C:\repo` or `D:/repo`).
+                let b = c.as_bytes();
+                let is_win_drive = b.len() >= 3
+                    && b[0].is_ascii_alphabetic()
+                    && b[1] == b':'
+                    && matches!(b[2], b'\\' | b'/');
+                is_unix_abs || is_unc || is_win_drive
+            };
+            if check_candidate(t) {
+                return true;
+            }
+            if let Some((_, rest)) = t.split_once(':') {
+                return check_candidate(rest);
+            }
+            false
         });
     if has_local_path {
         return Err("Flow inputs may not contain a local filesystem path.".to_owned());
