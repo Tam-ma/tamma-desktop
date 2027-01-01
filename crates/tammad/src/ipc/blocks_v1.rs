@@ -87,7 +87,9 @@ impl DynamicRequestAuth for BrainDynamicAuth {
 }
 
 /// Validates a single string (value or object key) in `inputs` so no local filesystem paths
-/// (leading or embedded) and no configured private values can ever be sent to the server (Y12).
+/// (Unix absolute, Windows drive, or UNC — leading or embedded) and no configured private values
+/// can ever be sent to the server, while allowing normal URLs (`https://...`) and relative names
+/// (Y12).
 fn validate_start_str_no_paths_or_secrets(
     s: &str,
     run_folder: Option<&str>,
@@ -98,23 +100,41 @@ fn validate_start_str_no_paths_or_secrets(
             return Err("Flow inputs may not contain the local project folder path.".to_owned());
         }
     }
-    let has_unix_abs_path = [
-        "/Users/",
-        "/home/",
-        "/Volumes/",
-        "/private/var/",
-        "/tmp/",
-        "/var/",
-        "/etc/",
-        "/opt/",
-    ]
-    .iter()
-    .any(|prefix| s.contains(prefix));
-    let bytes = s.as_bytes();
-    let has_windows_drive_path = bytes
-        .windows(3)
-        .any(|w| w[0].is_ascii_alphabetic() && w[1] == b':' && matches!(w[2], b'\\' | b'/'));
-    if has_unix_abs_path || has_windows_drive_path {
+    let has_local_path = s
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '=' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
+                )
+        })
+        .any(|tok| {
+            let t = tok.trim();
+            if t.is_empty() {
+                return false;
+            }
+            let lower = t.to_ascii_lowercase();
+            if lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("mailto:")
+                || lower.starts_with("git://")
+                || lower.starts_with("ssh://")
+            {
+                return false;
+            }
+            // Unix absolute path (e.g. `/srv/private/repo`, `/tmp/project`, `/home/user/repo`).
+            let is_unix_abs = t.starts_with('/') && t[1..].contains('/');
+            // Windows UNC path (e.g. `\\server\share\repo`).
+            let is_unc = t.starts_with("\\\\") && t[2..].contains('\\');
+            // Windows drive path at token start (e.g. `C:\repo` or `D:/repo`), never matching `https://`.
+            let b = t.as_bytes();
+            let is_win_drive = b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'\\' | b'/');
+            is_unix_abs || is_unc || is_win_drive
+        });
+    if has_local_path {
         return Err("Flow inputs may not contain a local filesystem path.".to_owned());
     }
     for pv in private_values {
