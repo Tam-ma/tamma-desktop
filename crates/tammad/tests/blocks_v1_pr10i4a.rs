@@ -413,6 +413,37 @@ async fn single_account_with_second_model_checks_automatically_in_fresh_start() 
         &standin,
         vec!["claude-opus-4-6".to_owned(), "claude-sonnet-4-6".to_owned()],
     );
+    // CC5: explicitly rank both models for `developer` and `reviewer` (no unranked model fallback).
+    let opus_entry = ChainEntry {
+        instance_id: "acct-two-models".to_owned(),
+        model: "claude-opus-4-6".to_owned(),
+        tier: None,
+        allow_roles: Vec::new(),
+        deny_roles: Vec::new(),
+    };
+    let sonnet_entry = ChainEntry {
+        instance_id: "acct-two-models".to_owned(),
+        model: "claude-sonnet-4-6".to_owned(),
+        tier: None,
+        allow_roles: Vec::new(),
+        deny_roles: Vec::new(),
+    };
+    hub.set_roles(RolesSetSpec {
+        roles: vec![
+            RoleRanking {
+                role: "developer".to_owned(),
+                entries: vec![opus_entry.clone()],
+                rules: None,
+            },
+            RoleRanking {
+                role: "reviewer".to_owned(),
+                entries: vec![opus_entry, sonnet_entry],
+                rules: None,
+            },
+        ],
+        expected_revision: None,
+    })
+    .unwrap();
 
     let run_id = "run-10i4a-two-models";
     {

@@ -354,7 +354,6 @@ pub fn resolve_app_card_action(card_kind: &str, button_id: &str) -> Option<AppCa
         ("before_ai_start", "try_again") => Some(AppCardAction::TryAgain),
         ("before_ai_start", "choose_another_ai") => Some(AppCardAction::ChooseAnotherAi),
         ("before_ai_start", "end_the_run") => Some(AppCardAction::EndTheRun),
-        ("who_checks", "choose_another_ai") => Some(AppCardAction::ChooseAnotherAi),
         ("who_checks", "same_model_fresh") => Some(AppCardAction::UseSameModelFresh),
         ("who_checks", "let_same_ai_check") => Some(AppCardAction::LetSameAiCheck),
         ("who_checks", "i_check_myself") => Some(AppCardAction::ICheckMyself),
@@ -2210,9 +2209,12 @@ pub fn persist_app_card_for_outcome(
                 project_id,
                 subject_version_key,
             }) => {
+                // CC9: CONTRACT 4 choices ("Let the same model check in a fresh start"
+                // [this time / always in this project], "I check it myself" [if check],
+                // "Wait for another model", "End the run"); never "Choose another AI".
                 let mut btns = vec![json!({
                     "id": "same_model_fresh",
-                    "label": "Use the same model in a fresh start",
+                    "label": "Let the same model check in a fresh start",
                     "is_yes": false,
                     "is_no": false,
                     "takes_words": "none",
@@ -2236,8 +2238,8 @@ pub fn persist_app_card_for_outcome(
                     }));
                 }
                 btns.push(json!({
-                    "id": "choose_another_ai",
-                    "label": "Choose another AI",
+                    "id": "wait",
+                    "label": "Wait for another model",
                     "is_yes": false,
                     "is_no": false,
                     "takes_words": "none",
@@ -5632,15 +5634,16 @@ impl Workflows {
         let now = now_iso();
         self.with_conn_mut(|conn| {
             let ver = safety::latest_version(conn, run_id, step_id)?
-                .map(|v| v.version)
+                .map(|v| v.version.saturating_add(1))
                 .unwrap_or(1);
+            let conv_key = format!("{account_id}::{model}");
             super::who_checks::record_work_author(
                 conn,
                 run_id,
                 step_id,
                 ver,
                 &super::who_checks::AuthorRecord {
-                    conversation_id: account_id.to_owned(),
+                    conversation_id: conv_key,
                     model: model.to_owned(),
                     provider: provider.to_owned(),
                 },
@@ -5679,18 +5682,21 @@ pub fn count_choose_another_ai_readonly(db_path: &Path, run_id: &str) -> Result<
 }
 
 /// Read-only snapshot of `"who_checks"` grants, `subject_version_key`, and recorded author models
-/// for `(run_id, check_step_id, reviewed_steps)` on a single independent read-only connection (AA3/CC1/CC11).
+/// for `(run_id, check_step_id, reviewed_steps)` on a single independent read-only connection (AA3/CC1/CC4/CC11).
 #[derive(Debug, Clone, Default)]
 pub struct WhoChecksReadonlySnapshot {
     pub grant_action: Option<String>,
     pub author_models: Vec<String>,
     pub subject_version_key: String,
+    /// True when any reviewed step has a missing, empty, or unknown recorded author model (CC4:
+    /// unknown author means nobody fits automatically; open `"who_checks"`).
+    pub has_unknown_author: bool,
 }
 
 /// Checks whether the person has explicitly granted a one-check choice (`use_same_model_fresh` /
 /// `i_check_myself`) for `(run_id, check_step_id, subject_version_key)` or enabled the project
 /// setting (`blocks_v1_project_who_checks`) for `project_id`, and collects the recorded author
-/// models for `reviewed_steps` using ONE independent read-only connection (AA3/CC1/CC11).
+/// models for `reviewed_steps` using ONE independent read-only connection (AA3/CC1/CC4/CC11).
 pub fn load_who_checks_grant_readonly(
     db_path: &Path,
     run_id: &str,
@@ -5707,20 +5713,24 @@ pub fn load_who_checks_grant_readonly(
         )?,
         ..WhoChecksReadonlySnapshot::default()
     };
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT model FROM blocks_v1_work_authors
+         WHERE run_id = ?1 AND (item_key = ?2 OR item_key = ?3)",
+    )?;
     for step_id in reviewed_steps {
         let bare = step_id.rsplit('/').next().unwrap_or(step_id.as_str());
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT DISTINCT model FROM blocks_v1_work_authors
-             WHERE run_id = ?1 AND (item_key = ?2 OR item_key = ?3) AND model != ''",
-        ) {
-            if let Ok(rows) =
-                stmt.query_map(params![run_id, step_id, bare], |r| r.get::<_, String>(0))
-            {
-                for m in rows.flatten() {
-                    if !snap.author_models.contains(&m) {
-                        snap.author_models.push(m);
-                    }
-                }
+        let rows = stmt
+            .query_map(params![run_id, step_id, bare], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            snap.has_unknown_author = true;
+        }
+        for m in rows {
+            let trimmed = m.trim();
+            if trimmed.is_empty() || trimmed == "__unknown_author__" {
+                snap.has_unknown_author = true;
+            } else if !snap.author_models.iter().any(|x| x == trimmed) {
+                snap.author_models.push(trimmed.to_owned());
             }
         }
     }

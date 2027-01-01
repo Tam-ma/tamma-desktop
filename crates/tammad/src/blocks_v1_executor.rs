@@ -1046,7 +1046,9 @@ pub struct DaemonStepExecutor {
     run_id: String,
     selected_pin: Option<ModelPin>,
     selected_excluded_authors: Vec<String>,
+    selected_author_models: Vec<String>,
     pending_waiting_reason: Option<String>,
+    pending_no_ai_reason: Option<String>,
     pending_who_checks_card: Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest>,
     selected_checker_info: Option<(
         String,
@@ -1083,7 +1085,9 @@ impl DaemonStepExecutor {
             run_id,
             selected_pin: None,
             selected_excluded_authors: Vec::new(),
+            selected_author_models: Vec::new(),
             pending_waiting_reason: None,
+            pending_no_ai_reason: None,
             pending_who_checks_card: None,
             selected_checker_info: None,
             allow_same_account_fresh: false,
@@ -1279,6 +1283,7 @@ impl DaemonStepExecutor {
     fn select_account_and_program(
         &self,
         check_step_id: &str,
+        stage_role: Option<&str>,
         is_check: bool,
         has_check_field: bool,
         needs_tools: bool,
@@ -1289,21 +1294,52 @@ impl DaemonStepExecutor {
         (
             SelectedAccount,
             Option<String>,
+            Option<String>,
             Option<tamma_workflows::blocks_v1::driver::WhoChecksCardRequest>,
             bool,
             Option<tamma_workflows::blocks_v1::who_checks::CheckedByKind>,
+            Vec<String>,
         ),
         String,
     > {
         let Some(hub) = self.providers.as_ref() else {
-            return Ok((SelectedAccount::default(), None, None, false, None));
+            return Ok((
+                SelectedAccount::default(),
+                None,
+                Some(
+                    "No AI provider service is available. Check Settings → AI accounts.".to_owned(),
+                ),
+                None,
+                false,
+                None,
+                Vec::new(),
+            ));
         };
         let listing = hub.list(false);
         let Some(accounts) = listing.get("accounts").and_then(Value::as_array) else {
-            return Ok((SelectedAccount::default(), None, None, false, None));
+            return Ok((
+                SelectedAccount::default(),
+                None,
+                Some("No AI account is connected yet. Connect an AI account in Settings → AI accounts.".to_owned()),
+                None,
+                false,
+                None,
+                Vec::new(),
+            ));
         };
+        if accounts.is_empty() {
+            return Ok((
+                SelectedAccount::default(),
+                None,
+                Some("No AI account is connected yet. Connect an AI account in Settings → AI accounts.".to_owned()),
+                None,
+                false,
+                None,
+                Vec::new(),
+            ));
+        }
         let db_path = self.workflows.blocks_v1_db_path();
-        // AA3/Y7/CC1/CC11: load recorded author models and any scoped `who_checks` grant (or
+        // AA3/Y7/CC1/CC4/CC11: load recorded author models and any scoped `who_checks` grant (or
         // explicit project setting) BEFORE selecting any reviewer account; fail closed on error.
         let who_checks_snap = if is_check {
             service_ipc::load_who_checks_grant_readonly(
@@ -1318,15 +1354,28 @@ impl DaemonStepExecutor {
             service_ipc::WhoChecksReadonlySnapshot::default()
         };
 
-        // Y6 & BB3: respect the person's saved account/model ranking for `developer` / `reviewer`.
-        // When a ranking is saved (`saved == true`), ONLY accounts and models present in that
-        // saved ranking are used (never falling back to accounts/models the person took out).
-        // When no ranking is saved, fall back to `suggested_by_role` and then listing order.
-        let role_key = if is_check { "reviewer" } else { "developer" };
+        // CC5: use the step's own `role` first; only if the hub does not know that role, fall
+        // back to `reviewer` / `developer`. When a ranking is saved, use ONLY its saved entries;
+        // when unsaved, use ONLY `suggested_by_role[role]` entries (never unranked accounts/models).
+        let fallback_role = if is_check { "reviewer" } else { "developer" };
         let roles_val = hub.roles(RolesGetSpec {
             project_id: self.project_id.clone(),
             visible: None,
         });
+        let roles_arr = roles_val.get("roles").and_then(Value::as_array);
+        let requested_role = stage_role.map(str::trim).filter(|s| !s.is_empty());
+        let effective_role = requested_role
+            .filter(|r| {
+                roles_arr.is_some_and(|arr| {
+                    arr.iter()
+                        .any(|obj| obj.get("id").and_then(Value::as_str) == Some(*r))
+                }) || roles_val
+                    .pointer(&format!("/suggested_by_role/{r}/entries"))
+                    .and_then(Value::as_array)
+                    .is_some()
+            })
+            .unwrap_or(fallback_role);
+
         let mut ranked_entries: Vec<(String, Option<String>)> = Vec::new();
         let mut has_saved_ranking = false;
         let push_entries = |entries: &[Value], out: &mut Vec<(String, Option<String>)>| {
@@ -1350,10 +1399,10 @@ impl DaemonStepExecutor {
                 }
             }
         };
-        if let Some(roles_arr) = roles_val.get("roles").and_then(Value::as_array) {
-            if let Some(role_obj) = roles_arr
+        if let Some(arr) = roles_arr {
+            if let Some(role_obj) = arr
                 .iter()
-                .find(|r| r.get("id").and_then(Value::as_str) == Some(role_key))
+                .find(|r| r.get("id").and_then(Value::as_str) == Some(effective_role))
             {
                 if role_obj
                     .get("saved")
@@ -1369,7 +1418,7 @@ impl DaemonStepExecutor {
         }
         if !has_saved_ranking {
             if let Some(entries) = roles_val
-                .pointer(&format!("/suggested_by_role/{role_key}/entries"))
+                .pointer(&format!("/suggested_by_role/{effective_role}/entries"))
                 .and_then(Value::as_array)
             {
                 push_entries(entries, &mut ranked_entries);
@@ -1384,18 +1433,6 @@ impl DaemonStepExecutor {
                     == Some(rid.as_str())
             }) {
                 ordered_candidates.push((acc, rmodel.clone()));
-            }
-        }
-        if !has_saved_ranking {
-            for acc in accounts {
-                let id = acc
-                    .get("instance_id")
-                    .or_else(|| acc.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !ranked_entries.iter().any(|(x, _)| x == id) {
-                    ordered_candidates.push((acc, None));
-                }
             }
         }
 
@@ -1444,17 +1481,6 @@ impl DaemonStepExecutor {
                     acc.get("default_model")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            if has_saved_ranking {
-                                None
-                            } else {
-                                acc.get("models")
-                                    .and_then(Value::as_array)
-                                    .and_then(|a| a.first())
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                            }
-                        })
                         .unwrap_or("")
                         .to_owned()
                 });
@@ -1525,6 +1551,12 @@ impl DaemonStepExecutor {
                 }
                 _ => {}
             }
+            if is_check && who_checks_snap.has_unknown_author {
+                // CC4: unknown or empty author means nobody fits automatically; route to
+                // `author_only` so `"who_checks"` opens unless the person explicitly decided.
+                author_only.push((acc, id.to_owned(), ranked_model));
+                continue;
+            }
             if excluded_authors.iter().any(|a| a == id) {
                 author_only.push((acc, id.to_owned(), ranked_model));
                 continue;
@@ -1534,37 +1566,14 @@ impl DaemonStepExecutor {
                     acc.get("default_model")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            if has_saved_ranking {
-                                None
-                            } else {
-                                acc.get("models")
-                                    .and_then(Value::as_array)
-                                    .and_then(|a| a.first())
-                                    .and_then(Value::as_str)
-                                    .filter(|s| !s.is_empty())
-                            }
-                        })
                         .unwrap_or("")
                 });
-                if who_checks_snap
-                    .author_models
-                    .iter()
-                    .any(|am| am == candidate_model)
+                if candidate_model.is_empty()
+                    || who_checks_snap
+                        .author_models
+                        .iter()
+                        .any(|am| am == candidate_model)
                 {
-                    if !has_saved_ranking {
-                        if let Some(other_model) =
-                            acc.get("models").and_then(Value::as_array).and_then(|arr| {
-                                arr.iter().filter_map(Value::as_str).find(|m| {
-                                    !m.is_empty()
-                                        && !who_checks_snap.author_models.iter().any(|am| am == m)
-                                })
-                            })
-                        {
-                            runnable.push(build_selected(acc, id, Some(other_model.to_owned())));
-                            continue;
-                        }
-                    }
                     author_only.push((acc, id.to_owned(), ranked_model));
                     continue;
                 }
@@ -1576,16 +1585,37 @@ impl DaemonStepExecutor {
             let idx = choose_skips % runnable.len();
             let checked_by = is_check
                 .then_some(tamma_workflows::blocks_v1::who_checks::CheckedByKind::AnotherModel);
-            return Ok((runnable.swap_remove(idx), None, None, false, checked_by));
+            return Ok((
+                runnable.swap_remove(idx),
+                None,
+                None,
+                None,
+                false,
+                checked_by,
+                who_checks_snap.author_models,
+            ));
         }
 
-        // AA3/CC1/CC2/CC11: when only the author's own connected account(s)/model(s) exist for a
-        // check step:
+        // CC9: if a ranked candidate is currently exhausted or cooling down, wait truthfully with
+        // its reason instead of falling through to "No other AI model is connected".
+        if !waiting_reasons.is_empty() {
+            return Ok((
+                SelectedAccount::default(),
+                Some(format!("Waiting: {}", waiting_reasons.join("; "))),
+                None,
+                None,
+                false,
+                None,
+                who_checks_snap.author_models,
+            ));
+        }
+
+        // AA3/CC1/CC2/CC4/CC5/CC11: when only the author's own ranked account(s)/model(s) exist
+        // (or the author is unknown) for a check step:
         // 1. If the person chose `"i_check_myself"` AND the stage has `check`, present the check
         //    stage directly to the person with full texts and `check.good`/`check.not_good`.
-        // 2. Another model on the same account (from the person's ranked models if saved, or
-        //    configured models if unranked) distinct from ALL recorded author models IS another
-        //    model -> select it automatically in a fresh start (`CheckedByKind::AnotherModel`).
+        // 2. Another ranked model on the same account distinct from ALL recorded author models
+        //    (when author is known) IS another model -> select it automatically in a fresh start.
         // 3. Otherwise, if the person explicitly granted `"use_same_model_fresh"` for this exact
         //    `(run, step, version)` or enabled the project setting, run in a fresh start
         //    (`CheckedByKind::SameModelFreshStart`); else open the `"who_checks"` card.
@@ -1595,62 +1625,34 @@ impl DaemonStepExecutor {
                 return Ok((
                     SelectedAccount::default(),
                     None,
+                    None,
                     Some(tamma_workflows::blocks_v1::driver::WhoChecksCardRequest::PersonChecks),
                     false,
                     Some(
                         tamma_workflows::blocks_v1::who_checks::CheckedByKind::NotCheckedBySecondAi,
                     ),
+                    who_checks_snap.author_models,
                 ));
             }
 
-            for (acc, id, ranked_model) in &author_only {
-                let default_model = acc
-                    .get("default_model")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        acc.get("models")
-                            .and_then(Value::as_array)
-                            .and_then(|a| a.first())
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                    })
-                    .unwrap_or("");
-                if let Some(rm) = ranked_model.as_deref() {
-                    if !rm.is_empty() && !who_checks_snap.author_models.iter().any(|am| am == rm) {
-                        return Ok((
-                            build_selected(acc, id, Some(rm.to_owned())),
-                            None,
-                            None,
-                            true,
-                            Some(
-                                tamma_workflows::blocks_v1::who_checks::CheckedByKind::AnotherModel,
-                            ),
-                        ));
-                    }
-                    if has_saved_ranking {
-                        continue;
-                    }
-                }
-                if !has_saved_ranking {
-                    if let Some(other_model) =
-                        acc.get("models").and_then(Value::as_array).and_then(|arr| {
-                            arr.iter().filter_map(Value::as_str).find(|m| {
-                                !m.is_empty()
-                                    && *m != default_model
-                                    && !who_checks_snap.author_models.iter().any(|am| am == m)
-                            })
-                        })
-                    {
-                        return Ok((
-                            build_selected(acc, id, Some(other_model.to_owned())),
-                            None,
-                            None,
-                            true,
-                            Some(
-                                tamma_workflows::blocks_v1::who_checks::CheckedByKind::AnotherModel,
-                            ),
-                        ));
+            if !who_checks_snap.has_unknown_author {
+                for (acc, id, ranked_model) in &author_only {
+                    if let Some(rm) = ranked_model.as_deref() {
+                        if !rm.is_empty()
+                            && !who_checks_snap.author_models.iter().any(|am| am == rm)
+                        {
+                            return Ok((
+                                build_selected(acc, id, Some(rm.to_owned())),
+                                None,
+                                None,
+                                None,
+                                true,
+                                Some(
+                                    tamma_workflows::blocks_v1::who_checks::CheckedByKind::AnotherModel,
+                                ),
+                                who_checks_snap.author_models,
+                            ));
+                        }
                     }
                 }
             }
@@ -1664,20 +1666,29 @@ impl DaemonStepExecutor {
                     build_selected(acc, id, ranked_model.clone()),
                     None,
                     None,
+                    None,
                     true,
                     Some(
                         tamma_workflows::blocks_v1::who_checks::CheckedByKind::SameModelFreshStart,
                     ),
+                    who_checks_snap.author_models,
                 ));
             }
 
+            let card_reason = if who_checks_snap.has_unknown_author {
+                "The author of this work is unknown, so no AI can check it automatically. Choose who may check it."
+                    .to_owned()
+            } else {
+                "No other AI model is connected to check this work. Choose who may check it."
+                    .to_owned()
+            };
             return Ok((
                 SelectedAccount::default(),
                 None,
+                None,
                 Some(
                     tamma_workflows::blocks_v1::driver::WhoChecksCardRequest::ShowCard {
-                        reason: "No other AI model is connected to check this work. Choose who may check it."
-                            .to_owned(),
+                        reason: card_reason,
                         is_check_step: has_check_field,
                         project_id: self.project_id.clone(),
                         subject_version_key: who_checks_snap.subject_version_key,
@@ -1685,15 +1696,31 @@ impl DaemonStepExecutor {
                 ),
                 false,
                 None,
+                who_checks_snap.author_models,
             ));
         }
 
-        let wait = if !waiting_reasons.is_empty() {
-            Some(format!("Waiting: {}", waiting_reasons.join("; ")))
+        // CC13: no AI can be used — explain truthfully why and where to change it.
+        let no_ai_reason = if ranked_entries.is_empty() {
+            format!(
+                "No AI model is listed in the ranking for role `{effective_role}`. \
+                 Add one in Settings → AI roles."
+            )
         } else {
-            None
+            format!(
+                "All AI accounts in the ranking for role `{effective_role}` are signed out, \
+                 disabled, or cannot run this step. Check Settings → AI accounts."
+            )
         };
-        Ok((SelectedAccount::default(), wait, None, false, None))
+        Ok((
+            SelectedAccount::default(),
+            None,
+            Some(no_ai_reason),
+            None,
+            false,
+            None,
+            who_checks_snap.author_models,
+        ))
     }
 
     /// Interprets the JSON value returned by `ProviderHub::run_turn_streaming` structurally (Z1).
@@ -2024,22 +2051,33 @@ impl DaemonStepExecutor {
         self.selected_excluded_authors = excluded_authors.clone();
 
         let has_check_field = stage.get("check").is_some();
-        let (selected, waiting_reason, who_checks_card, allow_same_fresh, checked_by_kind) =
-            match self.select_account_and_program(
-                &step_id,
-                is_check,
-                has_check_field,
-                needs_tools,
-                &excluded_authors,
-                resolved_reads,
-                &unsupported_tools,
-            ) {
-                Ok(v) => v,
-                Err(_) => return None,
-            };
+        let stage_role = stage.get("role").and_then(Value::as_str);
+        let (
+            selected,
+            waiting_reason,
+            no_ai_reason,
+            who_checks_card,
+            allow_same_fresh,
+            checked_by_kind,
+            author_models,
+        ) = match self.select_account_and_program(
+            &step_id,
+            stage_role,
+            is_check,
+            has_check_field,
+            needs_tools,
+            &excluded_authors,
+            resolved_reads,
+            &unsupported_tools,
+        ) {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
         self.pending_waiting_reason = waiting_reason;
+        self.pending_no_ai_reason = no_ai_reason;
         self.pending_who_checks_card = who_checks_card;
         self.allow_same_account_fresh = allow_same_fresh;
+        self.selected_author_models = author_models;
         let selected_model = selected.default_model.clone().unwrap_or_default();
         let selected_provider = selected
             .program
@@ -2107,6 +2145,10 @@ impl StepExecutor for DaemonStepExecutor {
         tamma_workflows::blocks_v1::who_checks::CheckedByKind,
     )> {
         self.selected_checker_info.clone()
+    }
+
+    fn no_ai_usable_reason(&mut self, _run_id: &str, _stage: &Value) -> Option<String> {
+        self.pending_no_ai_reason.clone()
     }
 
     fn run_folder(&mut self, _run_id: &str) -> Option<PathBuf> {
@@ -2215,26 +2257,39 @@ impl StepExecutor for DaemonStepExecutor {
             }
         }
 
-        // W2 & AA3: fail closed if the pre-start approved account is in `review_authors`, EXCEPT
-        // when AA3 explicitly approved another model on the same account or a fresh-start check
-        // after the person clicked `"same_model_fresh"` / `"always_in_project"` on `"who_checks"`.
+        // W2, AA3 & CC4: keep `review_authors` and `review_author_models` for the hub's second
+        // lock! Only clear account exclusion when the person explicitly allowed same-account /
+        // second-model fresh check; still pass `review_author_models` when checking with another
+        // model so the hub itself enforces model independence too.
         let pinned_model = self.selected_pin.clone();
-        if self.allow_same_account_fresh {
-            review_authors.clear();
-        } else if let Some(ref pin) = pinned_model {
-            if review_authors.iter().any(|a| a == &pin.instance_id) {
-                return (
-                    AiStepReply::Failed {
-                        maybe_text: Some(
-                            "pre-start approved account authored the work under review; \
-                             cannot run check without an independent verified reviewer"
-                                .to_owned(),
-                        ),
-                    },
-                    None,
-                );
+        let is_same_model_grant = matches!(
+            self.selected_checker_info.as_ref().map(|(_, _, k)| *k),
+            Some(tamma_workflows::blocks_v1::who_checks::CheckedByKind::SameModelFreshStart)
+        );
+        let hub_exclude_accounts = if self.allow_same_account_fresh {
+            Vec::new()
+        } else {
+            if let Some(ref pin) = pinned_model {
+                if review_authors.iter().any(|a| a == &pin.instance_id) {
+                    return (
+                        AiStepReply::Failed {
+                            maybe_text: Some(
+                                "pre-start approved account authored the work under review; \
+                                 cannot run check without an independent verified reviewer"
+                                    .to_owned(),
+                            ),
+                        },
+                        None,
+                    );
+                }
             }
-        }
+            review_authors.clone()
+        };
+        let hub_author_models = if is_check && !is_same_model_grant {
+            self.selected_author_models.clone()
+        } else {
+            Vec::new()
+        };
 
         let strict_pin = pinned_model.is_some();
         let approval_policy = ReadPolicy {
@@ -2277,9 +2332,9 @@ impl StepExecutor for DaemonStepExecutor {
             estimated_input_tokens: None,
             max_output_tokens: None,
             checkpoint_id: None,
-            review_authors: review_authors.clone(),
-            review_author_models: Vec::new(),
-            review_author_reported_models: Vec::new(),
+            review_authors: hub_exclude_accounts.clone(),
+            review_author_models: hub_author_models.clone(),
+            review_author_reported_models: hub_author_models,
             start_at: None,
             ephemeral: true,
             fresh_session: true,
@@ -2291,7 +2346,7 @@ impl StepExecutor for DaemonStepExecutor {
             long_task: false,
             strict_pin,
             quota_switch: Default::default(),
-            exclude_accounts: review_authors,
+            exclude_accounts: hub_exclude_accounts,
             private_folder: false,
             require_approval_gate: false,
             require_builtin_web_disabled: !resolved_tools.allow_web,
@@ -2350,22 +2405,41 @@ impl StepExecutor for DaemonStepExecutor {
         match result {
             Ok(val) => {
                 let parsed = Self::interpret_hub_turn_result(&val, &valid_options, &partly_options);
-                // AA3: record the actual author model used on non-check tasks so later checks
-                // compare against recorded authorship even if the account's default model changes.
-                if !is_check && matches!(parsed.0, AiStepReply::Done { .. }) {
+                // AA3 & CC4: record the actual author model the hub really used (`model_reported`
+                // / `model_resolved`) under the full canonical step name (`block/step`) for both
+                // complete (`Done`) and partial (`OnlyAPart`) outputs.
+                if !is_check
+                    && matches!(
+                        parsed.0,
+                        AiStepReply::Done { .. } | AiStepReply::OnlyAPart { .. }
+                    )
+                {
                     if let Some(ref pin) = self.selected_pin {
-                        let used_model = val
-                            .pointer("/selected/model")
+                        let canonical_step = stage
+                            .get("__canonical_step")
                             .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&pin.model);
+                            .unwrap_or(&stage_id);
+                        fn non_empty_str(v: Option<&Value>) -> Option<&str> {
+                            v.and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        }
+                        let used_model = non_empty_str(val.get("model_reported"))
+                            .or_else(|| non_empty_str(val.get("model_resolved")))
+                            .or_else(|| non_empty_str(val.pointer("/result/model")))
+                            .or_else(|| non_empty_str(val.pointer("/selected/model")))
+                            .or_else(|| {
+                                let m = pin.model.trim();
+                                (!m.is_empty()).then_some(m)
+                            })
+                            .unwrap_or("__unknown_author__");
                         let used_provider = val
                             .pointer("/selected/driver")
                             .and_then(Value::as_str)
                             .unwrap_or("unknown");
                         if let Err(err) = self.workflows.blocks_v1_record_work_author(
                             &self.run_id,
-                            &stage_id,
+                            canonical_step,
                             &pin.instance_id,
                             used_model,
                             used_provider,

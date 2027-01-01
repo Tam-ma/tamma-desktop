@@ -297,7 +297,8 @@ mod unix_standin_ai {
     use std::sync::Mutex;
     use tamma_brain_client::blocks_v1::{BlocksV1Client, RunsStartRequest};
     use tamma_brain_client::HttpSettings;
-    use tamma_providers::hub::RegisterSpec;
+    use tamma_providers::chains::ChainEntry;
+    use tamma_providers::hub::{RegisterSpec, RoleRanking, RolesSetSpec};
     use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
     use tammad::blocks_v1_executor::{ensure_verified_program_trials_recorded, DaemonStepExecutor};
     use tammad::blocks_v1_loop::{BlocksV1RunLoop, DaemonDriverPort, LoopTickOutcome};
@@ -485,6 +486,38 @@ print(json.dumps({{
         let hub = open_test_hub(tmp.path(), &home_dir);
         register_standin_account(&hub, "acct-author", &fake_claude, "claude-opus-5-5");
         register_standin_account(&hub, "acct-reviewer", &fake_claude, "claude-sonnet-4-6");
+        let entries = vec![
+            ChainEntry {
+                instance_id: "acct-author".to_owned(),
+                model: "claude-opus-5-5".to_owned(),
+                tier: None,
+                allow_roles: Vec::new(),
+                deny_roles: Vec::new(),
+            },
+            ChainEntry {
+                instance_id: "acct-reviewer".to_owned(),
+                model: "claude-sonnet-4-6".to_owned(),
+                tier: None,
+                allow_roles: Vec::new(),
+                deny_roles: Vec::new(),
+            },
+        ];
+        hub.set_roles(RolesSetSpec {
+            roles: vec![
+                RoleRanking {
+                    role: "developer".to_owned(),
+                    entries: entries.clone(),
+                    rules: None,
+                },
+                RoleRanking {
+                    role: "reviewer".to_owned(),
+                    entries,
+                    rules: None,
+                },
+            ],
+            expected_revision: None,
+        })
+        .unwrap();
 
         let wf = open_wf(tmp.path());
         // Record passing contract trial for the stand-in via the production helper (W9).
