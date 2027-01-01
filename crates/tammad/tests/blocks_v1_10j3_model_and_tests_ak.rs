@@ -29,6 +29,7 @@ use tamma_workflows::blocks_v1::step_progress::{
     assemble_full_step_brief, ExtraBriefInputs, StepBriefInputs,
 };
 
+#[allow(clippy::too_many_arguments)]
 fn pb(
     stage_id: &str,
     stage_count: usize,
