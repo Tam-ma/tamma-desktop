@@ -178,6 +178,17 @@ pub fn grant_single_start_yes(
     Ok(())
 }
 
+/// Returns whether a single-use `yes` grant is currently available for `(run_id, target)`
+/// without consuming it (Y8).
+pub fn has_single_start_yes(conn: &Connection, run_id: &str, target: &str) -> Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM blocks_v1_single_yes WHERE run_id = ?1 AND target = ?2",
+        params![run_id, target],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
 /// Atomically consumes a single-use `yes` for `target` in a single `DELETE` statement so two
 /// concurrent consumers can never both succeed. Returns `true` iff a grant was deleted.
 pub fn consume_single_start_yes(conn: &Connection, run_id: &str, target: &str) -> Result<bool> {

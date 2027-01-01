@@ -474,8 +474,15 @@ fn check_and_record_ai_start_inner(
             ));
         }
 
-        // 5. Unseen local reads require explicit yes for (project, program, version).
+        // 5. Unseen local reads require explicit yes for (project, program, version) or a
+        // single-start yes ("Once") when a real `project_id` is present (Y8).
+        let can_grant_project = !input.project_id.trim().is_empty()
+            && !prog.version.trim().is_empty()
+            && prog.version.trim() != "unknown";
+        let has_once_yes = can_grant_project
+            && refusals::has_single_start_yes(&tx, &input.run_id, &input.work_kind)?;
         if prog.has_unseen_local_reads
+            && !has_once_yes
             && !has_local_read_grant(&tx, &input.project_id, &prog.program, &prog.version)?
         {
             let reason = if prog.program.eq_ignore_ascii_case("codex") {
@@ -492,11 +499,11 @@ fn check_and_record_ai_start_inner(
             if input.is_orchestrator {
                 return Ok(PreStartDecision::UseOrchestratorHandover { reason });
             }
-            let can_grant_project = !input.project_id.trim().is_empty()
-                && !prog.version.trim().is_empty()
-                && prog.version.trim() != "unknown";
             let mut buttons = Vec::new();
             if can_grant_project {
+                // Y8: offer both "Once" and "Always in this project" when `project_id` is set;
+                // without `project_id`, no yes button is offered.
+                buttons.push(StartCardButton::AllowOnce);
                 buttons.push(StartCardButton::AllowLocalReadsForProject);
             }
             buttons.push(StartCardButton::ChooseAnotherAi);

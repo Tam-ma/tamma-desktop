@@ -1281,7 +1281,8 @@ impl<'a> BlockDriver<'a> {
                     let next_canon = canonical_for(&next_id);
                     match kind {
                         "task" => {
-                            let is_check = stage.get("check").is_some();
+                            let is_check = stage.get("check").is_some()
+                                || stage.get("work").and_then(Value::as_str) == Some("review");
                             if !is_check {
                                 let reworks_read = if read_canonical.is_empty() {
                                     // Without explicit `reads`, any prior task in this map is part
@@ -1691,7 +1692,9 @@ impl<'a> BlockDriver<'a> {
                 DriverOutcome::BlockedByGate(gate_dec),
             ));
         }
-        let is_check = kind == "check" || stage.get("check").is_some();
+        let is_check = kind == "check"
+            || stage.get("check").is_some()
+            || stage.get("work").and_then(Value::as_str) == Some("review");
         self.start_seq += 1;
         let start_id = format!(
             "{}:b{}:s{}:{}",
@@ -1968,13 +1971,15 @@ impl<'a> BlockDriver<'a> {
                     )
                     .unwrap_or(0)
                     .max(0) as usize;
-                let checker_info = if stage.get("check").is_some() {
+                let is_check_stage = stage.get("check").is_some()
+                    || stage.get("work").and_then(Value::as_str) == Some("review");
+                let checker_info = if is_check_stage {
                     port.selected_checker_info(&block.run_id, &cleaned_stage)
                 } else {
                     None
                 };
                 let mut check_started_subjects: Vec<(String, u32, String)> = Vec::new();
-                if stage.get("check").is_some() {
+                if is_check_stage {
                     if review_reads.is_empty() {
                         if let Ok(all) =
                             safety::list_all_latest_versions_oldest_first(self.conn, &block.run_id)
@@ -3102,7 +3107,9 @@ impl<'a> BlockDriver<'a> {
 
         match kind {
             "task" | "check" => {
-                let is_check = kind == "check" || stage.get("check").is_some();
+                let is_check = kind == "check"
+                    || stage.get("check").is_some()
+                    || stage.get("work").and_then(Value::as_str) == Some("review");
                 self.start_seq += 1;
                 let start_id = format!(
                     "{}:b{}:s{}:{}",
@@ -3327,13 +3334,15 @@ impl<'a> BlockDriver<'a> {
                     None;
                 let mut partial_st_saved: Option<PersistedDriverState> = None;
 
-                let sync_checker_info = if stage.get("check").is_some() {
+                let is_check_stage = stage.get("check").is_some()
+                    || stage.get("work").and_then(Value::as_str) == Some("review");
+                let sync_checker_info = if is_check_stage {
                     port.selected_checker_info(&block.run_id, &cleaned_stage)
                 } else {
                     None
                 };
                 let mut sync_check_subjects: Vec<(String, u32, String)> = Vec::new();
-                if stage.get("check").is_some() {
+                if is_check_stage {
                     if review_reads.is_empty() {
                         if let Ok(all) =
                             safety::list_all_latest_versions_oldest_first(self.conn, &block.run_id)
@@ -4084,6 +4093,18 @@ impl<'a> BlockDriver<'a> {
                     ));
                 }
                 let (look_text_opt, opt) = port.run_look_with_text(&cleaned_stage);
+                // Y10: if a look fails (e.g. git failed) and the stage has no `cannot_tell`,
+                // open a card with "Try again" / "End the run" instead of returning an error on
+                // every sweep.
+                if opt.trim().is_empty() {
+                    return Ok(DriverOutcome::PreStartBlocked(
+                        PreStartDecision::ShowStartCard(StartCard::simple(
+                            format!("Look step `{canonical_step}` could not complete right now."),
+                            vec![StartCardButton::TryAgain, StartCardButton::EndTheRun],
+                            false,
+                        )),
+                    ));
+                }
                 let saved_look_text = look_text_opt.unwrap_or_else(|| opt.clone());
                 let (next_st, _label, target) = Self::compute_transition(
                     block,
@@ -4151,8 +4172,50 @@ impl<'a> BlockDriver<'a> {
                 if let Some(RunnerStepOutcome::BlockedByGate(dec)) = gate_blocked {
                     return Ok(DriverOutcome::BlockedByGate(dec));
                 }
-                let cleaned_stage =
+                let mut cleaned_stage =
                     super::safety::clean_json_value_everywhere(stage, private_values)?;
+                // Y11: pass the question text as it stood on the card (from `block.texts` or the
+                // latest answered card) so `record` saves the card's question, not the instruction.
+                if let Some(obj) = cleaned_stage.as_object_mut() {
+                    let q_from_text = obj
+                        .get("question")
+                        .and_then(Value::as_str)
+                        .and_then(|qid| block.texts.get(qid))
+                        .and_then(|t| t.get("question").or_else(|| t.get("title")))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let q_from_card: Option<String> = if q_from_text.is_some() {
+                        q_from_text
+                    } else {
+                        self.conn
+                            .query_row(
+                                "SELECT card_display_json FROM blocks_v1_open_cards
+                                 WHERE run_id = ?1 AND answered = 1
+                                 ORDER BY answered_at DESC LIMIT 1",
+                                params![&block.run_id],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?
+                            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                            .and_then(|v| {
+                                v.get("question")
+                                    .or_else(|| v.get("title"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            })
+                    };
+                    if let Some(card_q) = q_from_card {
+                        if let Ok(cleaned_q) =
+                            super::safety::scan_and_clean(&card_q, private_values)
+                        {
+                            obj.insert("card_question".into(), Value::String(cleaned_q.text));
+                        }
+                    }
+                }
                 let (note, opt) = port.run_record(&cleaned_stage);
                 let (next_st, _label, target) = Self::compute_transition(
                     block,

@@ -72,6 +72,91 @@ impl DynamicRequestAuth for BrainDynamicAuth {
     fn signed_in_identity(&self) -> Option<String> {
         self.0.signed_in_identity()
     }
+
+    fn on_unauthorized<'a>(
+        &'a self,
+        failed_bearer: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            self.0
+                .renew_seat_after_unauthorized(failed_bearer)
+                .await
+                .unwrap_or(false)
+        })
+    }
+}
+
+/// Recursively verifies that `inputs` contains no local filesystem paths (including `run_folder`)
+/// and no configured private values before sending `POST /v1/runs/start` (Y12 / W8).
+fn validate_start_inputs_no_paths_or_secrets(
+    val: &Value,
+    run_folder: Option<&str>,
+    private_values: &[String],
+) -> Result<(), String> {
+    match val {
+        Value::String(s) => {
+            if let Some(rf) = run_folder.filter(|r| !r.trim().is_empty()) {
+                if s.contains(rf) {
+                    return Err(
+                        "Flow inputs may not contain the local project folder path.".to_owned()
+                    );
+                }
+            }
+            let trimmed = s.trim();
+            let looks_like_abs_path = trimmed.starts_with("/Users/")
+                || trimmed.starts_with("/home/")
+                || trimmed.starts_with("/Volumes/")
+                || trimmed.starts_with("/private/var/")
+                || (trimmed.len() >= 3
+                    && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                    && trimmed.as_bytes()[1] == b':'
+                    && matches!(trimmed.as_bytes()[2], b'\\' | b'/'));
+            if looks_like_abs_path {
+                return Err("Flow inputs may not contain a local filesystem path.".to_owned());
+            }
+            if !private_values.is_empty() {
+                for pv in private_values {
+                    if !pv.is_empty() && s.contains(pv.as_str()) {
+                        return Err(
+                            "Flow inputs contain a private value that cannot be sent to the server."
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            let cleaned = tamma_workflows::blocks_v1::safety::scan_and_clean(s, private_values)
+                .map_err(|_| {
+                    "Flow inputs contain content that cannot be cleaned safely.".to_owned()
+                })?;
+            if cleaned.redactions > 0 {
+                return Err(
+                    "Flow inputs contain a private value that cannot be sent to the server."
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                validate_start_inputs_no_paths_or_secrets(item, run_folder, private_values)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if let Some(rf) = run_folder.filter(|r| !r.trim().is_empty()) {
+                    if k.contains(rf) {
+                        return Err(
+                            "Flow inputs may not contain the local project folder path.".to_owned()
+                        );
+                    }
+                }
+                validate_start_inputs_no_paths_or_secrets(v, run_folder, private_values)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 const fn is_piece_enabled(piece: u32) -> bool {
@@ -348,6 +433,15 @@ pub async fn dispatch_with_piece(
         let mut inputs = params.get("inputs").cloned().unwrap_or_else(|| json!({}));
         let (local_project_id, local_run_folder) =
             crate::blocks_v1_loop::extract_and_strip_local_meta(&params, &mut inputs);
+        // Y12 / W8: verify ALL of `inputs` (including nested values) before sending `/runs/start`
+        // so no local paths or private values can ever leave this computer.
+        let daemon_privs = wf.blocks_v1_private_values();
+        validate_start_inputs_no_paths_or_secrets(
+            &inputs,
+            local_run_folder.as_deref(),
+            &daemon_privs,
+        )
+        .map_err(|msg| RpcError::new(ErrorCode::InvalidRequest, msg))?;
         // X6: always send the seat token ONLY to the Brain server configured in `state.brain`
         // (never accept a caller-supplied `server_url` override).
         let base_url = state

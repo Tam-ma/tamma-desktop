@@ -594,6 +594,11 @@ pub struct BlocksV1RunLoop {
     where_checked_runs: Mutex<HashSet<String>>,
     active_cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
     waiting_reasons: Mutex<HashMap<String, String>>,
+    /// Per-run `Retry-After` deadlines (X8) so a rate-limited run waits its own delay without
+    /// blocking other runs.
+    retry_not_before: Mutex<HashMap<String, std::time::Instant>>,
+    /// Bounded concurrency permit pool for simultaneous AI steps across runs (X5).
+    ai_concurrency: Arc<tokio::sync::Semaphore>,
     /// Active signed-in Brain account ID (X4). When set, starts are tagged with this account and
     /// caretaker sweeps skip runs owned by another account; changing accounts clears `where` cache.
     active_account_id: Mutex<Option<String>>,
@@ -654,8 +659,102 @@ impl BlocksV1RunLoop {
             where_checked_runs: Mutex::new(HashSet::new()),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
             waiting_reasons: Mutex::new(HashMap::new()),
+            retry_not_before: Mutex::new(HashMap::new()),
+            ai_concurrency: Arc::new(tokio::sync::Semaphore::new(4)),
             active_account_id: Mutex::new(None),
         }
+    }
+
+    /// Records a per-run `Retry-After` backoff deadline (capped at 10 minutes) (X8).
+    pub fn set_retry_after(&self, run_id: &str, retry_after_ms: Option<u64>) {
+        let mut map = self
+            .retry_not_before
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(ms) = retry_after_ms.filter(|&m| m > 0) {
+            let clamped = ms.min(600_000);
+            map.insert(
+                run_id.to_owned(),
+                std::time::Instant::now() + std::time::Duration::from_millis(clamped),
+            );
+        } else {
+            map.remove(run_id);
+        }
+    }
+
+    /// Returns `true` when `run_id` is currently waiting out a server-requested `Retry-After` (X8).
+    pub fn is_in_retry_backoff(&self, run_id: &str) -> bool {
+        let mut map = self
+            .retry_not_before
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match map.get(run_id).copied() {
+            Some(until) if std::time::Instant::now() < until => true,
+            Some(_) => {
+                map.remove(run_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Clears all per-run retry deadlines (e.g. when network connectivity returns) so waiting runs
+    /// resume immediately regardless of Lawh settings (X8).
+    pub fn clear_retry_deadlines(&self) {
+        self.retry_not_before
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    fn defer_from_start_outcome(
+        &self,
+        run_id: &str,
+        outcome: &RunsStartOutcome,
+    ) -> LoopTickOutcome {
+        let reason = match outcome {
+            RunsStartOutcome::RetryAskAgain { retry_after_ms } => {
+                self.set_retry_after(run_id, *retry_after_ms);
+                if retry_after_ms.is_some() {
+                    "The server asked to wait before trying again.".to_owned()
+                } else {
+                    "Could not reach the server; will try again automatically.".to_owned()
+                }
+            }
+            RunsStartOutcome::ReauthRequired => "Sign in to Tamma to continue this run.".to_owned(),
+            RunsStartOutcome::SubscriptionRequired => {
+                "Your Tamma subscription is required to continue this run.".to_owned()
+            }
+            RunsStartOutcome::UpgradeRequired426 => {
+                "Please update Tamma Desktop to continue this run.".to_owned()
+            }
+            _ => "Waiting to continue; will try again automatically.".to_owned(),
+        };
+        self.set_waiting_reason(run_id, Some(reason.clone()));
+        LoopTickOutcome::RetryLater { reason }
+    }
+
+    fn defer_from_call_outcome(&self, run_id: &str, outcome: &RunsCallOutcome) -> LoopTickOutcome {
+        let reason = match outcome {
+            RunsCallOutcome::RetryAskAgain { retry_after_ms } => {
+                self.set_retry_after(run_id, *retry_after_ms);
+                if retry_after_ms.is_some() {
+                    "The server asked to wait before trying again.".to_owned()
+                } else {
+                    "Could not reach the server; will try again automatically.".to_owned()
+                }
+            }
+            RunsCallOutcome::ReauthRequired => "Sign in to Tamma to continue this run.".to_owned(),
+            RunsCallOutcome::SubscriptionRequired => {
+                "Your Tamma subscription is required to continue this run.".to_owned()
+            }
+            RunsCallOutcome::UpgradeRequired426 => {
+                "Please update Tamma Desktop to continue this run.".to_owned()
+            }
+            _ => "Waiting to continue; will try again automatically.".to_owned(),
+        };
+        self.set_waiting_reason(run_id, Some(reason.clone()));
+        LoopTickOutcome::RetryLater { reason }
     }
 
     /// Sets the active Brain account ID for this run loop (X4). When the account changes, clears
@@ -807,11 +906,7 @@ impl BlocksV1RunLoop {
                     .ok();
                 LoopTickOutcome::WaitingForCard { card_id: cid }
             }
-            other => {
-                let wait = format!("ending broken-form run deferred: {other:?}");
-                self.set_waiting_reason(run_id, Some(wait.clone()));
-                LoopTickOutcome::RetryLater { reason: wait }
-            }
+            other => self.defer_from_call_outcome(run_id, &other),
         }
     }
 
@@ -1044,9 +1139,7 @@ impl BlocksV1RunLoop {
                 Ok(LoopTickOutcome::Refused { reason })
             }
             Err(RunsStartCheckedErr::Start(other)) => {
-                let reason = format!("start deferred: {other:?}");
-                self.set_waiting_reason(&req.run_id, Some(reason.clone()));
-                Ok(LoopTickOutcome::RetryLater { reason })
+                Ok(self.defer_from_start_outcome(&req.run_id, &other))
             }
         }
     }
@@ -1146,9 +1239,7 @@ impl BlocksV1RunLoop {
                     return Ok(LoopTickOutcome::WaitingForCard { card_id: Some(cid) });
                 }
                 other => {
-                    return Ok(LoopTickOutcome::RetryLater {
-                        reason: format!("end_run deferred: {other:?}"),
-                    });
+                    return Ok(self.defer_from_call_outcome(run_id, &other));
                 }
             }
         }
@@ -1332,9 +1423,7 @@ impl BlocksV1RunLoop {
                     });
                 }
                 CheckedServerOutcome::Call(other) => {
-                    return Ok(LoopTickOutcome::RetryLater {
-                        reason: format!("where check deferred: {other:?}"),
-                    });
+                    return Ok(self.defer_from_call_outcome(run_id, &other));
                 }
                 CheckedServerOutcome::Accepted { .. }
                 | CheckedServerOutcome::RecoveredFromWhere { .. } => {
@@ -1413,9 +1502,7 @@ impl BlocksV1RunLoop {
                         return Ok(LoopTickOutcome::WaitingForCard { card_id: Some(cid) });
                     }
                     other => {
-                        return Ok(LoopTickOutcome::RetryLater {
-                            reason: format!("end_run deferred: {other:?}"),
-                        });
+                        return Ok(self.defer_from_call_outcome(run_id, &other));
                     }
                 }
             }
@@ -1692,9 +1779,7 @@ impl BlocksV1RunLoop {
                         self.wf
                             .blocks_v1_on_report_uncertain_reply(run_id)
                             .map_err(|e| e.message)?;
-                        return Ok(LoopTickOutcome::RetryLater {
-                            reason: format!("report deferred: {other:?}"),
-                        });
+                        return Ok(self.defer_from_call_outcome(run_id, &other));
                     }
                     CheckedServerOutcome::Accepted { .. }
                     | CheckedServerOutcome::RecoveredFromWhere { .. } => {
@@ -1848,6 +1933,13 @@ impl BlocksV1RunLoop {
                                 false,
                             )
                         } else {
+                            // X5: bound concurrent AI steps across runs while letting other runs
+                            // advance independently.
+                            let _ai_permit = self
+                                .ai_concurrency
+                                .acquire()
+                                .await
+                                .map_err(|e| format!("ai concurrency semaphore closed: {e}"))?;
                             // Phase 2 (U2): run the AI on its own blocking thread with NO SQLite lock held!
                             let exec_arc = port.executor_arc();
                             let wf_for_pid = self.wf.clone();
@@ -2179,21 +2271,32 @@ impl BlocksV1RunLoop {
             {
                 continue;
             }
+            if self.is_in_retry_backoff(&entry.run_id) {
+                continue;
+            }
             let Some(raw) = entry.request_json.as_deref() else {
                 continue;
             };
             let Ok(req) = serde_json::from_str::<RunsStartRequest>(raw) else {
                 continue;
             };
-            if let Ok(outcome) = self.start_run(&req, &entry.work_key).await {
-                results.push((entry.run_id, outcome));
+            match self.start_run(&req, &entry.work_key).await {
+                Ok(outcome) => results.push((entry.run_id, outcome)),
+                Err(err) => {
+                    tracing::warn!(
+                        run_id = %entry.run_id,
+                        error = %err,
+                        "blocks.v1 pending start retry failed"
+                    );
+                }
             }
         }
         results
     }
 
-    /// Caretaker sweep (U3/U6): retries pending lost starts and drives every open run in
-    /// `blocks_v1_run_recovery` (`where` first on a fresh session).
+    /// Caretaker sweep (U3/U6/X5/X8): retries pending lost starts and drives every eligible open
+    /// run in `blocks_v1_run_recovery` CONCURRENTLY (`where` first on a fresh session), respecting
+    /// per-run `Retry-After` deadlines and logging errors rather than swallowing them.
     pub async fn drive_open_runs_once<F>(&self, mut make_port: F) -> Vec<(String, LoopTickOutcome)>
     where
         F: FnMut(&str) -> DaemonDriverPort,
@@ -2202,8 +2305,9 @@ impl BlocksV1RunLoop {
         let Ok(open_ids) = self.wf.blocks_v1_list_open_run_ids() else {
             return results;
         };
+        let mut eligible: Vec<(String, DaemonDriverPort)> = Vec::new();
         for run_id in open_ids {
-            if self.is_owned_by_other_account(&run_id) {
+            if self.is_owned_by_other_account(&run_id) || self.is_in_retry_backoff(&run_id) {
                 continue;
             }
             // BB7: runs without a saved block (and not stopped) belong to `retry_pending_starts`
@@ -2224,13 +2328,31 @@ impl BlocksV1RunLoop {
             if !has_block && !is_stopped {
                 continue;
             }
-            let mut port = make_port(&run_id);
-            if let Ok(outcome) = self
+            let port = make_port(&run_id);
+            eligible.push((run_id, port));
+        }
+        let futures = eligible.into_iter().map(|(run_id, mut port)| async move {
+            match self
                 .drive_until_waiting(&run_id, &mut port, false, 32)
                 .await
             {
-                results.push((run_id, outcome));
+                Ok(outcome) => Some((run_id, outcome)),
+                Err(err) => {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        error = %err,
+                        "blocks.v1 caretaker sweep error"
+                    );
+                    None
+                }
             }
+        });
+        for item in futures_util::future::join_all(futures)
+            .await
+            .into_iter()
+            .flatten()
+        {
+            results.push(item);
         }
         results
     }
