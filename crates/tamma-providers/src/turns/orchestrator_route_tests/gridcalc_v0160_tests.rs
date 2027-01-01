@@ -209,7 +209,9 @@ fn what_the_step_may_not_do_is_refused_by_the_orchestrator_with_no_card() {
             ApprovalDecision::Deny { reason } => {
                 assert!(reason.contains(says), "{command}: {reason}");
             }
-            ApprovalDecision::AllowOnce => panic!("{command}: ran"),
+            ApprovalDecision::AllowOnce | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+                panic!("{command}: ran")
+            }
         }
         assert_eq!(audit["decider"], "orchestrator", "{command}: {audit}");
         assert_eq!(audit["routing"]["to"], "orchestrator", "{command}: {audit}");

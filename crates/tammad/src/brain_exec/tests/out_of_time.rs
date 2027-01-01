@@ -50,7 +50,9 @@ fn a_read_whose_check_ran_out_of_time_is_refused_as_that() {
         CheckConfinement::Sandboxed,
     ) {
         ApprovalDecision::Deny { reason } => reason,
-        ApprovalDecision::AllowOnce => panic!("a call whose check ran out of time was allowed"),
+        ApprovalDecision::AllowOnce | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+            panic!("a call whose check ran out of time was allowed")
+        }
     };
     assert!(
         reason.starts_with("Refused: Tamma could not check this call in time"),
@@ -267,7 +269,9 @@ async fn a_held_call_whose_check_ran_out_of_time_is_refused_as_that_by_the_gate(
         ApprovalDecision::Deny { reason } => {
             assert_eq!(reason, out_of_time_refusal(check));
         }
-        ApprovalDecision::AllowOnce => panic!("a call whose check ran out of time was allowed"),
+        ApprovalDecision::AllowOnce | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+            panic!("a call whose check ran out of time was allowed")
+        }
     }
 }
 
@@ -517,7 +521,9 @@ async fn by_default_a_call_whose_check_ran_out_of_time_is_refused_and_recorded()
         ApprovalDecision::Deny { reason } => {
             assert_eq!(reason, out_of_time_refusal(check));
         }
-        ApprovalDecision::AllowOnce => panic!("a call whose check ran out of time was allowed"),
+        ApprovalDecision::AllowOnce | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+            panic!("a call whose check ran out of time was allowed")
+        }
     }
     let rows = out_of_time_decisions(&w);
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -562,7 +568,9 @@ async fn a_retry_that_runs_out_of_time_again_is_refused_and_recorded() {
             reason.starts_with("Refused: Tamma could not check this call in time"),
             "{reason}"
         ),
-        ApprovalDecision::AllowOnce => panic!("a call whose retry ran out of time was allowed"),
+        ApprovalDecision::AllowOnce | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+            panic!("a call whose retry ran out of time was allowed")
+        }
     }
     let rows = out_of_time_decisions(&w);
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -604,7 +612,9 @@ async fn a_retry_of_a_secret_read_is_refused_as_secret_and_not_recorded() {
         ApprovalDecision::Deny { reason } => {
             assert_eq!(reason, "Refused: this reads a secret file.");
         }
-        ApprovalDecision::AllowOnce => panic!("a secret read was allowed"),
+        ApprovalDecision::AllowOnce | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+            panic!("a secret read was allowed")
+        }
     }
     assert!(out_of_time_decisions(&w).is_empty());
 }
@@ -903,7 +913,10 @@ async fn hold_puts_only_a_read_to_a_person_on_a_step_that_does_not_write() {
                     "{:?} (path {path}): {reason}",
                     call.input
                 ),
-                ApprovalDecision::AllowOnce => panic!("{:?} (path {path}) ran", call.input),
+                ApprovalDecision::AllowOnce
+                | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+                    panic!("{:?} (path {path}) ran", call.input)
+                }
             }
         }
     }
@@ -1007,7 +1020,9 @@ async fn hold_checks_again_first_and_a_finished_check_that_refuses_stands() {
     );
     match judged {
         ApprovalDecision::Deny { reason } => assert!(!reason.contains("in time"), "{reason}"),
-        ApprovalDecision::AllowOnce => panic!("an out-of-bounds call was allowed"),
+        ApprovalDecision::AllowOnce | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+            panic!("an out-of-bounds call was allowed")
+        }
     }
     let holding = with_budget(step(&w, &repo, Some(run)), ALL_THE_TIME);
     let ((held, _), _) = tokio::task::block_in_place(|| {
@@ -1076,7 +1091,9 @@ async fn hold_with_no_run_store_refuses_as_out_of_time() {
             reason.starts_with("Refused: Tamma could not check this call in time"),
             "{reason}"
         ),
-        ApprovalDecision::AllowOnce => panic!("a call with no one to ask was allowed"),
+        ApprovalDecision::AllowOnce | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+            panic!("a call with no one to ask was allowed")
+        }
     }
 }
 
@@ -1099,7 +1116,9 @@ async fn a_held_call_refused_because_its_check_ran_out_of_time_records_the_check
         ApprovalDecision::Deny { reason } => {
             assert_eq!(reason, out_of_time_refusal(check));
         }
-        ApprovalDecision::AllowOnce => panic!("a call whose check ran out of time was allowed"),
+        ApprovalDecision::AllowOnce | ApprovalDecision::AllowOnceWithUpdatedInput { .. } => {
+            panic!("a call whose check ran out of time was allowed")
+        }
     }
     let rows = out_of_time_decisions(&w);
     assert_eq!(rows.len(), 1, "{rows:?}");
