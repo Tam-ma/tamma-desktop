@@ -775,11 +775,12 @@ pub fn check_flow_picture(
         .filter(|&b| picture.first.as_deref() != Some(b) && !next_targets.contains(b))
         .collect();
     // J-A & J-E: a block is NEVER its own `next` follower.
-    let usable_known = if known_followable.is_empty() || after_slots.is_empty() {
-        0
-    } else if known_followable.len() == 1
-        && after_slots.len() == 1
-        && known_followable.contains(after_slots.iter().next().map(String::as_str).unwrap_or(""))
+    let usable_known = if known_followable.is_empty()
+        || after_slots.is_empty()
+        || (known_followable.len() == 1
+            && after_slots.len() == 1
+            && known_followable
+                .contains(after_slots.iter().next().map(String::as_str).unwrap_or("")))
     {
         0
     } else {
@@ -828,6 +829,8 @@ pub struct LocalRunExpectation {
     /// Optional set of outer loop counters known to belong to the returned block (when empty,
     /// inferred from the returned block's `definition` / `settings`).
     pub known_outer_counters_in_block: BTreeSet<String>,
+    /// Name of the block whose result was just reported (for `next_edges` tracking in `picture`).
+    pub reported_block_name: Option<String>,
     /// Accumulated structural picture of blocks seen so far (`can_be_finished`, Tests B/H/I/J).
     pub picture: FlowPicture,
 }
@@ -1079,6 +1082,7 @@ pub fn update_exhausted_outer_counters(
     reported_block_routes: Option<&serde_json::Map<String, Value>>,
     new_block: Option<&Value>,
 ) {
+    let mut via_next = false;
     if let (Some(res_word), Some(routes)) = (reported_result, reported_block_routes) {
         if let Some(route_val) = routes.get(res_word) {
             let mut possible_reach = RouteReach::default();
@@ -1090,6 +1094,7 @@ pub fn update_exhausted_outer_counters(
                 &mut possible_reach,
                 0,
             );
+            via_next = possible_reach.allows_any_next_block;
             for c in possible_reach.resets {
                 local.exhausted_outer_counters.remove(&c);
             }
@@ -1118,6 +1123,15 @@ pub fn update_exhausted_outer_counters(
             if local.picture.first.is_none() {
                 local.picture.first = Some(pb.stage_id.clone());
             }
+            if via_next {
+                if let Some(ref prev_block) = local.reported_block_name {
+                    local
+                        .picture
+                        .next_edges
+                        .insert(prev_block.clone(), pb.stage_id.clone());
+                }
+            }
+            local.reported_block_name = Some(pb.stage_id.clone());
             local.picture.blocks.insert(pb.stage_id.clone(), pb);
         }
     }

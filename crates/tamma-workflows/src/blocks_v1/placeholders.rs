@@ -66,17 +66,25 @@ pub fn parse_flow_template(raw: &str) -> FlowTemplate {
 
 /// Splits a template into sentence-level groups so an unknown `{place}` written by the flow drops
 /// only its own sentence while preserving neighboring sentences (Test A).
+/// Only treats `.` / `?` / `!` as sentence terminators when followed by whitespace or end of
+/// string (or `\n`), so tokens like `v1.2` or `file.rs` are never split.
 fn split_template_sentences(template: &FlowTemplate) -> Vec<Vec<TemplatePart>> {
     let mut sentences: Vec<Vec<TemplatePart>> = Vec::new();
     let mut current: Vec<TemplatePart> = Vec::new();
-    for part in &template.parts {
+    for (part_idx, part) in template.parts.iter().enumerate() {
+        let is_last_part = part_idx + 1 == template.parts.len();
         match part {
             TemplatePart::Place(name) => current.push(TemplatePart::Place(name.clone())),
             TemplatePart::Literal(text) => {
                 let mut start = 0;
                 for (idx, ch) in text.char_indices() {
-                    if matches!(ch, '.' | '?' | '!' | '\n') {
-                        let end = idx + ch.len_utf8();
+                    let end = idx + ch.len_utf8();
+                    let next_char = text[end..].chars().next();
+                    let is_boundary = ch == '\n'
+                        || (matches!(ch, '.' | '?' | '!')
+                            && (next_char.is_some_and(char::is_whitespace)
+                                || (next_char.is_none() && is_last_part)));
+                    if is_boundary {
                         let seg = &text[start..end];
                         if !seg.is_empty() {
                             current.push(TemplatePart::Literal(seg.to_owned()));

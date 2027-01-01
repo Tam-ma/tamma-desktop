@@ -127,6 +127,10 @@ pub struct PersistedDriverState {
     /// kept separate from `last_chosen_option` so flow option names can never collide with app words.
     #[serde(default)]
     pub last_app_action: Option<String>,
+    /// Accumulated state field declarations seen across earlier and current blocks of the run so
+    /// `reads_state` tasks in later blocks receive the real declaration (Test D).
+    #[serde(default)]
+    pub known_state_declarations: BTreeMap<String, Value>,
 }
 
 /// A block handed out by the server (`start`, `report`, or `where`).
@@ -415,6 +419,7 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
         last_chosen_option,
         last_partial_option,
         last_app_action,
+        known_state_declarations: std::collections::BTreeMap::new(),
     }))
 }
 
@@ -655,6 +660,15 @@ impl<'a> BlockDriver<'a> {
             .ok_or_else(|| WorkflowError::invalid("block definition missing inside.stages[0]"))?
             .to_owned();
 
+        let mut known_state_declarations = std::collections::BTreeMap::new();
+        if let Some(prev) = load_driver_state(tx, &block.run_id)? {
+            known_state_declarations.extend(prev.known_state_declarations);
+        }
+        if let Some(decls) = block.definition.get("state").and_then(Value::as_object) {
+            for (k, v) in decls {
+                known_state_declarations.insert(k.clone(), v.clone());
+            }
+        }
         let st = PersistedDriverState {
             run_id: block.run_id.clone(),
             block_number: block.number,
@@ -669,6 +683,7 @@ impl<'a> BlockDriver<'a> {
             last_chosen_option: None,
             last_partial_option: None,
             last_app_action: None,
+            known_state_declarations,
         };
         save_driver_state_in_tx(tx, &st, now)?;
         Ok(Ok(st))
@@ -1887,6 +1902,7 @@ impl<'a> BlockDriver<'a> {
                     .map(|field| {
                         let decl = decls
                             .and_then(|d| d.get(field))
+                            .or_else(|| st.known_state_declarations.get(field))
                             .cloned()
                             .unwrap_or_else(|| json!({}));
                         let val = st.state.get(field).cloned().unwrap_or(Value::Null);
@@ -2778,15 +2794,14 @@ impl<'a> BlockDriver<'a> {
         if let Ok((_, overall_checked_by)) =
             super::who_checks::summarize_run_checks(self.conn, &block.run_id)
         {
-            place_values.insert("who_checked".to_owned(), overall_checked_by);
+            place_values.insert("who_checked".to_owned(), overall_checked_by.to_owned());
         }
         let question_template = super::placeholders::parse_flow_template(raw_question_text);
         let question_text = super::placeholders::render_flow_template(
             &question_template,
             &place_values,
             private_values,
-        )
-        .unwrap_or_else(|_| raw_question_text.to_owned());
+        )?;
         let buttons = Self::classify_ask_buttons(
             block,
             st,
@@ -3371,6 +3386,7 @@ impl<'a> BlockDriver<'a> {
                             .map(|field| {
                                 let decl = decls
                                     .and_then(|d| d.get(field))
+                                    .or_else(|| st.known_state_declarations.get(field))
                                     .cloned()
                                     .unwrap_or_else(|| json!({}));
                                 let val = st.state.get(field).cloned().unwrap_or(Value::Null);

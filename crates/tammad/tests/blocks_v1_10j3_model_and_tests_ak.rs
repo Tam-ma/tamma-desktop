@@ -60,10 +60,9 @@ fn pb(
 
 #[test]
 fn test_a_and_g_placeholders_parsed_once_and_filled_late() {
-    // Test A: braces coming from a filled value (`{x}`) stay literal; unknown `{missing}` from
-    // the raw flow drops only its sentence.
-    let raw =
-        "Branch {branch} is ready. Unknown {no_such_place} disappears. Checked by {who_checked}.";
+    // Test A: braces coming from a filled value (`{x}`) stay literal, dots in `v1.2` are never
+    // split, and unknown `{no_such_place}` from the raw flow drops only its sentence.
+    let raw = "Release v1.2 on branch {branch} is ready. Unknown {no_such_place} disappears. Checked by {who_checked}.";
     let tpl = parse_flow_template(raw);
     let mut vals = BTreeMap::new();
     vals.insert("branch".to_owned(), "feat/{x}-fix".to_owned());
@@ -71,8 +70,8 @@ fn test_a_and_g_placeholders_parsed_once_and_filled_late() {
 
     let rendered = render_flow_template(&tpl, &vals, &[]).unwrap();
     assert!(
-        rendered.contains("Branch feat/{x}-fix is ready."),
-        "Test A: braces in filled value must stay literal: {rendered}"
+        rendered.contains("Release v1.2 on branch feat/{x}-fix is ready."),
+        "Test A: braces in filled value and version dots must stay intact: {rendered}"
     );
     assert!(
         !rendered.contains("no_such_place") && !rendered.contains("disappears"),
@@ -198,11 +197,9 @@ fn test_b_c_h_i_flow_picture_and_null_state_checks() {
 #[test]
 fn test_d_reads_state_in_brief_and_test_f_duplicate_cleaned_headings() {
     // Test D: task with `reads_state` receives field declaration and current value in its brief.
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    tamma_workflows::blocks_v1::open_points::init_schema(&conn).unwrap();
-    tamma_workflows::blocks_v1::open_wish::init_schema(&conn).unwrap();
-    tamma_workflows::blocks_v1::step_progress::init_schema(&conn).unwrap();
-    tamma_workflows::blocks_v1::safety::init_schema(&conn).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let wf = tamma_workflows::Workflows::open_at_path(tmp.path().join("tamma.db")).unwrap();
+    let conn = rusqlite::Connection::open(wf.blocks_v1_db_path()).unwrap();
 
     let state_entries = vec![(
         "review_round".to_owned(),
@@ -213,6 +210,7 @@ fn test_d_reads_state_in_brief_and_test_f_duplicate_cleaned_headings() {
         run_id: "r-d",
         step_id: "b1/draft",
         reads_steps: &[],
+        step_texts: &[],
         person_words: &[],
         project_areas_summary: None,
         program_output: None,
