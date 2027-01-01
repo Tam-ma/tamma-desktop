@@ -47,6 +47,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             last_chosen_option TEXT,
             last_partial_option TEXT,
             last_app_action TEXT,
+            known_state_declarations_json TEXT NOT NULL DEFAULT '{}',
             updated_at TEXT NOT NULL
         );",
     )?;
@@ -54,6 +55,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
     let mut has_last_choice = false;
     let mut has_last_partial = false;
     let mut has_last_app_action = false;
+    let mut has_known_state_decls = false;
     {
         let mut stmt = conn.prepare("PRAGMA table_info(blocks_v1_driver_state)")?;
         let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -63,6 +65,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
                 "last_chosen_option" => has_last_choice = true,
                 "last_partial_option" => has_last_partial = true,
                 "last_app_action" => has_last_app_action = true,
+                "known_state_declarations_json" => has_known_state_decls = true,
                 _ => {}
             }
         }
@@ -88,6 +91,12 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
     if !has_last_app_action {
         conn.execute(
             "ALTER TABLE blocks_v1_driver_state ADD COLUMN last_app_action TEXT",
+            [],
+        )?;
+    }
+    if !has_known_state_decls {
+        conn.execute(
+            "ALTER TABLE blocks_v1_driver_state ADD COLUMN known_state_declarations_json TEXT NOT NULL DEFAULT '{}'",
             [],
         )?;
     }
@@ -365,11 +374,13 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
         Option<String>,
         Option<String>,
         Option<String>,
+        String,
     );
     let row: Option<DriverStateRow> = conn
         .query_row(
             "SELECT block_number, block_id, frames_json, loops_json, state_json,
-                    pending_end_result, last_chosen_option, last_partial_option, last_app_action
+                    pending_end_result, last_chosen_option, last_partial_option, last_app_action,
+                    known_state_declarations_json
              FROM blocks_v1_driver_state
              WHERE run_id = ?1",
             params![run_id],
@@ -384,6 +395,7 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
                     r.get(6)?,
                     r.get(7)?,
                     r.get(8)?,
+                    r.get(9)?,
                 ))
             },
         )
@@ -398,6 +410,7 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
         last_chosen_option,
         last_partial_option,
         last_app_action,
+        known_state_decls_raw,
     )) = row
     else {
         return Ok(None);
@@ -408,6 +421,8 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
         .map_err(|e| WorkflowError::invalid(format!("corrupt driver loops: {e}")))?;
     let state: Map<String, Value> = serde_json::from_str(&state_raw)
         .map_err(|e| WorkflowError::invalid(format!("corrupt driver state: {e}")))?;
+    let known_state_declarations: BTreeMap<String, Value> =
+        serde_json::from_str(&known_state_decls_raw).unwrap_or_default();
     Ok(Some(PersistedDriverState {
         run_id: run_id.to_owned(),
         block_number: u64::try_from(num).unwrap_or(0),
@@ -419,7 +434,7 @@ pub fn load_driver_state(conn: &Connection, run_id: &str) -> Result<Option<Persi
         last_chosen_option,
         last_partial_option,
         last_app_action,
-        known_state_declarations: std::collections::BTreeMap::new(),
+        known_state_declarations,
     }))
 }
 
@@ -436,12 +451,14 @@ pub fn save_driver_state_in_tx(
         .map_err(|e| WorkflowError::invalid(format!("serialize loops: {e}")))?;
     let state_json = serde_json::to_string(&st.state)
         .map_err(|e| WorkflowError::invalid(format!("serialize state: {e}")))?;
+    let known_state_declarations_json = serde_json::to_string(&st.known_state_declarations)
+        .map_err(|e| WorkflowError::invalid(format!("serialize known_state_declarations: {e}")))?;
     tx.execute(
         "INSERT OR REPLACE INTO blocks_v1_driver_state (
             run_id, block_number, block_id, frames_json, loops_json, state_json,
             pending_end_result, last_chosen_option, last_partial_option, last_app_action,
-            updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            known_state_declarations_json, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             st.run_id,
             i64::try_from(st.block_number).unwrap_or(i64::MAX),
@@ -453,6 +470,7 @@ pub fn save_driver_state_in_tx(
             st.last_chosen_option,
             st.last_partial_option,
             st.last_app_action,
+            known_state_declarations_json,
             now,
         ],
     )?;

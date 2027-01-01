@@ -1342,11 +1342,19 @@ pub fn check_server_answer_against_local_record(
             }
         }
 
-        // Ported `can_be_finished` + 3,000-step limit check (Tests B, H, I, J A–I).
+        // Ported `can_be_finished` + 3,000-step limit check (Tests B, H, I, J A–I), including
+        // the newly observed `next` edge from `local.reported_block_name` -> `pb.stage_id` (J-E).
         if let Some(pb) = picture_block_from_wire(b) {
             let mut candidate_pic = local.picture.clone();
             if candidate_pic.first.is_none() {
                 candidate_pic.first = Some(pb.stage_id.clone());
+            }
+            if reach.allows_any_next_block {
+                if let Some(ref prev_block) = local.reported_block_name {
+                    candidate_pic
+                        .next_edges
+                        .insert(prev_block.clone(), pb.stage_id.clone());
+                }
             }
             candidate_pic.blocks.insert(pb.stage_id.clone(), pb);
             let all_fields: BTreeSet<String> = state_obj

@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 569 | 452 |
 | network | 130 | 117 |
-| durable_state | 987 | 505 |
-| **all** | **1689** | **1074** |
+| durable_state | 988 | 506 |
+| **all** | **1690** | **1075** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -213,7 +213,7 @@ acts **Tamma itself** performs outside a turn.
 | `approval_memory.rs` | `governance_memory_remove`: 1 durable_state; `open`: 1 durable_state; `remember`: 2 durable_state | (event via helper), APPROVAL.MEMORY.REMEMBERED [APPROVAL.MEMORY.REMOVED] |
 | `blocks_v1/approvals.rs` | `ensure_tables`: 3 durable_state; `validate_and_record_answer`: 1 durable_state | none |
 | `blocks_v1/choice_with_words.rs` | `ensure_tables`: 1 durable_state; `handle_choice_with_words`: 3 durable_state; `mark_words_delivered_to_ai`: 1 durable_state; `save_pending_words_in_tx`: 1 durable_state | none |
-| `blocks_v1/driver.rs` | `apply_pending_card_actions`: 1 durable_state; `ensure_tables`: 5 durable_state; `save_driver_state_in_tx`: 1 durable_state; `step_once_interactive`: 1 durable_state; `step_once_with_files`: 2 durable_state | none |
+| `blocks_v1/driver.rs` | `apply_pending_card_actions`: 1 durable_state; `ensure_tables`: 6 durable_state; `save_driver_state_in_tx`: 1 durable_state; `step_once_interactive`: 1 durable_state; `step_once_with_files`: 2 durable_state | none |
 | `blocks_v1/one_move.rs` | `apply_late_no`: 1 durable_state; `drain_report_messages_in_tx`: 1 durable_state; `ensure_tables`: 3 durable_state; `on_report_clearly_refused_in_tx`: 1 durable_state; `record_message_during_report`: 1 durable_state; `save_state`: 1 durable_state | none |
 | `blocks_v1/open_points.rs` | `ensure_tables`: 2 durable_state; `save_step_work_and_points`: 3 durable_state; `settle_points`: 3 durable_state | none |
 | `blocks_v1/open_wish.rs` | `ensure_tables`: 1 durable_state; `mark_wish_info_only`: 2 durable_state; `record_open_wish_in_tx`: 2 durable_state; `settle_wish_task`: 2 durable_state | none |

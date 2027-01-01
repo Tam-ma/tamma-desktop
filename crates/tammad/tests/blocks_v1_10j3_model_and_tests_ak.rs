@@ -198,7 +198,8 @@ fn test_b_c_h_i_flow_picture_and_null_state_checks() {
 fn test_d_reads_state_in_brief_and_test_f_duplicate_cleaned_headings() {
     // Test D: task with `reads_state` receives field declaration and current value in its brief.
     let tmp = tempfile::tempdir().unwrap();
-    let wf = tamma_workflows::Workflows::open_at_path(tmp.path().join("tamma.db")).unwrap();
+    let cfg = tamma_workflows::WorkflowConfig::new(tmp.path().join("tamma.db"));
+    let wf = tamma_workflows::Workflows::open(cfg, tamma_workflows::null_sink()).unwrap();
     let conn = rusqlite::Connection::open(wf.blocks_v1_db_path()).unwrap();
 
     let state_entries = vec![(
