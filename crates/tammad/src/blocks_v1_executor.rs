@@ -399,8 +399,7 @@ fn secret_grep_negation_glob() -> String {
 fn shell_single_quote(arg: &str) -> String {
     if !arg.is_empty()
         && arg.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(c, '/' | '.' | '_' | '-' | ':' | '=' | '@' | '+' | '~' | '^')
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '=' | '@' | '+')
         })
     {
         return arg.to_owned();
