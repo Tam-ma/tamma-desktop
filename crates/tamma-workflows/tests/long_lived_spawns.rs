@@ -31,6 +31,11 @@ const NOT_LONG_LIVED: &[(&str, &str, &str)] = &[
         "run_diagram_render",
         "graphviz `dot` render: stdin written and waited for with wait_with_output inside the call",
     ),
+    (
+        "tammad/src/blocks_v1_executor.rs",
+        "probe_binary_version",
+        "short `--version` probe: waited for and killed at its 5-second timeout inside the call",
+    ),
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

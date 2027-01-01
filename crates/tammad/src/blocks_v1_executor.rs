@@ -1578,9 +1578,9 @@ impl DaemonStepExecutor {
             || stage.get("work").and_then(Value::as_str) == Some("review")
     }
 
-    /// Probes the actual CLI binary `--version` output (cached per `(binary_path, mtime, len)` so
-    /// binary upgrades invalidate the cache immediately) so `ProgramVerification.version` reflects
-    /// the real AI program binary version instead of a settings generation number (W9).
+    /// Probes the actual CLI binary `--version` output with a 5-second timeout (Y13), caching
+    /// ONLY successful non-`"unknown"` results per `(binary_path, mtime, len)` so binary upgrades
+    /// invalidate the cache and transient failures are never sticky until restart (W9, Y13).
     fn probe_binary_version(binary_path: &str) -> String {
         let key = binary_path.trim();
         if key.is_empty() {
@@ -1609,20 +1609,64 @@ impl DaemonStepExecutor {
                 return cached.clone();
             }
         }
-        let detected = tamma_core::process::Cmd::new(key)
-            .arg("--version")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| {
-                let text = String::from_utf8_lossy(&o.stdout);
-                text.lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "unknown".to_owned());
-        if mtime_secs > 0 || file_len > 0 {
+        let detected = (|| -> Option<String> {
+            let mut child = tamma_core::process::Cmd::new(key)
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            // Y13: read stdout in a bounded helper thread so even if a descendant inherits
+            // stdout and keeps it open, the 5-second timeout is never defeated.
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            if let Some(mut out) = child.stdout.take() {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = std::io::Read::read_to_end(
+                        &mut std::io::Read::take(&mut out, 4096),
+                        &mut buf,
+                    );
+                    let _ = tx.send(buf);
+                });
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if !status.success() {
+                            return None;
+                        }
+                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                        let buf = rx
+                            .recv_timeout(rem.min(std::time::Duration::from_millis(500)))
+                            .ok()?;
+                        let text = String::from_utf8_lossy(&buf);
+                        return text
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(str::to_owned);
+                    }
+                    Ok(None) => {
+                        if std::time::Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return None;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                }
+            }
+        })()
+        .unwrap_or_else(|| "unknown".to_owned());
+        // Y13: never cache `"unknown"` failures until restart.
+        if detected != "unknown" && (mtime_secs > 0 || file_len > 0) {
             cache
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -2400,20 +2444,18 @@ impl DaemonStepExecutor {
             }
         }
 
-        // 2. Check explicit `OPTION: <word>` / `RESULT: <word>` trailer line.
+        // 2. Y9: `RESULT:` / `OPTION:` counts ONLY on the LAST non-empty line of the reply.
         let mut parsed_opt: Option<String> = None;
-        for line in trimmed.lines().rev() {
-            let l = line.trim();
-            if let Some(rest) = l
+        if let Some(last_line) = trimmed.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+            if let Some(rest) = last_line
                 .strip_prefix("OPTION:")
-                .or_else(|| l.strip_prefix("RESULT:"))
-                .or_else(|| l.strip_prefix("option:"))
-                .or_else(|| l.strip_prefix("result:"))
+                .or_else(|| last_line.strip_prefix("RESULT:"))
+                .or_else(|| last_line.strip_prefix("option:"))
+                .or_else(|| last_line.strip_prefix("result:"))
             {
                 let word = rest.trim();
                 if !word.is_empty() {
                     parsed_opt = Some(word.to_owned());
-                    break;
                 }
             }
         }
@@ -3064,6 +3106,13 @@ impl StepExecutor for DaemonStepExecutor {
             .get("stage_id")
             .and_then(Value::as_str)
             .unwrap_or("record");
+        // Y11: prefer the question text as it stood on the card (`card_question`), falling back
+        // to `note`/`text`/`title` rather than the internal instruction (`brief`).
+        let card_question = stage
+            .get("card_question")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let title = stage
             .get("title")
             .and_then(Value::as_str)
@@ -3072,16 +3121,16 @@ impl StepExecutor for DaemonStepExecutor {
         let body = stage
             .get("note")
             .or_else(|| stage.get("text"))
-            .or_else(|| stage.get("brief"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        // W3: persist the actual record content, not just the title.
-        let note = match (title, body) {
-            (Some(t), Some(b)) => format!("{t}: {b}"),
-            (None, Some(b)) => b.to_owned(),
-            (Some(t), None) => t.to_owned(),
-            (None, None) => format!("record `{stage_id}`"),
+        let note = match (card_question, title, body) {
+            (Some(q), _, Some(b)) => format!("{q}: {b}"),
+            (Some(q), _, None) => q.to_owned(),
+            (None, Some(t), Some(b)) => format!("{t}: {b}"),
+            (None, None, Some(b)) => b.to_owned(),
+            (None, Some(t), None) => t.to_owned(),
+            (None, None, None) => format!("record `{stage_id}`"),
         };
         let chosen = ["done", "recorded", "ok", "saved"]
             .iter()

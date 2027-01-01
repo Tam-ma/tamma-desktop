@@ -676,6 +676,16 @@ impl BrainService {
         self.seat_auth()?.bearer().await
     }
 
+    /// Attempts a single silent seat renewal after a 401 response (`after_unauthorized`),
+    /// returning `Ok(true)` when a fresh seat token was obtained (X9).
+    pub async fn renew_seat_after_unauthorized(&self, failed_bearer: &str) -> BrainResult<bool> {
+        if self.current_session()?.is_none() {
+            return Ok(false);
+        }
+        let renewed = self.seat_auth()?.after_unauthorized(failed_bearer).await?;
+        Ok(renewed.is_some())
+    }
+
     /// Stable account identity (`sub` or `user_id`) for the currently signed-in session, if any.
     /// Email-only sessions without a stable subject return `None` so peer verification fails closed.
     /// Never returns tokens.

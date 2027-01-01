@@ -79,6 +79,14 @@ pub trait DynamicRequestAuth: Send + Sync {
     fn signed_in_identity(&self) -> Option<String> {
         None
     }
+    /// Attempts a single silent seat renewal after a 401 response, returning `true` when the
+    /// caller should retry the request once with fresh headers (X9).
+    fn on_unauthorized<'a>(
+        &'a self,
+        _failed_bearer: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async { false })
+    }
 }
 
 /// Optional seat `Bearer` token and per-request `(method, path)`-bound DPoP signer matching the
@@ -1062,7 +1070,7 @@ impl BlocksV1Client {
         advertise_blocks_v1: bool,
         require_dynamic_auth: bool,
         expected_seat: Option<&str>,
-    ) -> Result<reqwest::RequestBuilder, ()> {
+    ) -> Result<(reqwest::RequestBuilder, Option<String>), ()> {
         if advertise_blocks_v1 {
             let caps = with_blocks_v1_capability(self.client_capabilities_header.as_deref());
             if !caps.is_empty() {
@@ -1074,6 +1082,7 @@ impl BlocksV1Client {
                 req = req.header(CLIENT_CAPABILITIES_HEADER, stripped);
             }
         }
+        let mut used_bearer: Option<String> = None;
         if let Some(dyn_auth) = &self.auth.dynamic_auth {
             match dyn_auth
                 .auth_headers_for_account(method, path, expected_seat)
@@ -1082,6 +1091,7 @@ impl BlocksV1Client {
                 Some((bearer, dpop)) => {
                     req = req.header("authorization", format!("Bearer {bearer}"));
                     req = req.header(DPOP_HEADER, dpop);
+                    used_bearer = Some(bearer);
                 }
                 None if require_dynamic_auth => return Err(()),
                 None => {}
@@ -1094,7 +1104,7 @@ impl BlocksV1Client {
                 req = req.header(DPOP_HEADER, signer(method, path));
             }
         }
-        Ok(req)
+        Ok((req, used_bearer))
     }
 
     /// Probes the server's capabilities fresh on this connection (never cached).
@@ -1102,7 +1112,7 @@ impl BlocksV1Client {
     /// or returns invalid JSON.
     pub async fn probe_server_capabilities(&self) -> ServerBlocksSupport {
         let url = format!("{}{}", self.base_url, runs_paths::CAPABILITIES);
-        let Ok(req) = self
+        let Ok((req, _)) = self
             .apply_headers(
                 self.http.get(&url),
                 "GET",
@@ -1179,7 +1189,7 @@ impl BlocksV1Client {
             map.insert("computer".into(), Value::String(computer_id.to_owned()));
         }
         let url = format!("{}{}", self.base_url, runs_paths::ACTIVE);
-        let req = self
+        let (req, _) = self
             .apply_headers(
                 self.http.post(&url).json(&Value::Object(map)),
                 "POST",
@@ -1288,25 +1298,64 @@ impl BlocksV1Client {
         expected_seat: Option<&str>,
     ) -> RunsStartOutcome {
         let url = format!("{}{}", self.base_url, runs_paths::START);
-        let Ok(http_req) = self
-            .apply_headers(
-                self.http.post(&url).json(req),
-                "POST",
-                runs_paths::START,
-                self.supported_piece >= 1,
-                true,
-                expected_seat,
-            )
-            .await
-        else {
-            return RunsStartOutcome::ReauthRequired;
-        };
-        let resp = match http_req.send().await {
-            Ok(r) => r,
-            Err(_) => {
-                return RunsStartOutcome::RetryAskAgain {
-                    retry_after_ms: None,
+        let resp = {
+            let Ok((http_req, used_bearer)) = self
+                .apply_headers(
+                    self.http.post(&url).json(req),
+                    "POST",
+                    runs_paths::START,
+                    self.supported_piece >= 1,
+                    true,
+                    expected_seat,
+                )
+                .await
+            else {
+                return RunsStartOutcome::ReauthRequired;
+            };
+            let first_resp = match http_req.send().await {
+                Ok(r) => r,
+                Err(_) => {
+                    return RunsStartOutcome::RetryAskAgain {
+                        retry_after_ms: None,
+                    }
                 }
+            };
+            // X9: on HTTP 401, attempt a single silent seat renewal via `on_unauthorized` and
+            // retry ONCE with fresh headers before returning `ReauthRequired`.
+            if first_resp.status().as_u16() == 401 {
+                if let (Some(dyn_auth), Some(failed_bearer)) =
+                    (self.auth.dynamic_auth.as_ref(), used_bearer.as_deref())
+                {
+                    if dyn_auth.on_unauthorized(failed_bearer).await {
+                        let Ok((retry_req, _)) = self
+                            .apply_headers(
+                                self.http.post(&url).json(req),
+                                "POST",
+                                runs_paths::START,
+                                self.supported_piece >= 1,
+                                true,
+                                expected_seat,
+                            )
+                            .await
+                        else {
+                            return RunsStartOutcome::ReauthRequired;
+                        };
+                        match retry_req.send().await {
+                            Ok(r) => r,
+                            Err(_) => {
+                                return RunsStartOutcome::RetryAskAgain {
+                                    retry_after_ms: None,
+                                }
+                            }
+                        }
+                    } else {
+                        first_resp
+                    }
+                } else {
+                    first_resp
+                }
+            } else {
+                first_resp
             }
         };
         let status = resp.status().as_u16();
@@ -1364,25 +1413,64 @@ impl BlocksV1Client {
         expected_seat: Option<&str>,
     ) -> RunsCallOutcome {
         let url = format!("{}{}", self.base_url, path);
-        let Ok(http_req) = self
-            .apply_headers(
-                self.http.post(&url).json(body),
-                "POST",
-                path,
-                self.supported_piece >= 1,
-                true,
-                expected_seat,
-            )
-            .await
-        else {
-            return RunsCallOutcome::ReauthRequired;
-        };
-        let resp = match http_req.send().await {
-            Ok(r) => r,
-            Err(_) => {
-                return RunsCallOutcome::RetryAskAgain {
-                    retry_after_ms: None,
+        let resp = {
+            let Ok((http_req, used_bearer)) = self
+                .apply_headers(
+                    self.http.post(&url).json(body),
+                    "POST",
+                    path,
+                    self.supported_piece >= 1,
+                    true,
+                    expected_seat,
+                )
+                .await
+            else {
+                return RunsCallOutcome::ReauthRequired;
+            };
+            let first_resp = match http_req.send().await {
+                Ok(r) => r,
+                Err(_) => {
+                    return RunsCallOutcome::RetryAskAgain {
+                        retry_after_ms: None,
+                    }
                 }
+            };
+            // X9: on HTTP 401, attempt a single silent seat renewal via `on_unauthorized` and
+            // retry ONCE with fresh headers before returning `ReauthRequired`.
+            if first_resp.status().as_u16() == 401 {
+                if let (Some(dyn_auth), Some(failed_bearer)) =
+                    (self.auth.dynamic_auth.as_ref(), used_bearer.as_deref())
+                {
+                    if dyn_auth.on_unauthorized(failed_bearer).await {
+                        let Ok((retry_req, _)) = self
+                            .apply_headers(
+                                self.http.post(&url).json(body),
+                                "POST",
+                                path,
+                                self.supported_piece >= 1,
+                                true,
+                                expected_seat,
+                            )
+                            .await
+                        else {
+                            return RunsCallOutcome::ReauthRequired;
+                        };
+                        match retry_req.send().await {
+                            Ok(r) => r,
+                            Err(_) => {
+                                return RunsCallOutcome::RetryAskAgain {
+                                    retry_after_ms: None,
+                                }
+                            }
+                        }
+                    } else {
+                        first_resp
+                    }
+                } else {
+                    first_resp
+                }
+            } else {
+                first_resp
             }
         };
         let status = resp.status().as_u16();
