@@ -1612,11 +1612,24 @@ impl DaemonStepExecutor {
         let detected = (|| -> Option<String> {
             let mut child = tamma_core::process::Cmd::new(key)
                 .arg("--version")
-                .stdin_null()
-                .stdout_piped()
-                .stderr_null()
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
                 .spawn()
                 .ok()?;
+            // Y13: read stdout in a bounded helper thread so even if a descendant inherits
+            // stdout and keeps it open, the 5-second timeout is never defeated.
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            if let Some(mut out) = child.stdout.take() {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = std::io::Read::read_to_end(
+                        &mut std::io::Read::take(&mut out, 4096),
+                        &mut buf,
+                    );
+                    let _ = tx.send(buf);
+                });
+            }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 match child.try_wait() {
@@ -1624,10 +1637,10 @@ impl DaemonStepExecutor {
                         if !status.success() {
                             return None;
                         }
-                        let mut buf = Vec::new();
-                        if let Some(mut out) = child.stdout.take() {
-                            let _ = std::io::Read::read_to_end(&mut out, &mut buf);
-                        }
+                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                        let buf = rx
+                            .recv_timeout(rem.min(std::time::Duration::from_millis(500)))
+                            .ok()?;
                         let text = String::from_utf8_lossy(&buf);
                         return text
                             .lines()

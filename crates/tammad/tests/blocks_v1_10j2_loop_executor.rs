@@ -17,9 +17,10 @@ use std::sync::Arc;
 use blocks_v1_frame::{BlocksV1TestFrame, RecordedHttpRequest};
 use serde_json::json;
 use tamma_brain_client::blocks_v1::{
-    AuthHeadersFuture, BlocksV1Client, DynamicRequestAuth, HttpSettings, RequestAuth,
-    RunsStartOutcome, RunsStartRequest,
+    AuthHeadersFuture, BlocksV1Client, DynamicRequestAuth, RequestAuth, RunsStartOutcome,
+    RunsStartRequest,
 };
+use tamma_brain_client::HttpSettings;
 use tamma_workflows::blocks_v1::pre_start::{
     check_and_record_ai_start, PreStartDecision, PreStartInput, ProgramVerification,
     StartCardButton,
@@ -80,7 +81,7 @@ async fn x9_http_401_renews_once_and_retries_succeeding() {
         allow_insecure_http: true,
         ..HttpSettings::default()
     };
-    let client = BlocksV1Client::with_http_settings(frame.base_url.clone(), None, 1, &settings)
+    let client = BlocksV1Client::with_http_settings(frame.server.url.clone(), None, 1, &settings)
         .unwrap()
         .with_auth(RequestAuth {
             bearer_token: None,
@@ -113,18 +114,17 @@ async fn y8_start_card_offers_once_with_project_and_no_yes_without_project() {
 
     let make_input = |project_id: &str| PreStartInput {
         run_id: "run-y8".to_owned(),
+        project_id: project_id.to_owned(),
         step_id: "b1/t1".to_owned(),
         work_kind: "draft".to_owned(),
-        project_id: project_id.to_owned(),
         is_orchestrator: false,
+        step_allows_web: false,
         account_id: Some("acct-1".to_owned()),
         permission_revoked: false,
         over_spending_limit: false,
-        brief_too_long: false,
-        has_other_ai: true,
         message_waiting: false,
-        is_check_or_review: false,
-        author_account_ids: Vec::new(),
+        brief_too_long_for_ai: false,
+        has_other_ai_with_larger_window: true,
         program: Some(ProgramVerification {
             program: "claudeAgent".to_owned(),
             version: "2.1.0".to_owned(),
@@ -194,7 +194,7 @@ async fn y12_start_refuses_nested_paths_and_private_values_before_http() {
             "run-y12-path",
             "threat-model",
             "wk-y12-1",
-            json!({ "nested": { "target": "/Users/alice/private-repo" } }),
+            json!({ "nested": { "target": "/home/example/private-repo" } }),
             Some("proj-y12"),
         )
         .await;

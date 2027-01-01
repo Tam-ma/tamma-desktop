@@ -86,56 +86,63 @@ impl DynamicRequestAuth for BrainDynamicAuth {
     }
 }
 
+/// Validates a single string (value or object key) in `inputs` so no local filesystem paths
+/// (leading or embedded) and no configured private values can ever be sent to the server (Y12).
+fn validate_start_str_no_paths_or_secrets(
+    s: &str,
+    run_folder: Option<&str>,
+    private_values: &[String],
+) -> Result<(), String> {
+    if let Some(rf) = run_folder.filter(|r| !r.trim().is_empty()) {
+        if s.contains(rf) {
+            return Err("Flow inputs may not contain the local project folder path.".to_owned());
+        }
+    }
+    let has_unix_abs_path = [
+        "/Users/",
+        "/home/",
+        "/Volumes/",
+        "/private/var/",
+        "/tmp/",
+        "/var/",
+        "/etc/",
+        "/opt/",
+    ]
+    .iter()
+    .any(|prefix| s.contains(prefix));
+    let bytes = s.as_bytes();
+    let has_windows_drive_path = bytes
+        .windows(3)
+        .any(|w| w[0].is_ascii_alphabetic() && w[1] == b':' && matches!(w[2], b'\\' | b'/'));
+    if has_unix_abs_path || has_windows_drive_path {
+        return Err("Flow inputs may not contain a local filesystem path.".to_owned());
+    }
+    for pv in private_values {
+        if !pv.is_empty() && s.contains(pv.as_str()) {
+            return Err(
+                "Flow inputs contain a private value that cannot be sent to the server.".to_owned(),
+            );
+        }
+    }
+    let cleaned = tamma_workflows::blocks_v1::safety::scan_and_clean(s, private_values)
+        .map_err(|_| "Flow inputs contain content that cannot be cleaned safely.".to_owned())?;
+    if cleaned.redacted_count > 0 {
+        return Err(
+            "Flow inputs contain a private value that cannot be sent to the server.".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// Recursively verifies that `inputs` contains no local filesystem paths (including `run_folder`)
-/// and no configured private values before sending `POST /v1/runs/start` (Y12 / W8).
+/// and no configured private values in either keys or values before `POST /v1/runs/start` (Y12 / W8).
 fn validate_start_inputs_no_paths_or_secrets(
     val: &Value,
     run_folder: Option<&str>,
     private_values: &[String],
 ) -> Result<(), String> {
     match val {
-        Value::String(s) => {
-            if let Some(rf) = run_folder.filter(|r| !r.trim().is_empty()) {
-                if s.contains(rf) {
-                    return Err(
-                        "Flow inputs may not contain the local project folder path.".to_owned()
-                    );
-                }
-            }
-            let trimmed = s.trim();
-            let looks_like_abs_path = trimmed.starts_with("/Users/")
-                || trimmed.starts_with("/home/")
-                || trimmed.starts_with("/Volumes/")
-                || trimmed.starts_with("/private/var/")
-                || (trimmed.len() >= 3
-                    && trimmed.as_bytes()[0].is_ascii_alphabetic()
-                    && trimmed.as_bytes()[1] == b':'
-                    && matches!(trimmed.as_bytes()[2], b'\\' | b'/'));
-            if looks_like_abs_path {
-                return Err("Flow inputs may not contain a local filesystem path.".to_owned());
-            }
-            if !private_values.is_empty() {
-                for pv in private_values {
-                    if !pv.is_empty() && s.contains(pv.as_str()) {
-                        return Err(
-                            "Flow inputs contain a private value that cannot be sent to the server."
-                                .to_owned(),
-                        );
-                    }
-                }
-            }
-            let cleaned = tamma_workflows::blocks_v1::safety::scan_and_clean(s, private_values)
-                .map_err(|_| {
-                    "Flow inputs contain content that cannot be cleaned safely.".to_owned()
-                })?;
-            if cleaned.redactions > 0 {
-                return Err(
-                    "Flow inputs contain a private value that cannot be sent to the server."
-                        .to_owned(),
-                );
-            }
-            Ok(())
-        }
+        Value::String(s) => validate_start_str_no_paths_or_secrets(s, run_folder, private_values),
         Value::Array(arr) => {
             for item in arr {
                 validate_start_inputs_no_paths_or_secrets(item, run_folder, private_values)?;
@@ -144,13 +151,7 @@ fn validate_start_inputs_no_paths_or_secrets(
         }
         Value::Object(map) => {
             for (k, v) in map {
-                if let Some(rf) = run_folder.filter(|r| !r.trim().is_empty()) {
-                    if k.contains(rf) {
-                        return Err(
-                            "Flow inputs may not contain the local project folder path.".to_owned()
-                        );
-                    }
-                }
+                validate_start_str_no_paths_or_secrets(k, run_folder, private_values)?;
                 validate_start_inputs_no_paths_or_secrets(v, run_folder, private_values)?;
             }
             Ok(())
@@ -288,6 +289,16 @@ pub fn spawn_caretaker(state: Arc<ServerState>) {
                 () = state.shutdown.cancelled() => break,
                 () = state.blocks_v1_connected.notified() => {
                     backoff_secs = 1;
+                    let loops: Vec<Arc<crate::blocks_v1_loop::BlocksV1RunLoop>> = state
+                        .blocks_v1_loops
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .values()
+                        .cloned()
+                        .collect();
+                    for lp in loops {
+                        lp.clear_retry_deadlines();
+                    }
                 }
                 () = tokio::time::sleep(wait_dur) => {}
             }

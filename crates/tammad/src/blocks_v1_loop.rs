@@ -1741,11 +1741,7 @@ impl BlocksV1RunLoop {
                                     });
                                 }
                                 other => {
-                                    return Ok(LoopTickOutcome::RetryLater {
-                                        reason: format!(
-                                            "end_run deferred after stopped refusal: {other:?}"
-                                        ),
-                                    });
+                                    return Ok(self.defer_from_call_outcome(run_id, &other));
                                 }
                             }
                         }
@@ -1771,9 +1767,7 @@ impl BlocksV1RunLoop {
                         self.wf
                             .blocks_v1_on_report_clearly_refused(run_id)
                             .map_err(|e| e.message)?;
-                        return Ok(LoopTickOutcome::RetryLater {
-                            reason: format!("report not sent ({other:?})"),
-                        });
+                        return Ok(self.defer_from_call_outcome(run_id, &other));
                     }
                     CheckedServerOutcome::Call(other) => {
                         self.wf
@@ -2209,8 +2203,8 @@ impl BlocksV1RunLoop {
                 self.set_waiting_reason(run_id, Some(reason.clone()));
                 Ok(LoopTickOutcome::RetryLater { reason })
             }
-            other => Ok(LoopTickOutcome::RetryLater {
-                reason: format!("step yielded {other:?}"),
+            _ => Ok(LoopTickOutcome::RetryLater {
+                reason: "Waiting to continue; will try again automatically.".to_owned(),
             }),
         }
     }
@@ -2252,8 +2246,12 @@ impl BlocksV1RunLoop {
     /// Retries all unresolved sent starts whose HTTP answer was lost using the EXACT SAME saved
     /// `run_id` and request payload (U6).
     pub async fn retry_pending_starts(&self) -> Vec<(String, LoopTickOutcome)> {
-        let Ok(pending) = self.wf.blocks_v1_list_pending_sent_starts() else {
-            return Vec::new();
+        let pending = match self.wf.blocks_v1_list_pending_sent_starts() {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::warn!(error = %err.message, "blocks.v1 pending starts lookup failed");
+                return Vec::new();
+            }
         };
         let mut results = Vec::new();
         for entry in pending {
@@ -2302,8 +2300,12 @@ impl BlocksV1RunLoop {
         F: FnMut(&str) -> DaemonDriverPort,
     {
         let mut results = self.retry_pending_starts().await;
-        let Ok(open_ids) = self.wf.blocks_v1_list_open_run_ids() else {
-            return results;
+        let open_ids = match self.wf.blocks_v1_list_open_run_ids() {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::warn!(error = %err.message, "blocks.v1 open runs lookup failed");
+                return results;
+            }
         };
         let mut eligible: Vec<(String, DaemonDriverPort)> = Vec::new();
         for run_id in open_ids {
