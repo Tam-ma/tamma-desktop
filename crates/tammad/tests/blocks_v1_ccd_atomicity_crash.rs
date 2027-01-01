@@ -503,6 +503,7 @@ impl StepExecutor for GroupSpawningPanickingExecutor {
         use tamma_workflows::processes::{OsProcesses, ProcessControl, Seen};
 
         // Spawn a sleeper leading its own process group, report its PID+start_time, then panic!
+        #[allow(clippy::disallowed_types)]
         let child = std::process::Command::new("/bin/sleep")
             .arg("60")
             .process_group(0)
