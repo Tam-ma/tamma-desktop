@@ -48,10 +48,18 @@ fn aa1_aa2_aa4_aa5_aa7_aa8_tool_validation_and_rewrites() {
     std::fs::write(run_dir.path().join("README.md"), "# app\n").unwrap();
     std::fs::write(run_dir.path().join(".env"), "SECRET=1\n").unwrap();
 
-    let resolved = ResolvedBlocksV1Tools::from_stage(&json!({
-        "kind": "task",
-        "allowed_tools": ["read", "grep", "glob", "git_read", "forge_read", "tracker_read"]
-    }));
+    let resolved = ResolvedBlocksV1Tools::from_stage_tools(
+        &[
+            "read".to_owned(),
+            "grep".to_owned(),
+            "glob".to_owned(),
+            "git_read".to_owned(),
+            "forge_read".to_owned(),
+            "tracker_read".to_owned(),
+        ],
+        false,
+    )
+    .unwrap();
     let handler = BlocksV1StepApprovalHandler::with_scope(
         resolved,
         Some(run_dir.path().to_path_buf()),
@@ -215,10 +223,9 @@ fn aa1_aa2_aa4_aa5_aa7_aa8_tool_validation_and_rewrites() {
         .is_allow());
 
     // AA7: Codex `apply_patch` `changes` object map validated when edits are allowed.
-    let edit_resolved = ResolvedBlocksV1Tools::from_stage(&json!({
-        "kind": "task",
-        "allowed_tools": ["read", "edit"]
-    }));
+    let edit_resolved =
+        ResolvedBlocksV1Tools::from_stage_tools(&["read".to_owned(), "edit".to_owned()], false)
+            .unwrap();
     let edit_handler = BlocksV1StepApprovalHandler::with_scope(
         edit_resolved,
         Some(run_dir.path().to_path_buf()),
