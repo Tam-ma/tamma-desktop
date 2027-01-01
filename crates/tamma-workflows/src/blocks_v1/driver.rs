@@ -2494,10 +2494,7 @@ impl<'a> BlockDriver<'a> {
             tracked_files,
             private_values,
         )?;
-        let tracked_files_showable = single_snapshot.as_ref().is_some_and(|(_, _, cf)| {
-            !cf.iter()
-                .any(|f| f.get("state").and_then(Value::as_str) == Some("binary"))
-        });
+        let tracked_files_showable = single_snapshot.all_showable;
         let work_showable_for_stage = self.faults.skip_unshowable_yes_strip
             || (port.work_is_showable(&block.run_id, stage) && tracked_files_showable);
 
@@ -2705,10 +2702,9 @@ impl<'a> BlockDriver<'a> {
                 }
             }
         }
-        // R7 / S8: reuse the single snapshot read above so the card displays the EXACT bytes
-        // hashed into `shown_digest` (and fails closed if any tracked file was unreadable).
-        let changed_files_json: Vec<Value> =
-            single_snapshot.map(|(_, _, cf)| cf).unwrap_or_default();
+        // R7 / S8 / X11: reuse the single snapshot read above so the card displays the EXACT
+        // bytes hashed into `shown_digest` and keeps `changed_files` visible even when unshowable.
+        let changed_files_json: Vec<Value> = single_snapshot.changed_files;
 
         let live_points_full: Vec<open_points::OpenPoint> =
             open_points::list_points(self.conn, &block.run_id)?

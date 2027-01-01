@@ -751,4 +751,103 @@ describe('blocks.v1 screens (PR 6)', () => {
       callSpy.mockRestore();
     }
   });
+
+  it('Z4: renders earlier_state_unknown with label, summary, and full content; strips yes when unshowable', () => {
+    render(BlocksV1Card, {
+      props: {
+        card: sampleQuestionCard({
+          cardId: 'card-z4-showable',
+          workShowable: true,
+          changedFiles: [
+            {
+              path: 'docs/notes.md',
+              state: 'earlier_state_unknown',
+              summary: 'Earlier state unknown — showing full current content',
+              content: 'Full current file body\nLine 2',
+            },
+          ],
+        }),
+      },
+    });
+    expect(screen.getByTestId('blocks-v1-changed-file-earlier-unknown').textContent).toBe(
+      'Earlier state unknown',
+    );
+    expect(screen.getByTestId('blocks-v1-changed-file-summary').textContent).toContain(
+      'Earlier state unknown',
+    );
+    expect(screen.getByTestId('blocks-v1-changed-file-content').textContent).toBe(
+      'Full current file body\nLine 2',
+    );
+  });
+
+  it('X11: keeps binary changed-files list visible with new/changed/deleted labels when workShowable is false and strips yes', () => {
+    render(BlocksV1Card, {
+      props: {
+        card: sampleQuestionCard({
+          cardId: 'card-x11-binary',
+          workShowable: false,
+          unshowableReason: 'One or more binary files changed and cannot be shown.',
+          changedFiles: [
+            {
+              path: 'assets/new.bin',
+              state: 'binary',
+              summary: 'Binary file (new, 16 bytes) — content cannot be shown',
+            },
+            {
+              path: 'assets/changed.bin',
+              state: 'binary',
+              summary: 'Binary file (changed, 32 bytes) — content cannot be shown',
+            },
+            {
+              path: 'assets/deleted.bin',
+              state: 'binary',
+              summary: 'Binary file (deleted) — content cannot be shown',
+            },
+          ],
+        }),
+      },
+    });
+    const labels = screen.getAllByTestId('blocks-v1-changed-file-binary').map((el) => el.textContent?.trim());
+    expect(labels).toEqual([
+      'Binary file (new, 16 bytes) — content cannot be shown',
+      'Binary file (changed, 32 bytes) — content cannot be shown',
+      'Binary file (deleted) — content cannot be shown',
+    ]);
+    expect(screen.queryByTestId('blocks-v1-option-approve')).toBeNull();
+    expect(screen.getByTestId('blocks-v1-option-revise')).toBeTruthy();
+  });
+
+  it('Z9: preserves typed words when a card is replaced for the same question and clears them for a new question', async () => {
+    const firstCard = sampleQuestionCard({
+      cardId: 'card-z9-1',
+      questionKey: 'q_review_draft',
+      offersTick: true,
+    });
+    const { rerender } = render(BlocksV1Card, { props: { card: firstCard } });
+    const input = screen.getByTestId('blocks-v1-words-revise') as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: 'Keep this direction' } });
+    expect(input.value).toBe('Keep this direction');
+
+    // Card replaced for the SAME question (e.g. void_reask / already_answered): words survive!
+    await rerender({
+      card: sampleQuestionCard({
+        cardId: 'card-z9-2',
+        questionKey: 'q_review_draft',
+        offersTick: true,
+      }),
+    });
+    expect((screen.getByTestId('blocks-v1-words-revise') as HTMLInputElement).value).toBe(
+      'Keep this direction',
+    );
+
+    // Card changes to a DIFFERENT question: words clear!
+    await rerender({
+      card: sampleQuestionCard({
+        cardId: 'card-z9-3',
+        questionKey: 'q_other_question',
+        offersTick: false,
+      }),
+    });
+    expect((screen.getByTestId('blocks-v1-words-revise') as HTMLInputElement).value).toBe('');
+  });
 });

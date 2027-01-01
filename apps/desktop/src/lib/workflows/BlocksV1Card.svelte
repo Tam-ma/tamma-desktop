@@ -29,11 +29,19 @@
 
   let tickChecked = $state(false);
   let wordsByOption = $state<Record<string, string>>({});
+  let lastQuestionKey = $state<string | null>(null);
 
   $effect(() => {
     void card.cardId;
+    const nextQuestionKey = card.questionKey ?? card.question;
+    // Always reset the tick on any new/replaced card so a tick never carries over.
     tickChecked = false;
-    wordsByOption = {};
+    // Z9: preserve typed words when a card is replaced for the SAME question (e.g. void_reask
+    // or already_answered); clear only when moving to a different question.
+    if (lastQuestionKey !== null && lastQuestionKey !== nextQuestionKey) {
+      wordsByOption = {};
+    }
+    lastQuestionKey = nextQuestionKey;
   });
 
   let options = $derived(effectiveCardOptions(card));
@@ -99,7 +107,8 @@
     </div>
   {/if}
 
-  {#if card.workShowable && card.changedFiles && card.changedFiles.length > 0}
+  <!-- X11 & Z4: keep changedFiles visible even when workShowable is false (e.g. binary/deleted/oversized) -->
+  {#if card.changedFiles && card.changedFiles.length > 0}
     <div class="blocks-v1-changed-files" data-testid="blocks-v1-changed-files">
       {#each card.changedFiles as file, idx (`${file.path}-${file.state}-${idx}`)}
         <article
@@ -114,17 +123,26 @@
             {:else if file.state === 'changed' || file.state === 'modified'}
               <span data-testid="blocks-v1-changed-file-changed">Changed</span>
             {:else if file.state === 'deleted'}
-              <span data-testid="blocks-v1-changed-file-deleted">Deleted</span>
+              <span data-testid="blocks-v1-changed-file-deleted">{file.summary ?? 'Deleted'}</span>
             {:else if file.state === 'binary'}
               <span data-testid="blocks-v1-changed-file-binary">
-                {file.summary ?? 'Binary file'}
+                {file.summary ?? 'Binary file — content cannot be shown'}
               </span>
+            {:else if file.state === 'earlier_state_unknown'}
+              <span data-testid="blocks-v1-changed-file-earlier-unknown">Earlier state unknown</span>
             {/if}
           </h4>
+          {#if file.summary && file.state !== 'binary' && file.state !== 'deleted'}
+            <p class="blocks-v1-changed-file-summary" data-testid="blocks-v1-changed-file-summary">
+              {file.summary}
+            </p>
+          {/if}
           {#if file.diff && file.diff.length > 0}
             <pre data-testid="blocks-v1-changed-file-diff">{file.diff}</pre>
           {/if}
-          {#if (file.state === 'new' || file.state === 'changed' || file.state === 'modified') && file.content !== undefined}
+          {#if file.state === 'earlier_state_unknown' && file.content !== undefined}
+            <pre data-testid="blocks-v1-changed-file-content">{file.content}</pre>
+          {:else if (file.state === 'new' || file.state === 'changed' || file.state === 'modified') && file.content !== undefined}
             <details class="blocks-v1-changed-file-full" data-testid="blocks-v1-changed-file-full">
               <summary>Show full file</summary>
               <pre data-testid="blocks-v1-changed-file-content">{file.content}</pre>

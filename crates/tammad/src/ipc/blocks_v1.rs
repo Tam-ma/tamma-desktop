@@ -432,8 +432,96 @@ pub async fn dispatch_with_piece(
     };
     let wf_for_drive = wf.clone();
     let signed_in_account = state.brain.as_ref().and_then(|b| b.signed_in_identity());
-    // W7: persist Stop / Late-No in SQLite FIRST, then cancel any live AI step so no in-flight
-    // tick can read the old unstopped state and launch an AI after cancellation.
+    // Z10: for `blocks_v1.stop`, preserve W7 ("save first, then cancel") on the normal fast path,
+    // but NEVER let a slow or failing save prevent cancelling a live AI — if saving times out or
+    // fails, cancel the active AI immediately and retry saving Stop so Stop always stops.
+    if method == "blocks_v1.stop" {
+        let stop_run_id = cancel_run_id.clone();
+        let wf_save = wf.clone();
+        let params_save = params.clone();
+        let mut save_handle =
+            tokio::task::spawn_blocking(move || wf_save.blocks_v1_stop(params_save));
+        let first_outcome =
+            tokio::time::timeout(std::time::Duration::from_millis(750), &mut save_handle).await;
+        let res_result: Result<Value, RpcError> = match first_outcome {
+            Ok(Ok(Ok(v))) => {
+                if let Some(ref rid) = stop_run_id {
+                    cancel_active_run_on_all_loops(state, rid);
+                }
+                Ok(v)
+            }
+            Ok(Ok(Err(e))) => {
+                if let Some(ref rid) = stop_run_id {
+                    cancel_active_run_on_all_loops(state, rid);
+                }
+                // Retry saving Stop after cancelling the AI.
+                let last_err = RpcError::new(e.code, e.message);
+                let mut saved: Option<Value> = None;
+                for _ in 0..2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    let wf_retry = wf.clone();
+                    let params_retry = params.clone();
+                    if let Ok(Ok(v)) =
+                        tokio::task::spawn_blocking(move || wf_retry.blocks_v1_stop(params_retry))
+                            .await
+                    {
+                        saved = Some(v);
+                        break;
+                    }
+                }
+                saved.ok_or(last_err)
+            }
+            Ok(Err(join_err)) => {
+                if let Some(ref rid) = stop_run_id {
+                    cancel_active_run_on_all_loops(state, rid);
+                }
+                Err(RpcError::new(
+                    ErrorCode::Internal,
+                    format!("blocks_v1 stop worker failed: {join_err}"),
+                ))
+            }
+            Err(_elapsed) => {
+                // Save is slow: cancel the live AI immediately, then finish awaiting/retrying save.
+                if let Some(ref rid) = stop_run_id {
+                    cancel_active_run_on_all_loops(state, rid);
+                }
+                match save_handle.await {
+                    Ok(Ok(v)) => Ok(v),
+                    Ok(Err(e)) => {
+                        let mut saved: Option<Value> = None;
+                        for _ in 0..2 {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            let wf_retry = wf.clone();
+                            let params_retry = params.clone();
+                            if let Ok(Ok(v)) = tokio::task::spawn_blocking(move || {
+                                wf_retry.blocks_v1_stop(params_retry)
+                            })
+                            .await
+                            {
+                                saved = Some(v);
+                                break;
+                            }
+                        }
+                        saved.ok_or_else(|| RpcError::new(e.code, e.message))
+                    }
+                    Err(join_err) => Err(RpcError::new(
+                        ErrorCode::Internal,
+                        format!("blocks_v1 stop worker failed: {join_err}"),
+                    )),
+                }
+            }
+        };
+        let res = res_result?;
+        if let Some(run_id) = stop_run_id {
+            if let Some(run_loop) = active_run_loop(state) {
+                spawn_drive_tick(state.clone(), run_loop, wf_for_drive, run_id);
+            }
+        }
+        return Ok(res);
+    }
+
+    // W7: persist Late-No in SQLite FIRST, then cancel any live AI step so no in-flight tick can
+    // read the old state and launch an AI after cancellation.
     let res = tokio::task::spawn_blocking(move || match method_owned.as_str() {
         "blocks_v1.start" => wf.blocks_v1_start(params),
         "blocks_v1.answer" => wf.blocks_v1_answer(params),

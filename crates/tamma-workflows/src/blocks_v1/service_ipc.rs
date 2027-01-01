@@ -824,7 +824,79 @@ fn load_baseline_seal(conn: &Connection, run_id: &str) -> Result<Option<bool>> {
     Ok(row.map(|v| v != 0))
 }
 
-fn collect_folder_files_bounded(root: &Path, max_files: usize) -> (Vec<String>, bool) {
+const MAX_SHOWABLE_FILE_BYTES: usize = 512 * 1024;
+const MAX_FOLDER_SCAN_FILES: usize = 10_000;
+
+fn list_all_baseline_paths(conn: &Connection, run_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT file_path FROM blocks_v1_file_baselines
+         WHERE run_id = ?1
+         ORDER BY file_path ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![run_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn load_run_folder_in_tx(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT run_folder FROM blocks_v1_run_local_meta WHERE run_id = ?1",
+        params![run_id],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .optional()?
+    .flatten()
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty())
+    .map_or(Ok(None), |s| Ok(Some(s)))
+}
+
+/// Lists files and symlinks in `root` using Git's own rule when `root` is inside a Git work tree
+/// (`git ls-files -z --cached --others --exclude-standard`, so tracked `dist`/`target` files and
+/// symlinks are included while `.gitignore`d artifacts are excluded), falling back to a recursive
+/// directory walk skipping only `.git` and `.tamma` for non-Git folders (W4).
+///
+/// Returns `(paths, complete)` where `complete` is `false` if `max_files` is exceeded or any
+/// directory could not be read — callers MUST treat `complete == false` as unshowable (no `yes`).
+pub fn collect_run_folder_files_git_aware(root: &Path, max_files: usize) -> (Vec<String>, bool) {
+    if !root.is_dir() {
+        return (Vec::new(), false);
+    }
+    if let Ok(base_git) = tamma_git::Git::system() {
+        if let Ok(guarded) = tamma_git::repo_guard::for_checks(&base_git, root, false) {
+            if let Ok(out) = guarded
+                .cmd(root)
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .args([
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                ])
+                .run()
+            {
+                if out.status.success() {
+                    if let Ok(stdout) = String::from_utf8(out.stdout) {
+                        let mut files = Vec::new();
+                        let mut complete = true;
+                        for rel in stdout.split('\0').filter(|s| !s.is_empty()) {
+                            if files.len() >= max_files {
+                                complete = false;
+                                break;
+                            }
+                            files.push(root.join(rel).to_string_lossy().into_owned());
+                        }
+                        files.sort();
+                        files.dedup();
+                        return (files, complete);
+                    }
+                }
+            }
+        }
+    }
+
     let mut out = Vec::new();
     let mut complete = true;
     let mut stack = vec![root.to_path_buf()];
@@ -844,18 +916,17 @@ fn collect_folder_files_bounded(root: &Path, max_files: usize) -> (Vec<String>, 
         for entry in children {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if matches!(
-                name_str.as_ref(),
-                ".git" | "target" | "node_modules" | ".tamma" | "dist"
-            ) {
+            if matches!(name_str.as_ref(), ".git" | ".tamma") {
                 continue;
             }
             let path = entry.path();
             match entry.file_type() {
                 Ok(ft) if ft.is_dir() => stack.push(path),
-                Ok(ft) if ft.is_file() => {
+                Ok(ft) if ft.is_file() || ft.is_symlink() => {
                     if out.len() >= max_files {
                         complete = false;
+                        out.sort();
+                        out.dedup();
                         return (out, complete);
                     }
                     out.push(path.to_string_lossy().into_owned());
@@ -865,6 +936,8 @@ fn collect_folder_files_bounded(root: &Path, max_files: usize) -> (Vec<String>, 
             }
         }
     }
+    out.sort();
+    out.dedup();
     (out, complete)
 }
 
@@ -1191,19 +1264,33 @@ pub fn derive_last_answer_state(conn: &Connection, run_id: &str) -> Result<Value
 
 /// Computes a live `(version_sum, digest)` directly from SQLite step texts AND real on-disk
 /// Single-snapshot helper (R7): reads `blocks_v1_texts` and each tracked file ONCE, deriving
-/// BOTH the live `(version_sum, digest)` AND the cleaned `changed_files` display array from the
-/// exact same bytes so the card can never show different bytes than the digest authorizes.
-/// - Deleted tracked files (`ErrorKind::NotFound`) get their own `"deleted"` digest + display state.
-/// - Non-UTF-8 tracked files get their own `"binary"` digest + display state.
-/// - Any other I/O error fails closed (`Ok(None)`), stripping `yes` and never emitting an empty
-///   list for an unreadable file.
+/// Result of a single unified disk + store snapshot for a card (W4, X11, Z4).
+pub(crate) struct LiveWorkAndFilesSnapshot {
+    pub version_sum: u32,
+    pub digest: String,
+    pub changed_files: Vec<Value>,
+    pub all_showable: bool,
+    pub unshowable_reason: Option<String>,
+}
+
+/// Computes BOTH the live `(version_sum, digest)` AND the cleaned `changed_files` display array
+/// from the exact same bytes so the card can never show different bytes than the digest authorizes.
+///
+/// W4: compares the union of `tracked_files`, all saved pre-run baselines (so deleted files and
+/// deleted folders are never hidden), and a live Git-aware scan of `run_folder` (so files created
+/// after the card opened are noticed at answer time).
+/// X11: keeps binary files (new, changed, deleted) visible in `changed_files` while setting
+/// `all_showable = false` (no `yes`).
+/// Z4: populates `earlier_state_unknown` with summary + full current content, and sets
+/// `all_showable = false` whenever a changed file is binary, too large, uncleanable, or scanned
+/// incompletely.
 pub(crate) fn compute_live_work_and_changed_files_snapshot(
     conn: &Connection,
     run_id: &str,
     reads: &[String],
     tracked_files: &[String],
     private_values: &[String],
-) -> Result<Option<(u32, String, Vec<Value>)>> {
+) -> Result<LiveWorkAndFilesSnapshot> {
     let mut ver_sum = 0u32;
     let mut digest_input = String::new();
     if reads.is_empty() {
@@ -1236,24 +1323,65 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
         }
     }
 
-    let folder_scanned = load_baseline_seal(conn, run_id)?.unwrap_or(false);
-    let mut changed_files = Vec::with_capacity(tracked_files.len());
-    for file_path in tracked_files {
-        // V2: if a path or file cannot be cleaned, fail closed (`Ok(None)`) so the card opens
-        // without a `yes` button instead of halting the run with an error.
+    let seal_opt = load_baseline_seal(conn, run_id)?;
+    let folder_scanned = seal_opt.unwrap_or(false);
+    let mut all_showable = true;
+    let mut unshowable_reason: Option<String> = None;
+    let mut mark_unshowable = |reason: &str| {
+        all_showable = false;
+        if unshowable_reason.is_none() {
+            unshowable_reason = Some(reason.to_owned());
+        }
+    };
+
+    let mut all_paths: std::collections::BTreeSet<String> = tracked_files.iter().cloned().collect();
+    for base_path in list_all_baseline_paths(conn, run_id)? {
+        all_paths.insert(base_path);
+    }
+    if let Some(rf) = load_run_folder_in_tx(conn, run_id)? {
+        let rf_path = Path::new(&rf);
+        if rf_path.is_dir() {
+            let (live_files, live_complete) =
+                collect_run_folder_files_git_aware(rf_path, MAX_FOLDER_SCAN_FILES);
+            for p in live_files {
+                all_paths.insert(p);
+            }
+            if !live_complete {
+                mark_unshowable(
+                    "The folder has too many files or could not be scanned completely; changes cannot be confirmed.",
+                );
+            }
+            if seal_opt == Some(false) {
+                mark_unshowable(
+                    "The folder scan before the run was incomplete; changes cannot be confirmed.",
+                );
+            }
+        }
+    }
+
+    let mut changed_files = Vec::with_capacity(all_paths.len());
+    for file_path in &all_paths {
         let Ok(cleaned_path_res) = safety::scan_and_clean(file_path, private_values) else {
-            return Ok(None);
+            mark_unshowable("A changed file path contains content that cannot be shown safely.");
+            digest_input.push_str("file:uncleanable_path\n");
+            continue;
         };
         let cleaned_path = cleaned_path_res.text;
         let baseline = load_file_baseline(conn, run_id, file_path)?;
-        match std::fs::read(Path::new(file_path)) {
-            Ok(bytes) => {
-                ver_sum = ver_sum.saturating_add(1);
-                let sha = safety::sha256_hex(&bytes);
-
-                // W5 / V3: compare raw fingerprints FIRST before cleaning or UTF-8 checks so an
-                // untouched project file with a zero byte or unclosed PEM header never blocks
-                // every `yes` button!
+        match std::fs::symlink_metadata(Path::new(file_path)) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target_str = match std::fs::read_link(Path::new(file_path)) {
+                    Ok(t) => t.to_string_lossy().into_owned(),
+                    Err(_) => {
+                        mark_unshowable("A symlink target could not be read.");
+                        digest_input.push_str("file:");
+                        digest_input.push_str(file_path);
+                        digest_input.push_str(":symlink_unreadable\n");
+                        continue;
+                    }
+                };
+                let raw_tag = format!("symlink:{target_str}");
+                let sha = safety::sha256_hex(raw_tag.as_bytes());
                 if let Some(base) = &baseline {
                     if base.existed && base.raw_sha256.as_deref() == Some(sha.as_str()) {
                         digest_input.push_str("file:");
@@ -1264,112 +1392,242 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                         continue;
                     }
                 }
+                ver_sum = ver_sum.saturating_add(1);
+                digest_input.push_str("file:");
+                digest_input.push_str(file_path);
+                digest_input.push_str(":symlink:");
+                digest_input.push_str(&sha);
+                digest_input.push('\n');
+                let Ok(cleaned_target_res) = safety::scan_and_clean(&target_str, private_values)
+                else {
+                    mark_unshowable(
+                        "A symlink target contains content that cannot be shown safely.",
+                    );
+                    changed_files.push(json!({
+                        "path": cleaned_path,
+                        "state": "changed",
+                        "sha256": sha,
+                        "summary": "Symlink target cannot be shown",
+                    }));
+                    continue;
+                };
+                let cleaned_target = cleaned_target_res.text;
+                let file_state = match &baseline {
+                    Some(base) if !base.existed => "new",
+                    Some(_) => "changed",
+                    None if folder_scanned => "new",
+                    None => "earlier_state_unknown",
+                };
+                changed_files.push(json!({
+                    "path": cleaned_path,
+                    "state": file_state,
+                    "content": cleaned_target,
+                    "sha256": sha,
+                    "summary": format!("Symlink -> {cleaned_target}"),
+                }));
+            }
+            Ok(meta) if meta.file_type().is_file() => match std::fs::read(Path::new(file_path)) {
+                Ok(bytes) => {
+                    let sha = safety::sha256_hex(&bytes);
+                    // W5 / V3: compare raw fingerprints FIRST before cleaning or UTF-8 checks so
+                    // an untouched project file with a zero byte or unclosed PEM header never
+                    // blocks every `yes` button!
+                    if let Some(base) = &baseline {
+                        if base.existed && base.raw_sha256.as_deref() == Some(sha.as_str()) {
+                            digest_input.push_str("file:");
+                            digest_input.push_str(file_path);
+                            digest_input.push_str(":unchanged:");
+                            digest_input.push_str(&sha);
+                            digest_input.push('\n');
+                            continue;
+                        }
+                    }
+                    ver_sum = ver_sum.saturating_add(1);
 
-                match std::str::from_utf8(&bytes) {
-                    Ok(text) => {
-                        let Ok(cleaned_text_res) = safety::scan_and_clean(text, private_values)
-                        else {
-                            return Ok(None);
-                        };
-                        let cleaned_text = cleaned_text_res.text;
-                        digest_input.push_str("file:");
-                        digest_input.push_str(file_path);
-                        digest_input.push_str(":text:");
-                        digest_input.push_str(&sha);
-                        digest_input.push('\n');
-
-                        let (file_state, diff_text, summary_opt) = match &baseline {
-                            Some(base) if !base.existed => {
-                                ("new", compute_unified_line_diff("", &cleaned_text), None)
+                    match std::str::from_utf8(&bytes) {
+                        Ok(text) => {
+                            if bytes.len() > MAX_SHOWABLE_FILE_BYTES {
+                                let file_state = match &baseline {
+                                    Some(base) if !base.existed => "new",
+                                    Some(_) => "changed",
+                                    None if folder_scanned => "new",
+                                    None => "earlier_state_unknown",
+                                };
+                                mark_unshowable("One or more changed files are too large to show.");
+                                digest_input.push_str("file:");
+                                digest_input.push_str(file_path);
+                                digest_input.push_str(":too_large:");
+                                digest_input.push_str(&sha);
+                                digest_input.push('\n');
+                                changed_files.push(json!({
+                                    "path": cleaned_path,
+                                    "state": file_state,
+                                    "size_bytes": bytes.len(),
+                                    "sha256": sha,
+                                    "summary": format!("File too large to show ({} bytes)", bytes.len()),
+                                }));
+                                continue;
                             }
-                            Some(base) if base.existed && !base.unshowable => {
-                                if let Some(base_raw) = base.baseline_text.as_deref() {
-                                    let cleaned_base =
-                                        match safety::scan_and_clean(base_raw, private_values) {
+                            let Ok(cleaned_text_res) = safety::scan_and_clean(text, private_values)
+                            else {
+                                mark_unshowable(
+                                    "One or more changed files contain content that cannot be shown safely.",
+                                );
+                                digest_input.push_str("file:");
+                                digest_input.push_str(file_path);
+                                digest_input.push_str(":uncleanable:");
+                                digest_input.push_str(&sha);
+                                digest_input.push('\n');
+                                changed_files.push(json!({
+                                    "path": cleaned_path,
+                                    "state": "changed",
+                                    "sha256": sha,
+                                    "summary": "Content cannot be shown",
+                                }));
+                                continue;
+                            };
+                            let cleaned_text = cleaned_text_res.text;
+                            digest_input.push_str("file:");
+                            digest_input.push_str(file_path);
+                            digest_input.push_str(":text:");
+                            digest_input.push_str(&sha);
+                            digest_input.push('\n');
+
+                            let (file_state, diff_text, summary_opt) = match &baseline {
+                                Some(base) if !base.existed => {
+                                    ("new", compute_unified_line_diff("", &cleaned_text), None)
+                                }
+                                Some(base) if base.existed && !base.unshowable => {
+                                    if let Some(base_raw) = base.baseline_text.as_deref() {
+                                        let cleaned_base = match safety::scan_and_clean(
+                                            base_raw,
+                                            private_values,
+                                        ) {
                                             Ok(c) => c.text,
                                             Err(_) => {
-                                                return Ok(None);
+                                                mark_unshowable(
+                                                    "Earlier file state cannot be shown safely.",
+                                                );
+                                                changed_files.push(json!({
+                                                    "path": cleaned_path,
+                                                    "state": "changed",
+                                                    "sha256": sha,
+                                                    "summary": "Earlier state could not be shown",
+                                                }));
+                                                continue;
                                             }
                                         };
-                                    let diff =
-                                        compute_unified_line_diff(&cleaned_base, &cleaned_text);
-                                    if diff.is_empty() {
+                                        let diff =
+                                            compute_unified_line_diff(&cleaned_base, &cleaned_text);
+                                        if diff.is_empty() {
+                                            (
+                                                "changed",
+                                                String::new(),
+                                                Some("Changed (line endings, trailing newline, or redacted value changed)"),
+                                            )
+                                        } else {
+                                            ("changed", diff, None)
+                                        }
+                                    } else {
                                         (
                                             "changed",
                                             String::new(),
-                                            Some("Changed (line endings, trailing newline, or redacted value changed)"),
+                                            Some("Earlier state could not be shown"),
                                         )
-                                    } else {
-                                        ("changed", diff, None)
                                     }
-                                } else {
-                                    (
-                                        "changed",
-                                        String::new(),
-                                        Some("Earlier state could not be shown"),
-                                    )
+                                }
+                                Some(_) => (
+                                    "changed",
+                                    String::new(),
+                                    Some("Earlier state could not be shown"),
+                                ),
+                                None if folder_scanned => {
+                                    ("new", compute_unified_line_diff("", &cleaned_text), None)
+                                }
+                                None => (
+                                    "earlier_state_unknown",
+                                    String::new(),
+                                    Some("Earlier state unknown — showing full current content"),
+                                ),
+                            };
+                            let mut entry = json!({
+                                "path": cleaned_path,
+                                "state": file_state,
+                                "diff": diff_text,
+                                "content": cleaned_text,
+                                "sha256": sha,
+                            });
+                            if let Some(summary) = summary_opt {
+                                if let Some(obj) = entry.as_object_mut() {
+                                    obj.insert("summary".into(), json!(summary));
                                 }
                             }
-                            Some(_) => (
-                                "changed",
-                                String::new(),
-                                Some("Earlier state could not be shown"),
-                            ),
-                            None if folder_scanned => {
-                                ("new", compute_unified_line_diff("", &cleaned_text), None)
-                            }
-                            None => (
-                                "earlier_state_unknown",
-                                String::new(),
-                                Some("Earlier state unknown"),
-                            ),
-                        };
-                        let mut entry = json!({
-                            "path": cleaned_path,
-                            "state": file_state,
-                            "diff": diff_text,
-                            "content": cleaned_text,
-                            "sha256": sha,
-                        });
-                        if let Some(summary) = summary_opt {
-                            if let Some(obj) = entry.as_object_mut() {
-                                obj.insert("summary".into(), json!(summary));
-                            }
+                            changed_files.push(entry);
                         }
-                        changed_files.push(entry);
-                    }
-                    Err(_) => {
-                        digest_input.push_str("file:");
-                        digest_input.push_str(file_path);
-                        digest_input.push_str(":binary:");
-                        digest_input.push_str(&sha);
-                        digest_input.push('\n');
-                        if let Some(base) = &baseline {
-                            if base.existed && base.raw_sha256.as_deref() == Some(sha.as_str()) {
-                                continue;
-                            }
+                        Err(_) => {
+                            let bin_kind = match &baseline {
+                                Some(base) if !base.existed => "new",
+                                Some(_) => "changed",
+                                None if folder_scanned => "new",
+                                None => "earlier state unknown",
+                            };
+                            mark_unshowable(
+                                "One or more binary files changed and cannot be shown.",
+                            );
+                            digest_input.push_str("file:");
+                            digest_input.push_str(file_path);
+                            digest_input.push_str(":binary:");
+                            digest_input.push_str(&sha);
+                            digest_input.push('\n');
+                            changed_files.push(json!({
+                                "path": cleaned_path,
+                                "state": "binary",
+                                "size_bytes": bytes.len(),
+                                "sha256": sha,
+                                "summary": format!(
+                                    "Binary file ({bin_kind}, {} bytes) — content cannot be shown",
+                                    bytes.len()
+                                ),
+                            }));
                         }
-                        changed_files.push(json!({
-                            "path": cleaned_path,
-                            "state": "binary",
-                            "size_bytes": bytes.len(),
-                            "sha256": sha,
-                            "summary": format!("Binary file ({} bytes)", bytes.len()),
-                        }));
                     }
                 }
-            }
+                Err(_) => {
+                    mark_unshowable("One or more files could not be read.");
+                    digest_input.push_str("file:");
+                    digest_input.push_str(file_path);
+                    digest_input.push_str(":unreadable\n");
+                }
+            },
+            Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // T2: a missing file counts as `"deleted"` ONLY when its parent folder still
-                // exists on disk AND this computer's own record (`blocks_v1_deleted_files`) shows
-                // that a step of this run deleted it. If the folder is gone or the file vanished
-                // outside the run, fail closed (`Ok(None)`) so no `yes` is offered.
+                let deleted_by_run = is_file_recorded_deleted_by_run(conn, run_id, file_path)?;
+                if let Some(base) = &baseline {
+                    if !base.existed && !deleted_by_run {
+                        // Never existed before and still doesn't exist -> not a change.
+                        continue;
+                    }
+                }
                 let parent_exists = Path::new(file_path)
                     .parent()
                     .is_none_or(|p| p.as_os_str().is_empty() || p.is_dir());
-                let deleted_by_run = is_file_recorded_deleted_by_run(conn, run_id, file_path)?;
-                if !parent_exists || !deleted_by_run {
-                    return Ok(None);
+                ver_sum = ver_sum.saturating_add(1);
+                // X11: a deleted binary file cannot be shown and must strip `yes` while staying
+                // visible in `changed_files`.
+                let was_binary_or_unshowable = baseline
+                    .as_ref()
+                    .is_some_and(|b| b.existed && (b.unshowable || b.baseline_text.is_none()));
+                if was_binary_or_unshowable {
+                    mark_unshowable("A deleted binary file cannot be shown.");
+                    digest_input.push_str("file:");
+                    digest_input.push_str(file_path);
+                    digest_input.push_str(":deleted_binary\n");
+                    changed_files.push(json!({
+                        "path": cleaned_path,
+                        "state": "binary",
+                        "summary": "Binary file (deleted) — content cannot be shown",
+                    }));
+                    continue;
                 }
                 let deleted_diff = match &baseline {
                     Some(base) if base.existed && !base.unshowable => {
@@ -1386,18 +1644,34 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
                     }
                     _ => String::new(),
                 };
-                ver_sum = ver_sum.saturating_add(1);
                 digest_input.push_str("file:");
                 digest_input.push_str(file_path);
                 digest_input.push_str(":deleted\n");
+                // T2 + W4: always list the deleted file in `changed_files` (even if its parent
+                // folder is gone or it was deleted outside the run), and strip `yes` when
+                // `!parent_exists || !deleted_by_run`.
+                let summary = if !parent_exists {
+                    mark_unshowable("A deleted file's parent folder is missing.");
+                    "Deleted (parent folder missing)"
+                } else if !deleted_by_run {
+                    mark_unshowable("A file was deleted outside this run.");
+                    "Deleted outside this run"
+                } else {
+                    "Deleted"
+                };
                 changed_files.push(json!({
                     "path": cleaned_path,
                     "state": "deleted",
                     "diff": deleted_diff,
-                    "summary": "Deleted",
+                    "summary": summary,
                 }));
             }
-            Err(_) => return Ok(None),
+            Err(_) => {
+                mark_unshowable("One or more files could not be read.");
+                digest_input.push_str("file:");
+                digest_input.push_str(file_path);
+                digest_input.push_str(":unreadable\n");
+            }
         }
     }
     let dig = if digest_input.is_empty() {
@@ -1405,7 +1679,13 @@ pub(crate) fn compute_live_work_and_changed_files_snapshot(
     } else {
         safety::sha256_hex(digest_input.as_bytes())
     };
-    Ok(Some((ver_sum, dig, changed_files)))
+    Ok(LiveWorkAndFilesSnapshot {
+        version_sum: ver_sum,
+        digest: dig,
+        changed_files,
+        all_showable,
+        unshowable_reason,
+    })
 }
 
 /// Computes live `(version_sum, digest)` directly from `blocks_v1_texts` and on-disk
@@ -1418,10 +1698,12 @@ pub fn compute_live_work_from_store_and_disk(
     reads: &[String],
     tracked_files: &[String],
 ) -> Result<Option<(u32, String)>> {
-    Ok(
-        compute_live_work_and_changed_files_snapshot(conn, run_id, reads, tracked_files, &[])?
-            .map(|(v, d, _)| (v, d)),
-    )
+    let snap =
+        compute_live_work_and_changed_files_snapshot(conn, run_id, reads, tracked_files, &[])?;
+    if !snap.all_showable {
+        return Ok(None);
+    }
+    Ok(Some((snap.version_sum, snap.digest)))
 }
 
 /// Lists file paths recorded as deleted by steps of `run_id` over a separate read-only SQLite
@@ -1621,26 +1903,12 @@ pub(crate) fn persist_open_card_on_conn_with_faults(
         &spec.tracked_files,
         private_values,
     )?;
-    let (shown_version, shown_digest, effective_showable, snap_readable, snap_changed_files) =
-        match live_snap {
-            Some((v, d, cf)) => {
-                // V4: binary files cannot be shown as text, so they strip `yes` while still being
-                // displayed on the card as `"Binary file (N bytes)"`.
-                let has_binary = cf
-                    .iter()
-                    .any(|f| f.get("state").and_then(Value::as_str) == Some("binary"));
-                let showable =
-                    faults.skip_unshowable_yes_strip || (spec.work_showable && !has_binary);
-                (v, d, showable, true, cf)
-            }
-            None => (
-                0,
-                String::new(),
-                faults.skip_unshowable_yes_strip,
-                false,
-                Vec::new(),
-            ),
-        };
+    let shown_version = live_snap.version_sum;
+    let shown_digest = live_snap.digest;
+    let effective_showable =
+        faults.skip_unshowable_yes_strip || (spec.work_showable && live_snap.all_showable);
+    let snap_changed_files = live_snap.changed_files;
+    let snap_unshowable_reason = live_snap.unshowable_reason;
     let prev_drv_opt = driver::load_driver_state(conn, &spec.run_id)?;
     let card_block_number = prev_drv_opt.as_ref().map(|s| s.block_number).unwrap_or(0);
     let prev_state_json = prev_drv_opt
@@ -1675,18 +1943,16 @@ pub(crate) fn persist_open_card_on_conn_with_faults(
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .unwrap_or_else(|| json!({}));
         if let Some(obj) = disp_val.as_object_mut() {
-            if !spec.tracked_files.is_empty() {
-                // R7: overwrite `changed_files` from the EXACT same single disk read that
-                // produced `shown_digest` so the window can never display different bytes than
-                // the digest authorizes.
-                obj.insert(
-                    "changed_files".into(),
-                    Value::Array(if snap_readable {
-                        snap_changed_files
-                    } else {
-                        Vec::new()
-                    }),
-                );
+            if !spec.tracked_files.is_empty() || !snap_changed_files.is_empty() {
+                // R7, W4 & X11: overwrite `changed_files` from the EXACT same single disk read
+                // that produced `shown_digest`, and keep the list visible even when
+                // `effective_showable` is false (e.g. binary, oversized, or deleted outside run).
+                obj.insert("changed_files".into(), Value::Array(snap_changed_files));
+            }
+            if !effective_showable {
+                if let Some(reason) = snap_unshowable_reason {
+                    obj.insert("unshowable_reason".into(), json!(reason));
+                }
             }
             if spec.card_kind == "flow_question" {
                 if let Ok((checks, overall_checked_by)) =
@@ -2590,20 +2856,18 @@ fn reopen_card_with_fresh_snapshot_in_tx(
     now: &str,
 ) -> Result<String> {
     let new_card_id = format!("{}:reask:{}", old.card_id, uuid::Uuid::new_v4());
-    let (shown_ver, shown_dig, effective_showable, changed_files_json) = if live_snap.is_some() {
-        match compute_live_work_and_changed_files_snapshot(
-            tx,
-            &old.run_id,
-            &old.reads,
-            &old.tracked_files,
-            private_values,
-        )? {
-            Some((v, d, cf)) => (v, d, old.work_showable, cf),
-            None => (0, String::new(), false, Vec::new()),
-        }
-    } else {
-        (0, String::new(), false, Vec::new())
-    };
+    let snap = compute_live_work_and_changed_files_snapshot(
+        tx,
+        &old.run_id,
+        &old.reads,
+        &old.tracked_files,
+        private_values,
+    )?;
+    let shown_ver = snap.version_sum;
+    let shown_dig = snap.digest;
+    let effective_showable = live_snap.is_some() && old.work_showable && snap.all_showable;
+    let changed_files_json = snap.changed_files;
+    let unshowable_reason = snap.unshowable_reason;
     let stored_pts: Vec<StoredOpenPointSnapshot> = live_points
         .iter()
         .map(|pt| StoredOpenPointSnapshot {
@@ -2714,6 +2978,11 @@ fn reopen_card_with_fresh_snapshot_in_tx(
         obj.insert("work_items".into(), Value::Array(work_items_json));
         obj.insert("not_made_steps".into(), json!(not_made_steps));
         obj.insert("changed_files".into(), Value::Array(changed_files_json));
+        if !effective_showable {
+            if let Some(reason) = unshowable_reason {
+                obj.insert("unshowable_reason".into(), json!(reason));
+            }
+        }
         // Always clear prior sections before rebuilding so stale sections can never survive.
         obj.insert("sections".into(), Value::Array(Vec::new()));
         if effective_showable {
@@ -4580,7 +4849,31 @@ impl Workflows {
                     "draft_message": draft_message,
                 }));
             }
-            Ok(json!({ "runs": rows }))
+            // Z8: list runs belonging to another account with only their ID and the generic
+            // status sentence (zero cards, zero work content, zero project metadata).
+            let mut other_stmt = conn.prepare(
+                "SELECT r.run_id
+                 FROM blocks_v1_run_recovery r
+                 INNER JOIN blocks_v1_run_local_meta m ON m.run_id = r.run_id
+                 WHERE m.account_id IS NOT NULL AND m.account_id != '' AND m.account_id != ?1
+                   AND r.local_state != 'ended'
+                 ORDER BY r.updated_at DESC",
+            )?;
+            let other_account_runs: Vec<Value> = other_stmt
+                .query_map(params![acct], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|run_id| {
+                    json!({
+                        "run_id": run_id,
+                        "display_status": "This run belongs to another account",
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "runs": rows,
+                "other_account_runs": other_account_runs,
+            }))
         })
     }
 
@@ -5470,15 +5763,99 @@ impl Workflows {
         })
     }
 
-    /// Captures pre-run baselines from disk ONCE before the first step of `run_id` (V1, V2, V3).
-    /// Once sealed in `blocks_v1_baseline_seals`, subsequent ticks NEVER take new baselines so
-    /// files created or edited by an AI step are never recorded as "before the run".
+    /// Captures pre-run baselines from disk ONCE before the first step of `run_id` (V1, V2, V3,
+    /// W4, W12). Performs all directory scanning and file reads OUTSIDE the SQLite store lock so
+    /// slow or large folders never block Stop or other IPC calls, then commits atomically under
+    /// `BEGIN IMMEDIATE`. Once sealed in `blocks_v1_baseline_seals`, subsequent ticks NEVER take
+    /// new baselines so files created or edited by an AI step are never recorded as "before".
     pub fn blocks_v1_capture_file_baselines_once(
         &self,
         run_id: &str,
         folder_root: Option<&Path>,
         tracked_files: &[String],
     ) -> Result<()> {
+        // Fast path: already sealed -> zero disk I/O.
+        let already_sealed = self.read(|conn| Ok(load_baseline_seal(conn, run_id)?.is_some()))?;
+        if already_sealed {
+            return Ok(());
+        }
+
+        // W12: perform ALL folder scanning and file reads OUTSIDE the store lock!
+        let mut paths: std::collections::BTreeSet<String> = tracked_files.iter().cloned().collect();
+        let mut folder_scanned = false;
+        if let Some(root) = folder_root {
+            if root.is_dir() {
+                let (scanned, complete) =
+                    collect_run_folder_files_git_aware(root, MAX_FOLDER_SCAN_FILES);
+                folder_scanned = complete;
+                for p in scanned {
+                    paths.insert(p);
+                }
+            }
+        }
+        struct PreReadBaseline {
+            file_path: String,
+            existed: bool,
+            raw_sha256: Option<String>,
+            text_opt: Option<String>,
+        }
+        let mut pre_read: Vec<PreReadBaseline> = Vec::with_capacity(paths.len());
+        for file_path in &paths {
+            match std::fs::symlink_metadata(Path::new(file_path)) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    match std::fs::read_link(Path::new(file_path)) {
+                        Ok(target) => {
+                            let target_str = target.to_string_lossy().into_owned();
+                            let raw_tag = format!("symlink:{target_str}");
+                            let sha = safety::sha256_hex(raw_tag.as_bytes());
+                            pre_read.push(PreReadBaseline {
+                                file_path: file_path.clone(),
+                                existed: true,
+                                raw_sha256: Some(sha),
+                                text_opt: Some(target_str),
+                            });
+                        }
+                        Err(_) => {
+                            folder_scanned = false;
+                        }
+                    }
+                }
+                Ok(meta) if meta.file_type().is_file() => {
+                    match std::fs::read(Path::new(file_path)) {
+                        Ok(bytes) => {
+                            let sha = safety::sha256_hex(&bytes);
+                            let text_opt = if bytes.len() <= MAX_SHOWABLE_FILE_BYTES {
+                                std::str::from_utf8(&bytes).ok().map(str::to_owned)
+                            } else {
+                                None
+                            };
+                            pre_read.push(PreReadBaseline {
+                                file_path: file_path.clone(),
+                                existed: true,
+                                raw_sha256: Some(sha),
+                                text_opt,
+                            });
+                        }
+                        Err(_) => {
+                            folder_scanned = false;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    pre_read.push(PreReadBaseline {
+                        file_path: file_path.clone(),
+                        existed: false,
+                        raw_sha256: None,
+                        text_opt: None,
+                    });
+                }
+                Err(_) => {
+                    folder_scanned = false;
+                }
+            }
+        }
+
         let now = now_iso();
         let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
@@ -5487,46 +5864,20 @@ impl Workflows {
                 if load_baseline_seal(&tx, run_id)?.is_some() {
                     return Ok(());
                 }
-                let mut paths: std::collections::BTreeSet<String> =
-                    tracked_files.iter().cloned().collect();
-                let mut folder_scanned = false;
-                if let Some(root) = folder_root {
-                    if root.is_dir() {
-                        let (scanned, complete) = collect_folder_files_bounded(root, 2_000);
-                        folder_scanned = complete;
-                        for p in scanned {
-                            paths.insert(p);
-                        }
-                    }
-                }
-                for file_path in &paths {
-                    if load_file_baseline(&tx, run_id, file_path)?.is_some() {
+                for item in &pre_read {
+                    if load_file_baseline(&tx, run_id, &item.file_path)?.is_some() {
                         continue;
                     }
-                    match std::fs::read(Path::new(file_path)) {
-                        Ok(bytes) => {
-                            let sha = safety::sha256_hex(&bytes);
-                            let text_opt = std::str::from_utf8(&bytes).ok();
-                            record_file_baseline_with_hash_in_tx(
-                                &tx,
-                                run_id,
-                                file_path,
-                                true,
-                                Some(&sha),
-                                text_opt,
-                                &privs,
-                                &now,
-                            )?;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            record_file_baseline_with_hash_in_tx(
-                                &tx, run_id, file_path, false, None, None, &privs, &now,
-                            )?;
-                        }
-                        Err(_) => {
-                            folder_scanned = false;
-                        }
-                    }
+                    record_file_baseline_with_hash_in_tx(
+                        &tx,
+                        run_id,
+                        &item.file_path,
+                        item.existed,
+                        item.raw_sha256.as_deref(),
+                        item.text_opt.as_deref(),
+                        &privs,
+                        &now,
+                    )?;
                 }
                 tx.execute(
                     "INSERT OR IGNORE INTO blocks_v1_baseline_seals (
