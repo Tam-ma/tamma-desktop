@@ -1649,6 +1649,21 @@ impl<'a> BlockDriver<'a> {
         }
 
         let canonical_step = Self::canonical_step_name(st, &top_frame);
+        // Check restart / unfinished-AI / stop / late-no / pending-report gates BEFORE probing
+        // ProviderHub (`pre_start_input_with_reads`) so an open earlier AI start never even
+        // probes provider binaries before returning `WaitForOldAiCard` (CC6).
+        let gate_dec = super::restart_recovery::decide_after_restart(
+            self.conn,
+            &block.run_id,
+            server_caps,
+            where_checked_this_session,
+            old_ai_confirmed_gone,
+        )?;
+        if gate_dec != RestartDecision::ContinueRun {
+            return Ok(PreparedStepOutcome::Completed(
+                DriverOutcome::BlockedByGate(gate_dec),
+            ));
+        }
         let is_check = kind == "check" || stage.get("check").is_some();
         self.start_seq += 1;
         let start_id = format!(

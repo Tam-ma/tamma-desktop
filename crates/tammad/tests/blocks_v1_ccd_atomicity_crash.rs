@@ -232,8 +232,8 @@ if "--version" in sys.argv:
     print("claude 2.1.358")
     sys.exit(0)
 
-with open({log_json}, "a", encoding="utf-8") as f:
-    f.write("started\n")
+if "auth" in sys.argv:
+    sys.exit(1)
 
 settings = {{"permissions": {{"ask": ["*"]}}, "disableAllHooks": True, "sandbox": {{"autoAllowBashIfSandboxed": False}}}}
 for _ in range(2):
@@ -246,6 +246,8 @@ for _ in range(2):
     print(json.dumps({{"type": "control_response", "response": {{"subtype": "success", "request_id": asked["request_id"], "response": answer}}}}), flush=True)
 
 _ = sys.stdin.readline()
+with open({log_json}, "a", encoding="utf-8") as f:
+    f.write("started\n")
 print(json.dumps({{
     "type": "result",
     "subtype": "success",
