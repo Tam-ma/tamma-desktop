@@ -697,13 +697,13 @@ impl BlocksV1RunLoop {
     }
 
     /// Single pre-send ownership + live-identity check called before every server request
-    /// (`start`, `where`, `report`, `end`) returning a client bound to the run's owner so
-    /// per-send auth verifies live identity and takes that exact identity's token in one step
-    /// (Z5 & BB9: no identity = no send).
-    fn client_for_run(
+    /// (`start`, `where`, `report`, `end`), returning `(expected_seat, active_account)` so
+    /// per-send `dynamic_auth` verifies live identity and takes that exact identity's token in
+    /// one step without mutating or cloning `self.client` (Z5 & BB9: no identity = no send).
+    fn expected_seat_for_run(
         &self,
         run_id: &str,
-    ) -> Result<(BlocksV1Client, Option<String>), LoopTickOutcome> {
+    ) -> Result<(Option<String>, Option<String>), LoopTickOutcome> {
         let owner = self.wf.blocks_v1_load_run_account(run_id).ok().flatten();
         if self.client.has_dynamic_auth() {
             let Some(live) = self.client.live_signed_in_identity() else {
@@ -718,10 +718,7 @@ impl BlocksV1RunLoop {
                     return Err(LoopTickOutcome::RetryLater { reason });
                 }
             }
-            return Ok((
-                self.client.with_expected_account(Some(live.clone())),
-                Some(live),
-            ));
+            return Ok((Some(live.clone()), Some(live)));
         }
         if self.is_owned_by_other_account(run_id) {
             let reason = "This run belongs to another account".to_owned();
@@ -729,7 +726,7 @@ impl BlocksV1RunLoop {
             return Err(LoopTickOutcome::RetryLater { reason });
         }
         let active = self.current_account_id();
-        Ok((self.client.with_expected_account(owner), active))
+        Ok((owner, active))
     }
 
     /// Returns the current transient wait reason (e.g. network / sign-in / 429) for `run_id`, if any (U3).
@@ -776,14 +773,18 @@ impl BlocksV1RunLoop {
         let _ = self
             .wf
             .blocks_v1_mark_broken_form_ended(run_id, computer, flow, version, &reason);
-        let (run_client, _) = match self.client_for_run(run_id) {
+        let (expected_seat, _) = match self.expected_seat_for_run(run_id) {
             Ok(c) => c,
             Err(outcome) => return outcome,
         };
-        match run_client
-            .end_run(&RunsEndRequest {
-                run_id: run_id.to_owned(),
-            })
+        match self
+            .client
+            .end_run_for_seat(
+                &RunsEndRequest {
+                    run_id: run_id.to_owned(),
+                },
+                expected_seat.as_deref(),
+            )
             .await
         {
             RunsCallOutcome::Ok(_) => {
@@ -864,10 +865,10 @@ impl BlocksV1RunLoop {
         let lock = self.run_lock(&req.run_id);
         let _guard = lock.lock().await;
 
-        // Z5, BB9 & BB10: capture the live signed-in identity ONCE with the bound client and use
+        // Z5, BB9 & BB10: capture the live signed-in identity ONCE with the bound seat and use
         // that exact identity for `save_run_account` and `record_start_sent_with_request_for_account`
         // so a concurrent account switch can never bind the start to a different account.
-        let (run_client, active_acc) = match self.client_for_run(&req.run_id) {
+        let (expected_seat, active_acc) = match self.expected_seat_for_run(&req.run_id) {
             Ok(c) => c,
             Err(outcome) => return Ok(outcome),
         };
@@ -902,8 +903,9 @@ impl BlocksV1RunLoop {
             local.run_input_names = obj.keys().cloned().collect();
         }
 
-        match run_client
-            .start_run_checked(req, was_ever_sent, &mut local)
+        match self
+            .client
+            .start_run_checked_for_seat(req, was_ever_sent, &mut local, expected_seat.as_deref())
             .await
         {
             Ok((Runs200Answer::Block(wire), fp)) => {
@@ -1093,14 +1095,18 @@ impl BlocksV1RunLoop {
                     }
                 }
             }
-            let (run_client, _) = match self.client_for_run(run_id) {
+            let (expected_seat, _) = match self.expected_seat_for_run(run_id) {
                 Ok(c) => c,
                 Err(outcome) => return Ok(outcome),
             };
             let end_req = RunsEndRequest {
                 run_id: run_id.to_owned(),
             };
-            match run_client.end_run(&end_req).await {
+            match self
+                .client
+                .end_run_for_seat(&end_req, expected_seat.as_deref())
+                .await
+            {
                 RunsCallOutcome::Ok(v) => {
                     self.wf
                         .blocks_v1_on_end_accepted(run_id)
@@ -1177,7 +1183,7 @@ impl BlocksV1RunLoop {
         // passing any saved pending report so counter resets from an already-accepted report are
         // validated and applied identically to 409 recovery (U5).
         if !self.is_where_checked(run_id) && !self.faults.skip_where_check_after_restart {
-            let (run_client, _) = match self.client_for_run(run_id) {
+            let (expected_seat, _) = match self.expected_seat_for_run(run_id) {
                 Ok(c) => c,
                 Err(outcome) => return Ok(outcome),
             };
@@ -1192,11 +1198,13 @@ impl BlocksV1RunLoop {
                 .pending_report
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<RunsReportRequest>(raw).ok());
-            match run_client
-                .where_is_run_checked_with_pending_report(
+            match self
+                .client
+                .where_is_run_checked_with_pending_report_for_seat(
                     &where_req,
                     &mut local,
                     pending_report_req.as_ref(),
+                    expected_seat.as_deref(),
                 )
                 .await
             {
@@ -1365,14 +1373,18 @@ impl BlocksV1RunLoop {
 
         match outbound {
             OutboundAction::SendEnd => {
-                let (run_client, _) = match self.client_for_run(run_id) {
+                let (expected_seat, _) = match self.expected_seat_for_run(run_id) {
                     Ok(c) => c,
                     Err(outcome) => return Ok(outcome),
                 };
                 let end_req = RunsEndRequest {
                     run_id: run_id.to_owned(),
                 };
-                match run_client.end_run(&end_req).await {
+                match self
+                    .client
+                    .end_run_for_seat(&end_req, expected_seat.as_deref())
+                    .await
+                {
                     RunsCallOutcome::Ok(v) => {
                         self.wf
                             .blocks_v1_on_end_accepted(run_id)
@@ -1413,7 +1425,7 @@ impl BlocksV1RunLoop {
                 }
             }
             OutboundAction::SendSavedReport(_) | OutboundAction::SendStoppedReport => {
-                let (run_client, _) = match self.client_for_run(run_id) {
+                let (expected_seat, _) = match self.expected_seat_for_run(run_id) {
                     Ok(c) => c,
                     Err(outcome) => return Ok(outcome),
                 };
@@ -1441,10 +1453,14 @@ impl BlocksV1RunLoop {
                 // not the outbound variant, so a refused non-`stopped` report after "Stop it"
                 // sends the newly rewritten `stopped` report next instead of skipping straight to `/end`.
                 let is_stopped_report = report_req.result == "stopped";
-                match run_client
-                    .send_report_checked_guarded(&report_req, &mut local, || {
-                        !self.is_owned_by_other_account(run_id)
-                    })
+                match self
+                    .client
+                    .send_report_checked_guarded_for_seat(
+                        &report_req,
+                        &mut local,
+                        expected_seat.as_deref(),
+                        || !self.is_owned_by_other_account(run_id),
+                    )
                     .await
                 {
                     CheckedServerOutcome::Accepted {
