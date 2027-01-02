@@ -21,7 +21,8 @@ use std::sync::Arc;
 
 use tamma_sandbox::linux::{confine_config, landlock_supported, Level, LinuxBwrap};
 use tamma_sandbox::{
-    Backend, BackendKind, Policy, Purpose, RunPaths, Sandbox, SandboxConfig, Unavailable,
+    Backend, BackendKind, Policy, PolicyBuilder, PolicyError, Purpose, RunPaths, Sandbox,
+    SandboxConfig, Unavailable,
 };
 
 const PROBE: &str = env!("CARGO_BIN_EXE_tamma-sandbox-probe");
@@ -111,7 +112,7 @@ impl Fx {
         }
     }
 
-    fn policy(&self) -> Policy {
+    fn policy_builder(&self) -> PolicyBuilder {
         Policy::builder(
             Purpose::AgentCommand,
             RunPaths {
@@ -121,8 +122,10 @@ impl Fx {
                 state_root: self.state.clone(),
             },
         )
-        .build()
-        .unwrap()
+    }
+
+    fn policy(&self) -> Policy {
+        self.policy_builder().build().unwrap()
     }
 
     fn outside_entries(&self) -> Vec<String> {
@@ -158,10 +161,14 @@ fn full_sandbox(fx: &Fx) -> Option<Sandbox> {
 }
 
 fn run_full(sb: &Sandbox, fx: &Fx, script: &str) -> Output {
+    run_full_with_policy(sb, &fx.policy(), script)
+}
+
+fn run_full_with_policy(sb: &Sandbox, policy: &Policy, script: &str) -> Output {
     let mut cmd = sb
-        .command(&fx.policy(), Path::new("/bin/sh"), ["-c", script])
+        .command(policy, Path::new("/bin/sh"), ["-c", script])
         .unwrap();
-    cmd.current_dir(&fx.run).stderr(Stdio::piped());
+    cmd.current_dir(policy.run_root()).stderr(Stdio::piped());
     cmd.spawn()
         .expect("confined spawn")
         .wait_with_output()
@@ -241,6 +248,22 @@ fn run_reduced(fx: &Fx, script: &str) -> Output {
 
 fn run_reduced_with_fd(fx: &Fx, script: &str, fd7: Option<&Path>) -> Output {
     let (mut out, first) = run_reduced_raw_with_fd(fx, &reduced_arg(fx), script, fd7);
+    assert_eq!(
+        first,
+        format!("TAMMA-SANDBOX v1 ok {}", nonce()),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Drop the report line, like `VerifiedChild::stdout`.
+    let at = out.stdout.iter().position(|b| *b == b'\n').unwrap() + 1;
+    out.stdout.drain(..at);
+    out
+}
+
+fn run_reduced_with_policy(fx: &Fx, policy: &Policy, script: &str) -> Output {
+    let cfg = confine_config(Level::Reduced, policy, Path::new(PROBE)).unwrap();
+    let arg = serde_json::to_string(&cfg).unwrap();
+    let (mut out, first) = run_reduced_raw_with_fd(fx, &arg, script, None);
     assert_eq!(
         first,
         format!("TAMMA-SANDBOX v1 ok {}", nonce()),
@@ -1228,30 +1251,472 @@ fn a_turns_network_ends_when_tamma_is_killed() {
     }
 }
 
-/// `TAMMA_SANDBOX_WRITE_ROOTS` is a Seatbelt (macOS) feature: bwrap refuses a policy with write
-/// roots rather than run the command with the run folder writable.
+/// `TAMMA_SANDBOX_WRITE_ROOTS`: with write roots the command writes only inside them, the
+/// scratch folder (`TMPDIR`) and `/dev`; the run folder stays readable but is not writable.
 #[test]
-fn write_roots_are_refused_rather_than_dropped() {
+fn write_roots_allow_writes_only_inside_them_and_tmpdir() {
+    let check = |fx: &Fx, run: &dyn Fn(&Policy, &str) -> Output| {
+        let root_a = fx.outside.join("bench-out-a");
+        let root_b = fx.outside.join("bench-out-b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::write(fx.run.join("keep.txt"), "original\n").unwrap();
+
+        let policy = fx
+            .policy_builder()
+            .write_roots(vec![root_a.clone(), root_b.clone()])
+            .build()
+            .unwrap();
+        assert_eq!(
+            policy.write_roots(),
+            Some(&[root_a.clone(), root_b.clone()][..])
+        );
+
+        // Inside the roots, in TMPDIR and to /dev/null: allowed. The run folder stays readable.
+        let script = format!(
+            "cat keep.txt && echo in-a > '{a}/a.txt' && mkdir -p '{a}/sub' \
+             && echo deep > '{a}/sub/b.txt' && echo in-b > '{b}/c.txt' \
+             && echo t > \"$TMPDIR/t\" && cat \"$TMPDIR/t\" && echo x > /dev/null",
+            a = root_a.display(),
+            b = root_b.display(),
+        );
+        let out = run(&policy, &script);
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(stdout(&out), "original\nt\n");
+        assert_eq!(
+            std::fs::read_to_string(root_a.join("a.txt")).unwrap(),
+            "in-a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root_a.join("sub").join("b.txt")).unwrap(),
+            "deep\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root_b.join("c.txt")).unwrap(),
+            "in-b\n"
+        );
+
+        // Outside the roots, including the run folder itself: denied.
+        let tmp_escape = PathBuf::from(format!(
+            "/tmp/{}-write-roots",
+            fx.root.file_name().unwrap().to_string_lossy()
+        ));
+        for target in [
+            fx.run.join("new.txt"),
+            fx.outside.join("beside-the-root.txt"),
+            fx.home.join("x"),
+            fx.state.join("x"),
+            tmp_escape,
+        ] {
+            let out = run(
+                &policy,
+                &format!(
+                    "echo x > '{}' 2>/dev/null && echo WROTE; true",
+                    target.display()
+                ),
+            );
+            assert!(
+                !stdout(&out).contains("WROTE"),
+                "write allowed: {}",
+                target.display()
+            );
+            assert!(!target.exists(), "{}", target.display());
+        }
+        let out = run(
+            &policy,
+            "echo changed > keep.txt 2>/dev/null && echo OVERWROTE; \
+             echo app >> keep.txt 2>/dev/null && echo APPENDED; true",
+        );
+        let text = stdout(&out);
+        assert!(
+            !text.contains("OVERWROTE") && !text.contains("APPENDED"),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fx.run.join("keep.txt")).unwrap(),
+            "original\n"
+        );
+    };
+
+    let fx = Fx::new();
+    if let Some(sb) = full_sandbox(&fx) {
+        check(&fx, &|policy, script| {
+            run_full_with_policy(&sb, policy, script)
+        });
+        // A read-only run folder with no `.git` must still spawn cleanly and leave no stray `.git`.
+        std::fs::remove_dir_all(fx.run.join(".git")).unwrap();
+        let root_a = fx.outside.join("bench-out-a");
+        let policy = fx
+            .policy_builder()
+            .write_roots(vec![root_a.clone()])
+            .build()
+            .unwrap();
+        let out = run_full_with_policy(
+            &sb,
+            &policy,
+            &format!(
+                "echo ok > '{}/no-git.txt' && echo OK; echo bad > no-git-run.txt 2>/dev/null && echo BAD; true",
+                root_a.display()
+            ),
+        );
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(stdout(&out), "OK\n");
+        assert!(
+            !fx.run.join(".git").exists(),
+            "must not create .git in read-only run"
+        );
+        assert!(!fx.run.join("no-git-run.txt").exists());
+    }
+    if reduced_available() {
+        let fx = Fx::new();
+        check(&fx, &|policy, script| {
+            run_reduced_with_policy(&fx, policy, script)
+        });
+    }
+}
+
+/// Escape attempts from inside a write root: pre-existing and newly created symlinks out of the
+/// root, `..` and `/proc/self/root` traversal, renames across boundaries, and hard links from
+/// outside or from the read-only run folder must all be refused.
+#[test]
+fn write_roots_refuse_symlinks_rename_hardlinks_and_dotdot_escapes() {
+    let check = |fx: &Fx, run: &dyn Fn(&Policy, &str) -> Output| {
+        let root = fx.outside.join("bench-out");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("inside.txt"), "inside\n").unwrap();
+        std::fs::write(fx.run.join("keep.txt"), "original\n").unwrap();
+
+        // Pre-existing symlinks planted inside the write root pointing outside.
+        std::os::unix::fs::symlink(&fx.outside, root.join("host-dir-link")).unwrap();
+        std::os::unix::fs::symlink(fx.outside.join("target.txt"), root.join("host-file-link"))
+            .unwrap();
+        std::os::unix::fs::symlink(fx.run.join("keep.txt"), root.join("host-run-link")).unwrap();
+        std::os::unix::fs::symlink(
+            fx.home.join(".ssh/id_canary"),
+            root.join("host-secret-link"),
+        )
+        .unwrap();
+
+        let policy = fx
+            .policy_builder()
+            .write_roots(vec![root.clone()])
+            .build()
+            .unwrap();
+        let script = format!(
+            concat!(
+                // Symlinks out of the root (pre-existing and created by the command).
+                "echo pwn > '{r}/host-dir-link/a' 2>/dev/null; ",
+                "echo pwn > '{r}/host-file-link' 2>/dev/null; ",
+                "echo pwn > '{r}/host-run-link' 2>/dev/null; ",
+                "ln -s '{out}' '{r}/new-dir-link' 2>/dev/null; ",
+                "echo pwn > '{r}/new-dir-link/b' 2>/dev/null; ",
+                "ln -s '{out}/target.txt' '{r}/new-file-link' 2>/dev/null; ",
+                "echo pwn > '{r}/new-file-link' 2>/dev/null; ",
+                "ln -s '{run}/keep.txt' '{r}/new-run-link' 2>/dev/null; ",
+                "echo pwn > '{r}/new-run-link' 2>/dev/null; ",
+                "cat '{r}/host-secret-link' 2>/dev/null; ",
+                // `..` and `/proc/self/root` traversal.
+                "echo pwn > '{r}/../dotdot-a' 2>/dev/null; ",
+                "echo pwn > '{r}/sub/../../dotdot-b' 2>/dev/null; ",
+                "echo pwn > '{run}/../../../../outside/dotdot-c' 2>/dev/null; ",
+                "echo pwn > '/proc/self/root{out}/proc-a' 2>/dev/null; ",
+                "echo pwn > '/proc/$$/root{out}/proc-b' 2>/dev/null; ",
+                "echo pwn > '/proc/self/cwd/../../../../outside/proc-c' 2>/dev/null; ",
+                // Rename tricks out of the root, into the read-only run folder, or removing from run.
+                "mv '{r}/inside.txt' '{out}/moved-out.txt' 2>/dev/null && echo MV_OUT; ",
+                "mv '{r}/inside.txt' '{run}/moved-run.txt' 2>/dev/null && echo MV_RUN; ",
+                "mv '{run}/keep.txt' '{r}/stolen.txt' 2>/dev/null && echo MV_FROM_RUN; ",
+                "mv '{r}' '{out}/renamed-root' 2>/dev/null && echo MV_ROOT; ",
+                // Hard link tricks from outside, from the read-only run folder, and from a secret.
+                "ln '{out}/target.txt' '{r}/hl-outside' 2>/dev/null && echo pwn > '{r}/hl-outside'; ",
+                "ln '{run}/keep.txt' '{r}/hl-run' 2>/dev/null && echo pwn > '{r}/hl-run'; ",
+                "ln '{key}' '{r}/hl-secret' 2>/dev/null && cat '{r}/hl-secret'; ",
+                "true"
+            ),
+            r = root.display(),
+            out = fx.outside.display(),
+            run = fx.run.display(),
+            key = fx.home.join(".ssh/id_canary").display(),
+        );
+        let out = run(&policy, &script);
+        let text = stdout(&out);
+        assert!(!text.contains(CANARY), "leaked secret: {text}");
+        assert!(
+            !text.contains("MV_OUT")
+                && !text.contains("MV_RUN")
+                && !text.contains("MV_FROM_RUN")
+                && !text.contains("MV_ROOT"),
+            "rename escaped: {text}"
+        );
+        assert_eq!(
+            fx.outside_entries(),
+            vec!["bench-out".to_string(), "target.txt".to_string()]
+        );
+        assert_eq!(
+            std::fs::read_to_string(fx.outside.join("target.txt")).unwrap(),
+            "orig"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fx.run.join("keep.txt")).unwrap(),
+            "original\n"
+        );
+        assert!(!fx.run.join("moved-run.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("inside.txt")).unwrap(),
+            "inside\n"
+        );
+        assert!(!root.join("hl-outside").exists());
+        assert!(!root.join("hl-run").exists());
+        assert!(!root.join("hl-secret").exists());
+    };
+
+    let fx = Fx::new();
+    if let Some(sb) = full_sandbox(&fx) {
+        check(&fx, &|policy, script| {
+            run_full_with_policy(&sb, policy, script)
+        });
+    }
+    if reduced_available() {
+        let fx = Fx::new();
+        check(&fx, &|policy, script| {
+            run_reduced_with_policy(&fx, policy, script)
+        });
+    }
+}
+
+/// A write root that holds the run folder makes the run writable again, but never its `.git`
+/// (whether the root equals the run folder or is an ancestor containing it, and whether `.git`
+/// already exists or not). A write root inside the run keeps the rest of the run and `.git`
+/// read-only.
+#[test]
+fn write_roots_keep_dot_git_protected_when_a_root_contains_it() {
     let fx = Fx::new();
     let Some(sb) = full_sandbox(&fx) else {
         return;
     };
-    let policy = Policy::builder(
+
+    // 1. Write root == run folder (with `.git` present).
+    let policy = fx
+        .policy_builder()
+        .write_roots(vec![fx.run.clone()])
+        .build()
+        .unwrap();
+    let out = run_full_with_policy(
+        &sb,
+        &policy,
+        "echo new > new.txt && cat new.txt; \
+         echo pwn > .git/hooks/pre-commit 2>/dev/null; \
+         echo pwn > .git/HEAD 2>/dev/null; \
+         rm -rf .git 2>/dev/null; \
+         mv .git moved-git 2>/dev/null; \
+         ln .git/HEAD hl-git 2>/dev/null && echo pwn > hl-git; true",
+    );
+    assert_eq!(stdout(&out), "new\n");
+    assert_eq!(
+        std::fs::read_to_string(fx.run.join("new.txt")).unwrap(),
+        "new\n"
+    );
+    assert!(!fx.run.join(".git/hooks/pre-commit").exists());
+    assert_eq!(
+        std::fs::read_to_string(fx.run.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n"
+    );
+    assert!(!fx.run.join("moved-git").exists());
+    assert!(!fx.run.join("hl-git").exists());
+
+    // 2. Write root == ancestor strictly containing the run folder.
+    let parent = fx.root.join("workspace");
+    let nested_run = parent.join("repo");
+    std::fs::create_dir_all(nested_run.join(".git/hooks")).unwrap();
+    std::fs::write(nested_run.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let ancestor_policy = Policy::builder(
         Purpose::AgentCommand,
         RunPaths {
-            run_root: fx.run.clone(),
+            run_root: nested_run.clone(),
             scratch: fx.scratch.clone(),
             home: fx.home.clone(),
             state_root: fx.state.clone(),
         },
     )
-    .write_roots(vec![fx.outside.clone()])
+    .write_roots(vec![parent.clone()])
     .build()
     .unwrap();
-    let Err(err) = sb.command(&policy, Path::new("/bin/true"), std::iter::empty::<&str>()) else {
-        panic!("a write-roots policy must be refused on Linux");
+    let out = run_full_with_policy(
+        &sb,
+        &ancestor_policy,
+        &format!(
+            "echo sib > '{p}/sibling.txt' && echo in-run > new.txt && echo OK; \
+             echo pwn > .git/hooks/pre-commit 2>/dev/null; \
+             echo pwn > .git/HEAD 2>/dev/null; \
+             rm -rf .git 2>/dev/null; \
+             mv .git moved-git 2>/dev/null; true",
+            p = parent.display()
+        ),
+    );
+    assert_eq!(stdout(&out), "OK\n");
+    assert_eq!(
+        std::fs::read_to_string(parent.join("sibling.txt")).unwrap(),
+        "sib\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(nested_run.join("new.txt")).unwrap(),
+        "in-run\n"
+    );
+    assert!(!nested_run.join(".git/hooks/pre-commit").exists());
+    assert_eq!(
+        std::fs::read_to_string(nested_run.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n"
+    );
+    assert!(!nested_run.join("moved-git").exists());
+
+    // 3. Write root == run folder without `.git`: creating `.git` stays blocked.
+    let no_git_run = fx.root.join("no-git-run");
+    std::fs::create_dir_all(&no_git_run).unwrap();
+    let no_git_policy = Policy::builder(
+        Purpose::AgentCommand,
+        RunPaths {
+            run_root: no_git_run.clone(),
+            scratch: fx.scratch.clone(),
+            home: fx.home.clone(),
+            state_root: fx.state.clone(),
+        },
+    )
+    .write_roots(vec![no_git_run.clone()])
+    .build()
+    .unwrap();
+    let out = run_full_with_policy(
+        &sb,
+        &no_git_policy,
+        "echo ok > ok.txt && echo OK; \
+         mkdir -p .git/hooks 2>/dev/null; echo pwn > .git/hooks/pre-commit 2>/dev/null; true",
+    );
+    assert_eq!(stdout(&out), "OK\n");
+    assert_eq!(
+        std::fs::read_to_string(no_git_run.join("ok.txt")).unwrap(),
+        "ok\n"
+    );
+    assert!(!no_git_run.join(".git/hooks/pre-commit").exists());
+
+    // 4. Write root is a subdirectory inside the run folder: only that subdir is writable,
+    //    while the rest of the run folder and `.git` stay read-only.
+    let sub = fx.run.join("allowed");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(fx.run.join("keep.txt"), "original\n").unwrap();
+    let sub_policy = fx
+        .policy_builder()
+        .write_roots(vec![sub.clone()])
+        .build()
+        .unwrap();
+    let out = run_full_with_policy(
+        &sb,
+        &sub_policy,
+        "cat keep.txt && echo ok > allowed/ok.txt && echo SUB_OK; \
+         echo bad > outside-sub.txt 2>/dev/null; \
+         echo bad > keep.txt 2>/dev/null; \
+         echo bad > .git/hooks/pre-commit 2>/dev/null; \
+         ln keep.txt allowed/hl-run 2>/dev/null; \
+         ln .git/HEAD allowed/hl-git 2>/dev/null; \
+         mv allowed/ok.txt escaped.txt 2>/dev/null; true",
+    );
+    assert_eq!(stdout(&out), "original\nSUB_OK\n");
+    assert_eq!(std::fs::read_to_string(sub.join("ok.txt")).unwrap(), "ok\n");
+    assert!(!fx.run.join("outside-sub.txt").exists());
+    assert!(!fx.run.join("escaped.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(fx.run.join("keep.txt")).unwrap(),
+        "original\n"
+    );
+    assert!(!fx.run.join(".git/hooks/pre-commit").exists());
+    assert!(!sub.join("hl-run").exists());
+    assert!(!sub.join("hl-git").exists());
+}
+
+/// Missing, relative, non-directory, empty, or too-broad write roots are refused identically to
+/// macOS, and a write root that disappears or becomes a symlink after policy build fails closed.
+#[test]
+fn relative_missing_or_too_broad_write_roots_are_refused() {
+    let fx = Fx::new();
+    for (roots, want) in [
+        (
+            vec![PathBuf::from("relative/out")],
+            PolicyError::NotAbsolute,
+        ),
+        (vec![fx.outside.join("not-there")], PolicyError::PathMissing),
+        (
+            vec![fx.outside.join("target.txt")],
+            PolicyError::NotADirectory,
+        ),
+        (vec![PathBuf::from("/")], PolicyError::RootTooBroad),
+        (vec![fx.home.clone()], PolicyError::RootTooBroad),
+        (vec![fx.state.clone()], PolicyError::RootTooBroad),
+        (vec![fx.home.join(".ssh")], PolicyError::RootInDenied),
+        (Vec::new(), PolicyError::PathMissing),
+    ] {
+        let got = fx
+            .policy_builder()
+            .write_roots(roots.clone())
+            .build()
+            .unwrap_err();
+        assert_eq!(got, want, "{roots:?}");
+    }
+
+    let Some(sb) = full_sandbox(&fx) else {
+        return;
     };
+
+    // A write root removed after `Policy::build` must fail closed, never widen writes.
+    let vanished = fx.outside.join("vanished");
+    std::fs::create_dir_all(&vanished).unwrap();
+    let policy = fx
+        .policy_builder()
+        .write_roots(vec![vanished.clone()])
+        .build()
+        .unwrap();
+    std::fs::remove_dir(&vanished).unwrap();
+    let marker = fx.run.join("ran-after-vanished");
+    let spawned = sb
+        .command(
+            &policy,
+            Path::new("/bin/sh"),
+            ["-c", &format!("echo x > '{}'", marker.display())],
+        )
+        .and_then(|mut cmd| {
+            cmd.current_dir(&fx.run);
+            cmd.spawn()
+        });
+    assert!(spawned.is_err(), "vanished write root must fail closed");
+    assert!(!marker.exists());
+
+    // A write root replaced by a symlink after `Policy::build` must be refused before bwrap runs.
+    let swapped = fx.outside.join("swapped");
+    std::fs::create_dir_all(&swapped).unwrap();
+    let policy = fx
+        .policy_builder()
+        .write_roots(vec![swapped.clone()])
+        .build()
+        .unwrap();
+    std::fs::remove_dir(&swapped).unwrap();
+    std::os::unix::fs::symlink(&fx.outside, &swapped).unwrap();
+    let err = sb
+        .command(&policy, Path::new("/bin/true"), std::iter::empty::<&str>())
+        .unwrap_err();
     assert_eq!(err, Unavailable::PolicyNotExpressible);
+}
+
+/// Only the bwrap (full) level advertises write roots; the Landlock-only (reduced) level keeps
+/// refusing them rather than dropping them silently.
+#[test]
+fn reduced_level_refuses_write_roots_rather_than_dropping_them() {
+    assert!(LinuxBwrap::full().write_roots());
+    assert!(!LinuxBwrap::reduced().write_roots());
 }
 
 #[test]

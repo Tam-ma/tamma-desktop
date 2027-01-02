@@ -6,10 +6,11 @@
 //!
 //! - [`Level::Full`] ([`BackendKind::LinuxBwrap`]): `/usr/bin/bwrap` makes new user, mount,
 //!   pid, network, IPC, UTS and cgroup namespaces. Only the policy's read roots (read-only),
-//!   the probe, and the run and scratch folders (writable) are mounted; the deny rules that
-//!   fall inside a read root are covered with an empty file or folder; the run's `.git` is
-//!   mounted read-only; `/` is read-only. The probe then adds Landlock (best effort, a second
-//!   wall) and seccomp.
+//!   the probe, and the policy's writable folders (the run and scratch folders, or with
+//!   [`Policy::write_roots`] those roots and the scratch folder while the run folder stays
+//!   read-only) are mounted; the deny rules that fall inside a read root are covered with an
+//!   empty file or folder; the run's `.git` is mounted read-only; `/` is read-only. The probe
+//!   then adds Landlock (best effort, a second wall) and seccomp.
 //! - [`Level::Reduced`] ([`BackendKind::LinuxLandlock`]): no bwrap or no user namespaces.
 //!   The probe applies Landlock (ABI 3 or newer, required) as an allow-list and seccomp,
 //!   which here also blocks every `socket()` call and System V IPC. Landlock can't take a
@@ -159,6 +160,10 @@ impl Backend for LinuxBwrap {
         }
     }
 
+    fn write_roots(&self) -> bool {
+        self.level == Level::Full
+    }
+
     fn read_only_run_root(&self) -> bool {
         self.level == Level::Full
     }
@@ -215,9 +220,14 @@ impl Backend for LinuxBwrap {
                 return Err(Unavailable::PolicyNotExpressible);
             }
         }
-        // Landlock alone cannot take write rights back below an allowed folder (e.g. `.git`);
-        // refuse before `Plan::new` scans every read root (`/usr`, `/opt`, toolchains) for masks.
-        if self.level == Level::Reduced && !policy.deny_write().is_empty() {
+        // Landlock alone cannot take write rights back below an allowed folder (e.g. `.git`)
+        // and does not advertise write roots or read-only run roots; refuse before `Plan::new`
+        // scans every read root (`/usr`, `/opt`, toolchains) for masks.
+        if self.level == Level::Reduced
+            && (policy.write_roots().is_some()
+                || policy.is_read_only_run_root()
+                || !policy.deny_write().is_empty())
+        {
             return Err(Unavailable::PolicyNotExpressible);
         }
         let plan = Plan::new(policy)?;
@@ -279,9 +289,10 @@ struct Plan {
 
 impl Plan {
     fn new(policy: &Policy) -> Result<Self, Unavailable> {
+        let writable = policy.writable_dirs();
         let free = |p: &Path| {
             !p.starts_with(policy.run_root())
-                && !p.starts_with(policy.scratch())
+                && !writable.iter().any(|d| p.starts_with(d))
                 && !policy.write_files().iter().any(|f| f == p)
         };
         // Denied paths both as written and where they really are (a link to a denied
@@ -409,13 +420,14 @@ impl Plan {
             read.extend(["/proc", "/dev"].map(PathBuf::from));
         }
         read.push(probe.to_path_buf());
-        let mut write = Vec::new();
-        if policy.is_read_only_run_root() {
+        let mut write: Vec<PathBuf> = policy
+            .writable_dirs()
+            .into_iter()
+            .map(Path::to_path_buf)
+            .collect();
+        if !write.iter().any(|w| policy.run_root().starts_with(w)) {
             read.push(policy.run_root().to_path_buf());
-        } else {
-            write.push(policy.run_root().to_path_buf());
         }
-        write.push(policy.scratch().to_path_buf());
         write.extend(policy.write_files().iter().cloned());
         let dev: &[&str] = match level {
             // A private /dev with its own devpts, and no controlling terminal
@@ -447,8 +459,14 @@ impl Plan {
         probe: &Path,
         share_net: bool,
     ) -> Result<Vec<PathBuf>, Unavailable> {
-        let binds = [probe, policy.run_root(), policy.scratch()];
-        let extra = policy.write_files().iter().map(PathBuf::as_path);
+        let mut writable: Vec<&Path> = policy.writable_dirs();
+        writable.sort();
+        writable.dedup();
+        let binds = [probe, policy.run_root()];
+        let extra = writable
+            .iter()
+            .copied()
+            .chain(policy.write_files().iter().map(PathBuf::as_path));
         if binds.into_iter().chain(extra).any(is_link) {
             return Err(Unavailable::PolicyNotExpressible);
         }
@@ -493,13 +511,14 @@ impl Plan {
             }
         }
         add(&[s("--ro-bind"), probe, probe]);
-        let run_bind = if policy.is_read_only_run_root() {
-            s("--ro-bind")
-        } else {
-            s("--bind")
-        };
-        add(&[run_bind, policy.run_root(), policy.run_root()]);
-        add(&[s("--bind"), policy.scratch(), policy.scratch()]);
+        // Keep the run folder read-only unless a writable root covers it; mount it before
+        // writable dirs so a writable subdir (or scratch inside the run folder) layers on top.
+        if !writable.iter().any(|w| policy.run_root().starts_with(w)) {
+            add(&[s("--ro-bind"), policy.run_root(), policy.run_root()]);
+        }
+        for &dir in &writable {
+            add(&[s("--bind"), dir, dir]);
+        }
         for f in policy.write_files() {
             add(&[s("--bind"), f, f]);
         }
@@ -521,10 +540,10 @@ impl Plan {
                 }
                 Ok(_) => add(&[s("--ro-bind"), d, d]),
                 // Nothing there yet: an empty read-only folder keeps it from being made.
-                // bwrap creates the (empty) mount point in the run folder — unless the run
-                // folder itself is already mounted read-only (which would fail with EROFS and
-                // already prevents creating the path).
-                Err(_) if policy.is_read_only_run_root() && d.starts_with(policy.run_root()) => {}
+                // bwrap creates the (empty) mount point inside the writable folder — skip when
+                // `d` is not inside any writable bind (e.g. a read-only run folder, where
+                // creating the mount point would fail with EROFS and writes are already blocked).
+                Err(_) if !writable.iter().any(|w| d.starts_with(w)) => {}
                 Err(_) => add(&[s("--tmpfs"), d, s("--remount-ro"), d]),
             }
         }
@@ -842,5 +861,136 @@ mod tests {
         );
         assert!(LinuxBwrap::full().read_only_run_root());
         assert!(!LinuxBwrap::reduced().read_only_run_root());
+    }
+
+    #[test]
+    fn write_roots_configure_bwrap_binds_landlock_rules_and_reduced_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        let home = root.join("home");
+        let state = home.join(".tamma");
+        let workspace = root.join("workspace");
+        let run = workspace.join("project");
+        let sub = run.join("allowed");
+        let out = root.join("bench-out");
+        let scratch = state.join("scratch");
+        let probe = root.join("probe");
+        for d in [&sub, &out, &scratch] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(&probe, b"").expect("probe");
+
+        let builder = || {
+            crate::Policy::builder(
+                crate::Purpose::AgentCommand,
+                crate::RunPaths {
+                    run_root: run.clone(),
+                    scratch: scratch.clone(),
+                    home: home.clone(),
+                    state_root: state.clone(),
+                },
+            )
+            .without_home_toolchains()
+        };
+        let plan = Plan {
+            roots: vec![PathBuf::from("/usr")],
+            masks: Vec::new(),
+        };
+        let has_bind = |args: &[PathBuf], flag: &str, path: &Path| {
+            args.windows(3).any(|w| w == [Path::new(flag), path, path])
+        };
+
+        // 1. Disjoint write root, no `.git` in `run`: `run` is read-only, `out` and `scratch` are
+        //    writable, and no `--tmpfs` is emitted for missing `<run>/.git`.
+        let disjoint = builder().write_roots(vec![out.clone()]).build().expect("p");
+        let cfg = plan.confine_config(Level::Full, &disjoint, &probe);
+        assert!(cfg.read.contains(&run));
+        assert!(!cfg.write.contains(&run));
+        assert!(cfg.write.contains(&out));
+        assert!(cfg.write.contains(&scratch));
+        let args = plan.bwrap_args(&disjoint, &probe, false).expect("args");
+        let run_git = run.join(".git");
+        assert!(has_bind(&args, "--ro-bind", &run));
+        assert!(!has_bind(&args, "--bind", &run));
+        assert!(has_bind(&args, "--bind", &out));
+        assert!(has_bind(&args, "--bind", &scratch));
+        assert!(
+            !args
+                .windows(2)
+                .any(|w| w == [Path::new("--tmpfs"), run_git.as_path()]),
+            "missing .git under read-only run_root must not emit --tmpfs"
+        );
+
+        // 2. Write root inside `run`: `--ro-bind run` must precede `--bind run/allowed`.
+        let subdir = builder().write_roots(vec![sub.clone()]).build().expect("p");
+        let cfg = plan.confine_config(Level::Full, &subdir, &probe);
+        assert!(cfg.read.contains(&run));
+        assert!(!cfg.write.contains(&run));
+        assert!(cfg.write.contains(&sub));
+        let args = plan.bwrap_args(&subdir, &probe, false).expect("args");
+        let ro_pos = args
+            .windows(3)
+            .position(|w| w == [Path::new("--ro-bind"), run.as_path(), run.as_path()])
+            .expect("ro-bind run");
+        let rw_pos = args
+            .windows(3)
+            .position(|w| w == [Path::new("--bind"), sub.as_path(), sub.as_path()])
+            .expect("bind sub");
+        assert!(ro_pos < rw_pos, "run_root must be ro-bound before subdir");
+
+        // 3. Write root containing `run` (ancestor): `workspace` is `--bind`, `run` is not
+        //    re-bound read-only, and missing `<run>/.git` gets `--tmpfs ... --remount-ro`.
+        let ancestor = builder()
+            .write_roots(vec![workspace.clone()])
+            .build()
+            .expect("p");
+        let cfg = plan.confine_config(Level::Full, &ancestor, &probe);
+        assert!(!cfg.read.contains(&run));
+        assert!(cfg.write.contains(&workspace));
+        let args = plan.bwrap_args(&ancestor, &probe, false).expect("args");
+        assert!(!has_bind(&args, "--ro-bind", &run));
+        assert!(has_bind(&args, "--bind", &workspace));
+        assert!(args
+            .windows(2)
+            .any(|w| w == [Path::new("--tmpfs"), run_git.as_path()]));
+
+        // 4. `read_only_run_root` combined with `write_roots`: only `scratch` is writable
+        //    (matching `Policy::writable_dirs` and Seatbelt).
+        let both = builder()
+            .write_roots(vec![out.clone()])
+            .read_only_run_root()
+            .build()
+            .expect("p");
+        let cfg = plan.confine_config(Level::Full, &both, &probe);
+        assert!(cfg.read.contains(&run));
+        assert!(!cfg.write.contains(&out));
+        assert!(cfg.write.contains(&scratch));
+        let args = plan.bwrap_args(&both, &probe, false).expect("args");
+        assert!(has_bind(&args, "--ro-bind", &run));
+        assert!(!has_bind(&args, "--bind", &out));
+        assert!(has_bind(&args, "--bind", &scratch));
+
+        // 5. Symlinked write root (replaced after `Policy::build`) is refused.
+        let swapped = root.join("swapped");
+        std::fs::create_dir_all(&swapped).expect("swapped");
+        let symlinked = builder()
+            .write_roots(vec![swapped.clone()])
+            .build()
+            .expect("p");
+        std::fs::remove_dir(&swapped).expect("rm");
+        std::os::unix::fs::symlink(&out, &swapped).expect("symlink");
+        assert_eq!(
+            plan.bwrap_args(&symlinked, &probe, false),
+            Err(Unavailable::PolicyNotExpressible)
+        );
+
+        // 6. Capabilities and Landlock-only (`Level::Reduced`) refusal.
+        assert!(LinuxBwrap::full().write_roots());
+        assert!(!LinuxBwrap::reduced().write_roots());
+        let launch = ProbeLaunch::new(probe, Vec::new());
+        assert_eq!(
+            LinuxBwrap::reduced().wrap(&disjoint, launch).err(),
+            Some(Unavailable::PolicyNotExpressible)
+        );
     }
 }

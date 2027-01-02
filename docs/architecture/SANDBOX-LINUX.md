@@ -184,10 +184,11 @@ Two more steps protect the command from what the host hands it:
   can exit while the command still runs. The run's own process management stops commands.
 - **The empty `.git` folder.** At the full level, a run folder without `.git` gets an empty
   `.git` folder, which is the mount point that keeps one from being made.
-- **No `TAMMA_SANDBOX_WRITE_ROOTS`.** On macOS this variable makes the run folder read only
-  and lets commands write only in the listed folders and the scratch folder. Neither Linux
-  level supports that yet, so a policy with write roots is refused
-  (`sandbox.policy_not_expressible`). The run folder never silently stays writable.
+- **`TAMMA_SANDBOX_WRITE_ROOTS` at the reduced level.** At the full (bwrap) level, write roots
+  keep the run folder read-only (unless a root holds it) and limit writable binds and Landlock
+  write rules to the roots and the scratch folder, with `.git` still mounted read-only. The
+  reduced (Landlock-only) level continues to refuse write-roots policies
+  (`sandbox.policy_not_expressible`) rather than dropping them.
 
 ## Open question for the owner
 
