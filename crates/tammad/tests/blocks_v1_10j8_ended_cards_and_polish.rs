@@ -379,10 +379,7 @@ async fn read_full_http_request(stream: &mut tokio::net::TcpStream) -> String {
     let mut tmp = [0u8; 2048];
     let mut header_end = None;
     let mut content_len = 0usize;
-    loop {
-        let Ok(n) = stream.read(&mut tmp).await else {
-            break;
-        };
+    while let Ok(n) = stream.read(&mut tmp).await {
         if n == 0 {
             break;
         }
@@ -417,10 +414,7 @@ async fn spawn_already_ended_report_server(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
+        while let Ok((mut stream, _)) = listener.accept().await {
             let where_c = where_hits.clone();
             let report_c = report_hits.clone();
             let rid = run_id.clone();
