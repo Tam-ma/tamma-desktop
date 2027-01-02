@@ -666,7 +666,7 @@ fn mark_run_ended_in_tx(
     detail: Option<&str>,
     privs: &[String],
     now: &str,
-) -> Result<OneMoveState> {
+) -> Result<()> {
     let mut move_st = one_move::load_state(tx, run_id)?;
     let _ = promote_report_messages_in_tx(tx, &mut move_st, true, privs, now)?;
     move_st.begun = BegunState::RunAlreadyFinished;
@@ -702,7 +702,7 @@ fn mark_run_ended_in_tx(
         "DELETE FROM blocks_v1_step_excluded_ais WHERE run_id = ?1",
         params![run_id],
     )?;
-    Ok(move_st)
+    Ok(())
 }
 
 /// Records that a step of `run_id` explicitly deleted `file_path` (T2: a missing file counts as
@@ -3830,7 +3830,7 @@ impl Workflows {
                                     _ => "stopped",
                                 };
                                 one_move::save_state(&tx, &st, &now)?;
-                                st = mark_run_ended_in_tx(
+                                mark_run_ended_in_tx(
                                     &tx,
                                     &saved_card.run_id,
                                     end_outcome,
