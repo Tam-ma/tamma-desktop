@@ -272,6 +272,11 @@ fn run_counts(wf: &WorkflowRow) -> Counts {
 /// stored, logged or sent.
 static RUN_OUTPUT: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
+/// Requested paths that moved on disk after staging while the commit still succeeded (for example,
+/// a hook that reformatted a file without staging it), for the agent's tool answer only. Never
+/// stored, logged or sent in events or receipts.
+static RUN_NEWER_FILES: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
+
 /// Most outputs kept at once; past it, the oldest goes.
 const KEPT_OUTPUTS: usize = 64;
 
@@ -282,6 +287,15 @@ fn keep_output(workflow_id: &str, text: String) {
         all.remove(0);
     }
     all.push((workflow_id.to_owned(), text));
+}
+
+fn keep_newer_files(workflow_id: &str, files: Vec<String>) {
+    let mut all = RUN_NEWER_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(id, _)| id != workflow_id);
+    if all.len() >= KEPT_OUTPUTS {
+        all.remove(0);
+    }
+    all.push((workflow_id.to_owned(), files));
 }
 
 /// Serialises starts: two calls for one checkout never both start a run.
@@ -588,6 +602,35 @@ impl Workflows {
         }
     }
 
+    /// Stages `paths` into `tmp_index` seeded from `commit`, then verifies against a
+    /// stat-cache-free tree index that every requested path matches disk. If anything still
+    /// differs, restages once and refuses with `changed` if it still differs.
+    fn cp_stage_into_temp_index(
+        stage_git: &tamma_git::Git,
+        repo: &Path,
+        commit: Option<&str>,
+        paths: &[String],
+        work_dir: &Path,
+        tmp_index: &Path,
+    ) -> std::result::Result<(), &'static str> {
+        for attempt in 0..2 {
+            hy::seed_temp_index_at(stage_git, repo, commit, tmp_index)
+                .map_err(|_| "unavailable")?;
+            tamma_git::nested::stage_paths(stage_git, repo, Some(tmp_index), paths)
+                .map_err(|e| Self::cp_stage_error_reason(&e))?;
+            let differing =
+                hy::paths_differing_from_index(stage_git, repo, tmp_index, paths, work_dir)
+                    .map_err(|_| "unavailable")?;
+            if differing.is_empty() {
+                return Ok(());
+            }
+            if attempt == 1 {
+                return Err("changed");
+            }
+        }
+        Err("changed")
+    }
+
     /// The [`ChangeSet`] that committing this run would record right now.
     ///
     /// * Without `paths`, reads the checkout's existing index (`hy::staged`).
@@ -609,11 +652,17 @@ impl Workflows {
         }
         tamma_git::nested::validate_checkout_paths(&co.repo, paths).map_err(|_| "invalid-paths")?;
         let stage_git = Self::cp_stage_git(co)?;
+        let head = hy::head_commit(&stage_git, &co.repo).map_err(|_| "unavailable")?;
         let tmp_dir = self.cp_temp_index_dir()?;
         let tmp_index = tmp_dir.path().join("index");
-        hy::seed_temp_index(&stage_git, &co.repo, &tmp_index).map_err(|_| "unavailable")?;
-        tamma_git::nested::stage_paths(&stage_git, &co.repo, Some(&tmp_index), paths)
-            .map_err(|e| Self::cp_stage_error_reason(&e))?;
+        Self::cp_stage_into_temp_index(
+            &stage_git,
+            &co.repo,
+            head.as_deref(),
+            paths,
+            tmp_dir.path(),
+            &tmp_index,
+        )?;
         hy::staged_in(&stage_git, &co.repo, Some(&tmp_index)).map_err(|_| "unavailable")
     }
 
@@ -1030,6 +1079,11 @@ impl Workflows {
             .get("stage")
             .and_then(|v| v["files"].as_u64())
             .unwrap_or(0);
+        let newer_working_files = wf
+            .outputs
+            .get("commit")
+            .and_then(|v| v["newer_working_files"].as_u64())
+            .unwrap_or(0);
         self.tx(|tx| {
             ev(
                 EVENT,
@@ -1045,6 +1099,7 @@ impl Workflows {
                     "generated": counts.generated,
                     "local": counts.local,
                     "files": files,
+                    "newer_working_files": newer_working_files,
                     "push": push_asked(wf),
                 }),
             )
@@ -1187,14 +1242,15 @@ impl Workflows {
                 Err(reason) => return failed(reason),
             };
             let tmp_index = tmp_dir.path().join("index");
-            if hy::seed_temp_index_at(&stage_git, &co.repo, before.as_deref(), &tmp_index).is_err()
-            {
-                return failed("unavailable");
-            }
-            if let Err(err) =
-                tamma_git::nested::stage_paths(&stage_git, &co.repo, Some(&tmp_index), paths)
-            {
-                return failed(Self::cp_stage_error_reason(&err));
+            if let Err(reason) = Self::cp_stage_into_temp_index(
+                &stage_git,
+                &co.repo,
+                before.as_deref(),
+                paths,
+                tmp_dir.path(),
+                &tmp_index,
+            ) {
+                return failed(reason);
             }
             let actual = match hy::staged_in(&stage_git, &co.repo, Some(&tmp_index)) {
                 Ok(s) => s,
@@ -1368,9 +1424,10 @@ impl Workflows {
             .map(|r| r.check(CheckOutcome::SecretStaged).0);
         let secret = report.as_ref().is_none_or(|r| r.counts.secret > 0);
         // When a private temp index built the commit (even with hooks running), confirm the new
-        // commit's tree matches the temp index content byte-for-byte (diff against HEAD is empty),
-        // AND verify against a stat-cache-free tree index that none of `requested_paths` still
-        // differs from the working tree.
+        // commit's tree matches the approved/staged temp index byte-for-byte (diff against HEAD
+        // is empty). Working-tree edits made after staging (e.g. a hook reformatting a file
+        // without staging it, or a person/dev server saving the file) keep the commit intact and
+        // are reported as newer unsaved-in-Git changes below.
         let index_matches_commit = match committed_index {
             Some(tmp_index) => Self::cp_stage_git(co)
                 .ok()
@@ -1378,20 +1435,7 @@ impl Workflows {
                 .is_some_and(|diff| diff.is_empty()),
             None => true,
         };
-        let working_tree_matches = match requested_paths {
-            Some(paths) => Self::cp_stage_git(co)
-                .ok()
-                .and_then(|stage_git| {
-                    let work_dir = self.cp_temp_index_dir().ok()?;
-                    hy::paths_match_commit(&stage_git, &co.repo, &after, paths, work_dir.path())
-                        .ok()
-                })
-                .unwrap_or(false),
-            None => true,
-        };
-        let allowed = index_matches_commit
-            && working_tree_matches
-            && recorded.as_ref().is_ok_and(|r| expect.allows(r));
+        let allowed = index_matches_commit && recorded.as_ref().is_ok_and(|r| expect.allows(r));
         if secret || !one || !allowed {
             if hy::undo_commit(&co.git, &co.repo, branch, &after, before.as_deref(), empty).is_err()
             {
@@ -1436,6 +1480,27 @@ impl Workflows {
                 return failed("changed");
             }
         }
+        let newer_files = match requested_paths {
+            Some(paths) => Self::cp_stage_git(co)
+                .ok()
+                .and_then(|stage_git| {
+                    let work_dir = self.cp_temp_index_dir().ok()?;
+                    hy::paths_differing_from_tree(
+                        &stage_git,
+                        &co.repo,
+                        &after,
+                        paths,
+                        work_dir.path(),
+                    )
+                    .ok()
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let newer_count = newer_files.len() as u64;
+        if !newer_files.is_empty() {
+            keep_newer_files(&wf.workflow_id, newer_files);
+        }
         let files = recorded.entries.len() as i64;
         self.cp_update(
             wf,
@@ -1445,7 +1510,11 @@ impl Workflows {
                 ("committing", 0_i64.into()),
             ],
         )?;
-        Ok(done(json!({"outcome": "committed", "files": files})))
+        Ok(done(json!({
+            "outcome": "committed",
+            "files": files,
+            "newer_working_files": newer_count,
+        })))
     }
 
     /// A restart found a commit started and not recorded. `HEAD` off the branch it started on,
@@ -1810,6 +1879,14 @@ impl Workflows {
     /// The output of a run's failed commit or push, once, for the agent's tool answer.
     pub fn git_commit_push_take_output(&self, workflow_id: &str) -> Option<String> {
         let mut all = RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+        let at = all.iter().position(|(id, _)| id == workflow_id)?;
+        Some(all.remove(at).1)
+    }
+
+    /// Requested paths that have newer unsaved-in-Git changes on disk after a successful commit
+    /// (taken once, for the agent's direct tool answer only).
+    pub fn git_commit_push_take_newer_files(&self, workflow_id: &str) -> Option<Vec<String>> {
+        let mut all = RUN_NEWER_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let at = all.iter().position(|(id, _)| id == workflow_id)?;
         Some(all.remove(at).1)
     }

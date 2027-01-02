@@ -2306,17 +2306,85 @@ fn paths_commits_racy_same_size_same_second_edit_regardless_of_os() {
     assert_eq!(git(&repo, &["diff", "--name-only"]), "other.txt");
 }
 
-/// When a requested path still differs from the working tree after the commit (for example, a
-/// pre-commit hook rewrote the file on disk without staging it), the workflow refuses the commit
-/// as `changed` and rolls it back instead of reporting `committed`.
+/// If a requested file keeps differing from disk right after staging (even after one automatic
+/// restage), the commit is refused with `changed` before hooks or `git commit` ever run.
 #[cfg(unix)]
 #[test]
-fn paths_refuses_commit_when_requested_path_differs_from_working_tree_after_hook() {
+fn paths_refuses_before_commit_when_requested_file_keeps_differing_from_disk() {
+    use std::sync::Arc;
+
+    let (mut h, repo) = Harness::new().with_git();
+    let counter = h.base.join("filter-counter.txt");
+    let hook_marker = h.base.join("hook-ran.marker");
+    let global_cfg = h.base.join("gitconfig");
+    // A per-test global clean filter that emits different content on every read, simulating a
+    // file that keeps moving on disk across staging and the single retry.
+    std::fs::write(
+        &global_cfg,
+        format!(
+            "[filter \"drift\"]\n\tclean = sh -c 'printf x >> \"{c}\"; wc -c < \"{c}\"'\n",
+            c = counter.display()
+        ),
+    )
+    .unwrap();
+    let custom_git = tamma_git::Git::system()
+        .unwrap()
+        .with_env("GIT_CONFIG_NOSYSTEM", "1")
+        .with_env("GIT_CONFIG_GLOBAL", &global_cfg);
+    let ws = tamma_git::Workspace::open_with(
+        custom_git,
+        tamma_git::WorkspaceConfig::new(h.base.join("state").join("worktrees")),
+    )
+    .unwrap();
+    h.workspace = Some(Arc::new(ws));
+
+    std::fs::write(repo.join(".gitattributes"), "*.drift filter=drift\n").unwrap();
+    git(&repo, &["add", ".gitattributes"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "attrs"]);
+    hook(
+        &repo,
+        "pre-commit",
+        &format!("touch '{}'\nexit 0\n", hook_marker.display()),
+    );
+    let base = baseline(&repo);
+    std::fs::write(repo.join("moving.drift"), "payload\n").unwrap();
+    let before = head(&repo);
+
+    let wf = h.open();
+    dial(&wf, 100);
+    let out = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({"hook_baseline": base, "paths": ["moving.drift"]}),
+    );
+    assert_eq!(out["outcome"], "failed", "{out}");
+    assert_eq!(out["reason"], "changed", "{out}");
+    assert_eq!(head(&repo), before, "no commit must be created");
+    assert!(
+        !hook_marker.exists(),
+        "pre-commit hook must never run when pre-commit staging check refuses"
+    );
+    // Attempt 1 (stage + diff-files) + attempt 2 restage (stage + diff-files) = at least 4 runs.
+    let filter_runs = std::fs::read(&counter).unwrap_or_default().len();
+    assert!(
+        filter_runs >= 4,
+        "expected restage once before refusing (filter_runs={filter_runs})"
+    );
+}
+
+/// When a pre-commit hook reformats a committed file on disk without staging it, the approved
+/// commit is kept as `committed` (not undone), the event records only the count of files with
+/// newer working-tree changes, and the file names are returned only via the tool's direct helper.
+#[cfg(unix)]
+#[test]
+fn paths_keeps_commit_and_reports_newer_working_files_when_hook_reformats_without_staging() {
     let (h, repo) = Harness::new().with_git();
     hook(
         &repo,
         "pre-commit",
-        "printf 'rewritten-by-hook\\n' > agent.txt\nexit 0\n",
+        "printf 'reformatted-by-hook\\n' > agent.txt\nexit 0\n",
     );
     let base = baseline(&repo);
     let wf = h.open();
@@ -2331,8 +2399,8 @@ fn paths_refuses_commit_when_requested_path_differs_from_working_tree_after_hook
         false,
         json!({"hook_baseline": base, "paths": ["agent.txt"]}),
     );
+    let run_id = id(&out);
     let out = if out["outcome"] == "waiting-approval" {
-        let run_id = id(&out);
         let task = common::pending_task(&wf, &run_id);
         common::respond(&wf, &task, "accept", json!({}));
         wf.git_commit_push_status(json!({"workflow_id": run_id}))
@@ -2340,11 +2408,41 @@ fn paths_refuses_commit_when_requested_path_differs_from_working_tree_after_hook
     } else {
         out
     };
-    assert_eq!(out["outcome"], "failed", "{out}");
-    assert_eq!(out["reason"], "changed", "{out}");
+    assert_eq!(out["outcome"], "committed", "{out}");
+    assert_ne!(head(&repo), before, "approved commit must be kept");
     assert_eq!(
-        head(&repo),
-        before,
-        "commit with working-tree drift must be undone"
+        git(&repo, &["show", "HEAD:agent.txt"]),
+        "agent-v1",
+        "committed content must stay exactly what was approved"
     );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("agent.txt")).unwrap(),
+        "reformatted-by-hook\n"
+    );
+    assert_eq!(git(&repo, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(git(&repo, &["diff", "--name-only"]), "agent.txt");
+
+    // Events carry only the count (never the filename); privacy & receipt contracts still hold.
+    let recorded = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|e| e.event_type == "REPO.COMMIT_PUSH.RECORDED")
+        .map(|e| e.payload.clone())
+        .expect("REPO.COMMIT_PUSH.RECORDED emitted");
+    assert_eq!(recorded["newer_working_files"], json!(1), "{recorded}");
+    assert!(
+        !recorded.to_string().contains("agent.txt"),
+        "event must carry count only, never file names: {recorded}"
+    );
+    assert_private(&h, &wf, &run_id, &repo);
+    assert_receipts(&wf, &run_id);
+
+    // Direct tool-answer helper returns the file names once, then clears them.
+    assert_eq!(
+        wf.git_commit_push_take_newer_files(&run_id),
+        Some(vec!["agent.txt".to_owned()])
+    );
+    assert_eq!(wf.git_commit_push_take_newer_files(&run_id), None);
 }

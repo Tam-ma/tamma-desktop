@@ -877,27 +877,27 @@ pub fn seed_temp_index_at(
     Ok(())
 }
 
-/// Verifies against a fresh stat-cache-free index built from `commit` that none of `paths` still
-/// differs from the working tree (no uncommitted modification, mode change, deletion, or
-/// non-ignored untracked file left behind).
-pub fn paths_match_commit(
+/// Returns every requested path (sorted, deduplicated) that still differs between `tree` and the
+/// working tree, using a fresh stat-cache-free index built from `tree` so timestamp/size stat
+/// caches can never hide an uncommitted edit, deletion, or non-ignored untracked file.
+pub fn paths_differing_from_tree(
     git: &Git,
     repo: &Path,
-    commit: &str,
+    tree: &str,
     raw_paths: &[String],
     work_dir: &Path,
-) -> Result<bool> {
+) -> Result<Vec<String>> {
     if raw_paths.is_empty() {
-        return Ok(true);
+        return Ok(Vec::new());
     }
     let paths = crate::nested::validate_checkout_paths(repo, raw_paths)?;
     let verify_index = work_dir.join(format!("verify-index-{}", uuid::Uuid::now_v7()));
     cmd(git, repo)
         .index_file(&verify_index)
-        .args(["read-tree", "--end-of-options", commit])
+        .args(["read-tree", "--end-of-options", tree])
         .run()?;
     let mut specs = Vec::new();
-    for p in paths {
+    for p in &paths {
         specs.extend_from_slice(b":(top,literal)");
         specs.extend_from_slice(p.as_bytes());
         specs.push(0);
@@ -916,9 +916,10 @@ pub fn paths_match_commit(
         .env("GIT_LITERAL_PATHSPECS", "0")
         .stdin(specs.clone())
         .run()?;
-    if !diff.stdout.is_empty() {
-        return Ok(false);
-    }
+    let mut entries = Vec::new();
+    parse_raw(&diff.stdout, &mut entries)?;
+    let mut differing: Vec<String> = entries.into_iter().map(|e| e.path).collect();
+
     let others = cmd(git, repo)
         .index_file(&verify_index)
         .args([
@@ -932,7 +933,34 @@ pub fn paths_match_commit(
         .env("GIT_LITERAL_PATHSPECS", "0")
         .stdin(specs)
         .run()?;
-    Ok(others.stdout.is_empty())
+    for raw in split_nul(&others.stdout) {
+        if !raw.is_empty() {
+            differing.push(String::from_utf8_lossy(raw).into_owned());
+        }
+    }
+    differing.sort();
+    differing.dedup();
+    Ok(differing)
+}
+
+/// Returns every requested path that still differs between what is staged in `index` and the
+/// working tree, without relying on `index`'s own stat cache.
+pub fn paths_differing_from_index(
+    git: &Git,
+    repo: &Path,
+    index: &Path,
+    raw_paths: &[String],
+    work_dir: &Path,
+) -> Result<Vec<String>> {
+    if raw_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tree = cmd(git, repo)
+        .index_file(index)
+        .arg("write-tree")
+        .run()?
+        .text();
+    paths_differing_from_tree(git, repo, &tree, raw_paths, work_dir)
 }
 
 fn real_index_path(git: &Git, repo: &Path) -> Result<std::path::PathBuf> {
@@ -2405,10 +2433,18 @@ mod transport_tests {
                 .is_empty(),
             "control: newer index mtime must reproduce the racy skip on macOS and Linux"
         );
-        // Stat-cache-free verification still detects that `keep.txt` differs from `before`.
-        assert!(
-            !paths_match_commit(&git, &repo, &before, &["keep.txt".into()], &work).unwrap(),
-            "paths_match_commit must catch an uncommitted racy same-size edit"
+        // Stat-cache-free verification still detects that `keep.txt` differs from `stale_copy`
+        // and from `before`.
+        assert_eq!(
+            paths_differing_from_index(&git, &repo, &stale_copy, &["keep.txt".into()], &work)
+                .unwrap(),
+            vec!["keep.txt".to_owned()],
+            "paths_differing_from_index must catch an uncommitted racy same-size edit"
+        );
+        assert_eq!(
+            paths_differing_from_tree(&git, &repo, &before, &["keep.txt".into()], &work).unwrap(),
+            vec!["keep.txt".to_owned()],
+            "paths_differing_from_tree must catch an uncommitted racy same-size edit"
         );
 
         // Fixed path: `seed_temp_index` preserves `t0`, so `stage_paths` stages `keep.txt`.
@@ -2419,6 +2455,12 @@ mod transport_tests {
             t0
         );
         crate::nested::stage_paths(&git, &repo, Some(&tmp_index), &["keep.txt".into()]).unwrap();
+        assert!(
+            paths_differing_from_index(&git, &repo, &tmp_index, &["keep.txt".into()], &work)
+                .unwrap()
+                .is_empty(),
+            "paths_differing_from_index must be empty once keep.txt is staged"
+        );
         let staged = staged_in(&git, &repo, Some(&tmp_index)).unwrap();
         assert_eq!(staged.entries.len(), 1, "{staged:?}");
         assert_eq!(staged.entries[0].path, "keep.txt");
@@ -2440,8 +2482,10 @@ mod transport_tests {
             Ran::Failed(msg) => panic!("commit failed: {msg}"),
         };
         assert!(
-            paths_match_commit(&git, &repo, &after, &["keep.txt".into()], &work).unwrap(),
-            "paths_match_commit must pass once keep.txt is committed"
+            paths_differing_from_tree(&git, &repo, &after, &["keep.txt".into()], &work)
+                .unwrap()
+                .is_empty(),
+            "paths_differing_from_tree must be empty once keep.txt is committed"
         );
         assert_eq!(
             git.cmd(&repo)

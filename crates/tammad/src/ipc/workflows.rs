@@ -396,6 +396,7 @@ fn git_tool_call(
     };
     let workflow_id = started["workflow_id"].as_str().unwrap_or_default();
     let output = wf.git_commit_push_take_output(workflow_id);
+    let newer_files = wf.git_commit_push_take_newer_files(workflow_id);
     let note = match (&output, outcome, started["reason"].as_str()) {
         (Some(_), "failed", _) => "The commit or push failed; its output is below. Fix what it reports and try again.",
         (None, "failed", Some("unsafe-config")) => "Stopped: this checkout's git folder, or its own git settings, now name a program for git to run (an SSH command, credential helper, signing program, filter, include, hooks path, or another git folder) that wasn't there when your checkout was made. Nothing was committed or pushed. Undo that change, or ask the person.",
@@ -404,6 +405,14 @@ fn git_tool_call(
         (None, "failed", Some("changed")) => "Stopped: the branch or files changed while the commit was being made, so the commit was taken back or left alone. Nothing was pushed.",
         (None, "failed", Some("detached")) => "HEAD is not on a branch. Check out a branch, then try again.",
         _ => note,
+    };
+    let note = match (&newer_files, outcome) {
+        (Some(files), "committed" | "pushed") if !files.is_empty() => format!(
+            "{note} Note: {} committed file(s) have newer unsaved-in-Git changes on disk: {}.",
+            files.len(),
+            files.join(", ")
+        ),
+        _ => note.to_owned(),
     };
     let mut answer = serde_json::json!({
         "tool": method.strip_prefix("orc.tool.").unwrap_or(method),
@@ -422,6 +431,9 @@ fn git_tool_call(
     });
     if let Some(output) = output {
         answer["output"] = Value::String(output);
+    }
+    if let Some(files) = newer_files.filter(|f| !f.is_empty()) {
+        answer["newer_working_files"] = serde_json::json!(files);
     }
     Ok(answer)
 }
