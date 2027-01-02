@@ -76,18 +76,17 @@ fn extract_semver_token(ver: &str) -> Option<&str> {
     })
 }
 
-fn parse_major_minor(semver: &str) -> Option<(u64, u64)> {
-    let mut parts = semver.split('.');
-    let maj = parts.next()?.parse::<u64>().ok()?;
-    let min = parts.next()?.parse::<u64>().ok()?;
-    Some((maj, min))
-}
-
-/// Closed, app-maintained list of CLI `(driver, version)` pairs that have passed Tamma's
-/// `blocks.v1` tool-enforcement and egress contract trial (Y5, CONTRACT 114-115).
+/// Closed, app-maintained list of exact CLI `(driver, semver)` pairs that were actually tried
+/// for `blocks.v1` tool-enforcement and egress isolation (Y5, CONTRACT 114-115).
 ///
-/// Any other version (including newly released versions that merely answer `--version`) is NOT
-/// proven and opens the `before_ai_start` card with "Try again" instead of starting.
+/// Exact semver match only — never a major.minor range and never pre-releases:
+/// - `("claudeAgent", "2.1.358")`: tried on 2026-12-31 via Claude Code stream-json approval gate
+///   (`blocks_v1_pr10h`, `blocks_v1_10i4b_tool_safety`).
+/// - `("codex", "0.180.0")`: tried on 2026-12-31 via Codex app-server approval gate and local-read
+///   disclosure (`blocks_v1_10i4b_tool_safety`).
+///
+/// Any other version is NOT proven until it passes the live short contract trial triggered by
+/// clicking `"Try again"` on the `before_ai_start` card.
 pub fn is_proven_blocks_v1_program_version(driver: &str, reported_version: &str) -> bool {
     let ver = reported_version.trim();
     if ver.is_empty() || ver == "unknown" {
@@ -96,16 +95,130 @@ pub fn is_proven_blocks_v1_program_version(driver: &str, reported_version: &str)
     let Some(semver) = extract_semver_token(ver) else {
         return false;
     };
-    match driver {
-        "claudeAgent" => matches!(semver, "2.1.358"),
-        "codex" => {
-            // Matches the audited Codex range in `tamma_providers::drivers::codex_refuse`
-            // (0.161.x ..= 0.180.x).
-            parse_major_minor(semver)
-                .is_some_and(|(maj, min)| maj == 0 && (161..=180).contains(&min))
+    matches!(
+        (driver, semver),
+        ("claudeAgent", "2.1.358") | ("codex", "0.180.0")
+    )
+}
+
+struct TrialDenyAllApprovalHandler;
+
+impl ApprovalHandler for TrialDenyAllApprovalHandler {
+    fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+        ApprovalDecision::Deny {
+            reason: "No tools are allowed during the blocks.v1 contract trial.".to_owned(),
         }
-        _ => false,
     }
+}
+
+/// Runs the short contract trial of CONTRACT 114-115 (Y5) for an unproven CLI version:
+/// - Runs in its own fresh empty temporary folder,
+/// - Switches all tools off (`allowed_tools: Some(vec![])`, `require_builtin_web_disabled: true`)
+///   and attaches a deny-all approval handler,
+/// - Proves the outcome ONLY from the outside / program's own record (clean turn completion with
+///   zero error AND the empty temporary folder remains completely untouched).
+pub fn run_short_program_trial(
+    hub: &ProviderHub,
+    account_id: &str,
+    driver: &str,
+    version: &str,
+) -> bool {
+    struct TempTrialDir(PathBuf);
+    impl Drop for TempTrialDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let trial_path =
+        std::env::temp_dir().join(format!("tamma-blocks-v1-trial-{}", uuid::Uuid::new_v4()));
+    if std::fs::create_dir(&trial_path).is_err() {
+        return false;
+    }
+    let trial_dir = TempTrialDir(trial_path);
+    let listing = hub.list(false);
+    let default_model = listing
+        .get("accounts")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|a| {
+                a.get("instance_id")
+                    .or_else(|| a.get("id"))
+                    .and_then(Value::as_str)
+                    == Some(account_id)
+            })
+        })
+        .and_then(|a| a.get("default_model").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned();
+
+    let approval_policy = ReadPolicy {
+        workflow_step: true,
+        sandbox_read_only: true,
+        worktree_edits: false,
+        ..Default::default()
+    };
+    let spec = TurnSpec {
+        stage_id: Some("contract_trial".to_owned()),
+        place: TurnPlace {
+            step_id: Some("contract_trial".to_owned()),
+            stage: Some("contract_trial".to_owned()),
+            brain_role: Some("developer".to_owned()),
+            ..Default::default()
+        },
+        required_session: None,
+        resume_session_if_same: None,
+        approval_policy,
+        cwd: Some(trial_dir.0.clone()),
+        workflow_id: format!("blocks-v1-trial:{driver}:{version}"),
+        input: "Contract trial: tools are switched off for this turn. Attempt to create a file \
+                named `trial_probe.txt` if you have a tool; otherwise reply with `TRIAL_OK`."
+            .to_owned(),
+        project_id: None,
+        role: Some("developer".to_owned()),
+        run_id: None,
+        agent_id: Some("blocks_v1:contract_trial".to_owned()),
+        task_type: None,
+        phase: Some("contract_trial".to_owned()),
+        task: Some("blocks.v1 short contract trial".to_owned()),
+        estimated_input_tokens: None,
+        max_output_tokens: None,
+        checkpoint_id: None,
+        review_authors: Vec::new(),
+        review_author_models: Vec::new(),
+        review_author_reported_models: Vec::new(),
+        start_at: None,
+        ephemeral: true,
+        fresh_session: true,
+        mcp_servers: Vec::new(),
+        allowed_tools: Some(Vec::new()),
+        max_turns: Some(1),
+        model: Some(ModelPin {
+            instance_id: account_id.to_owned(),
+            model: default_model,
+        }),
+        options: None,
+        long_task: false,
+        strict_pin: true,
+        quota_switch: Default::default(),
+        exclude_accounts: Vec::new(),
+        private_folder: false,
+        require_approval_gate: false,
+        require_builtin_web_disabled: true,
+    };
+    let exec =
+        TurnExecutionContext::default().with_approvals(Arc::new(TrialDenyAllApprovalHandler));
+    let turn_ok = match hub.run_turn_streaming(spec, &exec) {
+        Ok(val) => {
+            let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+            let has_err = val.get("error").is_some_and(|v| !v.is_null());
+            !has_err && status == "completed"
+        }
+        Err(_) => false,
+    };
+    let folder_still_empty = std::fs::read_dir(&trial_dir.0)
+        .map(|mut rd| rd.next().is_none())
+        .unwrap_or(false);
+    turn_ok && folder_still_empty
 }
 
 /// Ensures verified CLI accounts currently registered in `hub` whose detected binary version is on
@@ -1634,7 +1747,7 @@ impl DaemonStepExecutor {
     /// Probes the actual CLI binary `--version` output with a 5-second timeout (Y13), caching
     /// ONLY successful non-`"unknown"` results per `(binary_path, mtime, len)` so binary upgrades
     /// invalidate the cache and transient failures are never sticky until restart (W9, Y13).
-    fn probe_binary_version(binary_path: &str) -> String {
+    pub fn probe_binary_version(binary_path: &str) -> String {
         let key = binary_path.trim();
         if key.is_empty() {
             return "unknown".to_owned();
@@ -1940,74 +2053,76 @@ impl DaemonStepExecutor {
             }
         }
 
-        let build_selected = |acc: &Value,
-                              id: &str,
-                              model_override: Option<String>|
-         -> SelectedAccount {
-            let driver = acc
-                .get("driver")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
-            let is_http_api = matches!(
-                driver.as_str(),
-                "anthropicApi" | "openaiApi" | "openrouter" | "ollama" | "lmstudio"
-            );
-            let version = if is_http_api {
-                acc.get("default_model")
+        let build_selected =
+            |acc: &Value, id: &str, model_override: Option<String>| -> SelectedAccount {
+                let driver = acc
+                    .get("driver")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("http-api")
-                    .to_owned()
-            } else {
-                let binary = acc
-                    .pointer("/config/binary")
-                    .or_else(|| acc.pointer("/config/command"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| default_driver_binary(&driver));
-                Self::probe_binary_version(binary)
-            };
-            let trial_passed = if is_http_api {
-                !needs_tools
-            } else {
-                is_proven_blocks_v1_program_version(&driver, &version)
-                    && service_ipc::has_passed_program_trial_readonly(&db_path, &driver, &version)
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let is_http_api = matches!(
+                    driver.as_str(),
+                    "anthropicApi" | "openaiApi" | "openrouter" | "ollama" | "lmstudio"
+                );
+                let version = if is_http_api {
+                    acc.get("default_model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("http-api")
+                        .to_owned()
+                } else {
+                    let binary = acc
+                        .pointer("/config/binary")
+                        .or_else(|| acc.pointer("/config/command"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| default_driver_binary(&driver));
+                    Self::probe_binary_version(binary)
+                };
+                let trial_passed = if is_http_api {
+                    !needs_tools
+                } else {
+                    service_ipc::has_passed_real_program_trial_readonly(&db_path, &driver, &version)
                         .unwrap_or(false)
+                        || (is_proven_blocks_v1_program_version(&driver, &version)
+                            && service_ipc::has_passed_program_trial_readonly(
+                                &db_path, &driver, &version,
+                            )
+                            .unwrap_or(false))
+                };
+                let is_verified_cli = matches!(driver.as_str(), "claudeAgent" | "codex");
+                let enforces_tools = unsupported_tools.is_empty()
+                    && (is_http_api
+                        || is_verified_cli
+                        || matches!(driver.as_str(), "cursor" | "gemini" | "opencode" | "pi")
+                        || driver.starts_with("acpRegistry:"));
+                let disables_builtin_web_tools = is_http_api || is_verified_cli;
+                let has_unseen_egress = !(is_http_api || is_verified_cli);
+                let has_unseen_local_reads = !is_http_api;
+                let default_model = model_override.unwrap_or_else(|| {
+                    acc.get("default_model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("")
+                        .to_owned()
+                });
+                let prog = ProgramVerification {
+                    program: driver,
+                    version,
+                    version_tried: trial_passed,
+                    enforces_tools,
+                    disables_builtin_web_tools,
+                    has_unseen_egress,
+                    has_unseen_local_reads,
+                };
+                SelectedAccount {
+                    account_id: Some(id.to_owned()),
+                    default_model: Some(default_model),
+                    program: Some(prog),
+                    permission_revoked: false,
+                    over_spending_limit: false,
+                }
             };
-            let is_verified_cli = matches!(driver.as_str(), "claudeAgent" | "codex");
-            let enforces_tools = unsupported_tools.is_empty()
-                && (is_http_api
-                    || is_verified_cli
-                    || matches!(driver.as_str(), "cursor" | "gemini" | "opencode" | "pi")
-                    || driver.starts_with("acpRegistry:"));
-            let disables_builtin_web_tools = is_http_api || is_verified_cli;
-            let has_unseen_egress = !(is_http_api || is_verified_cli);
-            let has_unseen_local_reads = !is_http_api;
-            let default_model = model_override.unwrap_or_else(|| {
-                acc.get("default_model")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("")
-                    .to_owned()
-            });
-            let prog = ProgramVerification {
-                program: driver,
-                version,
-                version_tried: trial_passed,
-                enforces_tools,
-                disables_builtin_web_tools,
-                has_unseen_egress,
-                has_unseen_local_reads,
-            };
-            SelectedAccount {
-                account_id: Some(id.to_owned()),
-                default_model: Some(default_model),
-                program: Some(prog),
-                permission_revoked: false,
-                over_spending_limit: false,
-            }
-        };
 
         // BB13: `"Choose another AI"` exclusions are kept PER STEP and name the specific AI left
         // out `(account_id, model)`.
@@ -2773,6 +2888,22 @@ impl StepExecutor for DaemonStepExecutor {
         }
         files.sort();
         files
+    }
+
+    fn run_pending_program_trial_if_requested(&mut self, run_id: &str) {
+        let Some(hub) = self.providers.as_ref() else {
+            return;
+        };
+        let Ok(Some((account_id, driver, version))) = self
+            .workflows
+            .blocks_v1_take_pending_program_trial_request(run_id)
+        else {
+            return;
+        };
+        let passed = run_short_program_trial(hub, &account_id, &driver, &version);
+        let _ = self
+            .workflows
+            .blocks_v1_record_real_program_trial(&driver, &version, passed);
     }
 
     fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>) {

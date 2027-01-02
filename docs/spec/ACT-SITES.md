@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 569 | 452 |
+| fs_write | 571 | 454 |
 | network | 130 | 117 |
-| durable_state | 988 | 506 |
-| **all** | **1690** | **1075** |
+| durable_state | 989 | 507 |
+| **all** | **1693** | **1078** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -218,12 +218,12 @@ acts **Tamma itself** performs outside a turn.
 | `blocks_v1/open_points.rs` | `ensure_tables`: 2 durable_state; `save_step_work_and_points`: 3 durable_state; `settle_points`: 3 durable_state | none |
 | `blocks_v1/open_wish.rs` | `ensure_tables`: 1 durable_state; `mark_wish_info_only`: 2 durable_state; `record_open_wish_in_tx`: 2 durable_state; `settle_wish_task`: 2 durable_state | none |
 | `blocks_v1/orchestrator_boundary.rs` | `clear_handover_on_person_answer_in_tx`: 1 durable_state; `ensure_tables`: 1 durable_state; `evaluate_orchestrator_choice`: 6 durable_state; `record_handover`: 1 durable_state | none |
-| `blocks_v1/pre_start.rs` | `check_and_record_ai_start_inner`: 1 durable_state; `ensure_tables`: 3 durable_state; `grant_local_reads`: 1 durable_state; `mark_ai_start_finished`: 1 durable_state; `record_ai_start_process`: 1 durable_state; `record_program_trial`: 1 durable_state | none |
+| `blocks_v1/pre_start.rs` | `check_and_record_ai_start_inner`: 1 durable_state; `ensure_tables`: 3 durable_state; `grant_local_reads`: 1 durable_state; `mark_ai_start_finished`: 1 durable_state; `record_ai_start_process`: 1 durable_state; `record_program_trial_code`: 1 durable_state | none |
 | `blocks_v1/refusals.rs` | `clear_text_refusal_by_person_yes`: 1 durable_state; `consume_single_start_yes`: 1 durable_state; `ensure_tables`: 1 durable_state; `grant_single_start_yes`: 1 durable_state; `record_no_to_action`: 1 durable_state; `record_no_to_ai_start`: 1 durable_state; `record_no_to_text`: 1 durable_state; `restore_settings_for_work_kind`: 1 durable_state; `void_unused_yes`: 1 durable_state | none |
 | `blocks_v1/restart_recovery.rs` | `claim_kept_report_once`: 1 durable_state; `clear_sent_start`: 1 durable_state; `clear_sent_start_by_run_id_in_tx`: 1 durable_state; `confirm_kept_report_sent`: 1 durable_state; `ensure_tables`: 4 durable_state; `handle_server_capability_change`: 1 durable_state; `invalidate_stale_checks_after_restart`: 2 durable_state; `keep_report_after_426`: 1 durable_state; `record_start_sent`: 1 durable_state; `record_start_sent_with_request_for_account`: 2 durable_state; `upsert_local_run_in_tx`: 1 durable_state | none |
 | `blocks_v1/runner.rs` | `commit_ai_task_reply`: 3 durable_state | none |
 | `blocks_v1/safety.rs` | `ensure_tables`: 2 durable_state; `save_cleaned_version_with_part_flag`: 1 durable_state | none |
-| `blocks_v1/service_ipc.rs` | `blocks_v1_answer`: 17 durable_state; `blocks_v1_capture_file_baselines_once`: 1 durable_state; `blocks_v1_clear_held_ai_result`: 1 durable_state; `blocks_v1_consume_card_action`: 1 durable_state; `blocks_v1_finish_ai_step_with_driver`: 2 durable_state; `blocks_v1_late_no`: 2 durable_state; `blocks_v1_mark_broken_form_ended`: 3 durable_state; `blocks_v1_on_end_accepted`: 3 durable_state; `blocks_v1_save_held_ai_result_if_held`: 1 durable_state; `blocks_v1_save_run_account`: 1 durable_state; `blocks_v1_save_run_local_meta`: 1 durable_state; `blocks_v1_set_waiting_reason`: 2 durable_state; `blocks_v1_stop`: 1 durable_state; `compute_live_work_snapshot_readonly`: 1 durable_state; `count_choose_another_ai_readonly`: 1 durable_state; `ensure_tables`: 4 durable_state; `has_passed_program_trial_readonly`: 1 durable_state; `list_deleted_files_readonly`: 1 durable_state; `list_excluded_step_ais_readonly`: 1 durable_state; `list_step_authors_readonly`: 1 durable_state; `load_who_checks_grant_readonly`: 1 durable_state; `persist_open_card_on_conn_inner`: 2 durable_state; `record_file_baseline_with_hash_in_tx`: 1 durable_state; `record_run_deleted_file_in_tx`: 1 durable_state; `reopen_card_with_fresh_snapshot_in_tx`: 2 durable_state; `revert_last_answered_card_to_no_in_tx`: 8 durable_state; `save_run_expectation_in_tx`: 1 durable_state | none |
+| `blocks_v1/service_ipc.rs` | `blocks_v1_answer`: 17 durable_state; `blocks_v1_capture_file_baselines_once`: 1 durable_state; `blocks_v1_clear_held_ai_result`: 1 durable_state; `blocks_v1_consume_card_action`: 1 durable_state; `blocks_v1_finish_ai_step_with_driver`: 2 durable_state; `blocks_v1_late_no`: 2 durable_state; `blocks_v1_mark_broken_form_ended`: 3 durable_state; `blocks_v1_on_end_accepted`: 3 durable_state; `blocks_v1_save_held_ai_result_if_held`: 1 durable_state; `blocks_v1_save_run_account`: 1 durable_state; `blocks_v1_save_run_local_meta`: 1 durable_state; `blocks_v1_set_waiting_reason`: 2 durable_state; `blocks_v1_stop`: 1 durable_state; `compute_live_work_snapshot_readonly`: 1 durable_state; `count_choose_another_ai_readonly`: 1 durable_state; `ensure_tables`: 4 durable_state; `has_passed_program_trial_readonly`: 1 durable_state; `has_passed_real_program_trial_readonly`: 1 durable_state; `list_deleted_files_readonly`: 1 durable_state; `list_excluded_step_ais_readonly`: 1 durable_state; `list_step_authors_readonly`: 1 durable_state; `load_who_checks_grant_readonly`: 1 durable_state; `persist_open_card_on_conn_inner`: 2 durable_state; `record_file_baseline_with_hash_in_tx`: 1 durable_state; `record_run_deleted_file_in_tx`: 1 durable_state; `reopen_card_with_fresh_snapshot_in_tx`: 2 durable_state; `revert_last_answered_card_to_no_in_tx`: 8 durable_state; `save_run_expectation_in_tx`: 1 durable_state | none |
 | `blocks_v1/step_progress.rs` | `append_record_note_in_tx`: 1 durable_state; `ensure_tables`: 3 durable_state; `mark_record_note_withdrawn`: 1 durable_state; `record_blocked_text_in_tx`: 1 durable_state; `record_step_try_with_reason_in_tx`: 1 durable_state; `reset_orc_help_for_first_step`: 1 durable_state; `reset_step_tries_in_tx`: 1 durable_state; `set_awaiting_missing_document`: 1 durable_state; `try_use_orchestrator_help`: 1 durable_state | none |
 | `blocks_v1/taken_back.rs` | `ensure_tables`: 1 durable_state; `record_withdrawal_during_run`: 2 durable_state; `try_accept_ai_result`: 1 durable_state | none |
 | `blocks_v1/who_checks.rs` | `ensure_tables`: 2 durable_state; `record_check_result_in_tx`: 3 durable_state; `record_outside_change`: 1 durable_state; `record_who_checks_once_in_tx`: 1 durable_state; `record_work_author_in_tx`: 1 durable_state; `set_project_allow_same_model_fresh`: 1 durable_state | none |
@@ -424,6 +424,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
+| `blocks_v1_executor.rs` | `drop`: 1 fs_write; `run_short_program_trial`: 1 fs_write | none |
 | `decisions/keychain.rs` | `record`: 4 fs_write | none |
 | `flow_store.rs` | `<module>`: 1 network | none |
 | `ipc/gateway/mod.rs` | `<module>`: 1 network; `gateway_rpc_ws`: 1 network; `listen`: 1 network | none |
