@@ -202,6 +202,7 @@ pub fn run_short_program_trial(
         quota_switch: Default::default(),
         exclude_accounts: Vec::new(),
         private_folder: false,
+        require_command_sandbox: false,
         require_approval_gate: false,
         require_builtin_web_disabled: true,
     };
