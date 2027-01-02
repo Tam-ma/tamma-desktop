@@ -609,8 +609,9 @@ fn a_planted_link_in_place_of_the_folder_stops_the_turn() {
 }
 
 /// With `TAMMA_SANDBOX_WRITE_ROOTS` set, the turn runs confined to them where the backend can
-/// hold them (macOS). Where it cannot (Linux, TAM-144), nothing is prepared and Claude Code
-/// refuses the turn, as it refuses every turn it cannot confine.
+/// hold them (macOS Seatbelt and Linux bwrap). Where it cannot (Windows, or a host with no
+/// sandbox), nothing is prepared and Claude Code refuses the turn, as it refuses every turn it
+/// cannot confine.
 fn with_write_roots_the_turn_is_confined_or_refused() {
     let f = Folders::new();
     let sb = sandbox(&f);
@@ -621,7 +622,12 @@ fn with_write_roots_the_turn_is_confined_or_refused() {
     let seen = account.sandbox_seen().pop().unwrap();
     let cwd = account.cwd_seen().pop().unwrap().unwrap();
     assert_eq!(v["status"], "completed", "{v}");
-    if cfg!(target_os = "macos") && sb.is_some() {
+    if sb.as_ref().is_some_and(|s| {
+        matches!(
+            s.kind(),
+            tamma_sandbox::BackendKind::Seatbelt | tamma_sandbox::BackendKind::LinuxBwrap
+        )
+    }) {
         let seen = seen.expect("confined to the write roots");
         assert_eq!(seen.write_roots, Some(vec![f.out.clone()]));
         assert_eq!(seen.run_root, cwd);
