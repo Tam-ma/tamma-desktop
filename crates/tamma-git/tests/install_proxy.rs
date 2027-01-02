@@ -904,3 +904,158 @@ fn suspected_upstream_proxy_triggers_when_daemon_proxy_env_is_set_and_direct_con
         "must detect suspected corporate outbound proxy when daemon has HTTPS_PROXY and direct connect fails"
     );
 }
+
+fn send_and_read_clean(port: u16, req: &[u8]) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(req)?;
+    stream.flush()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut out = String::new();
+    stream.read_to_string(&mut out)?;
+    Ok(out)
+}
+
+#[test]
+fn refused_plain_http_post_with_body_returns_full_403_and_407_cleanly() {
+    let proxy =
+        InstallProxy::start_loopback(InstallProxyConfig::new(default_allowed_hosts())).unwrap();
+    let port = proxy.port();
+    let good_auth = auth_header(proxy.auth_credentials());
+    // Larger than `read_http_head`'s 2048-byte read chunk, within the 64 KiB drain budget.
+    let body = "x".repeat(32 * 1024);
+
+    // 1. With valid credential, plain-HTTP POST to an unapproved host gets full 403 without RST.
+    let req_403 = format!(
+        "POST http://evil-upload.example/pkg HTTP/1.1\r\n\
+         Host: evil-upload.example\r\n\
+         Proxy-Authorization: {good_auth}\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let resp_403 = send_and_read_clean(port, req_403.as_bytes())
+        .expect("403 refusal on POST with unread body must close cleanly without RST");
+    assert!(
+        resp_403.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "expected 403: {resp_403}"
+    );
+    assert!(
+        resp_403.contains("Blocked by Tamma install proxy: evil-upload.example:80"),
+        "expected full 403 body naming host: {resp_403}"
+    );
+
+    // 2. Without credential, same POST with unread body gets full 407 without RST.
+    let req_407 = format!(
+        "POST http://evil-upload.example/pkg HTTP/1.1\r\n\
+         Host: evil-upload.example\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let resp_407 = send_and_read_clean(port, req_407.as_bytes())
+        .expect("407 refusal on POST with unread body must close cleanly without RST");
+    assert!(
+        resp_407.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
+        "expected 407: {resp_407}"
+    );
+    assert!(
+        resp_407.contains("Proxy authentication required.\n"),
+        "expected full 407 body: {resp_407}"
+    );
+}
+
+#[test]
+fn oversized_headers_return_full_431_cleanly() {
+    let proxy =
+        InstallProxy::start_loopback(InstallProxyConfig::new(default_allowed_hosts())).unwrap();
+    let port = proxy.port();
+    // 32 KiB header block exceeds MAX_HEADER_BYTES (16 KiB) while staying within the 64 KiB drain.
+    let huge = format!(
+        "CONNECT registry.npmjs.org:443 HTTP/1.1\r\nX-Pad: {}\r\n\r\n",
+        "a".repeat(32 * 1024)
+    );
+    let resp = send_and_read_clean(port, huge.as_bytes())
+        .expect("431 refusal on oversized headers must close cleanly without RST");
+    assert!(
+        resp.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+        "expected 431: {resp}"
+    );
+    assert!(
+        resp.contains("Proxy request headers exceed 16 KiB limit.\n"),
+        "expected full 431 body: {resp}"
+    );
+}
+
+#[test]
+fn trickling_client_after_refusal_is_released_within_bound() {
+    let proxy =
+        InstallProxy::start_loopback(InstallProxyConfig::new(default_allowed_hosts())).unwrap();
+    let port = proxy.port();
+    let good_auth = auth_header(proxy.auth_credentials());
+
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    // Send headers for a refused POST with a large declared body, then keep trickling bytes
+    // without closing the write half.
+    let head = format!(
+        "POST http://trickle.example/upload HTTP/1.1\r\n\
+         Host: trickle.example\r\n\
+         Proxy-Authorization: {good_auth}\r\n\
+         Content-Length: 1000000\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut writer = stream.try_clone().unwrap();
+    let start = std::time::Instant::now();
+    let trickle = std::thread::spawn(move || {
+        // Trickle 1 byte every 5 ms (never reaching 64 KiB, only ~10 bytes over 50 ms) until the
+        // proxy closes its socket or a 2 s safety cap elapses.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if writer.write_all(b"z").is_err() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    });
+
+    // Read the 403 reply (proxy's Shutdown::Write gives us clean EOF on the read side immediately).
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    assert!(
+        resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "expected 403 for trickling client: {resp}"
+    );
+    assert!(
+        resp.contains("trickle.example"),
+        "expected host in 403 body: {resp}"
+    );
+
+    let closed_by_proxy = trickle.join().unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        closed_by_proxy,
+        "proxy must close a trickling client instead of letting it hold the connection"
+    );
+    assert!(
+        elapsed < Duration::from_millis(750),
+        "trickling client should be released within ~50 ms drain bound (got {elapsed:?})"
+    );
+    // Confirm the proxy handler thread actually released its connection slot.
+    let slot_deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while proxy.active_connection_count() > 0 && std::time::Instant::now() < slot_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        proxy.active_connection_count(),
+        0,
+        "trickling client must not hold a proxy connection slot past the drain bound"
+    );
+}

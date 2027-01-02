@@ -56,6 +56,11 @@ const MAX_PLAIN_HTTP_BODY: u64 = 64 * 1024 * 1024;
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// Backoff after a transient accept error (e.g. EMFILE/ENFILE) instead of terminating the loop.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+/// Maximum unread client bytes drained after sending an error/refusal response before closing,
+/// preventing TCP RST from discarding the refusal when the client sent extra bytes.
+const ERROR_CLOSE_DRAIN_MAX_BYTES: usize = 64 * 1024;
+/// Total wall-clock budget for draining unread client bytes after sending an error/refusal.
+const ERROR_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// An approved destination for a sandboxed dependency install.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -868,6 +873,12 @@ impl InstallProxy {
             .len()
     }
 
+    /// Number of client connection handlers currently running (used in tests to confirm
+    /// connection slots are released promptly after refusals).
+    pub fn active_connection_count(&self) -> usize {
+        self.state.active_conns.load(Ordering::Acquire)
+    }
+
     /// True when the daemon has an outbound proxy configured AND direct upstream connects failed
     /// with zero successes.
     pub fn suspected_upstream_proxy(&self) -> bool {
@@ -1213,13 +1224,19 @@ fn handle_client(mut client: ClientStream, state: &SharedState) {
         Err(HeaderReadError::TooLarge) => {
             let _ = write_error(
                 &mut client,
+                state,
                 "431 Request Header Fields Too Large",
                 "Proxy request headers exceed 16 KiB limit.\n",
             );
             return;
         }
         Err(HeaderReadError::Malformed) => {
-            let _ = write_error(&mut client, "400 Bad Request", "Malformed proxy request.\n");
+            let _ = write_error(
+                &mut client,
+                state,
+                "400 Bad Request",
+                "Malformed proxy request.\n",
+            );
             return;
         }
         Err(HeaderReadError::Io) => return,
@@ -1235,6 +1252,7 @@ fn handle_client(mut client: ClientStream, state: &SharedState) {
     if auth_values.next().is_some() {
         let _ = write_error(
             &mut client,
+            state,
             "400 Bad Request",
             "Duplicate Proxy-Authorization.\n",
         );
@@ -1246,12 +1264,19 @@ fn handle_client(mut client: ClientStream, state: &SharedState) {
         .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
         .count();
     if host_count > 1 {
-        let _ = write_error(&mut client, "400 Bad Request", "Duplicate Host header.\n");
+        let _ = write_error(
+            &mut client,
+            state,
+            "400 Bad Request",
+            "Duplicate Host header.\n",
+        );
         return;
     }
 
     if !state.verify_auth(presented_auth) {
-        let _ = client.write_all(
+        let _ = write_response_and_close(
+            &mut client,
+            state,
             b"HTTP/1.1 407 Proxy Authentication Required\r\n\
               Proxy-Authenticate: Basic realm=\"tamma-install\"\r\n\
               Content-Type: text/plain\r\n\
@@ -1449,7 +1474,12 @@ fn handle_connect(
     state: &SharedState,
 ) {
     let Some((host, port)) = parse_connect_authority(&req.target) else {
-        let _ = write_error(&mut client, "400 Bad Request", "Invalid CONNECT target.\n");
+        let _ = write_error(
+            &mut client,
+            state,
+            "400 Bad Request",
+            "Invalid CONNECT target.\n",
+        );
         return;
     };
     let entry = match find_allowed_entry(state, &host, port, true) {
@@ -1468,6 +1498,7 @@ fn handle_connect(
         Err(ConnectFailure::LimitExceeded) => {
             let _ = write_error(
                 &mut client,
+                state,
                 "503 Service Unavailable",
                 "Install proxy connection limit reached.\n",
             );
@@ -1481,7 +1512,7 @@ fn handle_connect(
             } else {
                 format!("Could not connect to {host}:{port}.\n")
             };
-            let _ = write_error(&mut client, "502 Bad Gateway", &msg);
+            let _ = write_error(&mut client, state, "502 Bad Gateway", &msg);
             return;
         }
     };
@@ -1506,6 +1537,7 @@ fn handle_plain_http(
     let Some((host, port, origin_path)) = parse_http_proxy_target(&req.target) else {
         let _ = write_error(
             &mut client,
+            state,
             "400 Bad Request",
             "Proxy requires HTTPS CONNECT or an absolute http:// URL.\n",
         );
@@ -1518,31 +1550,9 @@ fn handle_plain_http(
             return;
         }
     };
-    let (mut upstream, _upstream_guard) = match resolve_and_connect(state, entry, &host, port) {
-        Ok(pair) => pair,
-        Err(ConnectFailure::Blocked(reason)) => {
-            reject_blocked(&mut client, state, host, port, reason, requester);
-            return;
-        }
-        Err(ConnectFailure::LimitExceeded) => {
-            let _ = write_error(
-                &mut client,
-                "503 Service Unavailable",
-                "Install proxy connection limit reached.\n",
-            );
-            return;
-        }
-        Err(ConnectFailure::UpstreamFailed) => {
-            let _ = write_error(
-                &mut client,
-                "502 Bad Gateway",
-                &format!("Could not connect to {host}:{port}.\n"),
-            );
-            return;
-        }
-    };
 
-    // Rewrite request with origin-form target, strip proxy headers, and force Connection: close.
+    // Rewrite request with origin-form target, strip proxy headers, and enforce body size cap
+    // BEFORE establishing any outbound connection.
     let mut out_head = format!("{} {} {}\r\n", req.method, origin_path, req.version);
     let mut content_length: u64 = 0;
     for (k, v) in &req.headers {
@@ -1563,12 +1573,39 @@ fn handle_plain_http(
     if content_length > MAX_PLAIN_HTTP_BODY {
         let _ = write_error(
             &mut client,
+            state,
             "413 Payload Too Large",
             "Request body too large.\n",
         );
         return;
     }
     out_head.push_str("Connection: close\r\n\r\n");
+
+    let (mut upstream, _upstream_guard) = match resolve_and_connect(state, entry, &host, port) {
+        Ok(pair) => pair,
+        Err(ConnectFailure::Blocked(reason)) => {
+            reject_blocked(&mut client, state, host, port, reason, requester);
+            return;
+        }
+        Err(ConnectFailure::LimitExceeded) => {
+            let _ = write_error(
+                &mut client,
+                state,
+                "503 Service Unavailable",
+                "Install proxy connection limit reached.\n",
+            );
+            return;
+        }
+        Err(ConnectFailure::UpstreamFailed) => {
+            let _ = write_error(
+                &mut client,
+                state,
+                "502 Bad Gateway",
+                &format!("Could not connect to {host}:{port}.\n"),
+            );
+            return;
+        }
+    };
 
     let _ = upstream.set_write_timeout(Some(TUNNEL_IDLE_TIMEOUT));
     let _ = upstream.set_read_timeout(Some(TUNNEL_IDLE_TIMEOUT));
@@ -1711,15 +1748,67 @@ fn reject_blocked(
         reason,
         requester,
     });
-    let _ = write_error(client, "403 Forbidden", &body);
+    let _ = write_error(client, state, "403 Forbidden", &body);
 }
 
-fn write_error(client: &mut ClientStream, status: &str, body: &str) -> std::io::Result<()> {
+fn write_error(
+    client: &mut ClientStream,
+    state: &SharedState,
+    status: &str,
+    body: &str,
+) -> std::io::Result<()> {
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    client.write_all(resp.as_bytes())
+    write_response_and_close(client, state, resp.as_bytes())
+}
+
+/// Writes an HTTP error/refusal response, flushes, half-closes the write side (`Shutdown::Write`),
+/// and drains unread client bytes up to [`ERROR_CLOSE_DRAIN_MAX_BYTES`] within
+/// [`ERROR_CLOSE_DRAIN_TIMEOUT`] overall (stopping immediately on EOF, error, or proxy shutdown).
+/// Drained bytes are discarded without forwarding, parsing, or logging.
+fn write_response_and_close(
+    client: &mut ClientStream,
+    state: &SharedState,
+    raw_response: &[u8],
+) -> std::io::Result<()> {
+    client.write_all(raw_response)?;
+    let _ = client.flush();
+    let _ = client.shutdown(Shutdown::Write);
+
+    let deadline = Instant::now() + ERROR_CLOSE_DRAIN_TIMEOUT;
+    let mut drained = 0usize;
+    let mut buf = [0u8; 4096];
+    while drained < ERROR_CLOSE_DRAIN_MAX_BYTES && !state.shutdown.load(Ordering::Relaxed) {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let slice = remaining
+            .min(Duration::from_millis(10))
+            .max(Duration::from_millis(1));
+        if client.set_read_timeout(Some(slice)).is_err() {
+            break;
+        }
+        let to_read = buf.len().min(ERROR_CLOSE_DRAIN_MAX_BYTES - drained);
+        match client.read(&mut buf[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => drained += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(())
 }
 
 fn append_log_best_effort(path: &Path, text: &str) {
