@@ -1417,7 +1417,8 @@ async fn cloud_cancel_stops_active_child_provider_turn() {
         if !child.requests().is_empty() {
             break None;
         }
-        #[cfg(windows)]
+        // Explicit test-fixture opt-in for unsandboxed runners (Windows, Linux CI without user
+        // namespaces).
         {
             let inbox = poll(&mut c, "task.inbox", json!({})).await;
             if let Some(tasks) = inbox["tasks"].as_array() {

@@ -87,6 +87,10 @@ impl CommandRunner for SeqRunner {
             report: None,
         }
     }
+
+    fn is_confined(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Default)]

@@ -5278,17 +5278,29 @@ fn visual_verify_records_tamma_executor_with_no_model_role_across_events_and_pro
 }
 
 #[test]
-fn fake_broker_auto_detected_preview_script_runs_at_default_dial_75_and_gates_at_dial_40() {
-    // At the shipped default dial (75), auto-detected preview commands run without asking
-    // (governed at `process.server` level 45 <= 75). When the user turns autonomy below 45
-    // (e.g. dial 40), unconfirmed preview scripts still pause for consent with a SHA-256
-    // fingerprint and fall back to static HTML when declined.
+fn fake_broker_auto_detected_preview_script_without_sandbox_asks_computer_only_and_falls_back_to_static(
+) {
+    // TAM-122: On a no-sandbox test harness (`ports.hub == None`), an auto-detected preview
+    // script added by the agent (modified worktree) must NOT run silently at default dial 75:
+    // it asks on this computer only (`computer_only == true`), and declining falls back to
+    // static HTML. When the user turns autonomy below `process.server` (level 45, e.g. dial 40),
+    // it also pauses for consent with a SHA-256 fingerprint and falls back to static HTML when
+    // declined.
     let (h_default, repo_default) = Harness::new().with_git();
     let fake_default = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
     fake_default.set_console(vec![]);
     let rt_default = fake_native_runtime(&h_default.base.join("native-auto-dial-75"), fake_default);
     let h_default = h_default.with_native(rt_default);
-    let wf_default = h_default.open();
+    let wf_default = Arc::new(h_default.open());
+    let weak_default = Arc::downgrade(&wf_default);
+    wf_default.set_kicker(Arc::new(move |workflow_id| {
+        let weak = weak_default.clone();
+        std::thread::spawn(move || {
+            if let Some(wf) = weak.upgrade() {
+                let _ = wf.drive(&workflow_id);
+            }
+        });
+    }));
     wf_default
         .governance_dial_set(json!({"value": 75}), "local:test")
         .unwrap();
@@ -5316,14 +5328,21 @@ fn fake_broker_auto_detected_preview_script_runs_at_default_dial_75_and_gates_at
                 "repo_path": repo_default.to_string_lossy(),
                 "test_command": ["cargo", "test"],
                 "visual_verify": "auto",
+                "wait": false,
             }),
             "local:test",
         )
         .unwrap();
     let id_default = s_default["workflow_id"].as_str().unwrap().to_owned();
-    // Advance through any non-preview gates (plan, etc.) until `visual_verify` finishes; it must
-    // NEVER open a consent gate for `ACTION_PREVIEW_COMMAND` at default dial 75.
-    for _ in 0..8 {
+    // Drive in the background so the main thread can decline the wait-in-place computer-only
+    // preview launch card (and approve any non-preview gates).
+    let wf_bg = wf_default.clone();
+    let id_bg = id_default.clone();
+    let driver = std::thread::spawn(move || wf_bg.drive(&id_bg));
+    let mut saw_computer_only_preview = false;
+    let mut seen_ids = std::collections::HashSet::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
         let st_default = status(&wf_default, &id_default);
         if st_default["outputs"]
             .get("visual_verify")
@@ -5331,28 +5350,61 @@ fn fake_broker_auto_detected_preview_script_runs_at_default_dial_75_and_gates_at
         {
             break;
         }
-        let t = pending_task(&wf_default, &id_default);
-        assert_ne!(
-            t["action_key"], ACTION_PREVIEW_COMMAND,
-            "auto-detected preview command must NOT ask at default dial 75: {t}"
-        );
-        if t["task_id"].is_null() {
-            break;
+        let inbox = wf_default
+            .task_inbox(json!({"workflow_id": id_default, "state": "pending"}))
+            .unwrap();
+        if let Some(tasks) = inbox["tasks"].as_array() {
+            for t in tasks {
+                let tid = t["task_id"].as_str().unwrap_or_default().to_owned();
+                if tid.is_empty() || !seen_ids.insert(tid.clone()) {
+                    continue;
+                }
+                if t["action_key"] == ACTION_PREVIEW_COMMAND {
+                    assert_eq!(
+                        t["subject"]["computer_only"], true,
+                        "no-sandbox modified auto-detected preview must ask computer-only at dial 75: {t}"
+                    );
+                    saw_computer_only_preview = true;
+                    wf_default
+                        .task_respond(
+                            json!({
+                                "task_id": tid,
+                                "expected_revision": t["revision"],
+                                "command_id": format!("decline-preview-{tid}"),
+                                "response": "reject",
+                                "wait": false,
+                            }),
+                            "local:test",
+                        )
+                        .unwrap();
+                } else {
+                    wf_default
+                        .task_respond(
+                            json!({
+                                "task_id": tid,
+                                "expected_revision": t["revision"],
+                                "command_id": format!("accept-gate-{tid}"),
+                                "response": "accept",
+                                "wait": false,
+                            }),
+                            "local:test",
+                        )
+                        .unwrap();
+                }
+            }
         }
-        let _ = respond(&wf_default, &t, "accept", json!({}));
+        std::thread::sleep(std::time::Duration::from_millis(15));
     }
+    let _ = driver.join().unwrap();
+    assert!(
+        saw_computer_only_preview,
+        "no-sandbox modified auto-detected preview must open a computer_only gate at dial 75"
+    );
     let st_default = status(&wf_default, &id_default);
     let vv_default = &st_default["outputs"]["visual_verify"];
     assert_eq!(
         vv_default["skipped"], false,
-        "visual_verify must have executed without asking for preview consent at default dial 75: {vv_default}"
-    );
-    assert!(
-        !h_default
-            .events_of("TASK.GATE.OPENED")
-            .iter()
-            .any(|e| e["action_key"] == ACTION_PREVIEW_COMMAND),
-        "no preview-command gate may open at default dial 75"
+        "declining auto-detected preview with static HTML present must fall back to static HTML: {vv_default}"
     );
 
     // At dial 40 (below `process.server` level 45), unconfirmed scripts still pause for consent.

@@ -1391,6 +1391,10 @@ impl tamma_workflows::ports::CommandRunner for RowRunner {
             ..scripted
         }
     }
+
+    fn is_confined(&self) -> bool {
+        self.0.is_confined()
+    }
 }
 
 /// Runs the tabby request with the delivered tests of `case`; returns the run, its work id

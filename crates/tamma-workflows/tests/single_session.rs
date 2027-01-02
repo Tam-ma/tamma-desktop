@@ -200,6 +200,10 @@ impl CommandRunner for InspectRunner {
             report: None,
         }
     }
+
+    fn is_confined(&self) -> bool {
+        true
+    }
 }
 
 type TurnAction = Box<dyn Fn(&DevTurn) -> Result<Value, PortError> + Send + Sync>;

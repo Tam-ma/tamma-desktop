@@ -46,6 +46,10 @@ impl CommandRunner for Passing {
             timed_out: false,
         }
     }
+
+    fn is_confined(&self) -> bool {
+        true
+    }
 }
 
 /// Writes `first` over [`TEST_FILE`] on its first turn (when given), or on every turn when

@@ -104,6 +104,10 @@ pub struct Network {
     /// with [`Network::local_server`]: opening local servers for the app being built must not
     /// open Tamma itself to the agent.
     pub tamma_ports: Vec<u16>,
+    /// Allow macOS FSEvents file-watching (`com.apple.FSEvents`) for confined preview dev servers
+    /// only (requires [`Network::local_server`]). Ordinary shell commands and project checks keep
+    /// this `false`.
+    pub file_watch: bool,
     /// Outbound internet for `Purpose::DependencyInstall` only. On macOS Seatbelt, localhost
     /// and Unix sockets (except `/private/var/run/mDNSResponder`) remain blocked while LAN is
     /// not blocked. On Linux bwrap, the host network namespace is shared so outbound internet
@@ -424,6 +428,13 @@ impl PolicyBuilder {
     pub fn run_network(mut self, network: crate::linux::RunNetworkId) -> Self {
         self.network.local_server = true;
         self.network.run_network = Some(network);
+        self
+    }
+
+    /// Lets a confined preview dev server use macOS FSEvents file watching (`com.apple.FSEvents`)
+    /// in addition to [`Self::local_servers`]. Not set for ordinary shell commands or checks.
+    pub fn file_watch(mut self) -> Self {
+        self.network.file_watch = true;
         self
     }
 

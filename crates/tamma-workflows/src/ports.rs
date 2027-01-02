@@ -2235,9 +2235,21 @@ pub trait CommandRunner: Send + Sync + Debug {
         self.run(cwd, argv, timeout)
     }
 
-    /// Whether this runner confines commands inside an OS sandbox (`false` on Windows
-    /// `ProcessRunner` until Windows check sandboxing lands).
+    /// Whether this runner confines commands inside an OS sandbox (`false` by default so
+    /// unknown/injected runners fail closed; `true` only when a verified OS sandbox confines the
+    /// runner, or in scripted unit-test fakes that never spawn OS commands).
     fn is_confined(&self) -> bool {
+        false
+    }
+
+    /// The verified OS sandbox confining this runner, if any (reused by preview commands so
+    /// project code runs under the same confinement as project checks).
+    fn confining_sandbox(&self) -> Option<Arc<tamma_providers::sandbox::CommandSandbox>> {
+        None
+    }
+
+    /// Whether the person's local-server sandbox setting is enabled (`net.listen.local`).
+    fn local_servers_enabled(&self) -> bool {
         true
     }
 }
@@ -2477,17 +2489,26 @@ impl CommandRunner for ProcessRunner {
     }
 
     fn is_confined(&self) -> bool {
+        self.confining_sandbox().is_some()
+    }
+
+    fn confining_sandbox(&self) -> Option<Arc<tamma_providers::sandbox::CommandSandbox>> {
         #[cfg(unix)]
         {
             self.confine_with
                 .as_ref()
                 .and_then(|hub| hub.confining_sandbox())
-                .is_some()
         }
         #[cfg(not(unix))]
         {
-            false
+            None
         }
+    }
+
+    fn local_servers_enabled(&self) -> bool {
+        self.confine_with
+            .as_ref()
+            .is_none_or(|hub| hub.local_test_server_enabled())
     }
 }
 
@@ -2651,6 +2672,9 @@ impl ProcessRunner {
         timeout: Duration,
         cancelled: impl Fn() -> bool,
     ) -> CommandOutcome {
+        if cancelled() {
+            return not_run("cancelled");
+        }
         let (program, args) = match self.checked_program(cwd, argv) {
             Ok(found) => found,
             Err(outcome) => return outcome,
@@ -2697,11 +2721,15 @@ impl ProcessRunner {
         #[cfg(unix)]
         cmd.process_group(0);
         // Recorded for the run right after it starts; the record closes once it is collected.
-        let (mut child, _recorded) =
-            match cmd.spawn_retrying_long_lived(tamma_core::long_lived::LongLived::TestRunner) {
-                Ok(c) => c,
-                Err(e) => return not_run(format!("spawn failed: {e}")),
-            };
+        // Re-check `cancelled()` right before each spawn attempt, including retries.
+        let (mut child, _recorded) = match cmd.spawn_retrying_long_lived_unless(
+            tamma_core::long_lived::LongLived::TestRunner,
+            &cancelled,
+        ) {
+            Ok(Some(c)) => c,
+            Ok(None) => return not_run("cancelled"),
+            Err(e) => return not_run(format!("spawn failed: {e}")),
+        };
         let stdout = child
             .stdout
             .take()
@@ -2730,6 +2758,9 @@ impl ProcessRunner {
         timeout: Duration,
         cancelled: impl Fn() -> bool,
     ) -> std::result::Result<CommandOutcome, tamma_providers::sandbox::Unavailable> {
+        if cancelled() {
+            return Ok(not_run("cancelled"));
+        }
         let (program, args) = match self.checked_program(cwd, argv) {
             Ok(found) => found,
             // Not a sandbox failure: the same refusal an unconfined run gives.
@@ -2738,6 +2769,9 @@ impl ProcessRunner {
         let (policy, _network) = sandbox.check_policy(cwd, scratch, local_servers)?;
         let mut cmd = sandbox.check_command(&policy, &program, args)?;
         cmd.current_dir(cwd).stderr(Stdio::piped());
+        if cancelled() {
+            return Ok(not_run("cancelled"));
+        }
         // The command starts only after the probe reported that every limit applied.
         let (child, stdout, _confined) = cmd.spawn()?.into_parts();
         // Recorded for the run right after it starts, leading its own process group (the
@@ -2827,29 +2861,41 @@ impl ProcessRunner {
         .map(|r| std::thread::spawn(move || read_bounded_stream(r)))
         .collect();
         let deadline = Instant::now() + timeout;
-        let (exit_code, mut timed_out) = loop {
+        let (exit_code, mut timed_out, mut was_cancelled) = loop {
             match child.try_wait() {
-                Ok(Some(status)) => break (status.code(), false),
-                Ok(None) if cancelled() || Instant::now() >= deadline => {
+                Ok(Some(status)) => break (status.code(), false, false),
+                Ok(None) if cancelled() => {
                     if let Some(terminate) = self.terminate_tree {
                         terminate(child.id(), Duration::from_millis(100));
                     }
                     let _ = child.kill();
                     let _ = child.wait();
-                    break (None, true);
+                    break (None, false, true);
+                }
+                Ok(None) if Instant::now() >= deadline => {
+                    if let Some(terminate) = self.terminate_tree {
+                        terminate(child.id(), Duration::from_millis(100));
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break (None, true, false);
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(_) => break (None, false),
+                Err(_) => break (None, false, false),
             }
         };
         let mut combined = Vec::new();
         for r in readers {
-            while !r.is_finished() && !cancelled() && Instant::now() < deadline {
+            while !r.is_finished() && !was_cancelled && Instant::now() < deadline {
+                if cancelled() {
+                    was_cancelled = true;
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             if r.is_finished() {
                 combined.extend(r.join().unwrap_or_default());
-            } else {
+            } else if !was_cancelled {
                 timed_out = true;
             }
         }

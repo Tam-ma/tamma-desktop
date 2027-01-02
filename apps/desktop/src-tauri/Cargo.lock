@@ -5660,6 +5660,7 @@ dependencies = [
  "tamma-decide",
  "tamma-git",
  "tamma-providers",
+ "tamma-sandbox",
  "tamma-secrets",
  "tamma-store",
  "tempfile",
