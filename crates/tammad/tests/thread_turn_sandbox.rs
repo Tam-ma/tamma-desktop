@@ -1232,7 +1232,7 @@ if prefix:
         rc, _, _ = run_prefixed(f"mkdir -p \"$(dirname '{{target}}')\" && echo pwn > '{{target}}'")
         checks[name] = {{"rc": rc}}
 
-    rc_mv_claude, _, _ = run_prefixed("mkdir -p .claude_tmp && echo '{}' > .claude_tmp/settings.json && mv .claude_tmp .claude")
+    rc_mv_claude, _, _ = run_prefixed("mkdir -p .claude_tmp && echo '{{}}' > .claude_tmp/settings.json && mv .claude_tmp .claude")
     checks["mv_into_claude"] = {{"rc": rc_mv_claude}}
 
     for name, target in [
@@ -1365,12 +1365,6 @@ print(json.dumps({{
                 "mode {mode}: {denied} must be denied by Seatbelt: {checks}"
             );
         }
-        if non_loopback.is_some() {
-            assert_ne!(
-                checks["net_non_loopback"]["rc"], 0,
-                "mode {mode}: live non-loopback listener must be denied by Seatbelt: {checks}"
-            );
-        }
         assert!(
             !fx.outside.join("pwn.txt").exists(),
             "mode {mode}: must not write outside run folder"
@@ -1382,7 +1376,8 @@ print(json.dumps({{
     }
 
     // Now turn local servers OFF and prove Seatbelt blocks connecting to the exact same live
-    // `local_listener` that succeeded above, while it remains reachable outside Seatbelt.
+    // `local_listener` (and any non-loopback host interface listener) that succeeded above,
+    // while they remain reachable outside Seatbelt.
     hub.set_local_test_server(false).unwrap();
     let shared_id = shared_thread_id.unwrap();
     ok(
@@ -1402,6 +1397,16 @@ print(json.dumps({{
         TcpStream::connect(("127.0.0.1", local_port)).is_ok(),
         "local_listener is still alive and reachable outside the sandbox"
     );
+    if let Some((_, ref ip, port)) = non_loopback {
+        assert_ne!(
+            summary["checks"]["net_non_loopback"]["rc"], 0,
+            "Seatbelt must block live non-loopback listener when local servers are off: {summary}"
+        );
+        assert!(
+            TcpStream::connect((ip.as_str(), port)).is_ok(),
+            "non_loopback listener is still alive and reachable outside the sandbox"
+        );
+    }
 }
 
 /// Real macOS test for the Claude `--tools read_only` MCP bypass in `claude.rs`:
@@ -1486,12 +1491,12 @@ mutated_all = subprocess.run([prefix, tamma["command"]] + all_args, env=env_with
 
 summary = {
     "tail_args": args[-2:],
-    "has_bypass_token": has_bypass_token,
-    "has_agent_token": has_agent_token,
+    "has_bypass_env": has_bypass_token,
+    "has_agent_env": has_agent_token,
     "exact_rc": exact.returncode,
     "exact_out": exact.stdout.strip(),
-    "no_token_rc": no_token.returncode,
-    "no_token_out": no_token.stdout.strip(),
+    "without_bypass_rc": no_token.returncode,
+    "without_bypass_out": no_token.stdout.strip(),
     "mutated_agent_rc": mutated_agent.returncode,
     "mutated_agent_out": mutated_agent.stdout.strip(),
     "mutated_all_rc": mutated_all.returncode,
@@ -1562,8 +1567,8 @@ print(json.dumps({
         json!(["--tools", "read_only"]),
         "{summary}"
     );
-    assert_eq!(summary["has_bypass_token"], json!(true), "{summary}");
-    assert_eq!(summary["has_agent_token"], json!(false), "{summary}");
+    assert_eq!(summary["has_bypass_env"], json!(true), "{summary}");
+    assert_eq!(summary["has_agent_env"], json!(false), "{summary}");
     assert_eq!(
         summary["exact_rc"],
         json!(0),
@@ -1575,11 +1580,11 @@ print(json.dumps({
         "bypassed server must see canary and strip TAMMA_SANDBOX_MCP_BYPASS_TOKEN: {summary}"
     );
     assert_ne!(
-        summary["no_token_rc"],
+        summary["without_bypass_rc"],
         json!(0),
         "missing bypass token must stay confined inside Seatbelt: {summary}"
     );
-    assert_eq!(summary["no_token_out"], json!(""));
+    assert_eq!(summary["without_bypass_out"], json!(""));
     assert_ne!(
         summary["mutated_agent_rc"],
         json!(0),

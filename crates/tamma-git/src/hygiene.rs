@@ -836,6 +836,7 @@ pub fn sync_index_paths(
     repo: &Path,
     before: Option<&str>,
     committed: &ChangeSet,
+    work_dir: &Path,
 ) -> Result<()> {
     use std::io::Write;
 
@@ -874,10 +875,9 @@ pub fn sync_index_paths(
         disarmed: false,
     };
 
-    // Snapshot the locked real index into a private temp file so `diff-index` and `update-index`
-    // both see the exact locked bytes without colliding with our own `index.lock`.
-    let work_dir = tempfile::Builder::new().prefix("tamma-idx-").tempdir()?;
-    let work_index = work_dir.path().join("index");
+    // Snapshot the locked real index into a private temp file inside `work_dir` so `diff-index`
+    // and `update-index` both see the exact locked bytes without colliding with our `index.lock`.
+    let work_index = work_dir.join("sync-index");
     let had_real_index = match std::fs::copy(&real_index, &work_index) {
         Ok(_) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,

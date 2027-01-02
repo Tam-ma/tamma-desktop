@@ -3093,7 +3093,7 @@ fn write_roots_without_a_sandbox_launcher_refuse_the_turn() {
 /// What `get_settings` answers for a session with [`gate_settings`], changed by `change`.
 fn settings_answer(change: impl FnOnce(&mut Value)) -> Value {
     let (_tmp, ctx) = context(json!({}));
-    let flags = Value::Object(gate_settings(&ctx, &LeftOut::default()));
+    let flags = Value::Object(gate_settings(&ctx, &LeftOut::default(), None));
     let mut answer = json!({
         "effective": flags,
         "sources": [{"source": "flagSettings", "settings": flags}],

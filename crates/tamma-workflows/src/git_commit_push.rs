@@ -569,7 +569,7 @@ impl Workflows {
     /// Private (`0700`) temporary folder under `<state_root>/workflows/tmp/` for staging indexes,
     /// isolated from system `/tmp` and unreachable from sandboxed commands.
     fn cp_temp_index_dir(&self) -> std::result::Result<tempfile::TempDir, &'static str> {
-        let root = tamma_core::private_dir::ensure_private_dir(&self.cfg.root, &["tmp"])
+        let root = tamma_core::private_dir::ensure_private_dir(&self.cfg.dir, &["tmp"])
             .map_err(|_| "unavailable")?;
         tempfile::Builder::new()
             .prefix("idx-")
@@ -1395,7 +1395,15 @@ impl Workflows {
             let synced = Self::cp_stage_git(co)
                 .ok()
                 .and_then(|stage_git| {
-                    hy::sync_index_paths(&stage_git, &co.repo, before.as_deref(), &recorded).ok()
+                    let work_dir = self.cp_temp_index_dir().ok()?;
+                    hy::sync_index_paths(
+                        &stage_git,
+                        &co.repo,
+                        before.as_deref(),
+                        &recorded,
+                        work_dir.path(),
+                    )
+                    .ok()
                 })
                 .is_some();
             if !synced {

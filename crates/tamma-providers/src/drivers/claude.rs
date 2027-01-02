@@ -2249,6 +2249,7 @@ fn is_dangerous_env_key(key: &str) -> bool {
     key.starts_with("LD_") || key.starts_with("DYLD_") || SANDBOX_CLEARED_ENV_VARS.contains(&key)
 }
 
+#[cfg(test)]
 fn gate_confirmed(answer: Option<&Value>) -> Result<bool, ProviderError> {
     gate_confirmed_with_sandbox(answer, None, None)
 }
@@ -2442,7 +2443,7 @@ fn load_safe_project_instructions(
         if out.len() >= MAX_TOTAL_BYTES || excluded.contains(rel_label) {
             return;
         }
-        if tamma_sensitive_paths::is_secret_path(rel_label) {
+        if tamma_sensitive_paths::is_secret_path(Path::new(rel_label)) {
             return;
         }
         let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -2912,7 +2913,8 @@ impl ClaudeDriver {
                     "includePartialMessages": true,
                 });
                 // On every turn: a bridge that does not know it refuses the turn.
-                start["settings"] = json!(Value::Object(gate_settings(ctx, &left_out)).to_string());
+                start["settings"] =
+                    json!(Value::Object(gate_settings(ctx, &left_out, None)).to_string());
                 // Sent only on restricted turns: an older bridge rejects the unknown fields
                 // (strict `onlyKeys`), so a restricted turn can never run unrestricted.
                 if let Some(tools) = &req.allowed_tools {

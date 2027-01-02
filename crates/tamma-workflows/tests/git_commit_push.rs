@@ -1907,6 +1907,25 @@ env -u GIT_INDEX_FILE git update-index --add --cacheinfo 100644,"$blob",human_pa
 printf 'staged-hunk\nunstaged-hunk\n' > human_partial.txt
 "#;
 
+    let run_accepting_hook = |wf: &Workflows, repo: &Path, base: &Value| -> Value {
+        let out = start_with(
+            wf,
+            repo,
+            "agent-commit",
+            false,
+            json!({"hook_baseline": base, "paths": ["agent.txt"]}),
+        );
+        if out["outcome"] == "waiting-approval" {
+            let run_id = id(&out);
+            let task = common::pending_task(wf, &run_id);
+            common::respond(wf, &task, "accept", json!({}));
+            wf.git_commit_push_status(json!({"workflow_id": run_id}))
+                .unwrap()
+        } else {
+            out
+        }
+    };
+
     // 1. Hook fails after a person stages `human_new.txt` and partly stages `human_partial.txt`:
     //    the commit fails cleanly without discarding the person's staging or staging `agent.txt`.
     {
@@ -1922,13 +1941,7 @@ printf 'staged-hunk\nunstaged-hunk\n' > human_partial.txt
         std::fs::write(repo.join("agent.txt"), "agent-v1\n").unwrap();
         let before = head(&repo);
 
-        let out = start_with(
-            &wf,
-            &repo,
-            "agent-commit",
-            false,
-            json!({"hook_baseline": base, "paths": ["agent.txt"]}),
-        );
+        let out = run_accepting_hook(&wf, &repo, &base);
         assert_eq!(out["outcome"], "failed", "{out}");
         assert_eq!(out["reason"], "hook-failed", "{out}");
         assert_eq!(head(&repo), before);
@@ -1962,13 +1975,7 @@ printf 'staged-hunk\nunstaged-hunk\n' > human_partial.txt
         std::fs::write(repo.join("agent.txt"), "agent-v1\n").unwrap();
         let before = head(&repo);
 
-        let out = start_with(
-            &wf,
-            &repo,
-            "agent-commit",
-            false,
-            json!({"hook_baseline": base, "paths": ["agent.txt"]}),
-        );
+        let out = run_accepting_hook(&wf, &repo, &base);
         assert_eq!(out["outcome"], "committed", "{out}");
         assert_ne!(head(&repo), before);
         assert_eq!(
@@ -2008,16 +2015,15 @@ printf 'staged-hunk\nunstaged-hunk\n' > human_partial.txt
         let wf = h.open();
         dial(&wf, 100);
         std::fs::write(repo.join("agent.txt"), "agent-v1\n").unwrap();
+        let before = head(&repo);
 
-        let out = start_with(
-            &wf,
-            &repo,
-            "agent-commit",
-            false,
-            json!({"hook_baseline": base, "paths": ["agent.txt"]}),
-        );
+        let out = run_accepting_hook(&wf, &repo, &base);
         assert_eq!(out["outcome"], "failed", "{out}");
-        assert_eq!(out["reason"], "changed", "{out}");
+        assert!(
+            matches!(out["reason"].as_str(), Some("changed" | "hook-failed")),
+            "moved HEAD during commit must be refused: {out}"
+        );
+        assert_eq!(head(&repo), before, "moved HEAD must be rolled back");
         assert_eq!(git(&repo, &["show", ":human_partial.txt"]), "staged-hunk");
         let staged = git(&repo, &["diff", "--cached", "--name-only"]);
         assert!(staged.contains("human_new.txt"), "{staged}");

@@ -1029,6 +1029,7 @@ Return a JSON object with:
             private_folder: false,
             require_approval_gate: false,
             require_builtin_web_disabled: false,
+            require_command_sandbox: false,
         };
         drop(input);
         let scope = spec.cwd.clone();
@@ -4466,6 +4467,7 @@ Return a JSON object with:
             private_folder: false,
             require_approval_gate: false,
             require_builtin_web_disabled: false,
+            require_command_sandbox: false,
         };
         drop(input);
 

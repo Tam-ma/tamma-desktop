@@ -176,11 +176,6 @@ impl CommandSandbox {
         })
     }
 
-    /// State root that owns this sandbox's private files and scratch areas.
-    pub fn state_root(&self) -> &Path {
-        &self.state_root
-    }
-
     /// Which OS confinement backend passed the self-test.
     pub fn kind(&self) -> BackendKind {
         self.sandbox.kind()
@@ -491,6 +486,10 @@ impl CommandSandbox {
                 seen_nonce: guard.seen_nonce.clone(),
                 pgids_dir: guard.pgids_dir.clone(),
                 claude_tmpdir: Some(guard.claude_tmpdir.clone()),
+                confined_path: tamma_core::tool_path::current_path()
+                    .or_else(|| std::env::var("PATH").ok())
+                    .map(|raw| tamma_core::tool_path::sanitize(&raw))
+                    .filter(|p| !p.is_empty()),
                 mcp_bypass,
                 network: match local_servers {
                     LocalServers::Off => CommandNetwork::Off,
@@ -1322,6 +1321,11 @@ struct LauncherConfig {
     /// Claude Code's private temp folder ([`LauncherGuard::claude_tmpdir`]).
     #[serde(default)]
     claude_tmpdir: Option<PathBuf>,
+    /// Daemon-captured sanitized `PATH` for confined commands, so the launcher script can exec
+    /// `tammad tamma-sandbox-exec` under `/usr/bin/env -i PATH=/usr/bin:/bin` without dropping
+    /// the person's safe toolchains (Homebrew, nvm, cargo) inside the sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confined_path: Option<String>,
     #[serde(default)]
     mcp_bypass: Option<McpBypass>,
     #[serde(default)]
@@ -1822,7 +1826,16 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         }
         cmd.stderr(Stdio::piped());
 
-        for (key, value) in confined_env(policy.home(), |k| std::env::var_os(k)) {
+        for (key, value) in confined_env(policy.home(), |k| {
+            if k == "PATH" {
+                cfg.confined_path
+                    .as_deref()
+                    .map(OsString::from)
+                    .or_else(|| std::env::var_os("PATH"))
+            } else {
+                std::env::var_os(k)
+            }
+        }) {
             cmd.env(key, value);
         }
 
@@ -2641,6 +2654,7 @@ mod tests {
             seen_nonce: "n".into(),
             pgids_dir: "/s/l/1.pgids".into(),
             claude_tmpdir: None,
+            confined_path: None,
             mcp_bypass: None,
             network: CommandNetwork::Off,
         }

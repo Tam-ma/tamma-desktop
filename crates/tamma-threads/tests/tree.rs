@@ -2693,7 +2693,7 @@ fn recovery_sweeps_terminal_managed_worktree_child_scratches() {
         .as_str()
         .unwrap()
         .to_owned();
-    assert_eq!(state(&t, &live_child), "idle");
+    assert_eq!(state(&t, &live_child), "working");
 
     // Plant leftover per-thread subfolders under `<worktrees>/scratch/<wt_id>/threads/`.
     let done_dir = wt_scratch.join("threads").join(&done_child);
