@@ -2,6 +2,7 @@
   import { version } from "../../../../package.json";
   import { i18n } from "../../i18n/i18n.svelte";
   import { updates } from "../../stores/updates.svelte";
+  import Toggle from "../primitives/Toggle.svelte";
 </script>
 
 <section class="card flex flex-col gap-2.5 p-4" aria-labelledby="updates-title">
@@ -32,5 +33,14 @@
     {:else if updates.phase === "error"}
       <button class="btn" onclick={() => updates.retry()} data-testid="updates-retry">{i18n.t("updates.retry")}</button>
     {/if}
+  </div>
+  <div class="border-t border-line pt-2.5">
+    <Toggle
+      testId="updates-auto-check"
+      label={i18n.t("updates.autoCheck")}
+      hint={i18n.t("updates.autoCheck.hint")}
+      checked={updates.autoCheck}
+      onchange={(v) => updates.setAutoCheck(v)}
+    />
   </div>
 </section>

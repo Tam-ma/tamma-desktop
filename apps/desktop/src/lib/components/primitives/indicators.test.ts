@@ -50,20 +50,24 @@ it.each(Object.keys(colors) as (keyof typeof colors)[])("uses the %s state color
   expect(screen.getByRole("img", { name: tone })).toHaveClass(colors[tone]);
 });
 
-it("requests the inverse checked state and leaves a disabled switch alone", async () => {
+it("requests the inverse checked state, links its hint via aria-describedby, and leaves a disabled switch alone", async () => {
   const submitted: boolean[] = [];
   const view = render(Toggle, { props: {
     checked: false, label: "Auto open", hint: "Show decisions", testId: "auto", onchange: (next) => submitted.push(next),
   } });
   const control = screen.getByRole("switch", { name: "Auto open" });
-  expect(screen.getByText("Show decisions")).toBeVisible();
+  const hint = screen.getByText("Show decisions");
+  expect(hint).toBeVisible();
+  expect(control).toHaveAttribute("aria-describedby", hint.id);
+  expect(control).toHaveAccessibleDescription("Show decisions");
   await fireEvent.click(control);
   expect(submitted).toEqual([true]);
   expect(control).not.toBeChecked();
   await view.rerender({ checked: true });
   expect(control).toBeChecked();
   await fireEvent.click(control);
-  await view.rerender({ disabled: true });
+  await view.rerender({ disabled: true, hint: undefined });
+  expect(control).not.toHaveAttribute("aria-describedby");
   control.click();
   expect(submitted).toEqual([true, false]);
 });

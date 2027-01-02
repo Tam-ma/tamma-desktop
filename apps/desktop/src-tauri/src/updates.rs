@@ -1,4 +1,4 @@
-//! Updates are checked and staged only in response to user actions.
+//! Updates are checked on schedule or on request, and downloaded and installed only on user action.
 use crate::daemon_link::DaemonLink;
 use serde::Serialize;
 use std::sync::Arc;
@@ -34,13 +34,15 @@ pub async fn check_update<R: Runtime>(
     state: State<'_, PendingUpdate>,
 ) -> Result<Option<Release>, ()> {
     let mut pending = state.0.lock().await;
-    let update = app
+    let updater = app
         .updater_builder()
         .restart_after_install(true)
         .build()
-        .map_err(|_| ())?
-        .check()
+        .map_err(|_| ())?;
+    // The check only: a stuck one would hold up the next, while a download has no limit.
+    let update = tokio::time::timeout(std::time::Duration::from_secs(30), updater.check())
         .await
+        .map_err(|_| ())?
         .map_err(|_| ())?;
     Ok(stage_update(
         &mut pending,
@@ -59,7 +61,14 @@ fn stage_update(
         notes: u.body.clone(),
         manual: manual_download(bundle),
     });
-    *pending = update.map(|u| (u, None));
+    if let Some(u) = update {
+        if !matches!(pending, Some((old, Some(_))) if old.version == u.version && old.signature == u.signature)
+        {
+            *pending = Some((u, None));
+        }
+    } else {
+        *pending = None;
+    }
     release
 }
 
@@ -201,4 +210,61 @@ async fn offline_release_metadata_controls_what_settings_can_download_and_instal
     );
     assert!(stage_update(&mut pending, None, None).is_none());
     assert!(pending.is_none());
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn stage_update_keeps_downloaded_bytes_only_for_the_same_file() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+    context.config_mut().plugins.0.insert(
+        "updater".into(),
+        json!({"pubkey":"fixture","endpoints":["fixture://offline/update"],"dangerousInsecureTransportProtocol":true}),
+    );
+    let app = tauri::test::mock_builder()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .build(context)
+        .unwrap();
+    let updater = app
+        .updater_builder()
+        .executable_path(dir.path().join("Tamma.app/Contents/MacOS/Tamma"))
+        .build()
+        .unwrap();
+    let restore = |version: &str, signature: &str| {
+        updater
+            .restore_update(json!({"version":version,"notes":"notes","url":"fixture://offline/package","signature":signature}))
+            .unwrap()
+            .unwrap()
+    };
+
+    let mut pending = None;
+    stage_update(&mut pending, Some(restore("99.2.3", "fixture")), None);
+    stage_download(
+        &mut pending.as_mut().unwrap().1,
+        Ok::<_, ()>(b"downloaded package".to_vec()),
+    )
+    .unwrap();
+
+    // Re-checking the same version keeps the already-downloaded bytes.
+    stage_update(&mut pending, Some(restore("99.2.3", "fixture")), None);
+    assert_eq!(pending.as_ref().unwrap().0.version, "99.2.3");
+    assert_eq!(
+        pending.as_ref().unwrap().1.as_deref(),
+        Some(b"downloaded package".as_slice())
+    );
+
+    // The same version published again with another file is downloaded again.
+    stage_update(&mut pending, Some(restore("99.2.3", "other")), None);
+    assert!(pending.as_ref().unwrap().1.is_none());
+    stage_download(
+        &mut pending.as_mut().unwrap().1,
+        Ok::<_, ()>(b"downloaded package".to_vec()),
+    )
+    .unwrap();
+
+    // A different version replaces the staged entry and drops the old bytes.
+    stage_update(&mut pending, Some(restore("99.2.4", "fixture")), None);
+    assert_eq!(pending.as_ref().unwrap().0.version, "99.2.4");
+    assert!(pending.as_ref().unwrap().1.is_none());
 }
