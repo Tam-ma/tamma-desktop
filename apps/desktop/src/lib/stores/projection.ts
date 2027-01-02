@@ -994,8 +994,15 @@ function ensureWorkflowRun(
 
 export function plainDecisionSummary(
   summary: string,
-  context?: { documentBody?: Record<string, unknown> | null; notDoneChecks?: readonly string[] } | null,
+  context?: {
+    documentBody?: Record<string, unknown> | null;
+    notDoneChecks?: readonly string[];
+    unconfinedCheck?: boolean;
+  } | null,
 ): string {
+  if (context?.unconfinedCheck) {
+    return i18n.t("decision.unconfinedCheck.summary");
+  }
   const text = context?.notDoneChecks ? plainNotDoneSummary(summary, context.notDoneChecks) : summary;
   const rewritten = text.replace(/^Review the review and decide/i, "Check the reviewer's verdict and decide");
   const verdict =
@@ -1072,8 +1079,12 @@ export function plainDecisionTitle(
     documentBody?: Record<string, unknown> | null;
     notDone?: boolean;
     notDoneChecks?: readonly string[];
+    unconfinedCheck?: boolean;
   } | null,
 ): string {
+  if (context?.unconfinedCheck) {
+    return i18n.t("decision.unconfinedCheck.title");
+  }
   const trimmed = title.trim();
   if (!trimmed) return title;
   if (context?.notDoneChecks || context?.notDone) return plainNotDoneTitle(trimmed, context.notDoneChecks);
@@ -2229,8 +2240,15 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           : (existing?.documentBody ?? null);
       const workflowId = str(p, "workflowId") ?? tag(ev, "workflowId") ?? existing?.workflowId;
       const stepTitles = stringMap(p["stepTitles"]) ?? existing?.stepTitles;
+      const isComputerOnly = subject?.["computer_only"] === true || existing?.computerOnly === true;
+      const isUnconfinedCheck = subject?.["unconfined_check"] === true || existing?.unconfinedCheck === true;
       const checks = notDone && subject ? { notDoneChecks: readFailedChecks(subject) } : {};
-      const display = { documentType: docType, documentBody: docBody, ...checks };
+      const display = {
+        documentType: docType,
+        documentBody: docBody,
+        ...(isUnconfinedCheck ? { unconfinedCheck: true } : {}),
+        ...checks,
+      };
       const normalizedTitle = plainDecisionTitle(title, display);
       const command = existing?.command ?? (subject ? str(subject, "command") : null) ?? undefined;
       const rawTruncated = subject ? num(subject, "command_truncated") : null;
@@ -2271,6 +2289,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(subjectKind ? { subjectKind } : existing?.subjectKind ? { subjectKind: existing.subjectKind } : {}),
         ...(notDone ? { notDone } : {}),
         ...(notDoneAcceptAsIs || existing?.notDoneAcceptAsIs ? { notDoneAcceptAsIs: true } : {}),
+        ...(isComputerOnly ? { computerOnly: true } : {}),
+        ...(isUnconfinedCheck ? { unconfinedCheck: true } : {}),
         ...(isTask ? { taskRevision: rev !== null && rev >= 1 ? Math.trunc(rev) : (existing?.taskRevision ?? 1) } : {}),
         ...(workflowId ? { workflowId } : {}),
         ...(docId ? { documentId: docId } : {}),

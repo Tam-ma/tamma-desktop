@@ -1670,9 +1670,11 @@ export class DaemonStore {
     const checks = notDone
       ? { notDoneChecks: Array.isArray(subject["failed_checks"]) ? readFailedChecks(subject) : existing?.notDoneChecks ?? [] }
       : {};
+    const isUnconfinedCheck = subject["unconfined_check"] === true || existing?.unconfinedCheck === true;
     const display = {
       documentType: existing?.documentType ?? null,
       documentBody: existing?.documentBody ?? null,
+      ...(isUnconfinedCheck ? { unconfinedCheck: true } : {}),
       ...checks,
     };
     const notDoneAcceptAsIs =
@@ -1864,6 +1866,7 @@ export class DaemonStore {
       taskRevision: revision,
       ...(isEscalated ? { escalated: true } : {}),
       ...(isComputerOnly ? { computerOnly: true } : {}),
+      ...(isUnconfinedCheck ? { unconfinedCheck: true } : {}),
       ...(taskKind === "escalation" ? { escalation: readEscalation(rawTitle, subject, o["reason"], existing?.escalation) } : {}),
       ...(sOrNull(o["workflow_id"]) ? { workflowId: s(o["workflow_id"]) } : existing?.workflowId ? { workflowId: existing.workflowId } : {}),
       ...(docId ? { documentId: docId } : existing?.documentId ? { documentId: existing.documentId } : {}),

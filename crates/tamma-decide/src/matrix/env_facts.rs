@@ -245,7 +245,7 @@ where
     let dial = ctx.dial.min(DIAL_MAX);
     // Matches matcher.rs H6: without a verified OS sandbox, actions in UNSANDBOXED_CODE
     // (e.g. `shell.run.local`) are raised to `shell.run`'s shipped level.
-    let unsandboxed_floor = matrix.action_by_id("shell.run").map(|a| a.level);
+    let unsandboxed_floor = matrix.unsandboxed_shell_floor();
 
     let confirmed_checks = ctx.has_checkout && ctx.confirmed_checks;
     let worktree_edits = ctx.has_checkout && ctx.worktree_edits;

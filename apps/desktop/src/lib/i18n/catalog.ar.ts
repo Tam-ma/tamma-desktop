@@ -1678,6 +1678,8 @@ export const ar: Record<MessageKey, string> = {
   "decision.title.acceptUpdatedPlan": "اعتماد الخطة المحدّثة (الإصدار {n})",
   "decision.title.acceptDocument": "اعتماد {subject}",
   "decision.title.acceptUpdatedDocument": "اعتماد {subject} المحدّث (الإصدار {n})",
+  "decision.unconfinedCheck.title": "تشغيل فحص المشروع هذا من دون قفل العزل؟",
+  "decision.unconfinedCheck.summary": "هذا الفحص غير مقفل على نسخة المشروع على هذا الحاسوب. الموافقة تتيح تشغيل هذا الأمر بالضبط لبقية هذا التشغيل، بما في ذلك بعد أن يعدّل الوكيل الملفات.",
   "decision.escalation.title": "تحتاج مرحلة {stage} إلى قرارك",
   "decision.escalation.reviewUndecidable": "لم يتمكّن المراجعون من التوصّل إلى قرار.",
   "decision.escalation.budgetExhausted": "بلغت هذه الخطوة الحدّ المخصّص للعمل عليها.",

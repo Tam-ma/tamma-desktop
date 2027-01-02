@@ -1974,6 +1974,83 @@ Return a JSON object with:
                         || matches!(confinement, CheckConfinement::SandboxFailed)
                         || (action != "test.run" && !explicitly_opted_in);
                     if ask_computer_only {
+                        let Some(w) = self.workflows.upgrade() else {
+                            return tamma_workflows::engine::CloudAnswer::NotAsked;
+                        };
+                        // Keep policy deny rules on the classified action enforced before any
+                        // run-scoped check approval.
+                        if w.decide_action(&action).is_ok_and(|res| {
+                            res.decision == tamma_workflows::governance::Decision::Denied
+                        }) || (action == TEST_RUN_UNSANDBOXED_MODIFIED
+                            && w.decide_action(TEST_RUN).is_ok_and(|res| {
+                                res.decision == tamma_workflows::governance::Decision::Denied
+                            }))
+                        {
+                            return tamma_workflows::engine::CloudAnswer::Refused;
+                        }
+                        // If the check asks for a reason other than the missing sandbox (such as
+                        // an edited pinned script or an action whose own level is above the
+                        // unsandboxed shell level), keep its own always-ask gate intact.
+                        let pin_changed = check_policy
+                            .project_checks
+                            .as_ref()
+                            .and_then(|pin| pin.verify(root, &argv))
+                            .is_some_and(|v| {
+                                matches!(
+                                    v,
+                                    tamma_providers::project_checks::Verdict::Changed { .. }
+                                )
+                            });
+                        let unsandboxed_level =
+                            tamma_decide::matrix::shipped_matrix().unsandboxed_shell_level();
+                        let only_missing_sandbox = !pin_changed
+                            && (action == TEST_RUN
+                                || level <= unsandboxed_level
+                                || (action == TEST_RUN_UNSANDBOXED_MODIFIED
+                                    && shell_gate(
+                                        &tamma_providers::approvals::ReadPolicy {
+                                            sandbox_verified: true,
+                                            ..check_policy.clone()
+                                        },
+                                        Some(root),
+                                        &ApprovalRequest {
+                                            request_id: "verify-check".into(),
+                                            tool_name: "Bash".into(),
+                                            input: serde_json::json!({ "command": &command }),
+                                            tool_use_id: None,
+                                            suggestions: None,
+                                            tool_set: None,
+                                        },
+                                        CheckConfinement::Sandboxed,
+                                    )
+                                    .is_some_and(
+                                        |(_, sandboxed_level)| sandboxed_level <= unsandboxed_level,
+                                    )));
+                        if only_missing_sandbox {
+                            let check_scope = self
+                                .workflow
+                                .as_ref()
+                                .and_then(|wf| wf.params["repo_path"].as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(Path::new)
+                                .unwrap_or(root);
+                            return match w.authorize_unconfined_check_for_unconfined_exec(
+                                self.workflow.as_ref(),
+                                Some(check_scope),
+                                &argv,
+                                || ctx.cancel.is_cancelled(),
+                            ) {
+                                tamma_workflows::engine::CheckAuth::Allowed => {
+                                    tamma_workflows::engine::CloudAnswer::Allowed
+                                }
+                                tamma_workflows::engine::CheckAuth::Declined => {
+                                    tamma_workflows::engine::CloudAnswer::Refused
+                                }
+                                tamma_workflows::engine::CheckAuth::NotAsked => {
+                                    tamma_workflows::engine::CloudAnswer::NotAsked
+                                }
+                            };
+                        }
                         let mut unconfined_card = summary;
                         let note = "This check is not locked to the project copy on this computer.";
                         unconfined_card.shared = format!("{note} {}", unconfined_card.shared);
@@ -5378,9 +5455,9 @@ fn brain_env_facts_note(
                         .action_by_id(id)
                         .map_or(tamma_decide::decision::ALWAYS_HUMAN, |a| a.level);
                     // Reflect runtime matcher floors: package installs (`NETWORK_REACH`) are always
-                    // raised to `shell.run` (85), and `shell.run.local`/`process.server` are raised
-                    // to `shell.run` (85) before sandbox verification.
-                    let shell_floor = matrix.action_by_id("shell.run").map_or(85, |a| a.level);
+                    // raised to `shell.run`, and `shell.run.local`/`process.server` are raised
+                    // to `shell.run` before sandbox verification.
+                    let shell_floor = matrix.unsandboxed_shell_level();
                     let effective = if matches!(
                         id.as_str(),
                         "deps.add"

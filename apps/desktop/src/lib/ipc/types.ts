@@ -733,6 +733,8 @@ export interface LawhDecision {
   escalated?: boolean;
   /** True when this decision card can only be approved on this computer (never escalated further). */
   computerOnly?: boolean;
+  /** True when this decision card asks to run an unconfined project check for the rest of the run. */
+  unconfinedCheck?: boolean;
   /** Context supplied by the task, including evidence available only through the local inbox. */
   escalation?: import("../lawh/escalation").EscalationContext;
   /**

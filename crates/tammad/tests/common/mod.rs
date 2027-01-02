@@ -190,19 +190,26 @@ impl UnconfinedCheckApprover {
         self.approved.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Asserts zero cards were approved when a working sandbox is active, and at least one
-    /// expected check card when no working sandbox is available.
-    pub fn assert_matches_sandbox_state(&self, context: &str) {
+    /// Asserts check-card count matches both sandbox state and autonomy dial:
+    /// - working sandbox OR `dial >= unsandboxed_shell_level` (85): 0 cards;
+    /// - no working sandbox AND `dial < 85`: `expected_commands` cards (one per command in the run).
+    pub fn assert_for_dial(&self, context: &str, dial: u8, expected_commands: usize) {
+        let threshold = tamma_decide::matrix::shipped_matrix().unsandboxed_shell_level();
         let n = self.count();
         if self.sandbox_verified {
             assert_eq!(
                 n, 0,
                 "{context}: working sandbox must never approve unconfined check cards"
             );
+        } else if dial >= threshold {
+            assert_eq!(
+                n, 0,
+                "{context}: dial {dial} >= {threshold} must run unconfined checks without cards"
+            );
         } else {
-            assert!(
-                n > 0,
-                "{context}: expected unconfined shell.run.local check card(s) without a sandbox"
+            assert_eq!(
+                n, expected_commands,
+                "{context}: expected one unconfined shell.run.local card per distinct command ({expected_commands}) at dial {dial} without a sandbox"
             );
         }
     }

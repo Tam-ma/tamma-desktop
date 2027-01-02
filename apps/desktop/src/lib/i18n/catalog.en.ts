@@ -1677,6 +1677,8 @@ export const en = {
   "decision.title.acceptUpdatedPlan": "Accept the updated plan (version {n})",
   "decision.title.acceptDocument": "Accept the {subject}",
   "decision.title.acceptUpdatedDocument": "Accept the updated {subject} (version {n})",
+  "decision.unconfinedCheck.title": "Run this project check without the sandbox lock?",
+  "decision.unconfinedCheck.summary": "This check is not locked to the project copy on this computer. Approving lets this exact command run for the rest of this run, including after the agent edits files.",
   "decision.escalation.title": "{stage} needs your decision",
   "decision.escalation.reviewUndecidable": "The reviewers couldn’t reach a verdict.",
   "decision.escalation.budgetExhausted": "This step reached its work budget.",

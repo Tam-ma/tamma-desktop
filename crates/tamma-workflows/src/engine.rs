@@ -10270,52 +10270,465 @@ impl Workflows {
     }
 
     /// Whenever `ports.runner` is not confined inside an OS sandbox (on any OS: Windows, Linux
-    /// without working user namespaces, or a failed sandbox self-test), asks the person on this
-    /// computer only before running each project check command.
+    /// without working user namespaces, or a failed sandbox self-test), gates each project check
+    /// command using the unsandboxed shell autonomy level (`shell.run`, 85):
+    /// - A deny rule always refuses, even over an earlier approval.
+    /// - At or above the level, runs without a card.
+    /// - Below it, one computer-only approval covers that exact `(folder_scope, argv)` for the
+    ///   rest of the root run (including child runs, repair/remediation rounds, daemon restarts,
+    ///   and resumes of the same run) until the run is cancelled.
+    /// - Concurrent callers for the same `(root_run, folder_scope, argv)` share one open card.
+    /// - Every unconfined check allowed for a workflow run records a
+    ///   `WORKFLOW.UNCONFINED_CHECK.ALLOWED` event in the run's history (checks with no workflow
+    ///   record leave no history event).
     pub(crate) fn authorize_unconfined_check(
         &self,
         workflow: Option<&WorkflowRow>,
+        folder_scope: Option<&std::path::Path>,
         argv: &[String],
         cancelled: impl Fn() -> bool,
     ) -> CheckAuth {
         if self.cfg.ports.runner.is_confined() {
             return CheckAuth::Allowed;
         }
-        let cmd = argv.join(" ");
-        let msg = format!(
-            "This check is not locked to the project copy on this computer. Command: {cmd}"
-        );
-        let card = CardSummary {
-            shared: &msg,
-            local: &msg,
-            command_shared: Some(&cmd),
-            command_shared_truncated: 0,
-            command_local: Some(&cmd),
-            command_local_truncated: 0,
+        self.authorize_unconfined_check_for_unconfined_exec(workflow, folder_scope, argv, cancelled)
+    }
+
+    /// Runs the unconfined-check authorization gate unconditionally for a caller that has already
+    /// determined this check execution will run outside an OS sandbox (for example `brain_exec`'s
+    /// `verify_gate` on an unsandboxed host or after a sandbox start failure).
+    ///
+    /// Same autonomy level, run-scoped grant, concurrent-waiter coalescing, and history rules as
+    /// [`Self::authorize_unconfined_check`]; checks with no workflow record leave no history event.
+    pub fn authorize_unconfined_check_for_unconfined_exec(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        folder_scope: Option<&std::path::Path>,
+        argv: &[String],
+        cancelled: impl Fn() -> bool,
+    ) -> CheckAuth {
+        if argv.is_empty() {
+            return CheckAuth::Declined;
+        }
+        if cancelled() || self.unless_shutting_down().is_err() {
+            return CheckAuth::NotAsked;
+        }
+        let level = crate::governance::shipped_matrix().unsandboxed_shell_level();
+        let Some(wf) = workflow else {
+            // Nobody to ask: follow the autonomy level.
+            return match self.read(|c| self.decide_unconfined_check_policy(c, level)) {
+                Ok(resolved) if resolved.decision == Decision::Automated => CheckAuth::Allowed,
+                _ => CheckAuth::Declined,
+            };
         };
-        match self.authorize_cloud_action_inner(
-            workflow,
-            "shell.run.local",
-            Some(crate::governance::ALWAYS_HUMAN),
-            "Run this project check without the sandbox lock?",
-            Some(card),
-            true,
-            true,
-            cancelled,
-        ) {
-            Ok(CloudAnswer::Allowed) => CheckAuth::Allowed,
-            Ok(CloudAnswer::Refused) => CheckAuth::Declined,
-            Ok(CloudAnswer::NotAsked) => CheckAuth::NotAsked,
-            Err(_) => {
-                if self.unless_shutting_down().is_err()
-                    || workflow.is_some_and(|w| self.is_workflow_cancelled(&w.workflow_id))
-                {
-                    CheckAuth::NotAsked
+
+        let folder_key = resolve_unconfined_folder_scope(wf, folder_scope);
+        let check_key = unconfined_check_key(&folder_key, argv);
+        let cmd_local = argv.join(" ");
+        let cmd_shared_raw = tamma_core::redact::redact(&cmd_local);
+        let cmd_shared = if tamma_secrets::guard::content_has_secret(cmd_shared_raw.as_bytes()) {
+            "[REDACTED]".to_owned()
+        } else {
+            cmd_shared_raw
+        };
+        let msg_shared = format!(
+            "This check is not locked to the project copy on this computer. Approving lets this exact command run for the rest of this run, including after the agent edits files. Command: {cmd_shared}"
+        );
+        let msg_local = format!(
+            "This check is not locked to the project copy on this computer. Approving lets this exact command run for the rest of this run, including after the agent edits files. Command: {cmd_local}"
+        );
+
+        enum TxOutcome {
+            Allowed,
+            Declined,
+            NotAsked,
+            Wait {
+                bookmark_id: String,
+                root_id: String,
+                opened_here: bool,
+            },
+        }
+
+        'acquire: loop {
+            if cancelled() || self.unless_shutting_down().is_err() {
+                return CheckAuth::NotAsked;
+            }
+            let step = self.tx(|tx| {
+                let now = self.now();
+                let wf_live = load_workflow(tx, &wf.workflow_id)?;
+                let root_live = root_workflow_tx(tx, &wf_live)?;
+                let wf_active = workflow_is_active_for_check(tx, &wf_live, Some(wf.generation))?;
+                let root_active = if root_live.workflow_id == wf_live.workflow_id {
+                    wf_active
                 } else {
-                    CheckAuth::Declined
+                    matches!(root_live.status.as_str(), "running" | "waiting")
+                };
+                if !wf_active || !root_active {
+                    return Ok(TxOutcome::NotAsked);
+                }
+
+                let resolved = self.decide_unconfined_check_policy(tx, level)?;
+                match resolved.decision {
+                    Decision::Denied => return Ok(TxOutcome::Declined),
+                    Decision::Automated => {
+                        emit_unconfined_check_allowed(
+                            tx,
+                            &wf_live,
+                            &root_live,
+                            argv,
+                            &check_key,
+                            level,
+                            resolved.dial,
+                            "level",
+                            None,
+                        )?;
+                        return Ok(TxOutcome::Allowed);
+                    }
+                    Decision::Human => {}
+                }
+
+                // 1. Honor a prior computer-person approval for this exact `(root_run, folder,
+                // argv)` across all generations of the root run (so repair/remediation rounds
+                // and resumes of the same run keep their approvals, while cancelled runs are
+                // rejected above via `root_live.status`).
+                let all_gen = crate::tasks::bookmarks_for_subject_all_generations(
+                    tx,
+                    &root_live.workflow_id,
+                    UNCONFINED_CHECK_GATE,
+                    &check_key,
+                )?;
+                if let Some(accepted) = all_gen.iter().find(|b| {
+                    !b.is_open()
+                        && b.response.as_ref().and_then(|r| r["decision"].as_str())
+                            == Some("accept")
+                        && b.consumed_by
+                            .as_deref()
+                            .is_some_and(is_computer_person_principal)
+                        && b.request["check_digest"].as_str() == Some(check_key.as_str())
+                }) {
+                    emit_unconfined_check_allowed(
+                        tx,
+                        &wf_live,
+                        &root_live,
+                        argv,
+                        &check_key,
+                        level,
+                        resolved.dial,
+                        "prior_approval",
+                        Some(&accepted.bookmark_id),
+                    )?;
+                    return Ok(TxOutcome::Allowed);
+                }
+
+                // 2. Only open cards belong to the root run's current generation. Join a live
+                // open card from this daemon start (coalescing concurrent children), or supersede
+                // any stale open card left from an earlier daemon start.
+                let current_gen = crate::tasks::bookmarks_for_subject(
+                    tx,
+                    &root_live.workflow_id,
+                    root_live.generation,
+                    UNCONFINED_CHECK_GATE,
+                    &check_key,
+                )?;
+                let max_attempt = current_gen.iter().map(|b| b.attempt).max();
+                for bm in &current_gen {
+                    if !bm.is_open() {
+                        continue;
+                    }
+                    if bm.request["daemon_start_id"].as_str() == Some(self.instance_id.as_str()) {
+                        return Ok(TxOutcome::Wait {
+                            bookmark_id: bm.bookmark_id.clone(),
+                            root_id: root_live.workflow_id,
+                            opened_here: false,
+                        });
+                    }
+                    crate::tasks::consume_bookmark(
+                        tx,
+                        &bm.bookmark_id,
+                        "superseded",
+                        &json!({"decision": "superseded"}),
+                        &now,
+                    )?;
+                    crate::tasks::cancel_task_for_bookmark(tx, &bm.bookmark_id, &now)?;
+                }
+
+                // 3. Nobody to ask: refuse below the autonomy level.
+                let nobody_to_ask = wf_live.params.get("person").and_then(Value::as_bool)
+                    == Some(false)
+                    || root_live.params.get("person").and_then(Value::as_bool) == Some(false);
+                if nobody_to_ask {
+                    return Ok(TxOutcome::Declined);
+                }
+
+                // 4. Open a fresh computer-only card tied to the root run's current generation.
+                let next_attempt = max_attempt.map_or(0, |a| a + 1);
+                let gate = Gate {
+                    workflow_id: &root_live.workflow_id,
+                    generation: root_live.generation,
+                    gate: UNCONFINED_CHECK_GATE,
+                    subject_id: &check_key,
+                    subject_revision: "v1",
+                    attempt: next_attempt,
+                };
+                let bm_request = json!({
+                    "action_key": UNCONFINED_CHECK_ACTION,
+                    "computer_only": true,
+                    "inline_wait": true,
+                    "daemon_start_id": self.instance_id,
+                    "check_digest": check_key,
+                    "unconfined_check": true,
+                });
+                let (bm, fresh) =
+                    open_bookmark(tx, &gate, &bm_request, "action-approval/v1", &now)?;
+                if fresh {
+                    crate::orc::agent::route_action_gate(
+                        tx,
+                        &root_live,
+                        &check_key[..16],
+                        UNCONFINED_CHECK_ACTION,
+                        Some(level),
+                        &resolved,
+                        &bm.bookmark_id,
+                        &now,
+                    )?;
+                }
+                if bm.is_open() {
+                    let mut subject = json!({
+                        "kind": "action",
+                        "id": &check_key[..32],
+                        "action_key": UNCONFINED_CHECK_ACTION,
+                        "inline_wait": true,
+                        "daemon_start_id": self.instance_id,
+                        "computer_only": true,
+                        "unconfined_check": true,
+                        crate::tasks::LOCAL_SUMMARY: msg_local,
+                    });
+                    if !cmd_shared.is_empty() {
+                        subject["command"] = json!(cmd_shared);
+                    }
+                    if !cmd_local.is_empty() {
+                        subject[crate::tasks::LOCAL_COMMAND] = json!(cmd_local);
+                    }
+                    create_task(
+                        tx,
+                        &bm.bookmark_id,
+                        &NewTask {
+                            kind: "action",
+                            workflow_id: root_live.workflow_id.clone(),
+                            issue_id: root_live.issue_id.clone(),
+                            project_id: root_live.project_id.clone(),
+                            title: UNCONFINED_CHECK_TITLE.to_owned(),
+                            summary: msg_shared.clone(),
+                            subject,
+                            action_key: UNCONFINED_CHECK_ACTION.to_owned(),
+                            reason: "Your approval is required.".into(),
+                            always_escalate: false,
+                        },
+                        &now,
+                    )?;
+                }
+                Ok(TxOutcome::Wait {
+                    bookmark_id: bm.bookmark_id,
+                    root_id: root_live.workflow_id,
+                    opened_here: fresh,
+                })
+            });
+
+            let (bookmark_id, root_id, opened_here) = match step {
+                Ok(TxOutcome::Allowed) => return CheckAuth::Allowed,
+                Ok(TxOutcome::Declined) => return CheckAuth::Declined,
+                Ok(TxOutcome::NotAsked) => return CheckAuth::NotAsked,
+                Ok(TxOutcome::Wait {
+                    bookmark_id,
+                    root_id,
+                    opened_here,
+                }) => (bookmark_id, root_id, opened_here),
+                Err(_) => {
+                    return if self.unless_shutting_down().is_err()
+                        || self.is_workflow_cancelled(&wf.workflow_id)
+                    {
+                        CheckAuth::NotAsked
+                    } else {
+                        CheckAuth::Declined
+                    };
+                }
+            };
+
+            // Track live waiters strictly outside the DB transaction (never holding the waiter
+            // mutex across SQLite operations). If a concurrent waiter cancelled and superseded
+            // this card in the handoff window, the `superseded` branch retries `'acquire`.
+            let mut waiter_guard =
+                Some(UnconfinedCheckWaiterGuard::enter(self, bookmark_id.clone()));
+
+            loop {
+                // Read the card before checking shutdown/cancel so a just-arrived approval is kept.
+                let bookmark = match self.read(|c| get_bookmark(c, &bookmark_id)) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        return if self.unless_shutting_down().is_err()
+                            || self.is_workflow_cancelled(&wf.workflow_id)
+                            || self.is_workflow_cancelled(&root_id)
+                        {
+                            CheckAuth::NotAsked
+                        } else {
+                            CheckAuth::Declined
+                        };
+                    }
+                };
+                match bookmark {
+                    Some(b) if b.is_open() => {
+                        if self.unless_shutting_down().is_err() {
+                            return CheckAuth::NotAsked;
+                        }
+                        if cancelled()
+                            || self.is_workflow_cancelled(&wf.workflow_id)
+                            || self.is_workflow_cancelled(&root_id)
+                        {
+                            // Retire the open card only when no other live child is still waiting on it.
+                            let is_last = waiter_guard
+                                .take()
+                                .is_none_or(UnconfinedCheckWaiterGuard::release_and_is_last);
+                            if is_last {
+                                let now = self.now();
+                                let _ = self.tx(|tx| {
+                                    crate::tasks::consume_bookmark(
+                                        tx,
+                                        &bookmark_id,
+                                        "superseded",
+                                        &json!({"decision": "superseded"}),
+                                        &now,
+                                    )?;
+                                    crate::tasks::cancel_task_for_bookmark(tx, &bookmark_id, &now)
+                                });
+                            }
+                            return CheckAuth::NotAsked;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Some(b) => {
+                        let answer = b.response.as_ref().and_then(|r| r["decision"].as_str());
+                        match answer {
+                            Some("superseded")
+                                if !cancelled()
+                                    && self.unless_shutting_down().is_ok()
+                                    && !self.is_workflow_cancelled(&wf.workflow_id)
+                                    && !self.is_workflow_cancelled(&root_id) =>
+                            {
+                                // Another waiter retired the shared card just as we joined it;
+                                // re-enter the open-or-join step if our run is still active.
+                                drop(waiter_guard.take());
+                                continue 'acquire;
+                            }
+                            None | Some("superseded") => return CheckAuth::NotAsked,
+                            Some("accept") => {
+                                if !b
+                                    .consumed_by
+                                    .as_deref()
+                                    .is_some_and(is_computer_person_principal)
+                                {
+                                    return CheckAuth::Declined;
+                                }
+                                let settled = self.tx(|tx| {
+                                    let resolved =
+                                        self.decide_unconfined_check_policy(tx, level)?;
+                                    if resolved.decision == Decision::Denied {
+                                        return Ok(CheckAuth::Declined);
+                                    }
+                                    let wf_live = load_workflow(tx, &wf.workflow_id)?;
+                                    let root_live = root_workflow_tx(tx, &wf_live)?;
+                                    let wf_active = workflow_is_active_for_check(
+                                        tx,
+                                        &wf_live,
+                                        Some(wf.generation),
+                                    )?;
+                                    let root_active = if root_live.workflow_id
+                                        == wf_live.workflow_id
+                                    {
+                                        wf_active
+                                    } else {
+                                        matches!(root_live.status.as_str(), "running" | "waiting")
+                                    };
+                                    if !wf_active || !root_active {
+                                        return Ok(CheckAuth::NotAsked);
+                                    }
+                                    emit_unconfined_check_allowed(
+                                        tx,
+                                        &wf_live,
+                                        &root_live,
+                                        argv,
+                                        &check_key,
+                                        level,
+                                        resolved.dial,
+                                        if opened_here {
+                                            "approval"
+                                        } else {
+                                            "prior_approval"
+                                        },
+                                        Some(&bookmark_id),
+                                    )?;
+                                    Ok(CheckAuth::Allowed)
+                                });
+                                return match settled {
+                                    Ok(auth) => auth,
+                                    Err(_) => {
+                                        if self.unless_shutting_down().is_err()
+                                            || self.is_workflow_cancelled(&wf.workflow_id)
+                                            || self.is_workflow_cancelled(&root_id)
+                                        {
+                                            CheckAuth::NotAsked
+                                        } else {
+                                            CheckAuth::Declined
+                                        }
+                                    }
+                                };
+                            }
+                            Some(_) => return CheckAuth::Declined,
+                        }
+                    }
+                    None => return CheckAuth::NotAsked,
                 }
             }
         }
+    }
+
+    /// Test-fixtures entry point for exercising [`Self::authorize_unconfined_check`] directly.
+    #[cfg(feature = "test-fixtures")]
+    pub fn authorize_unconfined_check_for_tests(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        folder_scope: Option<&std::path::Path>,
+        argv: &[String],
+        cancelled: impl Fn() -> bool,
+    ) -> CheckAuth {
+        self.authorize_unconfined_check(workflow, folder_scope, argv, cancelled)
+    }
+
+    fn decide_unconfined_check_policy(
+        &self,
+        conn: &Connection,
+        level: u8,
+    ) -> Result<crate::governance::ResolvedThreshold> {
+        let mut resolved = crate::policy::decide_at_level(conn, UNCONFINED_CHECK_ACTION, level)?;
+        let shell_denied = crate::policy::decide(
+            conn,
+            tamma_decide::matrix::ActionMatrix::UNSANDBOXED_SHELL_ACTION_ID,
+        )?
+        .decision
+            == Decision::Denied;
+        #[cfg(feature = "test-fixtures")]
+        let test_denied = {
+            let blocked = lock(&self.blocked_actions_for_tests);
+            blocked.contains(UNCONFINED_CHECK_ACTION)
+                || blocked.contains(tamma_decide::matrix::ActionMatrix::UNSANDBOXED_SHELL_ACTION_ID)
+        };
+        #[cfg(not(feature = "test-fixtures"))]
+        let test_denied = false;
+        if shell_denied || test_denied {
+            resolved.decision = Decision::Denied;
+            resolved.automated = false;
+            resolved.enabled = false;
+        }
+        Ok(resolved)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13210,9 +13623,16 @@ impl Workflows {
                 }
             }
             self.ensure_deps_ready_for_exec(&worktree_id)?;
+            let check_scope = wf.params["repo_path"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::Path::new)
+                .unwrap_or(&root);
             let outcome = match argv.as_deref() {
                 Some(cmd) => {
-                    match self.authorize_unconfined_check(Some(wf), cmd, || false) {
+                    match self
+                        .authorize_unconfined_check(Some(wf), Some(check_scope), cmd, || false)
+                    {
                         CheckAuth::Allowed => {}
                         CheckAuth::NotAsked => {
                             self.unless_shutting_down()?;
@@ -13244,7 +13664,12 @@ impl Workflows {
                     Some(cmd) => {
                         // Re-check deps immediately before lint in case tests mutated inputs.
                         self.ensure_deps_ready_for_exec(&worktree_id)?;
-                        match self.authorize_unconfined_check(Some(wf), cmd, || false) {
+                        match self.authorize_unconfined_check(
+                            Some(wf),
+                            Some(check_scope),
+                            cmd,
+                            || false,
+                        ) {
                             CheckAuth::Allowed => {}
                             CheckAuth::NotAsked => {
                                 self.unless_shutting_down()?;
@@ -17387,13 +17812,221 @@ pub enum CloudAnswer {
 /// Three-way result of [`Workflows::authorize_unconfined_check`], keeping shutdown/cancel
 /// distinct from a person declining the check so interrupted runs resume cleanly on restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CheckAuth {
-    /// Confined runner, or the person on this computer approved the unconfined check.
+pub enum CheckAuth {
+    /// Confined runner, or the unconfined check was allowed by autonomy level or computer approval.
     Allowed,
-    /// The person declined, nobody is present, or policy denied the check.
+    /// The person declined, nobody is present below the level, or policy denied the check.
     Declined,
     /// Interrupted by daemon shutdown or workflow/run cancellation before a decline arrived.
     NotAsked,
+}
+
+const UNCONFINED_CHECK_GATE: &str = "unconfined_check";
+const UNCONFINED_CHECK_ACTION: &str = "shell.run.local";
+const UNCONFINED_CHECK_TITLE: &str = "Run this project check without the sandbox lock?";
+
+/// RAII tracker of live callers waiting on one open `unconfined_check` bookmark.
+struct UnconfinedCheckWaiterGuard<'a> {
+    wf: &'a Workflows,
+    bookmark_id: String,
+    released: bool,
+}
+
+impl<'a> UnconfinedCheckWaiterGuard<'a> {
+    fn enter(wf: &'a Workflows, bookmark_id: String) -> Self {
+        let mut map = lock(&wf.unconfined_check_waiters);
+        *map.entry(bookmark_id.clone()).or_insert(0) += 1;
+        Self {
+            wf,
+            bookmark_id,
+            released: false,
+        }
+    }
+
+    fn release_and_is_last(mut self) -> bool {
+        self.released = true;
+        let mut map = lock(&self.wf.unconfined_check_waiters);
+        if let Some(count) = map.get_mut(&self.bookmark_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.bookmark_id);
+                return true;
+            }
+            return false;
+        }
+        true
+    }
+}
+
+impl Drop for UnconfinedCheckWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let mut map = lock(&self.wf.unconfined_check_waiters);
+        if let Some(count) = map.get_mut(&self.bookmark_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.bookmark_id);
+            }
+        }
+    }
+}
+
+fn normalize_unconfined_folder_scope(raw: &str) -> String {
+    let norm = crate::person_refusals::normalize_checkout_key(raw);
+    if norm.len() > 1 {
+        norm.trim_end_matches(['/', '\\']).to_owned()
+    } else {
+        norm
+    }
+}
+
+fn resolve_unconfined_folder_scope(wf: &WorkflowRow, explicit: Option<&std::path::Path>) -> String {
+    if let Some(path) = explicit {
+        let s = path.to_string_lossy();
+        if !s.trim().is_empty() {
+            return normalize_unconfined_folder_scope(&s);
+        }
+    }
+    wf.params["repo_path"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(normalize_unconfined_folder_scope)
+        .unwrap_or_default()
+}
+
+fn unconfined_check_key(folder_scope: &str, argv: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = crate::canonical::canonical_json(&json!({
+        "v": 1,
+        "folder": folder_scope,
+        "argv": argv,
+    }));
+    hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
+fn root_workflow_tx(conn: &Connection, wf: &WorkflowRow) -> Result<WorkflowRow> {
+    let mut cur = load_workflow(conn, &wf.workflow_id)?;
+    let mut seen = vec![cur.workflow_id.clone()];
+    for _ in 0..8 {
+        let Some(pid) = cur.parent_workflow_id().map(str::to_owned) else {
+            return Ok(cur);
+        };
+        if seen.contains(&pid) {
+            return Err(WorkflowError::conflict(
+                "workflow hierarchy contains a cycle",
+            ));
+        }
+        seen.push(pid.clone());
+        cur = load_workflow(conn, &pid)?;
+    }
+    if cur.parent_workflow_id().is_some() {
+        return Err(WorkflowError::conflict(
+            "workflow hierarchy exceeded depth limit",
+        ));
+    }
+    Ok(cur)
+}
+
+fn workflow_is_active_for_check(
+    conn: &Connection,
+    live: &WorkflowRow,
+    expected_gen: Option<i64>,
+) -> Result<bool> {
+    if expected_gen.is_some_and(|g| live.generation != g) {
+        return Ok(false);
+    }
+    if live.status == "running" {
+        return Ok(true);
+    }
+    if live.status == "waiting" {
+        let active_devrun: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM dev_runs WHERE work_workflow_id = ?1 AND status = 'active' LIMIT 1",
+                params![live.workflow_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active_devrun.is_some() {
+            return Ok(true);
+        }
+        let active_child_wf: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM workflows
+                 WHERE json_extract(params, '$.parent_workflow_id') = ?1
+                   AND status IN ('running', 'waiting')
+                 LIMIT 1",
+                params![live.workflow_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        return Ok(active_child_wf.is_some());
+    }
+    Ok(false)
+}
+
+fn is_computer_person_principal(principal: &str) -> bool {
+    crate::done_gates::is_person_override_principal(principal)
+        && !crate::done_gates::is_paired_device_principal(principal)
+        && principal != crate::tasks::LAWH_PRINCIPAL
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_unconfined_check_allowed(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    root: &WorkflowRow,
+    argv: &[String],
+    check_key: &str,
+    level: u8,
+    dial: u8,
+    allowed_by: &'static str,
+    bookmark_id: Option<&str>,
+) -> Result<()> {
+    let raw_program = argv
+        .first()
+        .and_then(|arg0| {
+            std::path::Path::new(arg0)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .or(Some(arg0.as_str()))
+        })
+        .unwrap_or("unknown");
+    let sanitized_program = tamma_core::redact::sanitize(raw_program, 128);
+    let program = if tamma_secrets::guard::content_has_secret(sanitized_program.as_bytes()) {
+        "[REDACTED]".to_owned()
+    } else {
+        sanitized_program
+    };
+    let mut payload = json!({
+        "workflow_id": wf.workflow_id,
+        "status": wf.status,
+        "definition_id": wf.definition_id,
+        "issue_id": wf.issue_id,
+        "project_id": wf.project_id,
+        "generation": wf.generation,
+        "origin": run_origin(wf),
+        "action_key": UNCONFINED_CHECK_ACTION,
+        "allowed_by": allowed_by,
+        "level": level,
+        "dial": dial,
+        "program": program,
+        "argv_len": argv.len(),
+        "check_key": &check_key[..32],
+        "root_workflow_id": root.workflow_id,
+    });
+    if let Some(bm_id) = bookmark_id {
+        payload["bookmark_id"] = json!(bm_id);
+    }
+    let mut event = ev("WORKFLOW.UNCONFINED_CHECK.ALLOWED", payload)
+        .tag("workflowId", &wf.workflow_id)
+        .tag("issueId", &wf.issue_id)
+        .tag("projectId", &wf.project_id);
+    if root.workflow_id != wf.workflow_id {
+        event = event.tag("rootWorkflowId", &root.workflow_id);
+    }
+    event.emit(tx)
 }
 
 impl CloudAnswer {

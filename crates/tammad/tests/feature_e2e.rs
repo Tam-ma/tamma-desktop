@@ -339,7 +339,7 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
         .status()
         .unwrap()
         .success());
-    unconfined_approver.assert_matches_sandbox_state("feature_e2e");
+    unconfined_approver.assert_for_dial("feature_e2e", 44, 2);
     daemon.shutdown().await;
 }
 

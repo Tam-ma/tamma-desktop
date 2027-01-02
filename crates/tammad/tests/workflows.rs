@@ -1531,7 +1531,7 @@ async fn implementation_report(scenario: &str) {
         .status()
         .unwrap()
         .success());
-    unconfined_approver.assert_matches_sandbox_state(scenario);
+    unconfined_approver.assert_for_dial(scenario, 100, 0);
     daemon.shutdown().await;
 }
 
@@ -1826,7 +1826,7 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
         vec!["model-review", "model-review"]
     );
 
-    unconfined_approver.assert_matches_sandbox_state("role_model_routing");
+    unconfined_approver.assert_for_dial("role_model_routing", 100, 0);
     daemon.shutdown().await;
 }
 

@@ -106,3 +106,58 @@ it("hides Escalate on computer_only action cards and keeps it hidden across part
   expect(coAfter?.computerOnly).toBe(true);
   expect(coAfter?.options.map(o => o.id)).toEqual(["accept", "request_revision", "reject"]);
 });
+
+it("localizes unconfined check card text in English and Arabic and states the run-wide scope", async () => {
+  const { i18n } = await import("../i18n/i18n.svelte");
+  const { plainDecisionSummary, plainDecisionTitle } = await import("./projection");
+  const store = new DaemonStore();
+  const task = {
+    task_id: "task-unconfined-check-copy",
+    project_id: "docs",
+    kind: "action",
+    title: "Run this project check without the sandbox lock?",
+    summary:
+      "This check is not locked to the project copy on this computer. Approving lets this exact command run for the rest of this run, including after the agent edits files. Command: cargo test",
+    state: "pending",
+    revision: 1,
+    severity: "normal",
+    subject: {
+      kind: "action",
+      action_key: "shell.run.local",
+      computer_only: true,
+      inline_wait: true,
+      unconfined_check: true,
+      command: "cargo test",
+      local_command: "cargo test",
+    },
+  };
+  vi.spyOn(store, "request").mockResolvedValueOnce({ tasks: [task] });
+  await store.refreshTasks();
+
+  const card = store.pendingDecisions.find(d => d.id === task.task_id);
+  expect(card?.computerOnly).toBe(true);
+  expect(card?.unconfinedCheck).toBe(true);
+  expect(card?.options.map(o => o.id)).toEqual(["accept", "request_revision", "reject"]);
+
+  const prevLocale = i18n.locale;
+  try {
+    i18n.setLocale("en");
+    const enTitle = plainDecisionTitle(card!.title, card);
+    const enSummary = plainDecisionSummary(card!.summary, card);
+    expect(enTitle).toContain("sandbox lock");
+    expect(enSummary).toContain("this exact command");
+    expect(enSummary).toContain("rest of this run");
+    expect(enSummary).toContain("edits files");
+
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    const arTitle = plainDecisionTitle(card!.title, card);
+    const arSummary = plainDecisionSummary(card!.summary, card);
+    expect(arTitle).toContain("قفل العزل");
+    expect(arSummary).toContain("هذا الأمر بالضبط");
+    expect(arSummary).toContain("لبقية هذا التشغيل");
+    expect(arSummary).toContain("يعدّل الوكيل الملفات");
+  } finally {
+    i18n.setLocale(prevLocale);
+  }
+});

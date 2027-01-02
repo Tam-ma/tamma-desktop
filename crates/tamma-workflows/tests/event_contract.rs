@@ -1035,6 +1035,69 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         "local:test",
     )
     .unwrap();
+
+    // Unconfined project check allowed at the unsandboxed shell autonomy level (85):
+    // emits `WORKFLOW.UNCONFINED_CHECK.ALLOWED` without local paths or secret arguments.
+    #[derive(Debug)]
+    struct UnconfinedContractRunner;
+    impl tamma_workflows::ports::CommandRunner for UnconfinedContractRunner {
+        fn run(
+            &self,
+            _cwd: &std::path::Path,
+            _argv: &[String],
+            _timeout: std::time::Duration,
+        ) -> tamma_workflows::ports::CommandOutcome {
+            tamma_workflows::ports::CommandOutcome {
+                exit_code: Some(0),
+                timed_out: false,
+                output_tail: "ok".into(),
+                full_output: None,
+                report: None,
+            }
+        }
+        fn is_confined(&self) -> bool {
+            false
+        }
+    }
+    let mut ucfg = h.config();
+    ucfg.ports.runner = Arc::new(UnconfinedContractRunner);
+    let events_sink = h.events.clone();
+    let changed_sink = h.events_changed.clone();
+    let uwf = tamma_workflows::Workflows::open(
+        ucfg,
+        Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
+            events_sink.lock().unwrap().push(e.clone());
+            changed_sink.notify_all();
+            Ok(())
+        }),
+    )
+    .unwrap();
+    uwf.governance_dial_set(json!({"value": 85, "surface": "settings"}), "local:test")
+        .unwrap();
+    let u_wid = uwf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let u_row = uwf.workflow_row(&u_wid).unwrap();
+    assert_eq!(
+        uwf.authorize_unconfined_check_for_tests(
+            Some(&u_row),
+            Some(repo),
+            &["cargo".to_owned(), "test".to_owned()],
+            || false,
+        ),
+        tamma_workflows::engine::CheckAuth::Allowed
+    );
 }
 
 #[test]

@@ -436,6 +436,9 @@ pub struct WorkflowState {
     pub(crate) live_repo_confirm_waiters: Mutex<HashMap<String, Vec<RepoConfirmWaiterEntry>>>,
     /// Monotonic token generator for `live_repo_confirm_waiters`.
     pub(crate) next_repo_confirm_waiter_token: std::sync::atomic::AtomicU64,
+    /// Number of live callers waiting on each open `unconfined_check` bookmark so cancelling one
+    /// child only retires the card once no other child is still waiting on it.
+    pub(crate) unconfined_check_waiters: Mutex<HashMap<String, usize>>,
     /// RAM-only map from `project_id` to the project folder observed at `repo_confirm_stage`,
     /// used to re-validate the live git `origin` push URL when the card is answered (never
     /// persisted or emitted in events).
@@ -457,7 +460,7 @@ pub struct WorkflowState {
     /// Test harnesses only: actions the policy denies outright, so a test can reach a branch
     /// the shipped levels never take. Not in a shipped build.
     #[cfg(feature = "test-fixtures")]
-    blocked_actions_for_tests: Mutex<std::collections::HashSet<String>>,
+    pub(crate) blocked_actions_for_tests: Mutex<std::collections::HashSet<String>>,
     /// Test harnesses only: actions whose gate asks the person whatever the policy says. Not
     /// in a shipped build.
     #[cfg(feature = "test-fixtures")]
@@ -632,6 +635,7 @@ impl Workflows {
             live_evidence: Mutex::new(Vec::new()),
             live_repo_confirm_waiters: Mutex::new(HashMap::new()),
             next_repo_confirm_waiter_token: std::sync::atomic::AtomicU64::new(1),
+            unconfined_check_waiters: Mutex::new(HashMap::new()),
             repo_confirm_paths: Mutex::new(HashMap::new()),
             review_asks: Mutex::new(HashMap::new()),
             checkout_cleanups: Mutex::new(HashMap::new()),

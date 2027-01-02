@@ -273,7 +273,8 @@ fn unconfined_local_runner_check_asks_on_computer_on_every_os() {
         .on(ImplementPhase::Green, &[("src/lib.rs", "// green\n")]);
 
     let wf = Arc::new(h.open());
-    wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+    // Dial 84 (< unsandboxed shell level 85) asks on this computer on every OS.
+    wf.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
         .unwrap();
 
     // Verify a real `ProcessRunner` with no sandbox (`confine_with: None`) reports `!is_confined()`
@@ -442,7 +443,8 @@ fn unconfined_check_shutdown_returns_daemon_stopping_not_declined() {
         .on(ImplementPhase::Red, &[("src/lib.rs", "// red\n")]);
     let wf = Arc::new(h.open());
     wf.set_load_gate(Arc::new(tamma_workflows::machine::OsLoad::default()));
-    wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+    // Dial 84 (< 85) so the unconfined check asks before shutdown.
+    wf.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
         .unwrap();
 
     let started = wf
@@ -533,7 +535,8 @@ fn unconfined_check_cancel_does_not_record_declined() {
     h.implementer
         .on(ImplementPhase::Red, &[("src/lib.rs", "// red\n")]);
     let wf = Arc::new(h.open());
-    wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+    // Dial 84 (< 85) so the unconfined check opens a card before cancellation.
+    wf.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
         .unwrap();
 
     let started = wf
@@ -982,7 +985,8 @@ fn restart_recovery_retires_interrupted_computer_only_card_and_reasks_cleanly() 
         .on(ImplementPhase::Green, &[("src/lib.rs", "// green\n")]);
     let wf1 = Arc::new(h.open());
     wf1.set_load_gate(Arc::new(tamma_workflows::machine::OsLoad::default()));
-    wf1.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+    // Dial 84 (< 85) so the unconfined check opens a card before shutdown.
+    wf1.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
         .unwrap();
 
     let started = wf1
@@ -1124,8 +1128,10 @@ fn restart_recovery_retires_interrupted_computer_only_card_and_reasks_cleanly() 
         .unwrap();
     let pending_tasks = pending["tasks"].as_array().unwrap();
     assert!(
-        pending_tasks.iter().all(|t| t["kind"] != "action"),
-        "no leftover pending action cards may remain after restart recovery: {pending}"
+        pending_tasks
+            .iter()
+            .all(|t| t["subject"]["inline_wait"] != true && t["subject"]["computer_only"] != true),
+        "no leftover pending inline/computer_only check cards may remain after restart recovery: {pending}"
     );
     // If the fake-implementer fixture paused at `not_done`, verify no stale open card blocked
     // completion (`subject.open == {}`).
@@ -1357,7 +1363,8 @@ fn task_respond_default_wait_does_not_deadlock_on_sequential_inline_cards() {
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "// green\n")]);
     let wf = Arc::new(h.open());
-    wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+    // Dial 84 (< 85): `cargo test` asks once (reused on Green) and `cargo clippy` asks second.
+    wf.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
         .unwrap();
     let started = wf
         .workflow_start(
@@ -1446,8 +1453,8 @@ fn task_respond_default_wait_does_not_deadlock_on_sequential_inline_cards() {
     driver.join().unwrap();
     assert_ne!(drive_res, "failed", "two-check stage must not fail");
     assert!(
-        answered_ids.len() >= 3,
-        "expected at least 3 sequential inline check cards (Red test, Green test, Green lint), got {}",
+        answered_ids.len() >= 2,
+        "expected at least 2 sequential inline check cards (cargo test once, then cargo clippy), got {}",
         answered_ids.len()
     );
     assert!(
@@ -1912,4 +1919,1074 @@ fn escalated_cloud_action_default_wait_answer_returns_while_cloud_drive_holds_cl
     responder.join().unwrap();
     assert_eq!(resp["resumed"], true);
     assert_eq!(resp["workflow"]["status"], "running");
+}
+
+// ============================================================================
+// TAM-180: Autonomy-governed & run-scoped unconfined project checks
+// ============================================================================
+
+#[derive(Debug)]
+struct TestUnconfinedRunner {
+    confined: bool,
+}
+
+impl tamma_workflows::ports::CommandRunner for TestUnconfinedRunner {
+    fn run(
+        &self,
+        _cwd: &std::path::Path,
+        _argv: &[String],
+        _timeout: std::time::Duration,
+    ) -> tamma_workflows::ports::CommandOutcome {
+        tamma_workflows::ports::CommandOutcome {
+            exit_code: Some(0),
+            timed_out: false,
+            output_tail: "ok".into(),
+            full_output: None,
+            report: None,
+        }
+    }
+
+    fn is_confined(&self) -> bool {
+        self.confined
+    }
+}
+
+fn argv_vec(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn unconfined_allowed_events(h: &Harness) -> Vec<serde_json::Value> {
+    h.events_of("WORKFLOW.UNCONFINED_CHECK.ALLOWED")
+}
+
+fn spawn_single_computer_responder(
+    wf: Arc<tamma_workflows::Workflows>,
+    wid: String,
+    response: &'static str,
+    cmd_id: &'static str,
+) -> std::thread::JoinHandle<serde_json::Value> {
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let inbox = wf
+                .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+                .unwrap();
+            if let Some(t) = inbox["tasks"]
+                .as_array()
+                .and_then(|a| a.iter().find(|t| t["subject"]["unconfined_check"] == true))
+            {
+                let task = t.clone();
+                wf.task_respond(
+                    json!({
+                        "task_id": task["task_id"],
+                        "expected_revision": task["revision"],
+                        "command_id": cmd_id,
+                        "response": response,
+                        "wait": false,
+                    }),
+                    "local:test",
+                )
+                .unwrap();
+                return task;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("expected unconfined_check card for {wid} ({cmd_id})");
+    })
+}
+
+/// Level 84 asks on the computer; level 85 (shared with `shell.run`) runs without a card,
+/// and records `WORKFLOW.UNCONFINED_CHECK.ALLOWED` with `allowed_by: "level"`.
+#[test]
+fn tam180_level_84_asks_and_level_85_runs_without_card_and_records_history() {
+    use tamma_workflows::engine::CheckAuth;
+
+    assert_eq!(
+        tamma_workflows::governance::shipped_matrix().unsandboxed_shell_level(),
+        85
+    );
+
+    let (mut h, repo) = Harness::new().with_git();
+    h.test_runner = Some(Arc::new(TestUnconfinedRunner { confined: false }));
+    let wf = Arc::new(h.open());
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wid = started["workflow_id"].as_str().unwrap().to_owned();
+    let row = wf.workflow_row(&wid).unwrap();
+
+    // Level 85: runs without any card and records `allowed_by: "level"`.
+    wf.governance_dial_set(json!({"value": 85, "surface": "settings"}), "local:test")
+        .unwrap();
+    let auth85 = wf.authorize_unconfined_check_for_tests(
+        Some(&row),
+        Some(&repo),
+        &argv_vec(&["cargo", "test"]),
+        || false,
+    );
+    assert_eq!(auth85, CheckAuth::Allowed);
+    let all_tasks = wf
+        .task_inbox(json!({"workflow_id": wid, "state": "all"}))
+        .unwrap();
+    assert_eq!(all_tasks["tasks"].as_array().unwrap().len(), 0);
+    let evs = unconfined_allowed_events(&h);
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0]["allowed_by"], "level");
+    assert_eq!(evs[0]["level"], 85);
+    assert_eq!(evs[0]["dial"], 85);
+    assert_eq!(evs[0]["program"], "cargo");
+
+    // Level lowered mid-run to 84: now asks on this computer!
+    wf.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
+        .unwrap();
+    let responder = spawn_single_computer_responder(wf.clone(), wid.clone(), "accept", "acc-84");
+    let auth84 = wf.authorize_unconfined_check_for_tests(
+        Some(&row),
+        Some(&repo),
+        &argv_vec(&["cargo", "test"]),
+        || false,
+    );
+    let card = responder.join().unwrap();
+    assert_eq!(auth84, CheckAuth::Allowed);
+    assert_eq!(card["subject"]["computer_only"], true);
+    assert_eq!(card["subject"]["unconfined_check"], true);
+    let summary = card["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("this exact command")
+            && summary.contains("rest of this run")
+            && summary.contains("edits files"),
+        "card summary must state run-wide scope including after edits: {summary:?}"
+    );
+
+    let evs = unconfined_allowed_events(&h);
+    assert_eq!(evs.len(), 2);
+    assert_eq!(evs[1]["allowed_by"], "approval");
+    assert_eq!(evs[1]["dial"], 84);
+    assert!(evs[1]["bookmark_id"].is_string());
+}
+
+/// One approval covers the exact argv + folder scope in the same run and its child runs,
+/// while a changed argument, equal-when-joined arguments, a different folder, or a new run
+/// all ask again. Also verifies secret values never appear in the run history event.
+#[test]
+fn tam180_grant_covers_same_and_child_run_but_reasks_on_changed_args_joined_equal_folder_or_new_run(
+) {
+    use tamma_workflows::engine::CheckAuth;
+
+    let (mut h, repo) = Harness::new().with_git();
+    let other_folder = h.base.join("other-folder");
+    std::fs::create_dir_all(&other_folder).unwrap();
+    h.test_runner = Some(Arc::new(TestUnconfinedRunner { confined: false }));
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
+        .unwrap();
+
+    let root_started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let root_id = root_started["workflow_id"].as_str().unwrap().to_owned();
+    let root_row = wf.workflow_row(&root_id).unwrap();
+
+    let child_started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "parent_workflow_id": root_id,
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let child_id = child_started["workflow_id"].as_str().unwrap().to_owned();
+    let child_row = wf.workflow_row(&child_id).unwrap();
+
+    // 1. First check on root asks once and is approved.
+    let cmd_a = argv_vec(&["echo", "a b", "c"]);
+    let r1 = spawn_single_computer_responder(wf.clone(), root_id.clone(), "accept", "cmd-a-1");
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(Some(&root_row), Some(&repo), &cmd_a, || false),
+        CheckAuth::Allowed
+    );
+    r1.join().unwrap();
+
+    // 2. Same command again in the same run -> no new card, allowed by prior_approval.
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(Some(&root_row), Some(&repo), &cmd_a, || false),
+        CheckAuth::Allowed
+    );
+
+    // 3. Same command in a child run -> no new card, allowed by prior_approval.
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(Some(&child_row), Some(&repo), &cmd_a, || false),
+        CheckAuth::Allowed
+    );
+
+    // 4. Lower dial mid-run to 50 -> earlier approval still covers this run!
+    wf.governance_dial_set(json!({"value": 50, "surface": "settings"}), "local:test")
+        .unwrap();
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(Some(&root_row), Some(&repo), &cmd_a, || false),
+        CheckAuth::Allowed
+    );
+
+    // 5. Raise dial mid-run to 85 -> runs by level (`allowed_by: "level"`), then back to 84.
+    wf.governance_dial_set(json!({"value": 85, "surface": "settings"}), "local:test")
+        .unwrap();
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(Some(&root_row), Some(&repo), &cmd_a, || false),
+        CheckAuth::Allowed
+    );
+    wf.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
+        .unwrap();
+
+    // Confirm only 1 card opened so far.
+    let count_cards = |wid: &str| -> usize {
+        wf.task_inbox(json!({"workflow_id": wid, "state": "all", "limit": 50}))
+            .unwrap()["tasks"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(count_cards(&root_id), 1);
+
+    // 6. Arguments that look equal when joined ("echo a b c") but differ as argv -> MUST ask!
+    let cmd_joined_equal = argv_vec(&["echo", "a", "b c"]);
+    assert_eq!(cmd_a.join(" "), cmd_joined_equal.join(" "));
+    let r_joined =
+        spawn_single_computer_responder(wf.clone(), root_id.clone(), "accept", "cmd-joined-eq");
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(
+            Some(&root_row),
+            Some(&repo),
+            &cmd_joined_equal,
+            || false
+        ),
+        CheckAuth::Allowed
+    );
+    r_joined.join().unwrap();
+    assert_eq!(count_cards(&root_id), 2);
+
+    // 7. Changed argument -> MUST ask!
+    let cmd_changed = argv_vec(&["echo", "a b", "d"]);
+    let r_changed =
+        spawn_single_computer_responder(wf.clone(), root_id.clone(), "accept", "cmd-changed");
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(Some(&root_row), Some(&repo), &cmd_changed, || {
+            false
+        }),
+        CheckAuth::Allowed
+    );
+    r_changed.join().unwrap();
+    assert_eq!(count_cards(&root_id), 3);
+
+    // 8. Different folder scope -> MUST ask!
+    let r_folder =
+        spawn_single_computer_responder(wf.clone(), root_id.clone(), "accept", "cmd-folder");
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(
+            Some(&root_row),
+            Some(&other_folder),
+            &cmd_a,
+            || false
+        ),
+        CheckAuth::Allowed
+    );
+    r_folder.join().unwrap();
+    assert_eq!(count_cards(&root_id), 4);
+
+    // 9. New run -> MUST ask again!
+    let run2_started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let run2_id = run2_started["workflow_id"].as_str().unwrap().to_owned();
+    let run2_row = wf.workflow_row(&run2_id).unwrap();
+    let r_new_run =
+        spawn_single_computer_responder(wf.clone(), run2_id.clone(), "accept", "cmd-new-run");
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(Some(&run2_row), Some(&repo), &cmd_a, || false),
+        CheckAuth::Allowed
+    );
+    r_new_run.join().unwrap();
+    assert_eq!(count_cards(&run2_id), 1);
+
+    // 10. Check recorded history events: allowed_by values and no raw argument leaks.
+    let marker_arg = "TAMMA_CANARY_ARG_VALUE_MUST_NOT_APPEAR_IN_EVENTS";
+    let cmd_marker = argv_vec(&["echo", marker_arg]);
+    wf.governance_dial_set(json!({"value": 85, "surface": "settings"}), "local:test")
+        .unwrap();
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(Some(&root_row), Some(&repo), &cmd_marker, || {
+            false
+        }),
+        CheckAuth::Allowed
+    );
+    let evs = unconfined_allowed_events(&h);
+    let reasons: Vec<&str> = evs
+        .iter()
+        .filter_map(|e| e["allowed_by"].as_str())
+        .collect();
+    assert!(reasons.contains(&"approval"), "{reasons:?}");
+    assert!(reasons.contains(&"prior_approval"), "{reasons:?}");
+    assert!(reasons.contains(&"level"), "{reasons:?}");
+    for e in &evs {
+        assert!(
+            !e.to_string().contains(marker_arg),
+            "event must never contain raw command arguments: {e}"
+        );
+    }
+}
+
+/// Deny rule wins over an earlier approval AND over dial >= 85.
+/// A person's refusal covers only that one check (the next check asks again).
+#[test]
+fn tam180_deny_rule_beats_earlier_approval_and_refusal_covers_only_one_check() {
+    use tamma_workflows::engine::CheckAuth;
+
+    let (mut h, repo) = Harness::new().with_git();
+    h.test_runner = Some(Arc::new(TestUnconfinedRunner { confined: false }));
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
+        .unwrap();
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wid = started["workflow_id"].as_str().unwrap().to_owned();
+    let row = wf.workflow_row(&wid).unwrap();
+    let cmd = argv_vec(&["cargo", "test"]);
+
+    // 1. Person refuses the first check -> Declined.
+    let rej = spawn_single_computer_responder(wf.clone(), wid.clone(), "reject", "rej-once");
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(Some(&row), Some(&repo), &cmd, || false),
+        CheckAuth::Declined
+    );
+    rej.join().unwrap();
+
+    // 2. Refusal covered ONLY that one check: the next check asks again and accepts!
+    let acc = spawn_single_computer_responder(wf.clone(), wid.clone(), "accept", "acc-second");
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(Some(&row), Some(&repo), &cmd, || false),
+        CheckAuth::Allowed
+    );
+    acc.join().unwrap();
+
+    // 3. Reusing the approval works before any deny rule.
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(Some(&row), Some(&repo), &cmd, || false),
+        CheckAuth::Allowed
+    );
+
+    // 4. Add a deny rule on `shell.run.local` -> MUST refuse even with the earlier approval
+    //    AND even if dial is raised to 100!
+    wf.block_action_for_tests("shell.run.local");
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(Some(&row), Some(&repo), &cmd, || false),
+        CheckAuth::Declined
+    );
+    wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+        .unwrap();
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(Some(&row), Some(&repo), &cmd, || false),
+        CheckAuth::Declined
+    );
+}
+
+/// Grant survives daemon restart mid-run, remediation rounds (generation bump), and resume
+/// after failure (same run keeps its approvals), while cancelling the run permanently ends it.
+#[test]
+fn tam180_grant_survives_restart_remediation_and_resume_after_failure_and_ends_on_cancel() {
+    use tamma_workflows::engine::CheckAuth;
+
+    let (mut h, repo) = Harness::new().with_git();
+    h.test_runner = Some(Arc::new(TestUnconfinedRunner { confined: false }));
+    let wf1 = Arc::new(h.open());
+    wf1.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
+        .unwrap();
+
+    let started = wf1
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wid = started["workflow_id"].as_str().unwrap().to_owned();
+    let row = wf1.workflow_row(&wid).unwrap();
+    let cmd = argv_vec(&["cargo", "test"]);
+
+    // Approve before restart.
+    let acc = spawn_single_computer_responder(wf1.clone(), wid.clone(), "accept", "pre-restart");
+    assert_eq!(
+        wf1.authorize_unconfined_check_for_tests(Some(&row), Some(&repo), &cmd, || false),
+        CheckAuth::Allowed
+    );
+    acc.join().unwrap();
+    drop(wf1);
+
+    // 1. Daemon restart mid-run: reopen on the same SQLite database and run `recover()` without
+    // synchronously driving `adl.plan` to completion.
+    let mut cfg2 = h.config();
+    cfg2.resume_on_recover = false;
+    let wf2 = Arc::new(
+        tamma_workflows::Workflows::open(cfg2, tamma_workflows::events::null_sink()).unwrap(),
+    );
+    wf2.recover().unwrap();
+    let row_after_restart = wf2.workflow_row(&wid).unwrap();
+    assert_eq!(row_after_restart.status, "running");
+    assert_eq!(
+        wf2.authorize_unconfined_check_for_tests(
+            Some(&row_after_restart),
+            Some(&repo),
+            &cmd,
+            || false
+        ),
+        CheckAuth::Allowed,
+        "approved grant must survive daemon restart mid-run without asking again"
+    );
+    assert_eq!(
+        wf2.task_inbox(json!({"workflow_id": wid, "state": "all"}))
+            .unwrap()["tasks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "no second card may open after restart"
+    );
+
+    // 2. Remediation round (same root run with a bumped generation, as `start_completion_remediation`
+    // does when sending a run back for a fix): keeps the approval with no new card.
+    {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(
+            "UPDATE workflows SET generation = generation + 1 WHERE workflow_id = ?1",
+            rusqlite::params![wid],
+        )
+        .unwrap();
+    }
+    let row_remediation = wf2.workflow_row(&wid).unwrap();
+    assert_eq!(row_remediation.generation, row_after_restart.generation + 1);
+    assert_eq!(
+        wf2.authorize_unconfined_check_for_tests(Some(&row_remediation), Some(&repo), &cmd, || {
+            false
+        }),
+        CheckAuth::Allowed,
+        "remediation round on the same run must keep its approval without asking again"
+    );
+    assert_eq!(
+        wf2.task_inbox(json!({"workflow_id": wid, "state": "all"}))
+            .unwrap()["tasks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "remediation round must not open a second card"
+    );
+
+    // 3. Resume after failure: the run fails, then `workflow_resume` transitions it back to
+    // `running` (bumping generation). It is the same run, so it keeps its approvals.
+    {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(
+            "UPDATE workflows SET status = 'failed' WHERE workflow_id = ?1",
+            rusqlite::params![wid],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        wf2.authorize_unconfined_check_for_tests(Some(&row_remediation), Some(&repo), &cmd, || {
+            false
+        }),
+        CheckAuth::NotAsked,
+        "failed run must not execute checks while inactive"
+    );
+    let _resumed = wf2
+        .workflow_resume(json!({"workflow_id": wid, "wait": false}), "local:test")
+        .unwrap();
+    let row_resumed = wf2.workflow_row(&wid).unwrap();
+    assert_eq!(row_resumed.status, "running");
+    assert!(row_resumed.generation >= row_remediation.generation);
+    assert_eq!(
+        wf2.authorize_unconfined_check_for_tests(Some(&row_resumed), Some(&repo), &cmd, || false),
+        CheckAuth::Allowed,
+        "resumed run after failure is the same run and must keep its approval"
+    );
+    assert_eq!(
+        wf2.task_inbox(json!({"workflow_id": wid, "state": "all"}))
+            .unwrap()["tasks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "resuming after failure must not open a second card"
+    );
+
+    // 4. Cancelling the run permanently ends the grant (even with the pre-cancel row snapshot)
+    // and `workflow_resume` rejects cancelled runs as terminal.
+    wf2.workflow_cancel(json!({"workflow_id": wid}), "local:test")
+        .unwrap();
+    assert_eq!(
+        wf2.authorize_unconfined_check_for_tests(Some(&row_resumed), Some(&repo), &cmd, || false),
+        CheckAuth::NotAsked,
+        "cancelled run must end the grant"
+    );
+    let resume_err = wf2
+        .workflow_resume(json!({"workflow_id": wid, "wait": false}), "local:test")
+        .expect_err("cancelled workflow must be terminal and not resumable");
+    assert_eq!(resume_err.stable_code(), Some("WORKFLOW.STATE.TERMINAL"));
+
+    // 5. While a run is `completed` (inactive), checks do not run.
+    let started2 = wf2
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wid2 = started2["workflow_id"].as_str().unwrap().to_owned();
+    let row2 = wf2.workflow_row(&wid2).unwrap();
+    let acc2 = spawn_single_computer_responder(wf2.clone(), wid2.clone(), "accept", "pre-finish");
+    assert_eq!(
+        wf2.authorize_unconfined_check_for_tests(Some(&row2), Some(&repo), &cmd, || false),
+        CheckAuth::Allowed
+    );
+    acc2.join().unwrap();
+
+    {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        db.execute(
+            "UPDATE workflows SET status = 'completed' WHERE workflow_id = ?1",
+            rusqlite::params![wid2],
+        )
+        .unwrap();
+    }
+
+    assert_eq!(
+        wf2.authorize_unconfined_check_for_tests(Some(&row2), Some(&repo), &cmd, || false),
+        CheckAuth::NotAsked,
+        "completed run must not execute checks while inactive"
+    );
+}
+
+/// Two child runs asking for the same command at the exact same time coalesce into ONE card,
+/// and accepting that one card allows BOTH children to proceed.
+/// Also verifies paired phone, remote Lawh, and Orchestrator are rejected on that card.
+#[test]
+fn tam180_two_children_at_once_share_one_card_and_reject_phone_and_orchestrator() {
+    use tamma_workflows::engine::CheckAuth;
+
+    let (mut h, repo) = Harness::new().with_git();
+    h.test_runner = Some(Arc::new(TestUnconfinedRunner { confined: false }));
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
+        .unwrap();
+
+    let root_id = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let child1_id = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "parent_workflow_id": root_id,
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let child2_id = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "parent_workflow_id": root_id,
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let c1_row = wf.workflow_row(&child1_id).unwrap();
+    let c2_row = wf.workflow_row(&child2_id).unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let cmd = argv_vec(&["cargo", "test", "--lib"]);
+
+    let spawn_child = |row: tamma_workflows::engine::WorkflowRow,
+                       wf: Arc<tamma_workflows::Workflows>,
+                       repo: std::path::PathBuf,
+                       barrier: Arc<std::sync::Barrier>,
+                       cmd: Vec<String>| {
+        std::thread::spawn(move || {
+            barrier.wait();
+            wf.authorize_unconfined_check_for_tests(Some(&row), Some(&repo), &cmd, || false)
+        })
+    };
+
+    let t1 = spawn_child(
+        c1_row,
+        wf.clone(),
+        repo.clone(),
+        barrier.clone(),
+        cmd.clone(),
+    );
+    let t2 = spawn_child(c2_row, wf.clone(), repo.clone(), barrier, cmd);
+
+    // Wait for the ONE shared card to appear on the root workflow; give both threads time to
+    // contend so we confirm only 1 card was ever created.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let card = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "shared card never opened"
+        );
+        let inbox = wf
+            .task_inbox(json!({"workflow_id": root_id, "state": "pending"}))
+            .unwrap();
+        if let Some(t) = inbox["tasks"]
+            .as_array()
+            .and_then(|a| a.iter().find(|t| t["subject"]["unconfined_check"] == true))
+        {
+            break t.clone();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let all_pending = wf.task_inbox(json!({"state": "pending"})).unwrap();
+    assert_eq!(
+        all_pending["tasks"].as_array().unwrap().len(),
+        1,
+        "two concurrent children must produce exactly ONE card: {all_pending}"
+    );
+
+    let tid = card["task_id"].as_str().unwrap();
+    let rev = card["revision"].as_i64().unwrap();
+
+    // Phone, remote Lawh, and Orchestrator are all rejected on this card.
+    for (principal, expected_code) in [
+        ("device:phone-1", "APPROVAL.COMPUTER_ONLY"),
+        ("tammad.lawh", "APPROVAL.COMPUTER_ONLY"),
+        ("orc:proj:1", "COMPLETION.OVERRIDE.PERSON_ONLY"),
+    ] {
+        let err = wf
+            .task_respond(
+                json!({
+                    "task_id": tid,
+                    "expected_revision": rev,
+                    "command_id": format!("reject-non-computer-{principal}"),
+                    "response": "accept",
+                    "wait": false,
+                }),
+                principal,
+            )
+            .expect_err("non-computer principal must be rejected");
+        assert_eq!(err.stable_code(), Some(expected_code));
+    }
+
+    // Computer principal approves the single card -> BOTH children proceed!
+    wf.task_respond(
+        json!({
+            "task_id": tid,
+            "expected_revision": rev,
+            "command_id": "accept-shared-card",
+            "response": "accept",
+            "wait": false,
+        }),
+        "local:test",
+    )
+    .unwrap();
+
+    assert_eq!(t1.join().unwrap(), CheckAuth::Allowed);
+    assert_eq!(t2.join().unwrap(), CheckAuth::Allowed);
+
+    // Still only 1 card ever opened across the whole DB.
+    let all = wf.task_inbox(json!({"state": "all", "limit": 50})).unwrap();
+    assert_eq!(all["tasks"].as_array().unwrap().len(), 1);
+    // Both children recorded their allowed check event in run history.
+    assert_eq!(unconfined_allowed_events(&h).len(), 2);
+}
+
+/// A run with nobody to ask (`workflow = None` or `person = false`) follows the same level:
+/// runs at >= 85 without a card, refused below 85 without opening a card.
+/// Confined runners continue to allow at dial 0 without any card or unconfined event.
+#[test]
+fn tam180_nobody_to_ask_follows_level_and_confined_runner_unchanged() {
+    use tamma_workflows::engine::CheckAuth;
+
+    let (mut h, repo) = Harness::new().with_git();
+    h.test_runner = Some(Arc::new(TestUnconfinedRunner { confined: false }));
+    let wf = Arc::new(h.open());
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "person": false,
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wid = started["workflow_id"].as_str().unwrap().to_owned();
+    let row = wf.workflow_row(&wid).unwrap();
+    let cmd = argv_vec(&["cargo", "test"]);
+
+    // Dial 84: refused for both `None` and `person: false`, with ZERO cards opened.
+    wf.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
+        .unwrap();
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(None, Some(&repo), &cmd, || false),
+        CheckAuth::Declined
+    );
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(Some(&row), Some(&repo), &cmd, || false),
+        CheckAuth::Declined
+    );
+    assert_eq!(
+        wf.task_inbox(json!({"state": "all"})).unwrap()["tasks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Dial 85: allowed for both `None` and `person: false`, with ZERO cards opened.
+    wf.governance_dial_set(json!({"value": 85, "surface": "settings"}), "local:test")
+        .unwrap();
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(None, Some(&repo), &cmd, || false),
+        CheckAuth::Allowed
+    );
+    assert_eq!(
+        wf.authorize_unconfined_check_for_tests(Some(&row), Some(&repo), &cmd, || false),
+        CheckAuth::Allowed
+    );
+    assert_eq!(
+        wf.task_inbox(json!({"state": "all"})).unwrap()["tasks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(unconfined_allowed_events(&h).len(), 1);
+    assert_eq!(unconfined_allowed_events(&h)[0]["allowed_by"], "level");
+
+    // Confined runner at dial 0: allows immediately without any card or unconfined event.
+    let (mut hc, repo_c) = Harness::new().with_git();
+    hc.test_runner = Some(Arc::new(TestUnconfinedRunner { confined: true }));
+    let wf_c = Arc::new(hc.open());
+    wf_c.governance_dial_set(json!({"value": 0, "surface": "settings"}), "local:test")
+        .unwrap();
+    let wid_c = wf_c
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo_c.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let row_c = wf_c.workflow_row(&wid_c).unwrap();
+    assert_eq!(
+        wf_c.authorize_unconfined_check_for_tests(Some(&row_c), Some(&repo_c), &cmd, || false),
+        CheckAuth::Allowed
+    );
+    assert_eq!(unconfined_allowed_events(&hc).len(), 0);
+}
+
+/// Cancelling one of two joined children leaves the other waiting on the shared card and then
+/// allows it when approved. Also verifies the `superseded` handoff race: if a card is superseded
+/// while an uncancelled caller is still active, that caller re-enters open-or-join and succeeds.
+#[test]
+fn tam180_cancel_one_joined_child_keeps_other_waiting_and_superseded_retries() {
+    use tamma_workflows::engine::CheckAuth;
+
+    let (mut h, repo) = Harness::new().with_git();
+    h.test_runner = Some(Arc::new(TestUnconfinedRunner { confined: false }));
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
+        .unwrap();
+
+    let root_id = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let child1_id = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "parent_workflow_id": root_id,
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let child2_id = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "parent_workflow_id": root_id,
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let c1_row = wf.workflow_row(&child1_id).unwrap();
+    let c2_row = wf.workflow_row(&child2_id).unwrap();
+    let c1_cancel = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let cmd = argv_vec(&["cargo", "test", "--doc"]);
+
+    let wf1 = wf.clone();
+    let repo1 = repo.clone();
+    let cmd1 = cmd.clone();
+    let b1 = barrier.clone();
+    let c1_flag = c1_cancel.clone();
+    let t1 = std::thread::spawn(move || {
+        b1.wait();
+        wf1.authorize_unconfined_check_for_tests(Some(&c1_row), Some(&repo1), &cmd1, || {
+            c1_flag.load(Ordering::Acquire)
+        })
+    });
+
+    let wf2 = wf.clone();
+    let repo2 = repo.clone();
+    let cmd2 = cmd.clone();
+    let t2 = std::thread::spawn(move || {
+        barrier.wait();
+        wf2.authorize_unconfined_check_for_tests(Some(&c2_row), Some(&repo2), &cmd2, || false)
+    });
+
+    // Wait for both children to coalesce onto ONE pending card.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let card = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "shared card never opened"
+        );
+        let inbox = wf
+            .task_inbox(json!({"workflow_id": root_id, "state": "pending"}))
+            .unwrap();
+        if let Some(t) = inbox["tasks"]
+            .as_array()
+            .and_then(|a| a.iter().find(|t| t["subject"]["unconfined_check"] == true))
+        {
+            break t.clone();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    // Give both children time to enter the wait loop and register their waiter guards.
+    std::thread::sleep(std::time::Duration::from_millis(120));
+
+    // Cancel child1 only: child1 returns NotAsked, while child2 keeps waiting on the same card.
+    c1_cancel.store(true, Ordering::Release);
+    assert_eq!(t1.join().unwrap(), CheckAuth::NotAsked);
+
+    // Give a brief moment to verify the card was NOT prematurely retired while child2 waits.
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let pending = wf
+        .task_inbox(json!({"workflow_id": root_id, "state": "pending"}))
+        .unwrap();
+    assert_eq!(
+        pending["tasks"].as_array().unwrap().len(),
+        1,
+        "shared card must remain open while child2 is still waiting"
+    );
+
+    // Approve the card -> child2 is allowed.
+    wf.task_respond(
+        json!({
+            "task_id": card["task_id"],
+            "expected_revision": card["revision"],
+            "command_id": "accept-remaining-child",
+            "response": "accept",
+            "wait": false,
+        }),
+        "local:test",
+    )
+    .unwrap();
+    assert_eq!(t2.join().unwrap(), CheckAuth::Allowed);
+
+    // Part B: Simulate the superseded handoff race where the card is retired right as an
+    // uncancelled child is waiting on it. The child must re-enter open-or-join, open a fresh
+    // card, and proceed once approved.
+    let race_cmd = argv_vec(&["cargo", "check"]);
+    let wf_race = wf.clone();
+    let repo_race = repo.clone();
+    let c2_row_race = wf.workflow_row(&child2_id).unwrap();
+    let t_race = std::thread::spawn(move || {
+        wf_race.authorize_unconfined_check_for_tests(
+            Some(&c2_row_race),
+            Some(&repo_race),
+            &race_cmd,
+            || false,
+        )
+    });
+
+    let first_race_card = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first race card never opened"
+        );
+        let inbox = wf
+            .task_inbox(json!({"workflow_id": root_id, "state": "pending"}))
+            .unwrap();
+        if let Some(t) = inbox["tasks"]
+            .as_array()
+            .and_then(|a| a.iter().find(|t| t["subject"]["unconfined_check"] == true))
+        {
+            break t.clone();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let first_tid = first_race_card["task_id"].as_str().unwrap().to_owned();
+
+    // Supersede the open card + bookmark directly (simulating a cancelling waiter winning the
+    // handoff race).
+    {
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        let bm_id: String = db
+            .query_row(
+                "SELECT bookmark_id FROM tasks WHERE task_id = ?1",
+                rusqlite::params![first_tid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "UPDATE bookmarks SET closed_at = '2026-01-01T00:00:00Z', consumed_by = 'superseded', response = '{\"decision\":\"superseded\"}' WHERE bookmark_id = ?1",
+            rusqlite::params![bm_id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE tasks SET state = 'cancelled' WHERE task_id = ?1",
+            rusqlite::params![first_tid],
+        )
+        .unwrap();
+    }
+
+    // The uncancelled child must recover by opening a fresh pending card with a new task_id.
+    let retry_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let second_race_card = loop {
+        assert!(
+            std::time::Instant::now() < retry_deadline,
+            "uncancelled child must retry and open a fresh card after superseded race"
+        );
+        let inbox = wf
+            .task_inbox(json!({"workflow_id": root_id, "state": "pending"}))
+            .unwrap();
+        if let Some(t) = inbox["tasks"].as_array().and_then(|a| {
+            a.iter().find(|t| {
+                t["subject"]["unconfined_check"] == true
+                    && t["task_id"].as_str() != Some(first_tid.as_str())
+            })
+        }) {
+            break t.clone();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    };
+
+    wf.task_respond(
+        json!({
+            "task_id": second_race_card["task_id"],
+            "expected_revision": second_race_card["revision"],
+            "command_id": "accept-after-superseded-retry",
+            "response": "accept",
+            "wait": false,
+        }),
+        "local:test",
+    )
+    .unwrap();
+    assert_eq!(t_race.join().unwrap(), CheckAuth::Allowed);
 }

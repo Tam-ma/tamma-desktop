@@ -391,8 +391,14 @@ async fn verify_completion(
     let daemon = tammad::start(config).await.unwrap();
     let mut c = client(&daemon).await;
     // Explicit test-fixture opt-in ONLY when the daemon has no verified OS sandbox (Windows,
-    // Linux CI without user namespaces). Strictly accepts `shell.run.local` check cards only.
-    let allow_unconfined_checks = !daemon.sandbox_verified();
+    // Linux CI without user namespaces) AND the run's dial is below the unsandboxed shell level
+    // (85). Strictly accepts `shell.run.local` check cards only.
+    let unconfined_threshold = tamma_decide::matrix::shipped_matrix().unsandboxed_shell_level();
+    let allow_unconfined_checks = !daemon.sandbox_verified()
+        && match dial {
+            None => true,
+            Some(d) => d < unconfined_threshold,
+        };
     let _unconfined_check_approver = if allow_unconfined_checks {
         let mut bg = client(&daemon).await;
         let h = tokio::spawn(async move {
@@ -1089,7 +1095,7 @@ async fn verify_completion(
         billed.into_iter().collect::<Vec<_>>(),
         ["fixture", "fixture-reviewer"]
     );
-    if dial.is_some() {
+    if let Some(effective_dial) = dial {
         let all_tasks = call(
             &mut c,
             "task.inbox",
@@ -1123,15 +1129,26 @@ async fn verify_completion(
                 regular_gates.push(task_id.clone());
             }
         }
-        if daemon.sandbox_verified() {
+        if daemon.sandbox_verified() || effective_dial >= unconfined_threshold {
             assert!(
                 computer_only_gates.is_empty(),
-                "verified sandbox must not open computer_only check gates: {computer_only_gates:?}"
+                "verified sandbox or dial {effective_dial} >= {unconfined_threshold} must not open computer_only check gates: {computer_only_gates:?}"
             );
         } else {
-            assert!(
-                !computer_only_gates.is_empty(),
-                "unverified sandbox must open computer_only check gates"
+            let mut commands: Vec<String> = computer_only_gates
+                .iter()
+                .map(|tid| {
+                    tasks_by_id[tid]["subject"]["command"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect();
+            commands.sort();
+            assert_eq!(
+                commands,
+                vec!["node lint.js", "node test.js"],
+                "unverified sandbox at dial {effective_dial} < {unconfined_threshold} must open exactly one computer_only check card per command in the run: {computer_only_gates:?}"
             );
         }
         assert_eq!(regular_gates, expected_cards);
