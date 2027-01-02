@@ -174,7 +174,7 @@ cases! {
     ActivityReplay "activity_replay" => "activity.replay", r#"{"project_id":"p","run_id":"r"}"#;
     ActivityReplayState "activity_replay_state" => "activity.replay_state", r#"{"project_id":"p","run_id":"r","seq":"1"}"#;
     WorktreeList "worktree_list" => "worktree.list", "{}";
-    WorktreeDepsRetry "worktree_deps_retry" => "worktree.deps_retry", r#"{"worktree_id":"wt-1"}"#;
+    WorktreeDepsRetry "worktree_deps_retry" => "worktree.deps_retry", r#"{"worktree_id":"wt-1","allow_hosts":[{"host":"packages.example","port":443}]}"#;
     DiffPage "diff_page" => "worktree.diff", r#"{"checkpoint_id":"cp-1"}"#;
     CheckpointRestore "checkpoint_restore" => "worktree.restore", r#"{"checkpoint_id":"cp-1","expected_generation":3}"#;
     PrRead "pr_read" => "forge.pr.read", r#"{"repo":"acme/app","number":7}"#;

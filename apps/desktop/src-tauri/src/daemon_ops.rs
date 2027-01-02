@@ -57,6 +57,14 @@ pub struct PtyCursor {
     pub offset: u64,
 }
 
+/// One blocked site chosen on a standalone thread notice for `worktree_deps_retry`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeRetryAllowHost {
+    pub host: String,
+    pub port: u16,
+}
+
 /// One blocked package install site chosen on a `deps_install_blocked` card.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -532,6 +540,8 @@ pub enum DaemonOp {
     },
     WorktreeDepsRetry {
         worktree_id: String,
+        #[serde(default)]
+        allow_hosts: Option<Vec<WorktreeRetryAllowHost>>,
     },
     DiffPage {
         #[serde(default)]
@@ -3170,8 +3180,33 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "include_status", *include_status);
             "worktree.list"
         }
-        DaemonOp::WorktreeDepsRetry { worktree_id } => {
+        DaemonOp::WorktreeDepsRetry {
+            worktree_id,
+            allow_hosts,
+        } => {
             m.insert("worktree_id".into(), json!(id("worktree_id", worktree_id)?));
+            if let Some(hosts) = allow_hosts {
+                if hosts.len() > 20 {
+                    return Err(bad("allow_hosts may contain at most 20 entries"));
+                }
+                let mut out = Vec::with_capacity(hosts.len());
+                for h in hosts {
+                    let host = h.host.trim();
+                    if host.is_empty()
+                        || host.len() > 260
+                        || host
+                            .bytes()
+                            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                    {
+                        return Err(bad("allow_hosts entry has an invalid host"));
+                    }
+                    if h.port == 0 {
+                        return Err(bad("allow_hosts entry port must be 1..=65535"));
+                    }
+                    out.push(json!({"host": host, "port": h.port}));
+                }
+                m.insert("allow_hosts".into(), Value::Array(out));
+            }
             "worktree.deps_retry"
         }
         DaemonOp::DiffPage {
@@ -5738,7 +5773,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 18] = [
+const SURFACED_CODE_FAMILIES: [&str; 19] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -5765,6 +5800,8 @@ const SURFACED_CODE_FAMILIES: [&str; 18] = [
     "STATUS_ANSWER.",
     // Settings → Prompts: a prompt too large to send, said in the UI's language.
     "PROMPT.",
+    // Standalone thread dependency install retry refusals, shown in the UI's language.
+    "DEPS.",
 ];
 
 fn surfaced_code(e: &ClientError) -> Option<String> {
@@ -5827,6 +5864,21 @@ fn error_details(code: &str, e: &ClientError) -> Option<Value> {
             .and_then(Value::as_u64)
             .filter(|n| (1..=MAX_REFUSAL_LIMIT).contains(n))?;
         return Some(json!({ "limit": limit }));
+    }
+    if code.starts_with("DEPS.") {
+        let mut out = Map::new();
+        if let Some(saved) = data.get("hosts_saved").and_then(Value::as_bool) {
+            out.insert("hosts_saved".into(), Value::Bool(saved));
+        }
+        if let Some(action_id) = data.get("action_id").and_then(Value::as_str) {
+            if matches!(
+                action_id,
+                "deps.install.locked" | "deps.install.scripts" | "deps.change"
+            ) {
+                out.insert("action_id".into(), Value::String(action_id.to_owned()));
+            }
+        }
+        return (!out.is_empty()).then_some(Value::Object(out));
     }
     if code != "STATUS_ANSWER.INCOMPLETE" {
         return None;
@@ -6567,7 +6619,7 @@ mod tests {
             (json!({"op": "pty_list"}), "pty.list"),
             (json!({"op": "worktree_list"}), "worktree.list"),
             (
-                json!({"op": "worktree_deps_retry", "worktree_id": "wt-1"}),
+                json!({"op": "worktree_deps_retry", "worktree_id": "wt-1", "allow_hosts": [{"host": "packages.example", "port": 443}]}),
                 "worktree.deps_retry",
             ),
             (
@@ -7899,6 +7951,23 @@ mod tests {
             data: Some(json!({"code": "TEST_COMMAND.LINT_INVALID"})),
         });
         assert_eq!(client_error(refused).code, "TEST_COMMAND.LINT_INVALID");
+
+        let deps_refused = ClientError::Rpc(crate::daemon_client::RpcError {
+            code: -32009,
+            message: "dependency install requires approval".into(),
+            data: Some(json!({
+                "code": "DEPS.APPROVAL_REQUIRED",
+                "hosts_saved": true,
+                "action_id": "deps.install.scripts",
+                "secret_ignored": "never-forwarded",
+            })),
+        });
+        let surfaced = client_error(deps_refused);
+        assert_eq!(surfaced.code, "DEPS.APPROVAL_REQUIRED");
+        assert_eq!(
+            surfaced.details,
+            Some(json!({"hosts_saved": true, "action_id": "deps.install.scripts"}))
+        );
     }
 
     #[test]

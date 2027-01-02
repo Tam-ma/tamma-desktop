@@ -617,7 +617,8 @@ fn run_standalone_retry_e2e(root: &Path, git: &Git, state: &Path, sb_arc: Arc<Sa
         BlockedReason::HostNotAllowed
     );
 
-    // 5d. With dial lowered (`policy_allows` false), retry is refused with `PolicyRequired`.
+    // 5d. With dial lowered (`policy_allows` false), retry is refused with `PolicyRequired` AND
+    //     releases its reservation so the next retry never gets `AlreadyRunning`.
     allow_locked.store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         ws.retry_deps_install(&wt.worktree_id).unwrap(),
@@ -625,6 +626,10 @@ fn run_standalone_retry_e2e(root: &Path, git: &Git, state: &Path, sb_arc: Arc<Sa
             action_id: "deps.install.locked".into(),
         },
         "retry must respect lowered automation dial"
+    );
+    assert!(
+        !ws.is_deps_install_running(&wt.worktree_id),
+        "refused retry must release starting_deps_installs reservation"
     );
     allow_locked.store(true, std::sync::atomic::Ordering::SeqCst);
 
@@ -641,7 +646,7 @@ fn run_standalone_retry_e2e(root: &Path, git: &Git, state: &Path, sb_arc: Arc<Sa
     .unwrap();
 
     // 5f. Double-press: two concurrent `retry_deps_install` calls start EXACTLY ONE install, and
-    //     the second returns `Conflict("... already running ...")`.
+    //     the second returns `AlreadyRunning`.
     let barrier = Arc::new(std::sync::Barrier::new(2));
     let ws_a = Arc::clone(&ws);
     let ws_b = Arc::clone(&ws);
@@ -663,34 +668,36 @@ fn run_standalone_retry_e2e(root: &Path, git: &Git, state: &Path, sb_arc: Arc<Sa
         .iter()
         .filter(|r| matches!(r, Ok(DepsRetryResult::Started(_))))
         .count();
-    let conflict_count = [&res_a, &res_b]
+    let already_running_count = [&res_a, &res_b]
         .iter()
-        .filter(|r| matches!(r, Err(tamma_git::GitError::Conflict(_))))
+        .filter(|r| matches!(r, Ok(DepsRetryResult::AlreadyRunning)))
         .count();
     assert_eq!(
         started_count, 1,
         "double press must start exactly one retry: a={res_a:?} b={res_b:?}"
     );
     assert_eq!(
-        conflict_count, 1,
+        already_running_count, 1,
         "second press must be refused as already running: a={res_a:?} b={res_b:?}"
     );
 
-    // 5g. Wait for the retried sandboxed install to finish -> Ready with no blocked hosts!
-    let outcome_after_retry = ws
-        .wait_for_pending_deps_install(&wt.worktree_id, std::time::Duration::from_secs(15))
-        .unwrap();
-    assert_eq!(outcome_after_retry, DepsOutcome::Ready);
-    let ready_deps = ws.get(&wt.worktree_id).unwrap().deps.unwrap();
-    assert!(ready_deps.blocked_hosts.is_empty());
+    // 5g. Item 1b: a workflow's `run_deps_install_for_plan` arriving while the retry is in progress
+    //     MUST wait for the in-flight install instead of spawning a second one or failing, and
+    //     returns `Completed(Ready)` cleanly once it finishes!
+    let run_while_retrying = ws
+        .run_deps_install_for_plan(&wt.worktree_id, None)
+        .expect("run_deps_install_for_plan waiting on in-flight retry must not fail");
+    let DepsInstallRun::Completed(ready_from_wait) = run_while_retrying else {
+        panic!("expected Completed after waiting on in-flight retry");
+    };
+    assert_eq!(ready_from_wait.outcome, DepsOutcome::Ready);
+    assert!(ready_from_wait.blocked_hosts.is_empty());
 
-    // 5h. Retrying once dependencies are already Ready is refused (`Conflict`).
-    assert!(
-        matches!(
-            ws.retry_deps_install(&wt.worktree_id),
-            Err(tamma_git::GitError::Conflict(_))
-        ),
-        "retrying an already-ready worktree must be refused"
+    // 5h. Retrying once dependencies are already Ready is refused (`AlreadyReady`).
+    assert_eq!(
+        ws.retry_deps_install(&wt.worktree_id).unwrap(),
+        DepsRetryResult::AlreadyReady,
+        "retrying an already-ready worktree must return AlreadyReady"
     );
 
     let _ = reg_handle.join();
@@ -735,7 +742,6 @@ fn live_npm_cargo_and_blocked_script_through_proxy() {
         "sandbox {:?} must support dependency install proxy",
         sb.kind()
     );
-    let sb = Arc::new(sb);
     let sb = Arc::new(sb);
     let git = Git::system().unwrap();
     let ws = Arc::new(Workspace::open(WorkspaceConfig::new(state.join("worktrees"))).unwrap());

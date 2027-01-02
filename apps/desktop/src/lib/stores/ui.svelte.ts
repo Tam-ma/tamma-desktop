@@ -252,6 +252,9 @@ export class UiStore {
   /** Unseen-attention markers for right-pane tabs suppressed by Auto-open off / Zen. */
   attentionBadges = $state<Record<RightTab, boolean>>({ overview: false, lawh: false, browser: false, simulator: false, diff: false });
 
+  /** Standalone thread blocked-install notices dismissed with "Not now" for this app session. */
+  dismissedBlockedInstallKeys = $state<Record<string, boolean>>({});
+
   // Effective visibility (Zen overrides without destroying the saved layout).
   showLeft = $derived(this.leftOpen && !this.zen);
   showRight = $derived(this.rightOpen && !this.zen);

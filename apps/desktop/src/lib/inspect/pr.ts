@@ -203,22 +203,24 @@ function normalizeWorktreeDeps(raw: unknown): WorktreeDepsView | null {
     if (!host) return [];
     const rawPort = n(o["port"], 443);
     const port = rawPort >= 1 && rawPort <= 65535 ? Math.trunc(rawPort) : 443;
-    const rawReason = s(o["reason"], "host_not_allowed");
-    const reason: BlockedInstallReason =
+    const rawReason = s(o["reason"]);
+    const knownReason: BlockedInstallReason | null =
+      rawReason === "host_not_allowed" ||
       rawReason === "port_not_allowed" ||
       rawReason === "plain_http_not_allowed" ||
       rawReason === "private_address" ||
       rawReason === "unallowable_address" ||
       rawReason === "tamma_port"
         ? rawReason
-        : "host_not_allowed";
+        : null;
+    const reason: BlockedInstallReason = knownReason ?? "unallowable_address";
     const requester = sOrNull(o["requester"]);
     return [
       {
         host,
         port,
         reason,
-        canAllow: isThreadAllowableReason(reason),
+        canAllow: knownReason !== null && isThreadAllowableReason(knownReason),
         ...(requester ? { requester } : {}),
       },
     ];

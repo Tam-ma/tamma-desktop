@@ -50,6 +50,24 @@ pub enum DepsRetryResult {
     /// The current automation policy does not auto-allow this install action (e.g. dial too low
     /// or install scripts require human approval). Nothing was started.
     PolicyRequired { action_id: String },
+    /// No verified dependency install sandbox is available on this computer. Nothing was started.
+    NoSandbox,
+    /// An install is already starting or running for this worktree.
+    AlreadyRunning,
+    /// Dependencies are already installed for this worktree.
+    AlreadyReady,
+}
+
+struct StartingDepsGuard<'a> {
+    ws: &'a Workspace,
+    id: String,
+}
+
+impl Drop for StartingDepsGuard<'_> {
+    fn drop(&mut self) {
+        self.ws.starting_deps_installs().remove(&self.id);
+        self.ws.notify_deps_done();
+    }
 }
 
 /// How long a setup command may run before it is stopped and marked failed.
@@ -337,8 +355,27 @@ impl Workspace {
     }
 
     fn notify_deps_done(&self) {
-        let (_g, cv) = &*self.deps_done;
+        let (lock, cv) = &*self.deps_done;
+        let _g = lock.lock().unwrap_or_else(|p| p.into_inner());
         cv.notify_all();
+    }
+
+    fn try_reserve_deps_install(&self, worktree_id: &str) -> Option<StartingDepsGuard<'_>> {
+        let mut starting = self.starting_deps_installs();
+        let running = self.running_deps_installs();
+        if running.contains_key(worktree_id) || !starting.insert(worktree_id.to_owned()) {
+            return None;
+        }
+        Some(StartingDepsGuard {
+            ws: self,
+            id: worktree_id.to_owned(),
+        })
+    }
+
+    /// True while a dependency install is currently starting or running for `worktree_id`.
+    pub fn is_deps_install_running(&self, worktree_id: &str) -> bool {
+        self.running_deps_installs().contains_key(worktree_id)
+            || self.starting_deps_installs().contains(worktree_id)
     }
     /// A worktree's own scratch folder: the agent's `TMPDIR` (and `TMP`/`TEMP` on Windows)
     /// while it works there. It sits in Tamma's worktree data, outside the checkout so git
@@ -922,6 +959,27 @@ impl Workspace {
         expected_plan_digest: Option<&str>,
         allow_unconfined: bool,
     ) -> Result<DepsInstallRun> {
+        // Reserve this worktree using the same in-flight lock checked by `retry_deps_install` so
+        // two installs can never run concurrently in one worktree. If a retry or background
+        // install is already in progress, wait for it instead of failing the step; if it finished
+        // Ready, return its completed record directly.
+        let _guard = loop {
+            if let Some(guard) = self.try_reserve_deps_install(worktree_id) {
+                break guard;
+            }
+            let outcome = self.wait_for_pending_deps_install(worktree_id, SETUP_TIMEOUT)?;
+            if outcome == DepsOutcome::Ready {
+                if let Some(deps) = self.get(worktree_id)?.deps {
+                    return Ok(DepsInstallRun::Completed(deps));
+                }
+            }
+            if self.is_deps_install_running(worktree_id) {
+                return Err(crate::GitError::Conflict(
+                    "a dependency install is already running for this worktree".into(),
+                ));
+            }
+        };
+
         let rec = self.get(worktree_id)?;
         let stored_deps = rec.deps.clone();
         let expected = expected_plan_digest
@@ -1094,27 +1152,8 @@ impl Workspace {
     /// dependencies are already ready.
     pub fn retry_deps_install(&self, worktree_id: &str) -> Result<DepsRetryResult> {
         let rec = self.get(worktree_id)?;
-        {
-            let mut starting = self.starting_deps_installs();
-            let running = self.running_deps_installs();
-            if running.contains_key(worktree_id) || !starting.insert(worktree_id.to_owned()) {
-                return Err(crate::GitError::Conflict(
-                    "a dependency install is already running for this worktree".into(),
-                ));
-            }
-        }
-        struct StartingGuard<'a> {
-            ws: &'a Workspace,
-            id: &'a str,
-        }
-        impl Drop for StartingGuard<'_> {
-            fn drop(&mut self) {
-                self.ws.starting_deps_installs().remove(self.id);
-            }
-        }
-        let _guard = StartingGuard {
-            ws: self,
-            id: worktree_id,
+        let Some(_guard) = self.try_reserve_deps_install(worktree_id) else {
+            return Ok(DepsRetryResult::AlreadyRunning);
         };
 
         let stored_deps = rec.deps.clone();
@@ -1122,9 +1161,7 @@ impl Workspace {
             .as_ref()
             .is_some_and(|d| d.outcome == DepsOutcome::Ready)
         {
-            return Err(crate::GitError::Conflict(
-                "dependencies are already installed for this worktree".into(),
-            ));
+            return Ok(DepsRetryResult::AlreadyReady);
         }
 
         let hooks = self.deps_hooks_snapshot();
@@ -1167,9 +1204,7 @@ impl Workspace {
             });
         }
         if !self.deps_install_sandbox_available() {
-            return Err(crate::GitError::Conflict(
-                "dependency install sandbox is unavailable".into(),
-            ));
+            return Ok(DepsRetryResult::NoSandbox);
         }
         if self.setup.get().is_none() {
             return Err(crate::GitError::Conflict(
@@ -1228,7 +1263,8 @@ impl Workspace {
         Ok(deps)
     }
 
-    /// Waits for an in-flight background dependency install on `worktree_id` up to `timeout`.
+    /// Waits for an in-flight dependency install (background or synchronous) on `worktree_id`
+    /// up to `timeout`.
     pub fn wait_for_pending_deps_install(
         &self,
         worktree_id: &str,
@@ -1237,7 +1273,7 @@ impl Workspace {
         let deadline = Instant::now() + timeout;
         let (lock, cv) = &*self.deps_done;
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        while self.running_deps_installs().contains_key(worktree_id) {
+        while self.is_deps_install_running(worktree_id) {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };

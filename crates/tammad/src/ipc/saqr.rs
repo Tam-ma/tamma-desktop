@@ -283,7 +283,12 @@ impl StoreExecutor {
                 Ok(quota)
             }
             "diff.read" => tokio::runtime::Handle::current()
-                .block_on(super::workspace::dispatch(&state, "worktree.diff", Some(p)))
+                .block_on(super::workspace::dispatch(
+                    &state,
+                    "",
+                    "worktree.diff",
+                    Some(p),
+                ))
                 .map_err(|e| failed(e.message)),
             "thread.list" | "thread.read" | "orc.steer" | "orc.stop" | "orc.prompt"
                 if c.method != "orc.prompt" || p.get("thread_id").is_some() =>
