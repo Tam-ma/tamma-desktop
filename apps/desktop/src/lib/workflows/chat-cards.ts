@@ -14,7 +14,8 @@ export type ChatCardRef =
   | { card: "devrun"; runId: string }
   | { card: "approval"; turnId: string; requestId: string }
   | { card: "caller_info"; noticeId: string }
-  | { card: "git_programs"; projectId: string };
+  | { card: "git_programs"; projectId: string }
+  | { card: "claude_extensions"; projectId: string };
 
 /** A live card as a row of the main chat. */
 export type ChatCardRow = ChatCardRef & {
@@ -63,6 +64,8 @@ export interface LiveCards {
   callerInfo: readonly NoticeLike[];
   /** The question a step stopped at (its fingerprint: another question is another card). */
   gitPrograms?: { projectId: string; fingerprint: string } | null;
+  /** Unapproved repository Claude MCP servers or plugins noticed during a turn. */
+  claudeExtensions?: { projectId: string; fingerprint: string } | null;
 }
 
 /**
@@ -115,6 +118,12 @@ export function chatCardRows(cards: LiveCards, now = Date.now()): ChatCardRow[] 
     const id = `card:git_programs:${projectId}:${fingerprint}`;
     const at = seen(id, now);
     rows.push({ kind: "chat_card", card: "git_programs", projectId, id, at, waitsSince: at });
+  }
+  if (cards.claudeExtensions) {
+    const { projectId, fingerprint } = cards.claudeExtensions;
+    const id = `card:claude_extensions:${projectId}:${fingerprint}`;
+    const at = seen(id, now);
+    rows.push({ kind: "chat_card", card: "claude_extensions", projectId, id, at, waitsSince: at });
   }
   return rows;
 }

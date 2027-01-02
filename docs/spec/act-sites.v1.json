@@ -4852,22 +4852,6 @@
     },
     {
       "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/mcp_config.rs",
-      "function": "write_with_internal_tamma_env",
-      "kind": "fs_write",
-      "site": "let mut opts = std::fs::OpenOptions::new();"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/mcp_config.rs",
-      "function": "write_with_internal_tamma_env",
-      "kind": "fs_write",
-      "site": "std::fs::create_dir_all(&dir).map_err(io)?;"
-    },
-    {
-      "count": 1,
       "events": [
         "(event via helper)"
       ],

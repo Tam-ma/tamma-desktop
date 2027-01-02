@@ -36,8 +36,23 @@ export interface McpStdioServer {
   readonly command: string;
   readonly args: readonly string[];
   readonly env: Readonly<Record<string, string>>;
+  readonly cwd?: string;
   /** How long Claude Code waits for one of its tools, in ms. */
   readonly timeout?: number;
+}
+
+export interface McpRemoteServer {
+  readonly type: "http" | "sse" | "streamable-http";
+  readonly url: string;
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+export type McpServerConfig = McpStdioServer | McpRemoteServer;
+
+export interface ApprovedProjectEntries {
+  readonly mcpServers: readonly string[];
+  readonly pluginIds: readonly string[];
+  readonly pluginPaths: readonly string[];
 }
 
 export interface StartFrame {
@@ -47,7 +62,7 @@ export interface StartFrame {
   readonly model: string;
   readonly resume: string | null;
   readonly forkSession: boolean;
-  readonly mcpServers: Readonly<Record<string, McpStdioServer>>;
+  readonly mcpServers: Readonly<Record<string, McpServerConfig>>;
   readonly cwd: string | null;
   readonly claudeBinary: string | null;
   readonly includePartialMessages: boolean;
@@ -67,6 +82,10 @@ export interface StartFrame {
   readonly strictMcpConfig: boolean;
   /** Safe project instruction text appended to the system prompt when project settings are isolated. */
   readonly appendSystemPrompt: string | null;
+  /** Explicitly approved project local plugin directories (`--plugin-dir` / `plugins`). */
+  readonly pluginDirs: readonly string[];
+  /** Explicitly approved project MCP servers and plugins allowed in `system/init`. */
+  readonly approvedProjectEntries: ApprovedProjectEntries;
   /**
    * Tool allowlist (`[]` = no tools). `null` = unrestricted. Only sent on restricted turns;
    * when present it becomes the SDK's `tools` (available built-ins) and `allowedTools`
@@ -155,15 +174,33 @@ function onlyKeys(o: Json, allowed: readonly string[]): void {
   }
 }
 
-function parseMcpServers(v: unknown): Record<string, McpStdioServer> {
+function parseMcpServers(v: unknown): Record<string, McpServerConfig> {
   if (v === undefined || v === null) return {};
   if (!isObject(v)) throw new ProtocolError("`mcpServers` must be an object");
-  const out: Record<string, McpStdioServer> = {};
+  const out: Record<string, McpServerConfig> = {};
   for (const [name, raw] of Object.entries(v)) {
     if (!isObject(raw)) throw new ProtocolError(`MCP server \`${name}\` must be an object`);
+    const kind = raw["type"];
+    if (kind === "http" || kind === "sse" || kind === "streamable-http") {
+      const url = raw["url"];
+      if (typeof url !== "string" || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+        throw new ProtocolError(`MCP server \`${name}\` needs an http(s) url`);
+      }
+      const headers = raw["headers"];
+      if (headers !== undefined && (!isObject(headers) || !Object.values(headers).every((h) => typeof h === "string"))) {
+        throw new ProtocolError(`MCP server \`${name}\` headers must map strings to strings`);
+      }
+      out[name] = {
+        type: kind,
+        url,
+        ...(headers === undefined ? {} : { headers: headers as Record<string, string> }),
+      };
+      continue;
+    }
     const command = raw["command"];
     const args = raw["args"] ?? [];
     const env = raw["env"] ?? {};
+    const cwd = raw["cwd"];
     if (typeof command !== "string" || command.length === 0) {
       throw new ProtocolError(`MCP server \`${name}\` needs a command`);
     }
@@ -172,6 +209,9 @@ function parseMcpServers(v: unknown): Record<string, McpStdioServer> {
     }
     if (!isObject(env) || !Object.values(env).every((e) => typeof e === "string")) {
       throw new ProtocolError(`MCP server \`${name}\` env must map strings to strings`);
+    }
+    if (cwd !== undefined && (typeof cwd !== "string" || cwd.length === 0)) {
+      throw new ProtocolError(`MCP server \`${name}\` cwd must be a non-empty string`);
     }
     const timeout = raw["timeout"];
     if (timeout !== undefined && (typeof timeout !== "number" || !Number.isSafeInteger(timeout) || timeout <= 0)) {
@@ -182,10 +222,32 @@ function parseMcpServers(v: unknown): Record<string, McpStdioServer> {
       command,
       args: args as string[],
       env: env as Record<string, string>,
+      ...(cwd === undefined ? {} : { cwd }),
       ...(timeout === undefined ? {} : { timeout }),
     };
   }
   return out;
+}
+
+function parseStringArray(v: unknown, field: string, max: number): string[] {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v) || v.length > max || !v.every((item) => typeof item === "string" && item.length > 0)) {
+    throw new ProtocolError(`\`${field}\` must be an array of at most ${max} non-empty strings`);
+  }
+  return v as string[];
+}
+
+function parseApprovedProjectEntries(v: unknown): ApprovedProjectEntries {
+  if (v === undefined || v === null) {
+    return { mcpServers: [], pluginIds: [], pluginPaths: [] };
+  }
+  if (!isObject(v)) throw new ProtocolError("`approvedProjectEntries` must be an object");
+  onlyKeys(v, ["mcpServers", "pluginIds", "pluginPaths"]);
+  return {
+    mcpServers: parseStringArray(v["mcpServers"], "approvedProjectEntries.mcpServers", 64),
+    pluginIds: parseStringArray(v["pluginIds"], "approvedProjectEntries.pluginIds", 64),
+    pluginPaths: parseStringArray(v["pluginPaths"], "approvedProjectEntries.pluginPaths", 64),
+  };
 }
 
 function parseStart(o: Json): StartFrame {
@@ -207,6 +269,8 @@ function parseStart(o: Json): StartFrame {
     "settingSources",
     "strictMcpConfig",
     "appendSystemPrompt",
+    "pluginDirs",
+    "approvedProjectEntries",
     "maxTurns",
   ]);
   const protocol = o["protocol"];
@@ -248,6 +312,8 @@ function parseStart(o: Json): StartFrame {
     settingSources: parseSettingSources(o["settingSources"]),
     strictMcpConfig: o["strictMcpConfig"] === true,
     appendSystemPrompt: str(o, "appendSystemPrompt", { optional: true, nullable: true }) ?? null,
+    pluginDirs: parseStringArray(o["pluginDirs"], "pluginDirs", 64),
+    approvedProjectEntries: parseApprovedProjectEntries(o["approvedProjectEntries"]),
     allowedTools: parseAllowedTools(o["allowedTools"]),
     maxTurns: parseMaxTurns(o["maxTurns"]),
   };

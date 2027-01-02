@@ -163,8 +163,22 @@ fn a_changed_file_keeps_its_content(root: &Path, install: &[&str]) {
         .join(&id);
     assert!(std::fs::read(stored).unwrap() == second, "it is stored");
     assert_eq!(git(&copy, &["status", "--porcelain"]), "");
-    let next = working_copy("two", &commit);
-    assert!(read(&next) == second, "the next working copy holds it too");
+
+    // Staging explicit paths through `stage_paths` (the commit tool's path) works with both
+    // global and repo-local standard Git LFS settings too.
+    let third = content(19, 80_003);
+    std::fs::write(copy.join("asset.bin"), &third).unwrap();
+    tamma_git::nested::stage_paths(&tamma, &copy, None, &["asset.bin".to_owned()]).unwrap();
+    let Ran::Done(commit3) = commit_index(&tamma, &copy, "three", off).unwrap() else {
+        panic!("the path-staged commit failed");
+    };
+    let blob3 = format!("{commit3}:asset.bin");
+    assert_eq!(
+        String::from_utf8(git_raw(&repo, &["cat-file", "blob", &blob3])).unwrap(),
+        pointer(&third)
+    );
+    let next = working_copy("two", &commit3);
+    assert!(read(&next) == third, "the next working copy holds it too");
 
     let standing = tamma.programs_standing(&copy).unwrap();
     assert_eq!(standing.state, State::None);

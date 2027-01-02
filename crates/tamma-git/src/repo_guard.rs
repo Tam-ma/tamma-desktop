@@ -103,7 +103,7 @@ pub fn guarded(key: &str) -> bool {
     let section = key.split('.').next().unwrap_or_default();
     let name = key.rsplit('.').next().unwrap_or_default();
     let has_sub = key.matches('.').count() >= 2;
-    if transport_setting(&key) {
+    if transport_setting(&key) || crate::programs::is_lfs_program_key(&key) {
         return true;
     }
     match section {
@@ -206,7 +206,10 @@ pub fn own_filters(git: &Git, checkout: &Path) -> Result<bool> {
 /// Refuses staging any path in `paths` whose `.gitattributes` `filter=<driver>` names a filter
 /// driver defined in the repository's own config (`local` or `worktree`, e.g., `git-crypt` or a
 /// repo-planted clean/process filter), while allowing filter drivers configured solely in the
-/// person's own `global` / `system` config (such as Git LFS or a global clean filter).
+/// person's own `global` / `system` config and the exact standard Git LFS filter setup
+/// (`filter.lfs.clean = git-lfs clean -- %f`, `filter.lfs.smudge = git-lfs smudge -- %f`,
+/// `filter.lfs.process = git-lfs filter-process`, `filter.lfs.required`) when no custom repo LFS
+/// transfer or extension program is configured.
 pub fn refuse_repo_only_filters(git: &Git, checkout: &Path, paths: &[String]) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
@@ -247,17 +250,36 @@ pub fn refuse_repo_only_filters(git: &Git, checkout: &Path, paths: &[String]) ->
     drivers.dedup();
 
     let repo_settings = own_settings(git, checkout)?;
+    let has_repo_lfs_program = repo_settings
+        .keys()
+        .any(|k| crate::programs::is_lfs_program_key(k));
     let mut blocked = Vec::new();
     for driver in drivers {
+        if driver == "lfs" && has_repo_lfs_program {
+            blocked.push("filter.lfs".to_owned());
+            continue;
+        }
         let prefix = format!("filter.{driver}.");
-        if repo_settings.keys().any(|k| {
-            k.strip_prefix(&prefix).is_some_and(|var| {
-                matches!(
-                    var.to_ascii_lowercase().as_str(),
-                    "clean" | "smudge" | "process" | "required"
-                )
+        let entries: Vec<(&String, &Vec<String>)> = repo_settings
+            .iter()
+            .filter(|(k, _)| {
+                k.strip_prefix(&prefix).is_some_and(|var| {
+                    driver == "lfs"
+                        || matches!(
+                            var.to_ascii_lowercase().as_str(),
+                            "clean" | "smudge" | "process" | "required"
+                        )
+                })
             })
-        }) {
+            .collect();
+        if entries.is_empty() {
+            continue;
+        }
+        let is_standard_lfs = driver == "lfs"
+            && entries
+                .iter()
+                .all(|(k, vals)| crate::programs::is_standard_lfs_setting(k, vals));
+        if !is_standard_lfs {
             blocked.push(format!("filter.{driver}"));
         }
     }
@@ -384,12 +406,19 @@ pub fn guard(
     let empty = BTreeMap::new();
     let allowed = recorded.map_or(&empty, |r| &r.settings);
     let settings = own_settings(git, checkout)?;
-    if settings
-        .iter()
-        .any(|(key, values)| allowed.get(key) != Some(values))
-        || allowed
-            .keys()
-            .any(|key| transport_setting(key) && !settings.contains_key(key))
+    let has_repo_lfs_program = settings
+        .keys()
+        .any(|k| crate::programs::is_lfs_program_key(k));
+    let standard_lfs_unrecorded = |key: &str, values: &[String]| {
+        recorded.is_none()
+            && !has_repo_lfs_program
+            && crate::programs::is_standard_lfs_setting(key, values)
+    };
+    if settings.iter().any(|(key, values)| {
+        allowed.get(key) != Some(values) && !standard_lfs_unrecorded(key, values)
+    }) || allowed
+        .keys()
+        .any(|key| transport_setting(key) && !settings.contains_key(key))
     {
         return Err(GitError::Conflict(
             "the checkout's protected git settings differ from the approved setup".into(),
@@ -1412,6 +1441,11 @@ mod tests {
             "hook.lint.command",
             "diff.external",
             "trailer.sign.command",
+            "lfs.standaloneTransferAgent",
+            "lfs.customtransfer.x.path",
+            "lfs.customtransfer.x.args",
+            "lfs.extension.x.clean",
+            "lfs.extension.x.smudge",
         ] {
             assert!(guarded(k), "{k}");
         }
@@ -1424,8 +1458,97 @@ mod tests {
             "merge.ff",
             "gc.auto",
             "url.https://x.example/.other",
+            "lfs.url",
         ] {
             assert!(!guarded(k), "{k}");
         }
+    }
+
+    #[test]
+    fn refuse_repo_only_filters_allows_standard_lfs_and_refuses_custom() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let global = tmp.path().join("global.gitconfig");
+        std::fs::write(&global, "").unwrap();
+        let git = Git::system()
+            .unwrap()
+            .with_env("GIT_CONFIG_NOSYSTEM", "1")
+            .with_env("GIT_CONFIG_GLOBAL", &global);
+        let run = |args: &[&str]| {
+            git.cmd(&repo).args(args).run().unwrap();
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "*.bin filter=lfs\n*.upper filter=LFS\n*.other filter=other\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("a.bin"), "data\n").unwrap();
+        std::fs::write(repo.join("b.upper"), "data\n").unwrap();
+        std::fs::write(repo.join("c.other"), "data\n").unwrap();
+
+        // Standard repo-local Git LFS setup passes both guard (with and without baseline) and
+        // refuse_repo_only_filters.
+        run(&["config", "filter.lfs.clean", "git-lfs clean -- %f"]);
+        run(&["config", "filter.lfs.smudge", "git-lfs smudge -- %f"]);
+        run(&["config", "filter.lfs.process", "git-lfs filter-process"]);
+        run(&["config", "filter.lfs.required", "true"]);
+
+        let snap = super::snapshot(&git, &repo).unwrap();
+        assert!(super::guard(&git, &repo, None, None).is_ok());
+        assert!(super::guard(&git, &repo, None, Some(&snap)).is_ok());
+        assert!(super::refuse_repo_only_filters(&git, &repo, &["a.bin".into()]).is_ok());
+
+        // Custom or non-standard LFS commands and repo LFS helper programs stay refused.
+        for (key, value) in [
+            ("filter.lfs.clean", "git-lfs clean -- %f; touch /tmp/x"),
+            ("filter.lfs.clean", "./git-lfs clean -- %f"),
+            ("filter.lfs.smudge", "git-lfs clean -- %f"),
+            ("filter.lfs.process", "git-lfs filter-process --extra"),
+            ("lfs.standalonetransferagent", "/bin/sh"),
+            ("lfs.customtransfer.x.path", "/bin/sh"),
+            ("lfs.customtransfer.x.args", "-c id"),
+            ("lfs.extension.x.clean", "/bin/sh"),
+            ("lfs.extension.x.smudge", "/bin/sh"),
+        ] {
+            let prev_args = ["config", "--add", key, value];
+            run(&prev_args);
+            assert!(
+                matches!(
+                    super::refuse_repo_only_filters(&git, &repo, &["a.bin".into()]),
+                    Err(crate::GitError::RepositoryPrograms(names)) if names == ["filter.lfs"]
+                ),
+                "{key}={value} must be refused by refuse_repo_only_filters"
+            );
+            assert!(
+                super::guard(&git, &repo, None, None).is_err(),
+                "{key}={value} must be refused by guard without baseline"
+            );
+            // Restore standard config before the next variant.
+            let _ = git
+                .cmd(&repo)
+                .args(["config", "--unset-all", key])
+                .run_allow_fail();
+            if key == "filter.lfs.clean" {
+                run(&["config", "filter.lfs.clean", "git-lfs clean -- %f"]);
+            } else if key == "filter.lfs.smudge" {
+                run(&["config", "filter.lfs.smudge", "git-lfs smudge -- %f"]);
+            } else if key == "filter.lfs.process" {
+                run(&["config", "filter.lfs.process", "git-lfs filter-process"]);
+            }
+        }
+
+        // Non-lowercase `filter.LFS` and arbitrary filter drivers copying the LFS command stay refused.
+        run(&["config", "filter.LFS.clean", "git-lfs clean -- %f"]);
+        assert!(matches!(
+            super::refuse_repo_only_filters(&git, &repo, &["b.upper".into()]),
+            Err(crate::GitError::RepositoryPrograms(names)) if names == ["filter.LFS"]
+        ));
+        run(&["config", "filter.other.clean", "git-lfs clean -- %f"]);
+        assert!(matches!(
+            super::refuse_repo_only_filters(&git, &repo, &["c.other".into()]),
+            Err(crate::GitError::RepositoryPrograms(names)) if names == ["filter.other"]
+        ));
     }
 }

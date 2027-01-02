@@ -612,6 +612,8 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
 
     // Before the first git command: what the person said about projects' own programs.
     tamma_git::program_answers::keep_in(root.path().join("git-programs"));
+    // Before the first Claude turn: per-project approvals for repository MCP servers and plugins.
+    tamma_providers::project_claude::keep_in(root.path().join("claude-project-approvals"));
     let workspace = open_workspace(&store, config.workspace.clone()).await;
     let shutdown = CancellationToken::new();
     #[cfg(target_os = "macos")]

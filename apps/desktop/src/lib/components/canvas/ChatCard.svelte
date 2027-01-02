@@ -13,6 +13,7 @@
   import CallerInfoCard from "./CallerInfoCard.svelte";
   import DevRunCard from "./DevRunCard.svelte";
   import GitPrograms from "../settings/GitPrograms.svelte";
+  import ProjectClaudeExtensions from "../settings/ProjectClaudeExtensions.svelte";
   import RequirementsCard from "./RequirementsCard.svelte";
 
   let { row }: { row: ChatCardRow } = $props();
@@ -49,5 +50,7 @@
     <CallerInfoCard {notice} />
   {:else if row.card === "git_programs"}
     <GitPrograms projectId={row.projectId} notice />
+  {:else if row.card === "claude_extensions"}
+    <ProjectClaudeExtensions projectId={row.projectId} notice />
   {/if}
 </div>

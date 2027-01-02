@@ -15,6 +15,7 @@
   import { modelChoices, type ModelChoice } from "../../config/settings-routing";
   import type { MessageKey } from "../../i18n/catalog.en";
   import GitPrograms from "./GitPrograms.svelte";
+  import ProjectClaudeExtensions from "./ProjectClaudeExtensions.svelte";
   import ProjectRepos from "./ProjectRepos.svelte";
   import RepoHygieneChanges from "./RepoHygieneChanges.svelte";
   import ProjectsRootSetting from "./ProjectsRootSetting.svelte";
@@ -334,6 +335,7 @@
                   onclick={() => void loadJev(project.id)} data-testid="project-jev-reasoning-retry-{project.id}">{i18n.t("project.jevReasoningRetryShort")}</button>
               {/if}
             </div>
+            <ProjectClaudeExtensions projectId={project.id} />
             {#if project.git !== false}
               <GitPrograms projectId={project.id} />
               {@const hook = hooks?.projects[project.id]}

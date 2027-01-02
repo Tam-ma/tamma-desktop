@@ -643,6 +643,44 @@ fn lfs_arguments(key: &str, value: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether `key` (as `git config --list` prints it) is a Git LFS setting that names a helper
+/// program (`lfs.standalonetransferagent`, `lfs.customtransfer.*.path|args`, or
+/// `lfs.extension.*.clean|smudge`).
+pub(crate) fn is_lfs_program_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let Some((section, rest)) = lower.split_once('.') else {
+        return false;
+    };
+    if section != "lfs" {
+        return false;
+    }
+    let (sub, name) = rest.rsplit_once('.').unwrap_or(("", rest));
+    match name {
+        "standalonetransferagent" => sub.is_empty(),
+        "path" | "args" => sub.starts_with("customtransfer."),
+        "clean" | "smudge" => sub.starts_with("extension."),
+        _ => false,
+    }
+}
+
+/// Whether a repository-scoped `filter.lfs.*` setting and every one of its values match the
+/// standard `git lfs install` setup (`git-lfs clean -- %f`, `git-lfs smudge -- %f`,
+/// `git-lfs filter-process`, or a boolean `filter.lfs.required`).
+pub(crate) fn is_standard_lfs_setting(key: &str, values: &[String]) -> bool {
+    if values.is_empty() {
+        return false;
+    }
+    if key == "filter.lfs.required" {
+        return values.iter().all(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "" | "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0"
+            )
+        });
+    }
+    values.iter().all(|v| lfs_arguments(key, v).is_some())
+}
+
 /// `program` for the shell git starts a filter with.
 fn quoted(program: &Path) -> Option<String> {
     let text = program.to_str()?.replace('\\', "/");

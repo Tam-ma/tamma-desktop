@@ -2250,6 +2250,142 @@ fn paths_refuses_repo_only_and_git_crypt_filters_without_running_them() {
     );
 }
 
+/// Standard Git LFS configured only in `.git/config` works in `git_commit_push` with `paths`,
+/// while any custom LFS command or repo LFS transfer/extension helper is still refused as
+/// `unsafe-config` and never runs.
+#[cfg(unix)]
+#[test]
+fn paths_allows_repo_local_standard_lfs_and_refuses_custom_lfs_commands() {
+    let has_lfs = std::process::Command::new("git")
+        .args(["lfs", "version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    // Custom LFS command must ALWAYS be refused (even without git-lfs installed).
+    {
+        let (h, repo) = Harness::new().with_git();
+        let markers = h.base.join("lfs-custom-markers");
+        std::fs::create_dir_all(&markers).unwrap();
+        std::fs::write(repo.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        git(&repo, &["add", ".gitattributes"]);
+        git(&repo, &["commit", "-q", "--no-verify", "-m", "attrs"]);
+        git(
+            &repo,
+            &[
+                "config",
+                "filter.lfs.clean",
+                &format!(
+                    "touch '{}/custom-clean'; git-lfs clean -- %f",
+                    markers.display()
+                ),
+            ],
+        );
+        git(
+            &repo,
+            &["config", "filter.lfs.smudge", "git-lfs smudge -- %f"],
+        );
+        git(
+            &repo,
+            &["config", "filter.lfs.process", "git-lfs filter-process"],
+        );
+        git(&repo, &["config", "filter.lfs.required", "true"]);
+        let base = baseline(&repo);
+        let wf = h.open();
+        dial(&wf, 100);
+        std::fs::write(repo.join("asset.bin"), "payload\n").unwrap();
+        let before = head(&repo);
+        let out = start_with(
+            &wf,
+            &repo,
+            "agent-commit",
+            false,
+            json!({"hook_baseline": base, "paths": ["asset.bin"]}),
+        );
+        assert_eq!(out["outcome"], "failed", "{out}");
+        assert_eq!(out["reason"], "unsafe-config", "{out}");
+        assert_eq!(head(&repo), before);
+        assert_eq!(std::fs::read_dir(&markers).unwrap().count(), 0);
+    }
+
+    // Standard LFS paired with a repo-local custom transfer agent must also be refused.
+    {
+        let (h, repo) = Harness::new().with_git();
+        std::fs::write(repo.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        git(&repo, &["add", ".gitattributes"]);
+        git(&repo, &["commit", "-q", "--no-verify", "-m", "attrs"]);
+        git(
+            &repo,
+            &["config", "filter.lfs.clean", "git-lfs clean -- %f"],
+        );
+        git(
+            &repo,
+            &["config", "filter.lfs.smudge", "git-lfs smudge -- %f"],
+        );
+        git(
+            &repo,
+            &["config", "filter.lfs.process", "git-lfs filter-process"],
+        );
+        git(&repo, &["config", "filter.lfs.required", "true"]);
+        git(
+            &repo,
+            &["config", "lfs.customtransfer.evil.path", "/bin/sh"],
+        );
+        let base = baseline(&repo);
+        let wf = h.open();
+        dial(&wf, 100);
+        std::fs::write(repo.join("asset.bin"), "payload\n").unwrap();
+        let before = head(&repo);
+        let out = start_with(
+            &wf,
+            &repo,
+            "agent-commit",
+            false,
+            json!({"hook_baseline": base, "paths": ["asset.bin"]}),
+        );
+        assert_eq!(out["outcome"], "failed", "{out}");
+        assert_eq!(out["reason"], "unsafe-config", "{out}");
+        assert_eq!(head(&repo), before);
+    }
+
+    if !has_lfs {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "git-lfs is not installed; this test must run in CI"
+        );
+        return;
+    }
+
+    // Standard repo-local Git LFS succeeds end-to-end through `git_commit_push` with `paths`.
+    let (h, repo) = Harness::new().with_git();
+    git(&repo, &["lfs", "install", "--local"]);
+    std::fs::write(
+        repo.join(".gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    git(&repo, &["add", ".gitattributes"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "lfs attrs"]);
+    let base = baseline(&repo);
+    let wf = h.open();
+    dial(&wf, 100);
+    std::fs::write(repo.join("asset.bin"), "lfs-binary-payload\n").unwrap();
+    let before = head(&repo);
+    let out = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({"hook_baseline": base, "paths": ["asset.bin"]}),
+    );
+    assert_eq!(out["outcome"], "committed", "{out}");
+    assert_ne!(head(&repo), before);
+    let blob = git(&repo, &["cat-file", "blob", "HEAD:asset.bin"]);
+    assert!(
+        blob.starts_with("version https://git-lfs.github.com/spec/v1\n"),
+        "expected LFS pointer blob, got: {blob}"
+    );
+}
+
 /// Platform- and timing-independent regression test for the Linux index-copy mtime bug:
 /// explicitly stamps `keep.txt`, `other.txt`, and `.git/index` to a fixed past second `t0`, then
 /// makes same-size edits stamped back to `t0` so copying the index with a newer mtime would hide
