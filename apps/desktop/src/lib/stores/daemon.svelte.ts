@@ -55,7 +55,7 @@ import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisi
 import { providerLabel } from "../usage/model";
 import { accountLabel, catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
 import type { DraftAttachment } from "../chat/pasted-attachments";
-import type { MessageAttachment } from "../ipc/types";
+import type { BlockedInstallReason, MessageAttachment } from "../ipc/types";
 import {
   AUTONOMY_MAX,
   AUTONOMY_MIN,
@@ -1762,14 +1762,14 @@ export class DaemonStore {
             const r = item as Record<string, unknown>;
             if (typeof r["host"] !== "string" || typeof r["port"] !== "number") return [];
             const reasonRaw = typeof r["reason"] === "string" ? r["reason"] : "host_not_allowed";
-            const reason =
+            const reason: BlockedInstallReason =
               reasonRaw === "port_not_allowed" ||
               reasonRaw === "plain_http_not_allowed" ||
               reasonRaw === "private_address" ||
               reasonRaw === "unallowable_address" ||
               reasonRaw === "tamma_port"
                 ? reasonRaw
-                : ("host_not_allowed" as const);
+                : "host_not_allowed";
             return [
               {
                 host: r["host"],
