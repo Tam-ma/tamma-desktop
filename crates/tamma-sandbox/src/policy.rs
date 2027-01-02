@@ -230,7 +230,7 @@ impl PolicyError {
 }
 
 /// The limits for one confined command. Built with [`Policy::builder`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Policy {
     purpose: Purpose,
     run_root: PathBuf,
@@ -246,6 +246,45 @@ pub struct Policy {
     deny_write: Vec<PathBuf>,
     network: Network,
     env: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for Policy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let auth = self
+            .network
+            .proxy
+            .as_ref()
+            .and_then(|p| p.auth.as_deref());
+        let redacted_env: Vec<(&str, String)> = self
+            .env
+            .iter()
+            .map(|(k, v)| {
+                let shown = match auth {
+                    Some(secret) if !secret.is_empty() && v.contains(secret) => {
+                        v.replace(secret, "<redacted>")
+                    }
+                    _ => v.clone(),
+                };
+                (k.as_str(), shown)
+            })
+            .collect();
+        f.debug_struct("Policy")
+            .field("purpose", &self.purpose)
+            .field("run_root", &self.run_root)
+            .field("scratch", &self.scratch)
+            .field("home", &self.home)
+            .field("state_root", &self.state_root)
+            .field("read_roots", &self.read_roots)
+            .field("read_links", &self.read_links)
+            .field("deny_read", &self.deny_read)
+            .field("write_files", &self.write_files)
+            .field("write_roots", &self.write_roots)
+            .field("read_only_run_root", &self.read_only_run_root)
+            .field("deny_write", &self.deny_write)
+            .field("network", &self.network)
+            .field("env", &redacted_env)
+            .finish()
+    }
 }
 
 impl Policy {
