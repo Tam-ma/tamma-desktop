@@ -947,7 +947,7 @@ impl Workflows {
             |tx| {
             let (digest, replay) = receipt_lookup(tx, "task.respond", &p.command_id, &normalized)?;
             if let Some(previous) = replay {
-                return Ok((previous, None, true));
+                return Ok((previous, None, true, false));
             }
             let task = get_task(tx, &p.task_id)?.ok_or_else(|| WorkflowError::not_found(format!("task {} not found", p.task_id)))?;
             if !desktop && !ANSWERABLE_WITHOUT_DESKTOP.contains(&task.kind.as_str()) {
@@ -975,7 +975,7 @@ impl Workflows {
             if task.kind == crate::test_command::KIND {
                 let response = crate::test_command::answer(self, tx, &task, &p, principal, &now)?;
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
-                return Ok((response, None, false));
+                return Ok((response, None, false, false));
             }
             // The project's repository confirmation question: Desktop-only, before coding starts.
             if task.kind == crate::repo_confirm::KIND {
@@ -985,7 +985,7 @@ impl Workflows {
                     *claimed_repo_waiters.borrow_mut() = Some((task.task_id.clone(), tokens));
                 }
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
-                return Ok((response, None, false));
+                return Ok((response, None, false, false));
             }
             // An open point in the requirements or a worktree dependency install is the person's
             // to settle: never an agent's, Tamma's or a schedule's.
@@ -1150,7 +1150,7 @@ impl Workflows {
                 let updated = get_task(tx, &task.task_id)?;
                 let response = json!({"task": updated, "resumed": true});
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
-                return Ok((response, Some(task.workflow_id), false));
+                return Ok((response, Some(task.workflow_id), false, false));
             }
             if p.response == TaskResponse::Escalate {
                 let decision = json!({
@@ -1193,6 +1193,13 @@ impl Workflows {
                 let (esc_bm, _) = open_bookmark(tx, &esc_gate, &esc_request, &orig_bm.response_schema, &now)?;
                 let mut esc_subject = match task.subject.clone() {
                     Value::Object(mut m) => {
+                        // A `user_escalation` card is never polled in-place by an active inline
+                        // waiter (the original driver exits cleanly on escalation): strip inline
+                        // markers so startup recovery keeps the escalation alive and answering
+                        // it resumes the workflow instead of assuming a live waiter exists. Keep
+                        // `computer_only` and all other subject fields intact.
+                        m.remove("inline_wait");
+                        m.remove("daemon_start_id");
                         m.insert("escalated_from".into(), json!(task.task_id));
                         Value::Object(m)
                     }
@@ -1273,7 +1280,7 @@ impl Workflows {
                     "resumed": false,
                 });
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
-                return Ok((response, None, false));
+                return Ok((response, None, false, false));
             }
             let mut decision = json!({
                 "decision": p.response.as_str(),
@@ -1340,8 +1347,9 @@ impl Workflows {
                     response["policy_generation"] = policy_result["policy_generation"].clone();
                 }
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
-                return Ok((response, None, false));
+                return Ok((response, None, false, false));
             }
+            let mut resumed_escalation = false;
             if let Some(bm) = bookmark {
                 if (task.kind == "action" || bm.gate == "user_escalation")
                     && !crate::is_agent_principal(principal)
@@ -1409,6 +1417,7 @@ impl Workflows {
                         params![task.workflow_id, now],
                     )?;
                     if moved == 1 {
+                        resumed_escalation = true;
                         if bm.subject_id == crate::done_gates::NOT_DONE && matches!(
                             p.response, TaskResponse::RequestRevision | TaskResponse::Accept
                         ) {
@@ -1482,7 +1491,7 @@ impl Workflows {
                 let updated = get_task(tx, &task.task_id)?;
                 let response = json!({"task": updated, "resumed": false});
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
-                return Ok((response, None, false));
+                return Ok((response, None, false, false));
             }
             if task.kind == crate::orc::peer::PEER_GATE {
                 let approved_peer = Workflows::record_peer_human_decision(
@@ -1498,12 +1507,12 @@ impl Workflows {
                     response["approved_peer"] = json!({"project_id": proj, "message_id": msg_id});
                 }
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
-                return Ok((response, None, false));
+                return Ok((response, None, false, false));
             }
             let updated = get_task(tx, &task.task_id)?;
             let response = json!({"task": updated, "resumed": true});
             receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
-            Ok((response, Some(task.workflow_id), false))
+            Ok((response, Some(task.workflow_id), false, resumed_escalation))
             },
             || {
                 if let Some((tid, tokens)) = claimed_repo_waiters.borrow_mut().take() {
@@ -1511,7 +1520,7 @@ impl Workflows {
                 }
             },
         )?;
-        let (mut response, workflow, replayed) = outcome;
+        let (mut response, workflow, replayed, resumed_escalation) = outcome;
         if replayed {
             response["replayed"] = json!(true);
             return Ok(response);
@@ -1540,6 +1549,7 @@ impl Workflows {
                 // that drive here would deadlock a client trying to answer the next inline card.
                 let inline_wait = response["task"]["subject"]["inline_wait"] == true;
                 let cloud_action = !inline_wait
+                    && !resumed_escalation
                     && response["task"]["kind"] == "action"
                     && self.read(|db| {
                         let row = crate::engine::load_workflow(db, &wf)?;
@@ -1549,7 +1559,13 @@ impl Workflows {
                                 Some(crate::engine::StageDef::Cloud { .. })
                             ))
                     })?;
-                let status = if inline_wait {
+                let status = if resumed_escalation && self.has_kicker() {
+                    // Answering a `user_escalation` transitions the workflow back to `running`
+                    // with no active driver waiting on it; resume explicitly in the background so
+                    // it progresses without blocking this RPC on any subsequent inline card.
+                    self.kick(&wf);
+                    "running".into()
+                } else if inline_wait {
                     self.read(|db| crate::engine::load_workflow(db, &wf))
                         .map(|row| row.status)
                         .unwrap_or_else(|_| "running".into())

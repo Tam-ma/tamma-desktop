@@ -6260,6 +6260,9 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 if code == "BRAIN.UNKNOWN_INSTANCE" {
                     return Ok("expired".to_owned());
                 }
+                if status == "interrupted" && code == "BRAIN.STOPPING" {
+                    return Ok("interrupted".to_owned());
+                }
                 return Err(workflow_error_code(code));
             }
         }
