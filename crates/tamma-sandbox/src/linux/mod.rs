@@ -575,9 +575,7 @@ impl Plan {
         if probe_in_writable {
             // When the run folder itself holds the running dev probe binary, re-bind the binary
             // read-only on top of the writable run folder (its parents are pinned above).
-            if !probe_in_writable {
-                add(&[s("--ro-bind"), probe, probe]);
-            }
+            add(&[s("--ro-bind"), probe, probe]);
         }
         add(&[s("--remount-ro"), s("/"), s("--")]);
         Ok(a)

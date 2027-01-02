@@ -1424,6 +1424,53 @@ fn run_folder_holding_probe_keeps_probe_read_only_and_pins_parents() {
     );
 }
 
+/// If `.git` is a symlink to a worktree-style `.git` file, its `gitdir:` and `commondir` targets
+/// inside a writable folder must still stay read-only under Seatbelt.
+#[test]
+fn symlinked_dot_git_to_worktree_file_keeps_gitdir_read_only() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let ws = f.outside.join("ws");
+    let main_repo = ws.join("repos/main");
+    let main_git = main_repo.join(".git");
+    let wt_git = main_git.join("worktrees/wt1");
+    std::fs::create_dir_all(main_git.join("hooks")).unwrap();
+    std::fs::create_dir_all(&wt_git).unwrap();
+    std::fs::write(main_git.join("config"), "[core]\n").unwrap();
+    std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+
+    let gitfile = ws.join("gitfile");
+    std::fs::write(&gitfile, format!("gitdir: {}\n", wt_git.display())).unwrap();
+    std::os::unix::fs::symlink(&gitfile, f.run.join(".git")).unwrap();
+
+    let p = policy(&f).write_roots(vec![ws]).build().unwrap();
+    for (desc, cmd_str) in [
+        (
+            "write linked gitfile",
+            format!("echo pwn > '{}'", gitfile.display()),
+        ),
+        (
+            "write shared hook",
+            format!("echo pwn > '{}/hooks/pre-commit'", main_git.display()),
+        ),
+        (
+            "write shared config",
+            format!("echo pwn > '{}/config'", main_git.display()),
+        ),
+    ] {
+        let (code, out, err) = sh(&sb, &p, &cmd_str);
+        assert_ne!(
+            code, 0,
+            "{desc} unexpectedly succeeded: out={out} err={err}"
+        );
+    }
+    assert!(!main_git.join("hooks/pre-commit").exists());
+    assert_eq!(
+        std::fs::read_to_string(main_git.join("config")).unwrap(),
+        "[core]\n"
+    );
+}
+
 /// Reading-only steps (`read_only_run_root`): reading the project and writing `TMPDIR` work;
 /// writing to the project folder is denied by Seatbelt.
 #[test]

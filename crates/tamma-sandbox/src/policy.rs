@@ -695,38 +695,39 @@ fn git_deny_write(
     };
     if let Ok(real) = std::fs::canonicalize(&dot_git) {
         if real != dot_git && inside(&real) {
-            out.push(real);
+            out.push(real.clone());
         }
-    }
-    // A worktree's `.git` file: `gitdir: <path>`. Regular files only; never follows links or
-    // blocks on a FIFO.
-    if let Some(dir) = read_small_line(&dot_git)
-        .as_deref()
-        .and_then(|l| l.strip_prefix("gitdir:"))
-        .map(str::trim)
-    {
-        let dir = Path::new(dir);
-        let dir = if dir.is_absolute() {
-            dir.to_path_buf()
-        } else {
-            run_root.join(dir)
-        };
-        if let Some(r) = crate::defaults::resolve(&dir) {
-            if inside(&r) {
-                out.push(r.clone());
-            }
-            // Also protect the shared Git directory (`commondir`) if it lives inside any
-            // writable folder: that is where worktree hooks and shared config live.
-            if let Some(common_raw) = read_small_line(&r.join("commondir")) {
-                let common = Path::new(&common_raw);
-                let common = if common.is_absolute() {
-                    common.to_path_buf()
-                } else {
-                    r.join(common)
-                };
-                if let Some(c) = crate::defaults::resolve(&common) {
-                    if inside(&c) {
-                        out.push(c);
+        // A worktree's `.git` file: `gitdir: <path>`. Read the resolved `real` path (so a `.git`
+        // symlink to a regular worktree file still protects its `gitdir:`/`commondir` on macOS);
+        // `read_small_line` enforces regular files only, 4 KiB cap, and non-blocking open.
+        if let Some(dir) = read_small_line(&real)
+            .as_deref()
+            .and_then(|l| l.strip_prefix("gitdir:"))
+            .map(str::trim)
+        {
+            let dir = Path::new(dir);
+            let dir = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                run_root.join(dir)
+            };
+            if let Some(r) = crate::defaults::resolve(&dir) {
+                if inside(&r) {
+                    out.push(r.clone());
+                }
+                // Also protect the shared Git directory (`commondir`) if it lives inside any
+                // writable folder: that is where worktree hooks and shared config live.
+                if let Some(common_raw) = read_small_line(&r.join("commondir")) {
+                    let common = Path::new(&common_raw);
+                    let common = if common.is_absolute() {
+                        common.to_path_buf()
+                    } else {
+                        r.join(common)
+                    };
+                    if let Some(c) = crate::defaults::resolve(&common) {
+                        if inside(&c) {
+                            out.push(c);
+                        }
                     }
                 }
             }
@@ -1162,5 +1163,105 @@ mod tests {
             "inactive write root's shared .git must not enter deny_write: {:?}",
             policy.deny_write()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dot_git_to_worktree_file_protects_gitdir_and_commondir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        let home = root.join("home");
+        let state = home.join(".tamma");
+        let run = state.join("worktrees/wt-link");
+        let scratch = state.join("scratch/wt-link");
+        let ws = root.join("workspace");
+        let main_git = ws.join("repos/main/.git");
+        let wt_git = main_git.join("worktrees/wt-link");
+        for d in [&run, &scratch, &wt_git] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(wt_git.join("commondir"), "../..\n").expect("commondir");
+
+        // Case 1: `.git` is a symlink to a regular worktree file inside the write root.
+        let linked_file = ws.join("linked-gitfile");
+        std::fs::write(&linked_file, format!("gitdir: {}\n", wt_git.display())).expect("gitfile");
+        std::os::unix::fs::symlink(&linked_file, run.join(".git")).expect("symlink");
+
+        let policy = Policy::builder(
+            Purpose::AgentCommand,
+            RunPaths {
+                run_root: run.clone(),
+                scratch: scratch.clone(),
+                home: home.clone(),
+                state_root: state.clone(),
+            },
+        )
+        .without_home_toolchains()
+        .write_roots(vec![ws.clone()])
+        .build()
+        .expect("policy");
+
+        assert!(
+            policy.deny_write().contains(&linked_file),
+            "resolved .git target inside write root must be denied: {:?}",
+            policy.deny_write()
+        );
+        assert!(
+            policy.deny_write().contains(&main_git),
+            "shared .git via symlinked worktree .git file must be denied: {:?}",
+            policy.deny_write()
+        );
+
+        // Case 2: `.git` is a symlink to a worktree file outside writable folders, whose `gitdir:`
+        // still lands inside the write root.
+        let outside_file = root.join("outside-gitfile");
+        std::fs::write(&outside_file, format!("gitdir: {}\n", wt_git.display())).expect("gitfile");
+        std::fs::remove_file(run.join(".git")).expect("rm link");
+        std::os::unix::fs::symlink(&outside_file, run.join(".git")).expect("symlink2");
+
+        let policy2 = Policy::builder(
+            Purpose::AgentCommand,
+            RunPaths {
+                run_root: run.clone(),
+                scratch: scratch.clone(),
+                home: home.clone(),
+                state_root: state.clone(),
+            },
+        )
+        .without_home_toolchains()
+        .write_roots(vec![ws.clone()])
+        .build()
+        .expect("policy2");
+
+        assert!(
+            policy2.deny_write().contains(&main_git),
+            "shared .git must still be denied when linked .git file lives outside write root: {:?}",
+            policy2.deny_write()
+        );
+
+        // Case 3: `.git` is a symlink to a FIFO: must not block.
+        let fifo = root.join("dotgit.fifo");
+        let status = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        std::fs::remove_file(run.join(".git")).expect("rm link2");
+        std::os::unix::fs::symlink(&fifo, run.join(".git")).expect("symlink fifo");
+
+        let policy3 = Policy::builder(
+            Purpose::AgentCommand,
+            RunPaths {
+                run_root: run.clone(),
+                scratch,
+                home,
+                state_root: state,
+            },
+        )
+        .without_home_toolchains()
+        .write_roots(vec![ws])
+        .build()
+        .expect("policy3");
+        assert_eq!(policy3.deny_write(), &[run.join(".git")]);
     }
 }
