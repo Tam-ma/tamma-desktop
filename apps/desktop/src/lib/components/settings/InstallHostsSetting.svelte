@@ -212,7 +212,11 @@
 
   {#if data.defaults.length > 0}
     <details class="mt-3 text-xs text-muted">
-      <summary class="cursor-pointer select-none text-2xs font-medium text-fg">
+      <summary
+        class="cursor-pointer select-none text-2xs font-medium text-fg"
+        aria-label={i18n.t("installHosts.defaultsSummary", { count: data.defaults.length })}
+        data-testid="install-hosts-defaults-toggle"
+      >
         {i18n.t("installHosts.defaultsSummary", { count: data.defaults.length })}
       </summary>
       <ul class="mt-1.5 flex flex-wrap gap-1.5" dir="ltr">

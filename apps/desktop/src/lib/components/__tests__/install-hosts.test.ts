@@ -188,7 +188,7 @@ describe("package install hosts", () => {
       decision: { ...decision, status: "decided", lockedOption: "accept" },
     });
 
-    render(DecisionCard, { props: { decision } });
+    const view = render(DecisionCard, { props: { decision } });
     expect(screen.getByTestId("blocked-install-hosts-card")).toBeInTheDocument();
     expect(screen.getByTestId("blocked-install-hosts-warning")).toBeInTheDocument();
     expect(screen.getByTestId("blocked-install-decline")).toHaveTextContent("Skip the install");
@@ -210,6 +210,10 @@ describe("package install hosts", () => {
     await userEvent.click(checkboxes[0]!);
     expect(allowBtn.disabled).toBe(false);
 
+    // Rerendering with updated card text and the SAME site list must preserve the person's ticks.
+    await view.rerender({ decision: { ...decision, summary: "Updated blocked summary text" } });
+    expect((screen.getAllByTestId("blocked-install-host-toggle")[0] as HTMLInputElement).checked).toBe(true);
+
     // Primary button allows selected sites and retries inside the sandbox.
     await userEvent.click(allowBtn);
     await waitFor(() => expect(answer).toHaveBeenCalledTimes(1));
@@ -218,6 +222,24 @@ describe("package install hosts", () => {
         { host: "npm.corp.internal", port: 8443, scope: "project" },
       ],
     });
+
+    // Changing the blocked site list must reset selections back to unticked.
+    await view.rerender({
+      decision: {
+        ...decision,
+        blockedInstallHosts: [
+          ...(decision.blockedInstallHosts ?? []),
+          {
+            host: "pypi.corp.internal",
+            port: 443,
+            reason: "host_not_allowed",
+            canAllow: true,
+          },
+        ],
+      },
+    });
+    const afterSiteChange = screen.getAllByTestId("blocked-install-host-toggle") as HTMLInputElement[];
+    expect(afterSiteChange.every((cb) => !cb.checked)).toBe(true);
 
     // Secondary button routes to the unconfined confirmation card.
     answer.mockClear();

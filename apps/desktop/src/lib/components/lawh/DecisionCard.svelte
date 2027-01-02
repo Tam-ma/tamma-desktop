@@ -15,6 +15,7 @@
   the pending-decision badge.
 -->
 <script lang="ts">
+  import { untrack } from "svelte";
   import { plainText } from "../../text-entry";
   import { DropdownMenu } from "bits-ui";
   import { announcer } from "../../a11y/announcer.svelte";
@@ -249,12 +250,23 @@
 
   // Inbox refreshes replace the object. Only a different decision or revision needs fresh consent.
   const decisionVersion = $derived(`${decision.id}:${decision.taskRevision ?? decision.revision}`);
+  const blockedInstallSitesKey = $derived(
+    `${decision.id}:${decision.taskRevision ?? decision.revision}:${blockedInstallHosts
+      .map((h) => `${h.host}:${h.port}:${h.reason}:${h.canAllow ? 1 : 0}`)
+      .join(",")}`,
+  );
+  const blockedInstallDefaultScope = $derived<InstallHostScope>(
+    decision.blockedInstallDefaultScope ?? "project",
+  );
   $effect(() => {
     void decisionVersion;
     ack = false;
     overrideNote = "";
+    blockedHostScope = untrack(() => blockedInstallDefaultScope);
+  });
+  $effect(() => {
+    void blockedInstallSitesKey;
     blockedHostSelected = {};
-    blockedHostScope = decision.blockedInstallDefaultScope ?? "project";
   });
 
   let lastClarificationFetchId: string | null = null;
@@ -884,7 +896,7 @@
         {#if isBlockedInstallHosts}
           <div class="mb-2.5 flex flex-col gap-2" data-testid="blocked-install-hosts-card">
             <ul class="divide-y divide-line rounded-lg border border-line bg-surface-2/60 px-3">
-              {#each blockedInstallHosts as entry (blockedHostKey(entry))}
+              {#each blockedInstallHosts as entry (`${entry.host}:${entry.port}`)}
                 {@const key = blockedHostKey(entry)}
                 {@const checked = isBlockedHostChecked(entry)}
                 <li class="py-2" data-testid="blocked-install-host-row">
