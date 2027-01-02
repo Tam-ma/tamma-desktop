@@ -61,6 +61,12 @@ export interface StartFrame {
   /** Claude Code settings (JSON) on top of the person's own: every tool asks. With them
    * the prompt waits for `proceed`. */
   readonly settings: string | null;
+  /** Explicit settings sources (`["user"]` isolates project/local settings and `.mcp.json`). */
+  readonly settingSources: readonly string[] | null;
+  /** Ignore MCP servers outside `mcpServers` even on unrestricted turns. */
+  readonly strictMcpConfig: boolean;
+  /** Safe project instruction text appended to the system prompt when project settings are isolated. */
+  readonly appendSystemPrompt: string | null;
   /**
    * Tool allowlist (`[]` = no tools). `null` = unrestricted. Only sent on restricted turns;
    * when present it becomes the SDK's `tools` (available built-ins) and `allowedTools`
@@ -198,6 +204,9 @@ function parseStart(o: Json): StartFrame {
     "requireToolApproval",
     "ownSettingsOnly",
     "settings",
+    "settingSources",
+    "strictMcpConfig",
+    "appendSystemPrompt",
     "maxTurns",
   ]);
   const protocol = o["protocol"];
@@ -209,6 +218,9 @@ function parseStart(o: Json): StartFrame {
   }
   if (o["ownSettingsOnly"] !== undefined && o["ownSettingsOnly"] !== true) {
     throw new ProtocolError("ownSettingsOnly must be true when supplied");
+  }
+  if (o["strictMcpConfig"] !== undefined && o["strictMcpConfig"] !== true) {
+    throw new ProtocolError("strictMcpConfig must be true when supplied");
   }
   const forkSession = o["forkSession"] ?? false;
   const partial = o["includePartialMessages"] ?? true;
@@ -233,9 +245,27 @@ function parseStart(o: Json): StartFrame {
     requireToolApproval: o["requireToolApproval"] === true,
     ownSettingsOnly: o["ownSettingsOnly"] === true,
     settings: str(o, "settings", { optional: true, nullable: true }) ?? null,
+    settingSources: parseSettingSources(o["settingSources"]),
+    strictMcpConfig: o["strictMcpConfig"] === true,
+    appendSystemPrompt: str(o, "appendSystemPrompt", { optional: true, nullable: true }) ?? null,
     allowedTools: parseAllowedTools(o["allowedTools"]),
     maxTurns: parseMaxTurns(o["maxTurns"]),
   };
+}
+
+const VALID_SETTING_SOURCES = new Set(["user", "project", "local"]);
+
+function parseSettingSources(v: unknown): string[] | null {
+  if (v === undefined || v === null) return null;
+  if (!Array.isArray(v) || v.length > 3) {
+    throw new ProtocolError("`settingSources` must be an array of at most 3 source names");
+  }
+  for (const s of v) {
+    if (typeof s !== "string" || !VALID_SETTING_SOURCES.has(s)) {
+      throw new ProtocolError("`settingSources` entries must be `user`, `project`, or `local`");
+    }
+  }
+  return v as string[];
 }
 
 function parseAllowedTools(v: unknown): string[] | null {

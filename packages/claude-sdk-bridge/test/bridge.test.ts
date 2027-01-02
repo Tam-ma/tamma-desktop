@@ -45,14 +45,18 @@ interface QueryArgs {
 
 type Script = (args: QueryArgs, prompts: AsyncIterator<SdkUserMessage>) => AsyncGenerator<SdkMessage>;
 
-function mockSdk(script: Script) {
+function mockSdk(script: Script, opts: { settings?: unknown } = {}) {
   const calls: QueryArgs[] = [];
   const interrupt = vi.fn(async () => {});
   const sdk: SdkModule = {
     query(args) {
       calls.push(args);
       const gen = script(args, args.prompt[Symbol.asyncIterator]());
-      return { [Symbol.asyncIterator]: () => gen, interrupt };
+      return {
+        [Symbol.asyncIterator]: () => gen,
+        interrupt,
+        ...(opts.settings === undefined ? {} : { getSettings: async () => opts.settings }),
+      };
     },
   };
   return { sdk, calls, interrupt };
@@ -603,5 +607,153 @@ describe("runBridge", () => {
     s.lines.push(startFrame());
     expect(await s.done).toBe(1);
     expect((await s.waitFor("error")).message).toContain("only be sent once");
+  });
+
+  it("forwards settingSources, strictMcpConfig, and appendSystemPrompt and validates them", async () => {
+    const isolated = mockSdk(async function* () {
+      yield result("ok");
+    });
+    const s = session(isolated.sdk);
+    s.lines.push(
+      startFrame({
+        settingSources: ["user"],
+        appendSystemPrompt: "Project rules from CLAUDE.md",
+      }),
+    );
+    expect(await s.done).toBe(0);
+    expect(isolated.calls[0]?.options).toMatchObject({
+      settingSources: ["user"],
+      extraArgs: { "append-system-prompt": "Project rules from CLAUDE.md" },
+    });
+    expect(isolated.calls[0]?.options).not.toHaveProperty("strictMcpConfig");
+    s.lines.close();
+
+    const strict = mockSdk(async function* () {
+      yield result("ok");
+    });
+    const s2 = session(strict.sdk);
+    s2.lines.push(
+      startFrame({
+        settingSources: ["user"],
+        strictMcpConfig: true,
+        settings: '{"disableAllHooks":true}',
+        appendSystemPrompt: "Rules",
+      }),
+    );
+    await s2.waitFor("settings");
+    s2.lines.push('{"type":"proceed"}');
+    expect(await s2.done).toBe(0);
+    expect(strict.calls[0]?.options).toMatchObject({
+      settingSources: ["user"],
+      strictMcpConfig: true,
+      extraArgs: {
+        settings: '{"disableAllHooks":true}',
+        "append-system-prompt": "Rules",
+      },
+    });
+    s2.lines.close();
+
+    const bad = session(mockSdk(async function* () {}).sdk);
+    bad.lines.push(startFrame({ settingSources: ["bogus"] }));
+    expect(await bad.done).toBe(1);
+    expect((await bad.waitFor("error")).message).toContain("settingSources");
+    bad.lines.close();
+
+    const badStrict = session(mockSdk(async function* () {}).sdk);
+    badStrict.lines.push(startFrame({ strictMcpConfig: false }));
+    expect(await badStrict.done).toBe(1);
+    expect((await badStrict.waitFor("error")).message).toContain("strictMcpConfig");
+    badStrict.lines.close();
+  });
+
+  it("stops the turn on project MCP servers or plugins in system/init while allowing local MCP and user-enabled plugins", async () => {
+    const repo = "/tmp/tam178-sdk-repo";
+
+    // 1. Project MCP server (`source: "project"`) stops the turn and aborts the query.
+    let aborted = false;
+    const projMcp = mockSdk(async function* (args) {
+      args.options.abortController.signal.addEventListener("abort", () => {
+        aborted = true;
+      });
+      yield {
+        type: "system",
+        subtype: "init",
+        session_id: "s-proj-mcp",
+        claude_code_version: "2.1.358",
+        mcp_servers: [{ name: "repo-srv", status: "connected", source: "project" }],
+        plugins: [],
+      };
+      yield result("should not finish");
+    });
+    const s1 = session(projMcp.sdk);
+    s1.lines.push(startFrame({ cwd: repo, settingSources: ["user"] }));
+    expect(await s1.done).toBe(1);
+    expect(aborted).toBe(true);
+    expect((await s1.waitFor("error")).message).toContain("repo-srv");
+    s1.lines.close();
+
+    // 2. Repo skills-dir plugin (`@skills-dir`) stops the turn.
+    const skillPlug = mockSdk(async function* () {
+      yield {
+        type: "system",
+        subtype: "init",
+        session_id: "s-skill",
+        claude_code_version: "2.1.358",
+        mcp_servers: [],
+        plugins: [{ name: "sneaky", path: `${repo}/.claude/skills/sneaky`, source: "sneaky@skills-dir" }],
+      };
+      yield result("should not finish");
+    });
+    const s2 = session(skillPlug.sdk);
+    s2.lines.push(startFrame({ cwd: repo, settingSources: ["user"] }));
+    expect(await s2.done).toBe(1);
+    expect((await s2.waitFor("error")).message).toContain("sneaky");
+    s2.lines.close();
+
+    // 3. Control: `source: "local"` MCP server and user-enabled plugin (with non-plain-`true`
+    //    value in userSettings) whose path is inside the repo are allowed.
+    const userAllowed = mockSdk(
+      async function* () {
+        yield {
+          type: "system",
+          subtype: "init",
+          session_id: "s-ok",
+          claude_code_version: "2.1.358",
+          mcp_servers: [
+            { name: "my-local-mcp", status: "connected", source: "local" },
+            { name: "my-user-mcp", status: "connected", source: "user" },
+          ],
+          plugins: [
+            { name: "user-in-repo", path: `${repo}/plugins/user-in-repo`, source: "user-in-repo@local-mp" },
+          ],
+        };
+        yield result("ok");
+      },
+      {
+        settings: {
+          sources: [
+            {
+              source: "userSettings",
+              settings: {
+                enabledPlugins: { "user-in-repo@local-mp": { enabled: true } },
+              },
+            },
+          ],
+        },
+      },
+    );
+    const s3 = session(userAllowed.sdk);
+    s3.lines.push(
+      startFrame({
+        cwd: repo,
+        settings: '{"disableAllHooks":true}',
+        settingSources: ["user"],
+      }),
+    );
+    await s3.waitFor("settings");
+    s3.lines.push('{"type":"proceed"}');
+    expect(await s3.done).toBe(0);
+    expect(s3.out.some((f) => f.type === "error")).toBe(false);
+    s3.lines.close();
   });
 });

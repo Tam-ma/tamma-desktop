@@ -731,7 +731,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     server_state.decisions = Some(decisions.clone());
     let decisions: Arc<dyn tamma_decide::DecisionEngine> =
         config.decision_engine.clone().unwrap_or(decisions);
-    let sandbox = open_sandbox(&config).await;
+    let (sandbox, sandbox_unavailable) = open_sandbox(&config).await;
     server_state.sandbox = sandbox.clone();
     let health_notices = crate::provider_health::Notifier::start();
     server_state.providers = open_providers(
@@ -746,6 +746,9 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         // Nobody is there to accept an offered account switch: the chat falls back on its own.
         hub.set_unattended(server_state.unattended_origin);
         hub.set_sandbox(sandbox.clone());
+        if sandbox.is_none() {
+            hub.set_sandbox_unavailable(sandbox_unavailable);
+        }
     }
     server_state.native = open_native(&store, &config).await;
     server_state.workflows_use_accounts = !config.workflow_ports_injected;
@@ -1241,7 +1244,10 @@ fn spawn_linux_mount_point_cleanup(state_root: PathBuf) {
 /// `sandbox_verified` false.
 async fn open_sandbox(
     config: &DaemonConfig,
-) -> Option<Arc<tamma_providers::sandbox::CommandSandbox>> {
+) -> (
+    Option<Arc<tamma_providers::sandbox::CommandSandbox>>,
+    Option<tamma_providers::sandbox::NoSandboxReason>,
+) {
     // Folders turns that name none were given (`own_turn_folder`) and left when Tamma last
     // stopped mid-turn. Here, under the single-instance lock and before the hub opens, no turn
     // can hold one.
@@ -1249,9 +1255,14 @@ async fn open_sandbox(
     let _ =
         tokio::task::spawn_blocking(move || tamma_providers::hub::sweep_own_turn_folders(&root))
             .await;
+    let default_unavailable = if cfg!(unix) {
+        tamma_providers::sandbox::NoSandboxReason::StartupFailed
+    } else {
+        tamma_providers::sandbox::NoSandboxReason::UnsupportedOs
+    };
     let (Some(probe), Some(home)) = (config.sandbox_probe.clone(), config.sandbox_home.clone())
     else {
-        return None;
+        return (None, Some(default_unavailable));
     };
     let state_root = config.state_root.path().to_path_buf();
     let started = tokio::task::spawn_blocking(move || {
@@ -1268,18 +1279,26 @@ async fn open_sandbox(
                 backend = sb.kind().code(),
                 "command sandbox self-test passed"
             );
-            Some(Arc::new(sb))
+            (Some(Arc::new(sb)), None)
         }
         Ok(Err(err)) => {
+            let reason = if matches!(err, tamma_sandbox::Unavailable::UnsupportedOs) {
+                tamma_providers::sandbox::NoSandboxReason::UnsupportedOs
+            } else {
+                tamma_providers::sandbox::NoSandboxReason::StartupFailed
+            };
             tracing::warn!(
                 code = err.code(),
                 "command sandbox unavailable; running fail-closed"
             );
-            None
+            (None, Some(reason))
         }
         Err(_) => {
             tracing::warn!("command sandbox startup task failed; running fail-closed");
-            None
+            (
+                None,
+                Some(tamma_providers::sandbox::NoSandboxReason::StartupFailed),
+            )
         }
     }
 }

@@ -1450,4 +1450,98 @@ describe("review of #789 round 2: parity with open_questions in tamma-cli/src/ch
     // Bootstrap events are synthetic seeds and do not pollute the raw DCB log.
     expect(s.dcb.map((e) => e.seq)).toEqual(["5001"]);
   });
+
+  it("projects THREAD.NOTICE.RECORDED for no_sandbox and project_settings_left_out in English and Arabic", () => {
+    for (const locale of ["en", "ar"] as const) {
+      i18n.setLocale(locale);
+      const s = live();
+      const reasons = ["unsupported_os", "startup_failed", "tool_unsupported", "turn_setup_failed"] as const;
+      applyStoredEvents(
+        s,
+        [
+          ...reasons.map((reason, idx) =>
+            ev(
+              "THREAD.NOTICE.RECORDED",
+              {
+                threadId: "t-root",
+                projectId: "p1",
+                messageId: `ns-${reason}`,
+                kind: "no_sandbox",
+                reason,
+                asksBeforeActions: true,
+                text: "fallback",
+              },
+              String(10 + idx),
+            ),
+          ),
+          ev(
+            "THREAD.NOTICE.RECORDED",
+            {
+              threadId: "t-root",
+              projectId: "p1",
+              messageId: "ns-tool-no-approval",
+              kind: "no_sandbox",
+              reason: "tool_unsupported",
+              asksBeforeActions: false,
+              text: "fallback",
+            },
+            "19",
+          ),
+          ev(
+            "THREAD.NOTICE.RECORDED",
+            {
+              threadId: "t-root",
+              projectId: "p1",
+              messageId: "ps-1",
+              kind: "project_settings_left_out",
+              files: [".mcp.json", ".claude/settings.local.json"],
+              hasParentMcp: false,
+              hasLocalClaudeMcp: false,
+              hasClaudeMdImports: false,
+              text: "fallback",
+            },
+            "20",
+          ),
+          ev(
+            "THREAD.NOTICE.RECORDED",
+            {
+              threadId: "t-root",
+              projectId: "p1",
+              messageId: "ps-2",
+              kind: "project_settings_left_out",
+              files: ["a parent folder's .mcp.json"],
+              hasParentMcp: true,
+              hasLocalClaudeMcp: true,
+              hasClaudeMdImports: true,
+              text: "fallback",
+            },
+            "21",
+          ),
+        ],
+        false,
+        [],
+      );
+      const msgs = (s.threads["p1"] ?? []).filter((x) => x.kind === "message");
+      for (const reason of reasons) {
+        expect(msgs.find((m) => m.id === `ns-${reason}`)?.text).toBe(
+          i18n.t(`threadNotice.noSandbox.${reason}`),
+        );
+      }
+      expect(msgs.find((m) => m.id === "ns-tool-no-approval")?.text).toBe(
+        i18n.t("threadNotice.noSandbox.toolNoApproval"),
+      );
+      expect(msgs.find((m) => m.id === "ps-1")?.text).toBe(
+        i18n.t("threadNotice.projectSettingsLeftOut", { files: ".mcp.json, .claude/settings.local.json" }),
+      );
+      expect(msgs.find((m) => m.id === "ps-2")?.text).toBe(
+        [
+          i18n.t("threadNotice.projectSettingsLeftOut", { files: "a parent folder's .mcp.json" }),
+          i18n.t("threadNotice.projectSettingsLeftOut.parentMcp"),
+          i18n.t("threadNotice.projectSettingsLeftOut.localMcp"),
+          i18n.t("threadNotice.projectSettingsLeftOut.claudeMdImports"),
+        ].join(" "),
+      );
+    }
+    i18n.setLocale("en");
+  });
 });

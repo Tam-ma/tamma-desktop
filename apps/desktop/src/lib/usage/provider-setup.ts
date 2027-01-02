@@ -232,11 +232,26 @@ function approvalReason(value: unknown): ApprovalReason | null {
   return APPROVAL_REASONS.find((r) => r === value) ?? null;
 }
 
+const NO_SANDBOX_REASONS = [
+  "unsupported_os",
+  "startup_failed",
+  "tool_unsupported",
+  "turn_setup_failed",
+] as const;
+
+export type NoSandboxReason = (typeof NO_SANDBOX_REASONS)[number];
+
+function noSandboxReason(value: unknown): NoSandboxReason | null {
+  return NO_SANDBOX_REASONS.find((r) => r === value) ?? null;
+}
+
 export interface PendingApproval {
   /** The Orchestrator passed this agent's ask to the person: who asked and why. */
   routing?: ApprovalRouting;
   /** The guard that asked, when the card can name it in plain words. */
   reasonCode?: ApprovalReason;
+  /** Present on shell approvals from turns running without Tamma's command sandbox. */
+  noSandboxReason?: NoSandboxReason;
   hint?: { run: number; ask: number; refuse: number };
   /**
    * The request can be remembered for its project: `shape` is the value-free command shape
@@ -420,8 +435,9 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       const shape = s(obj(p["remember"])["shape"]).trim();
       const routing = approvalRouting(p["routing"]);
       const reasonCode = approvalReason(p["reason_code"]);
+      const noSandbox = noSandboxReason(p["no_sandbox_reason"]);
       const requestedAt = nOrNull(p["requested_at_ms"]);
-      return [{ ...(routing ? { routing } : {}), ...(reasonCode ? { reasonCode } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(shape ? { remember: { shape } } : {}), ...(p["elevated"] === true ? { elevated: true as const } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]), ...(requestedAt !== null ? { requestedAt } : {}) }];
+      return [{ ...(routing ? { routing } : {}), ...(reasonCode ? { reasonCode } : {}), ...(noSandbox ? { noSandboxReason: noSandbox } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(shape ? { remember: { shape } } : {}), ...(p["elevated"] === true ? { elevated: true as const } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]), ...(requestedAt !== null ? { requestedAt } : {}) }];
     }),
   };
 }

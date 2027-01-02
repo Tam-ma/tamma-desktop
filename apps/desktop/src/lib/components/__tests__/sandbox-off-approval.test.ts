@@ -58,6 +58,34 @@ describe("unhonoured sandbox-off approval card (TAM-96)", () => {
     expect(screen.getByText(i18n.t("approval.title", { tool: "Bash" }))).toBeInTheDocument();
     expect(screen.getByRole("button", { name: i18n.t("approval.allowOnce") })).toBeInTheDocument();
     expect(screen.queryByTestId("approval-sandbox-off")).toBeNull();
+    expect(screen.queryByTestId("approval-no-sandbox")).toBeNull();
     expect(screen.getByTestId("approval-card")).not.toHaveAttribute("data-approval-action");
+  });
+
+  it.each([
+    ["en", "unsupported_os"],
+    ["en", "startup_failed"],
+    ["en", "tool_unsupported"],
+    ["en", "turn_setup_failed"],
+    ["ar", "unsupported_os"],
+    ["ar", "startup_failed"],
+    ["ar", "tool_unsupported"],
+    ["ar", "turn_setup_failed"],
+  ] as const)("shows a plain no-sandbox line on shell approvals (%s, %s)", (locale, reason) => {
+    i18n.setLocale(locale);
+    const p = normalizeTurnPage({
+      turn_id: "t-nosb",
+      pending_approvals: [
+        {
+          request: { request_id: "r-sh", tool_name: "Bash", input: { command: "echo ok" } },
+          expires_at_ms: 120_000,
+          no_sandbox_reason: reason,
+        },
+      ],
+    });
+    render(ApprovalCard, { props: { approval: p.approvals[0]!, now: 0 } });
+    const line = screen.getByTestId("approval-no-sandbox");
+    expect(line).toHaveAttribute("data-no-sandbox-reason", reason);
+    expect(line).toHaveTextContent(i18n.t(`approval.noSandbox.${reason}`));
   });
 });

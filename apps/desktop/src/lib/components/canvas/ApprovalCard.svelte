@@ -206,6 +206,11 @@
         : i18n.t(routeLineKey(approval.routing, approval.elevated === true))}
     </p>
   {/if}
+  {#if approval.noSandboxReason}
+    <p class="mt-1 text-2xs text-warn" data-testid="approval-no-sandbox" data-no-sandbox-reason={approval.noSandboxReason}>
+      {i18n.t(`approval.noSandbox.${approval.noSandboxReason}`)}
+    </p>
+  {/if}
   {#if editPreview}
     <div class="mt-1.5 overflow-hidden rounded-md border border-line bg-bg" data-testid="approval-edit-preview">
       <div class="flex items-center gap-2 border-b border-line bg-surface px-2.5 py-1.5 text-[11px]">

@@ -310,7 +310,12 @@ public object DaemonProjections {
                 val m = el.asObj() ?: return@forEach
                 val mid = m.str("message_id") ?: return@forEach
                 val senderKind = m.str("sender_kind").orEmpty()
-                val role = if (senderKind in setOf("user", "human", "device")) Role.User else Role.Orc
+                val mode = m.str("mode").orEmpty()
+                val role = when {
+                    senderKind == "system" || mode == "notice" -> Role.System
+                    senderKind in setOf("user", "human", "device") -> Role.User
+                    else -> Role.Orc
+                }
                 val text = m.str("text")
                     ?: m.str("content")
                     ?: m.str("body")

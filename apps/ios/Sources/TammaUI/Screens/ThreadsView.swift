@@ -56,6 +56,17 @@ public struct ThreadDetailView: View {
                                 Text(m.text).padding(12)
                                     .background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
                                     .padding(.leading, 38).frame(maxWidth: .infinity, alignment: .trailing)
+                            } else if m.author == .system {
+                                if let issue = m.issue {
+                                    IssueNotice(issue: issue)
+                                } else {
+                                    Text(m.text)
+                                        .font(.footnote)
+                                        .foregroundStyle(.token(.textSecondary))
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .quietCard()
+                                }
                             } else {
                                 if let seconds = m.durationSeconds {
                                     DisclosureGroup {
