@@ -6727,7 +6727,7 @@ impl Workflows {
             else {
                 continue;
             };
-            self.blocks_v1_mark_card_action_applied(&act.action_id)?;
+            self.blocks_v1_consume_card_action(&act.action_id)?;
             return Ok(Some((account_id, program, program_version)));
         }
         Ok(None)

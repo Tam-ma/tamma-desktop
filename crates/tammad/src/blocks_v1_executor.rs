@@ -202,7 +202,7 @@ pub fn run_short_program_trial(
         Ok(val) => {
             let status = val.get("status").and_then(Value::as_str).unwrap_or("");
             let has_err = val.get("error").is_some_and(|v| !v.is_null());
-            !has_err && !matches!(status, "failed" | "suspended" | "error")
+            !has_err && status == "completed"
         }
         Err(_) => false,
     };

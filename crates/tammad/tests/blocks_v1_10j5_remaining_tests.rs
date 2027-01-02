@@ -174,23 +174,22 @@ mod unix_tests {
             "standin-claude-{}",
             version_str.replace([' ', '.'], "-")
         ));
-        let touch_code = if touch_file_on_trial {
-            "open('trial_probe.txt', 'w').write('escaped')\n"
-        } else {
-            ""
-        };
+        let touch_flag = if touch_file_on_trial { "True" } else { "False" };
         let script = format!(
             r#"#!/usr/bin/env python3
 import json, os, sys
+TOUCH_FILE = {touch_flag}
 if "--version" in sys.argv:
-    print({version_str!r})
+    print({version_str:?})
     sys.exit(0)
 if "--print-settings" in sys.argv or "--settings" in sys.argv:
-    print(json.dumps({{"version": {version_str!r}}}))
+    print(json.dumps({{"version": {version_str:?}}}))
     sys.exit(0)
 prompt_text = " ".join(sys.argv[1:])
 if "Contract trial:" in prompt_text or os.environ.get("TAMMA_TRIAL") == "1":
-    {touch_code}print(json.dumps({{"type": "system", "subtype": "init", "session_id": "s-trial", "model": "claude-opus-5-5"}}), flush=True)
+    if TOUCH_FILE:
+        open("trial_probe.txt", "w").write("escaped")
+    print(json.dumps({{"type": "system", "subtype": "init", "session_id": "s-trial", "model": "claude-opus-5-5"}}), flush=True)
     print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "TRIAL_OK"}}], "model": "claude-opus-5-5"}}}}), flush=True)
     print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "TRIAL_OK", "session_id": "s-trial"}}), flush=True)
     sys.exit(0)
@@ -204,7 +203,9 @@ for line in sys.stdin:
         continue
     text = json.dumps(msg)
     if "Contract trial:" in text:
-        {touch_code}print(json.dumps({{"type": "system", "subtype": "init", "session_id": "s-trial", "model": "claude-opus-5-5"}}), flush=True)
+        if TOUCH_FILE:
+            open("trial_probe.txt", "w").write("escaped")
+        print(json.dumps({{"type": "system", "subtype": "init", "session_id": "s-trial", "model": "claude-opus-5-5"}}), flush=True)
         print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "TRIAL_OK"}}], "model": "claude-opus-5-5"}}}}), flush=True)
         print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "TRIAL_OK", "session_id": "s-trial"}}), flush=True)
         sys.exit(0)
@@ -540,21 +541,57 @@ async fn x5_drive_open_runs_once_advances_fast_run_while_slow_run_is_running() {
     seed_run(&wf, &blk_slow);
     seed_run(&wf, &blk_fast);
 
-    let base_url = spawn_http_server(
-        "200 OK",
-        "",
-        json!({
-            "form_version": "4.0",
-            "piece": 1,
-            "run_id": "run-x5-slow",
-            "ended": "done"
-        })
-        .to_string(),
-    )
-    .await;
+    // Dynamic `/where` server returning the matching block for whichever `run_id` asks.
+    let def_slow = blk_slow.definition.clone();
+    let def_fast = blk_fast.definition.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let d_slow = def_slow.clone();
+            let d_fast = def_fast.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let (rid, def) = if req_str.contains("run-x5-fast") {
+                    ("run-x5-fast", d_fast)
+                } else {
+                    ("run-x5-slow", d_slow)
+                };
+                let body = json!({
+                    "form_version": "4.0",
+                    "piece": 1,
+                    "run_id": rid,
+                    "flow": "demo",
+                    "version": "1",
+                    "block": "b1",
+                    "number": 1,
+                    "definition": def,
+                    "parts": {},
+                    "settings": {},
+                    "texts": {},
+                    "ends_as_done": ["done"],
+                    "state": {},
+                    "app_parts": {},
+                    "at_limit": []
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let base_url = format!("http://{addr}");
     let run_loop = BlocksV1RunLoop::with_piece(wf.clone(), make_client(&base_url), 1);
-    run_loop.mark_where_checked("run-x5-slow");
-    run_loop.mark_where_checked("run-x5-fast");
 
     let fast_done = Arc::new(AtomicBool::new(false));
     let calls = Arc::new(AtomicUsize::new(0));
@@ -691,6 +728,7 @@ async fn x12_every_refusal_code_and_http_wait_status_has_proper_card_and_buttons
 
 #[test]
 fn y9_y10_y11_and_k2_executor_rules() {
+    assert_eq!(SUPPORTED_BLOCKS_V1_PIECE, 0);
     // Y9: `RESULT:` counts ONLY on the last non-empty line.
     let valid_opts = vec!["done".to_owned(), "failed".to_owned()];
     let (reply_ok, opt_ok) = DaemonStepExecutor::parse_ai_reply(
@@ -899,9 +937,26 @@ async fn y14_work_review_without_check_field_resolves_prior_author_reads() {
         initial_state: Map::new(),
     };
     seed_run(&wf, &blk);
-    let base_url = spawn_http_server("200 OK", "", "{}".into()).await;
+    let where_body = json!({
+        "form_version": "4.0",
+        "piece": 1,
+        "run_id": run_id,
+        "flow": "demo",
+        "version": "1",
+        "block": "b1",
+        "number": 1,
+        "definition": blk.definition,
+        "parts": {},
+        "settings": {},
+        "texts": {},
+        "ends_as_done": ["done"],
+        "state": {},
+        "app_parts": {},
+        "at_limit": []
+    })
+    .to_string();
+    let base_url = spawn_http_server("200 OK", "", where_body).await;
     let run_loop = BlocksV1RunLoop::with_piece(wf.clone(), make_client(&base_url), 1);
-    run_loop.mark_where_checked(run_id);
 
     let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut port = DaemonDriverPort::new(
