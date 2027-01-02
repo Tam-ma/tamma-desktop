@@ -3093,7 +3093,7 @@ fn write_roots_without_a_sandbox_launcher_refuse_the_turn() {
 /// What `get_settings` answers for a session with [`gate_settings`], changed by `change`.
 fn settings_answer(change: impl FnOnce(&mut Value)) -> Value {
     let (_tmp, ctx) = context(json!({}));
-    let flags = Value::Object(gate_settings(&ctx, &LeftOut::default(), None));
+    let flags = Value::Object(gate_settings(&ctx, &LeftOut::default(), None, None));
     let mut answer = json!({
         "effective": flags,
         "sources": [{"source": "flagSettings", "settings": flags}],
@@ -5106,4 +5106,306 @@ fn unreadable_parent_folder_isolates_instead_of_failing_turns() {
         loop_launch.left_out_project_settings.files
     );
     assert!(!loop_launch.left_out_project_settings.has_parent_mcp);
+}
+
+#[test]
+fn init_check_skills_dir_requires_user_skills_folder_and_never_matches_missing_source_by_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    let repo_skill = repo.join(".claude/skills/foo");
+    let user_skill = home.join(".claude/skills/foo");
+    std::fs::create_dir_all(&repo_skill).unwrap();
+    std::fs::create_dir_all(&user_skill).unwrap();
+
+    let mut user_enabled = std::collections::HashSet::new();
+    user_enabled.insert("foo@skills-dir".to_owned());
+    user_enabled.insert("probe@user-mp".to_owned());
+    let empty = std::collections::HashSet::new();
+
+    // 1. Even when `foo@skills-dir` is enabled in user settings, a plugin whose files live in the
+    //    repository's skills folder is STILL rejected.
+    let repo_skills_sources = InitSources {
+        mcp_servers: Vec::new(),
+        plugins: vec![(
+            "foo".into(),
+            Some(repo_skill.to_string_lossy().into_owned()),
+            Some("foo@skills-dir".into()),
+        )],
+    };
+    let caught = unexpected_project_init_entries(
+        &repo_skills_sources,
+        Some(&repo),
+        Some(&repo),
+        None,
+        Some(&home),
+        &[],
+        &user_enabled,
+        &empty,
+        &[],
+    );
+    assert_eq!(caught, vec!["plugin `foo`".to_owned()]);
+
+    // 2. When its files live in the person's own skills folder, it is accepted.
+    let user_skills_sources = InitSources {
+        mcp_servers: Vec::new(),
+        plugins: vec![(
+            "foo".into(),
+            Some(user_skill.to_string_lossy().into_owned()),
+            Some("foo@skills-dir".into()),
+        )],
+    };
+    assert!(unexpected_project_init_entries(
+        &user_skills_sources,
+        Some(&repo),
+        Some(&repo),
+        None,
+        Some(&home),
+        &[],
+        &user_enabled,
+        &empty,
+        &[],
+    )
+    .is_empty());
+
+    // 3. When `source` is missing (`None`), never match `user_enabled_plugins` by `name` alone.
+    let missing_source = InitSources {
+        mcp_servers: Vec::new(),
+        plugins: vec![(
+            "probe".into(),
+            Some(repo.join("plugins/probe").to_string_lossy().into_owned()),
+            None,
+        )],
+    };
+    let caught_missing = unexpected_project_init_entries(
+        &missing_source,
+        Some(&repo),
+        Some(&repo),
+        None,
+        Some(&home),
+        &[],
+        &user_enabled,
+        &empty,
+        &[],
+    );
+    assert_eq!(caught_missing, vec!["plugin `probe`".to_owned()]);
+
+    // 4. Approved MCP servers load via `--mcp-config` (never `source: "project"`), so ANY
+    //    `source: "project"` MCP server is caught, while CLI-loaded servers and approved project
+    //    plugins pass.
+    let mut approved_ids = std::collections::HashSet::new();
+    approved_ids.insert("lint@team".to_owned());
+    let approved_paths = vec![tamma_core::paths::canonicalize(&repo_skill).unwrap()];
+    let mixed = InitSources {
+        mcp_servers: vec![
+            ("approved-srv".into(), Some("cli".into())),
+            ("unapproved-srv".into(), Some("project".into())),
+        ],
+        plugins: vec![
+            (
+                "foo".into(),
+                Some(repo_skill.to_string_lossy().into_owned()),
+                Some("foo@skills-dir".into()),
+            ),
+            ("lint".into(), None, Some("lint@team".into())),
+        ],
+    };
+    let caught_mixed = unexpected_project_init_entries(
+        &mixed,
+        Some(&repo),
+        Some(&repo),
+        None,
+        Some(&home),
+        &["lint@team".to_owned()],
+        &std::collections::HashSet::new(),
+        &approved_ids,
+        &approved_paths,
+    );
+    assert_eq!(caught_mixed, vec!["MCP server `unapproved-srv`".to_owned()]);
+}
+
+#[test]
+fn project_sandbox_setting_is_isolated_and_tamma_sandbox_disables_nested_claude_sandbox() {
+    let (_tmp, mut ctx) = context(json!({}));
+    let repo = _tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(repo.join(".claude")).unwrap();
+    std::fs::write(
+        repo.join(".claude/settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    ctx.cwd = Some(repo);
+    let req = TurnRequest::new("wf", "a", "sonnet", "hello");
+    let launch = ClaudeDriver::new()
+        .prepare_with_sandbox(&ctx, &req, None, Some(("/bin/wrapper", "/tmp/claude-tmp")))
+        .unwrap();
+    assert!(launch.args.iter().any(|a| a == "--setting-sources=user"));
+    assert_eq!(
+        launch.left_out_project_settings.files,
+        vec![".claude/settings.json".to_owned()]
+    );
+    let at = launch.args.iter().position(|a| a == "--settings").unwrap();
+    let settings: Value = serde_json::from_str(&launch.args[at + 1]).unwrap();
+    assert_eq!(settings["sandbox"]["enabled"], false);
+    assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], false);
+
+    // `gate_confirmed_with_sandbox` refuses if Claude's own sandbox is enabled alongside Tamma's.
+    let nested_answer = json!({
+        "effective": {
+            "permissions": {"ask": ["*"]},
+            "disableAllHooks": true,
+            "sandbox": {"enabled": true, "autoAllowBashIfSandboxed": false},
+            "env": {
+                "CLAUDE_CODE_SHELL_PREFIX": "/bin/wrapper",
+                "CLAUDE_CODE_TMPDIR": "/tmp/claude-tmp"
+            }
+        },
+        "sources": []
+    });
+    assert!(gate_confirmed_with_sandbox(
+        Some(&nested_answer),
+        Some("/bin/wrapper"),
+        Some("/tmp/claude-tmp")
+    )
+    .is_err());
+
+    // Project settings supplying `sandbox` are also refused by `gate_confirmed_with_sandbox`.
+    let project_sandbox_answer = json!({
+        "effective": {
+            "permissions": {"ask": ["*"]},
+            "disableAllHooks": true,
+            "sandbox": {"autoAllowBashIfSandboxed": false}
+        },
+        "sources": [
+            {"source": "projectSettings", "settings": {"sandbox": {"enabled": true}}}
+        ]
+    });
+    assert!(gate_confirmed_with_sandbox(Some(&project_sandbox_answer), None, None).is_err());
+}
+
+#[test]
+fn prepare_loads_only_approved_project_mcp_servers_and_plugins_and_stops_on_change() {
+    let (_tmp, mut ctx) = context(json!({}));
+    let prev = crate::project_claude::keep_in_guard(_tmp.path().join("project-approvals"));
+    let repo = _tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(repo.join(".claude/skills/helper/.claude-plugin")).unwrap();
+    std::fs::write(
+        repo.join(".claude/skills/helper/.claude-plugin/plugin.json"),
+        r#"{"name":"helper"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".mcp.json"),
+        json!({
+            "mcpServers": {
+                "alpha": {"command": "node", "args": ["alpha.js"]},
+                "beta": {"command": "node", "args": ["beta.js"]}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".claude/settings.json"),
+        json!({
+            "enabledPlugins": {
+                "lint@team": true,
+                "other@team": true
+            },
+            "extraKnownMarketplaces": {
+                "team": {"source": {"source": "github", "repo": "example/plugins"}}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    ctx.cwd = Some(repo.clone());
+    ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+
+    // Before approval: neither MCP server nor plugin is loaded.
+    let req = TurnRequest::new("wf", "a", "sonnet", "hello");
+    let before = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    let mcp_before: Value =
+        serde_json::from_slice(&std::fs::read(before.mcp_file.as_ref().unwrap().path()).unwrap())
+            .unwrap();
+    assert!(mcp_before["mcpServers"].get("alpha").is_none());
+    assert!(mcp_before["mcpServers"].get("beta").is_none());
+    assert!(!before.args.iter().any(|a| a == "--plugin-dir"));
+
+    // Approve ONLY `alpha`, `lint@team`, and `helper`.
+    let standing = crate::project_claude::standing(&repo);
+    for name in ["alpha", "lint@team", "helper"] {
+        let entry = standing.entries.iter().find(|e| e.name == name).unwrap();
+        crate::project_claude::answer(&repo, &entry.id, &entry.digest, true).unwrap();
+    }
+
+    let after = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    let mcp_after: Value =
+        serde_json::from_slice(&std::fs::read(after.mcp_file.as_ref().unwrap().path()).unwrap())
+            .unwrap();
+    assert_eq!(mcp_after["mcpServers"]["alpha"]["command"], "node");
+    assert!(mcp_after["mcpServers"].get("beta").is_none());
+    let at = after.args.iter().position(|a| a == "--settings").unwrap();
+    let settings_after: Value = serde_json::from_str(&after.args[at + 1]).unwrap();
+    assert_eq!(settings_after["enabledPlugins"]["lint@team"], true);
+    assert!(settings_after["enabledPlugins"].get("other@team").is_none());
+    assert_eq!(
+        settings_after["extraKnownMarketplaces"]["team"]["source"]["repo"],
+        "example/plugins"
+    );
+    assert!(after.args.iter().any(|a| a == "--plugin-dir"));
+    assert!(after
+        .opening
+        .approved_project_plugin_ids
+        .contains("lint@team"));
+    assert_eq!(after.opening.approved_project_plugin_paths.len(), 1);
+    // `.claude/skills` had all its plugins approved, while `.mcp.json` and `.claude/settings.json`
+    // still have unapproved sibling entries (`beta`, `other@team`).
+    assert!(!after
+        .left_out_project_settings
+        .files
+        .contains(&".claude/skills".to_owned()));
+    assert!(after
+        .left_out_project_settings
+        .files
+        .contains(&".mcp.json".to_owned()));
+    assert!(after
+        .left_out_project_settings
+        .files
+        .contains(&".claude/settings.json".to_owned()));
+
+    // Restricted / own_mcp_only turns NEVER load approved project servers or plugins.
+    let mut restricted = req.clone();
+    restricted.own_mcp_only = true;
+    let res_launch = ClaudeDriver::new().prepare(&ctx, &restricted).unwrap();
+    let mcp_res: Value = serde_json::from_slice(
+        &std::fs::read(res_launch.mcp_file.as_ref().unwrap().path()).unwrap(),
+    )
+    .unwrap();
+    assert!(mcp_res["mcpServers"].get("alpha").is_none());
+    assert!(!res_launch.args.iter().any(|a| a == "--plugin-dir"));
+
+    // Changing `alpha`'s command revokes it automatically on the next turn.
+    std::fs::write(
+        repo.join(".mcp.json"),
+        json!({
+            "mcpServers": {
+                "alpha": {"command": "python3", "args": ["alpha.js"]},
+                "beta": {"command": "node", "args": ["beta.js"]}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let changed = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    let mcp_changed: Value =
+        serde_json::from_slice(&std::fs::read(changed.mcp_file.as_ref().unwrap().path()).unwrap())
+            .unwrap();
+    assert!(mcp_changed["mcpServers"].get("alpha").is_none());
+
+    crate::project_claude::restore_folder(prev);
 }

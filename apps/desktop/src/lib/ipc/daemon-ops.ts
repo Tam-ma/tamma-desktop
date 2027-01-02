@@ -292,6 +292,8 @@ export type DaemonOp =
   | { op: "project_git_status"; project_id: string }
   | { op: "project_git_programs_get"; project_id: string }
   | { op: "project_git_programs_answer"; project_id: string; fingerprint: string; use: boolean }
+  | { op: "project_claude_extensions_get"; project_id: string }
+  | { op: "project_claude_extensions_answer"; project_id: string; entry_id: string; digest: string; allow: boolean }
   | { op: "project_git_init"; project_id: string }
   | { op: "project_repos_list"; project_id: string }
   | { op: "project_repos_add"; project_id: string; path: string }

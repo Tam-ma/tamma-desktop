@@ -1137,6 +1137,17 @@ pub enum DaemonOp {
         #[serde(rename = "use")]
         uses: bool,
     },
+    /// A project's repository Claude MCP servers and plugins, and the person's approval state.
+    ProjectClaudeExtensionsGet {
+        project_id: String,
+    },
+    /// The person's computer-only approval decision for one exact project MCP server or plugin.
+    ProjectClaudeExtensionsAnswer {
+        project_id: String,
+        entry_id: String,
+        digest: String,
+        allow: bool,
+    },
     /// "Make this a Git repo": `git init` in the project's own folder (`git.init`), the
     /// person's own request.
     ProjectGitInit {
@@ -4317,6 +4328,26 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("use".into(), json!(uses));
             "project.git_programs.answer"
         }
+        DaemonOp::ProjectClaudeExtensionsGet { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "project.claude_extensions.get"
+        }
+        DaemonOp::ProjectClaudeExtensionsAnswer {
+            project_id,
+            entry_id,
+            digest,
+            allow,
+        } => {
+            let entry_id = text("entry_id", entry_id, 1024)?;
+            if entry_id.trim().is_empty() {
+                return Err(bad("entry_id is required"));
+            }
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("entry_id".into(), json!(entry_id));
+            m.insert("digest".into(), json!(id("digest", digest)?));
+            m.insert("allow".into(), json!(allow));
+            "project.claude_extensions.answer"
+        }
         DaemonOp::ProjectGitInit { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "project.git_init"
@@ -6636,6 +6667,14 @@ mod tests {
             (
                 json!({"op":"project_git_programs_answer","project_id":"p","fingerprint":"f1","use":true}),
                 "project.git_programs.answer",
+            ),
+            (
+                json!({"op":"project_claude_extensions_get","project_id":"p"}),
+                "project.claude_extensions.get",
+            ),
+            (
+                json!({"op":"project_claude_extensions_answer","project_id":"p","entry_id":"mcp:.mcp.json:srv","digest":"d1","allow":true}),
+                "project.claude_extensions.answer",
             ),
             (
                 json!({"op":"project_git_init","project_id":"p"}),

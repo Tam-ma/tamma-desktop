@@ -566,13 +566,16 @@ impl Workflows {
 
     /// Guarded git for daemon-side staging of agent-supplied paths: builds on `co.git`
     /// (`repo_guard::guard`, matching merge-back at `worktrees.rs`) so the person's own global
-    /// filters (Git LFS, nbstripout, etc.) stay active while hooks, lazy fetch, and transports
-    /// are switched off and `programs::take_back` + `refuse_repo_only_filters` refuse any
+    /// filters (and standard Git LFS) stay active while hooks, lazy fetch, and transports are
+    /// switched off and `programs::take_back` + `refuse_repo_only_filters` refuse any
     /// repository-defined filter driver.
+    ///
+    /// Uses [`tamma_git::programs::no_hooks`] (a non-directory path) rather than
+    /// `Workspace::empty_hooks_dir` so `git-lfs filter-process` cannot write hooks into the
+    /// shared empty-hooks directory while staging.
     fn cp_stage_git(co: &Checkout) -> std::result::Result<tamma_git::Git, &'static str> {
-        let empty_hooks = co.ws.empty_hooks_dir().map_err(|_| "unavailable")?;
         let mut hooks_opt = std::ffi::OsString::from("core.hooksPath=");
-        hooks_opt.push(empty_hooks.as_os_str());
+        hooks_opt.push(tamma_git::programs::no_hooks());
         Ok(co
             .git
             .with_defaults([std::ffi::OsString::from("-c"), hooks_opt])

@@ -8,6 +8,7 @@
   import ChatCard from "./ChatCard.svelte";
   import { untrack } from "svelte";
   import { gitPrograms } from "../../settings/git-programs.svelte";
+  import { projectClaude } from "../../settings/project-claude.svelte";
   import Composer from "./Composer.svelte";
   import OrcRow from "./OrcRow.svelte";
   import { requirements } from "../../requirements/requirements.svelte";
@@ -28,6 +29,7 @@
       approvals: daemon.approvals.filter((a) => a.projectId === projectId),
       callerInfo: daemon.callerInfo.filter((n) => n.projectId === projectId),
       gitPrograms: projectId && gitPrograms.waits(projectId) ? { projectId, fingerprint: gitPrograms.standings[projectId]?.fingerprint ?? "" } : null,
+      claudeExtensions: projectId && projectClaude.waits(projectId) ? { projectId, fingerprint: projectClaude.standings[projectId]?.fingerprint ?? "" } : null,
     }),
   );
   const blocksV1Items = $derived(blocksV1Cards.inProject(projectId));
@@ -54,7 +56,12 @@
   $effect(() => {
     void said;
     const id = projectId;
-    if (id && daemon.connection.phase === "connected") untrack(() => void gitPrograms.load(id));
+    if (id && daemon.connection.phase === "connected") {
+      untrack(() => {
+        void gitPrograms.load(id);
+        void projectClaude.load(id);
+      });
+    }
   });
   // Its debug and coding runs too (tammad keeps them at the step they were at).
   $effect(() => {

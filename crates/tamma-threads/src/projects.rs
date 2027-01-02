@@ -360,6 +360,63 @@ impl Threads {
         git_programs_json(&id, &standing)
     }
 
+    /// `project.claude_extensions.get {project_id}`: the Claude MCP servers and plugins a
+    /// project's own files configure, and the person's computer-only approval state for each exact
+    /// definition. Only Tamma Desktop reads it.
+    pub(crate) fn project_claude_extensions(&self, raw: Value) -> Result<Value> {
+        let (id, folder) = self.registered_folder(&raw)?;
+        let standing = tamma_providers::project_claude::standing(&folder);
+        claude_extensions_json(&id, &standing)
+    }
+
+    /// `project.claude_extensions.answer {project_id, entry_id, digest, allow}`: the person's
+    /// computer-only decision for one exact project MCP server or plugin definition. Records
+    /// `PROJECT.CLAUDE.EXTENSIONS_ANSWERED` with counts and kind only (never names, commands, URLs,
+    /// or paths).
+    pub(crate) fn project_claude_extensions_answer(&self, raw: Value) -> Result<Value> {
+        let allow = raw["allow"]
+            .as_bool()
+            .ok_or_else(|| ThreadsError::invalid("allow must be true or false"))?;
+        let entry_id = raw["entry_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ThreadsError::invalid("entry_id is required"))?;
+        let digest = raw["digest"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ThreadsError::invalid("digest is required"))?;
+        let (id, folder) = self.registered_folder(&raw)?;
+        let (standing, kind) =
+            tamma_providers::project_claude::answer(&folder, entry_id, digest, allow)
+                .map_err(|msg| ThreadsError::conflict("PROJECT.CLAUDE.CHANGED", msg))?;
+        let approved = standing
+            .entries
+            .iter()
+            .filter(|e| e.state == tamma_providers::project_claude::EntryState::Approved)
+            .count();
+        let pending = standing
+            .entries
+            .iter()
+            .filter(|e| e.state == tamma_providers::project_claude::EntryState::Asked)
+            .count();
+        self.tx(|tx| {
+            ev(
+                "PROJECT.CLAUDE.EXTENSIONS_ANSWERED",
+                json!({
+                    "project_id": id,
+                    "projectId": id,
+                    "kind": kind,
+                    "allow": allow,
+                    "approved": approved,
+                    "pending": pending,
+                }),
+            )
+            .tag("projectId", &id)
+            .emit(tx)
+        })?;
+        claude_extensions_json(&id, &standing)
+    }
+
     /// `project.git_init {project_id}`: makes the registered project folder itself a Git
     /// repository (`git.init`), only because the person asked: their own click in Desktop, or
     /// Tamma's `project_create` with `git`, which went through the dial first. Never a parent
@@ -447,6 +504,19 @@ fn git_programs_json(id: &str, standing: &tamma_git::program_answers::Standing) 
         "files": question.map(|q| q.files.keys().collect::<Vec<_>>()),
         "elsewhere": question.map(|q| &q.elsewhere),
         "unread": question.map(tamma_git::program_answers::Question::unread),
+    }))
+}
+
+fn claude_extensions_json(
+    id: &str,
+    standing: &tamma_providers::project_claude::Standing,
+) -> Result<Value> {
+    Ok(json!({
+        "project_id": id,
+        "state": standing.state,
+        "waiting": standing.waiting,
+        "fingerprint": standing.fingerprint,
+        "entries": standing.entries,
     }))
 }
 

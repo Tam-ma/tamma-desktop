@@ -2,6 +2,7 @@ import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import {
   type ApprovalFrame,
+  type ApprovedProjectEntries,
   type OutboundFrame,
   type StartFrame,
   PROTOCOL_VERSION,
@@ -66,7 +67,20 @@ export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortContr
   const mcpServers = Object.fromEntries(
     Object.entries(start.mcpServers).map(([name, s]) => [
       name,
-      { type: "stdio" as const, command: s.command, args: [...s.args], env: { ...s.env }, ...(s.timeout === undefined ? {} : { timeout: s.timeout }) },
+      s.type === "stdio"
+        ? {
+            type: "stdio" as const,
+            command: s.command,
+            args: [...s.args],
+            env: { ...s.env },
+            ...(s.cwd === undefined ? {} : { cwd: s.cwd }),
+            ...(s.timeout === undefined ? {} : { timeout: s.timeout }),
+          }
+        : {
+            type: s.type,
+            url: s.url,
+            ...(s.headers === undefined ? {} : { headers: { ...s.headers } }),
+          },
     ]),
   );
   const extraArgs: Record<string, string | null> = {};
@@ -79,6 +93,10 @@ export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortContr
       ? [...start.settingSources]
       : undefined;
   const strictMcpConfig = restrictedSources || start.strictMcpConfig;
+  const plugins =
+    !restrictedSources && start.pluginDirs.length > 0
+      ? start.pluginDirs.map((p) => ({ type: "local" as const, path: p }))
+      : undefined;
   return {
     ...(start.model ? { model: start.model } : {}),
     includePartialMessages: start.includePartialMessages,
@@ -87,6 +105,7 @@ export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortContr
     ...(start.resume === null ? {} : { resume: start.resume }),
     ...(start.forkSession ? { forkSession: true } : {}),
     ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
+    ...(plugins === undefined ? {} : { plugins }),
     ...(start.cwd === null ? {} : { cwd: start.cwd }),
     ...(start.claudeBinary === null ? {} : { pathToClaudeCodeExecutable: start.claudeBinary }),
     ...(start.allowedTools === null
@@ -184,16 +203,33 @@ function isUnderRoot(target: string, roots: readonly string[]): boolean {
   );
 }
 
+function equalsAnyRoot(target: string, roots: readonly string[]): boolean {
+  if (!target || target.toLowerCase() === "builtin") return false;
+  const candidates = [path.resolve(target)];
+  try {
+    const real = realpathSync(target);
+    if (real !== candidates[0]) candidates.push(real);
+  } catch {
+    // Keep resolved path when target is missing on disk.
+  }
+  return roots.some((root) => candidates.some((cand) => cand === root));
+}
+
 /**
- * Checks a `system/init` SDK message and returns any project MCP servers or plugins that loaded.
- * `source: "local"` MCP servers belong to the person's own `~/.claude.json` and are allowed;
- * plugins enabled in `userSettings` or `policySettings` are allowed even when inside the repo.
+ * Checks a `system/init` SDK message and returns any project MCP servers or plugins that loaded
+ * without explicit approval.
+ *
+ * `source: "local"` MCP servers belong to the person's own `~/.claude.json` and are allowed.
+ * `@skills-dir` plugins are accepted only when their files live inside the person's own skills
+ * folder (or an explicitly approved project plugin directory), even when their name is enabled in
+ * user settings. Missing plugin `source` is never matched by name alone.
  */
 export function unexpectedProjectInitEntries(
   message: { readonly type?: unknown; readonly subtype?: unknown; readonly [key: string]: unknown },
   cwd: string | null,
   userEnabledPlugins: ReadonlySet<string>,
   env: Readonly<Record<string, string | undefined>> = process.env,
+  approved: ApprovedProjectEntries = { pluginIds: [], pluginPaths: [] },
 ): string[] {
   if (message.type !== "system" || message.subtype !== "init") return [];
   const roots: string[] = [];
@@ -208,6 +244,14 @@ export function unexpectedProjectInitEntries(
   if (configDir) userSkillsRoots.push(canonicalOrRaw(path.join(configDir, "skills")));
   const home = env["HOME"] ?? env["USERPROFILE"];
   if (home) userSkillsRoots.push(canonicalOrRaw(path.join(home, ".claude", "skills")));
+
+  const approvedPluginIds = new Set(approved.pluginIds);
+  const approvedPluginRoots: string[] = [];
+  for (const p of approved.pluginPaths) {
+    for (const r of [path.resolve(p), canonicalOrRaw(p)]) {
+      if (r && !approvedPluginRoots.includes(r)) approvedPluginRoots.push(r);
+    }
+  }
 
   const projectPluginNames = new Set<string>();
   const found: string[] = [];
@@ -229,16 +273,20 @@ export function unexpectedProjectInitEntries(
         raw && typeof raw === "object" && typeof (raw as { source?: unknown }).source === "string"
           ? (raw as { source: string }).source
           : null;
-      const userEnabled =
-        source !== null
-          ? userEnabledPlugins.has(source)
-          : [...userEnabledPlugins].some((p) => p === name || p.startsWith(`${name}@`));
-      if (userEnabled) continue;
       const isSkillsDir = source !== null && source.endsWith("@skills-dir");
-      const fromUserSkills = isSkillsDir && pluginPath !== null && isUnderRoot(pluginPath, userSkillsRoots);
-      const fromProjectSkills = isSkillsDir && !fromUserSkills;
+      const approvedByPath = pluginPath !== null && equalsAnyRoot(pluginPath, approvedPluginRoots);
+      if (isSkillsDir) {
+        const fromUserSkills = pluginPath !== null && isUnderRoot(pluginPath, userSkillsRoots);
+        if (fromUserSkills || approvedByPath) continue;
+        projectPluginNames.add(name);
+        found.push(`plugin \`${name}\``);
+        continue;
+      }
+      const userEnabled = source !== null && userEnabledPlugins.has(source);
+      const approvedById = source !== null && approvedPluginIds.has(source);
+      if (userEnabled || approvedById || approvedByPath) continue;
       const fromRepoPath = pluginPath !== null && isUnderRoot(pluginPath, roots);
-      if (fromRepoPath || fromProjectSkills) {
+      if (fromRepoPath) {
         projectPluginNames.add(name);
         found.push(`plugin \`${name}\``);
       }
@@ -460,7 +508,13 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
       io.write({ type: "sdk_message", message });
       if (message.type === "system" && message["subtype"] === "init") {
         await settingsReady;
-        const unexpected = unexpectedProjectInitEntries(message, start.cwd, userEnabledPlugins);
+        const unexpected = unexpectedProjectInitEntries(
+          message,
+          start.cwd,
+          userEnabledPlugins,
+          process.env,
+          start.approvedProjectEntries,
+        );
         if (unexpected.length > 0) {
           fail(
             `Claude Code loaded project MCP servers or plugins (${unexpected.join(", ")}), so Tamma stopped the turn`,

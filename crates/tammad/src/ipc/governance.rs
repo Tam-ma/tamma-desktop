@@ -245,6 +245,12 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "project.git_programs.answer" => {
             Some("say whether a project's git settings may start programs")
         }
+        // Which project MCP servers and plugins may run in Claude turns: only the person in Tamma
+        // Desktop on this computer, at every level. Reading them is theirs too.
+        "project.claude_extensions.get" => Some("read a project's Claude MCP servers and plugins"),
+        "project.claude_extensions.answer" => {
+            Some("approve or turn off a project's Claude MCP servers and plugins")
+        }
         // The check that keeps secret files out of the person's own commits: only the person
         // turns it off, never an agent (it would take the guard off its own commits).
         "secret_hook.set" | "project.secret_hook.set" => {
@@ -472,6 +478,7 @@ fn submit_contains_governance_event(raw: Option<&Value>) -> bool {
             // made: a forged one would light up Git features for a folder without Git.
             || ty.starts_with("PROJECT.REGISTRATION.")
             || ty.starts_with("PROJECT.GIT.")
+            || ty.starts_with("PROJECT.CLAUDE.")
             // Only the daemon records a site approved for secrets, caller-info list, or install proxy.
             || ty.starts_with("NET.HOST.")
             || ty.starts_with("NET.INSTALL_HOST.")
@@ -1298,6 +1305,8 @@ mod tests {
         assert!(required_action("project.git_init", None).is_some());
         assert!(required_action("project.git_programs.get", None).is_some());
         assert!(required_action("project.git_programs.answer", None).is_some());
+        assert!(required_action("project.claude_extensions.get", None).is_some());
+        assert!(required_action("project.claude_extensions.answer", None).is_some());
         assert_eq!(required_action("project.git_status", None), None);
 
         assert!(required_action(

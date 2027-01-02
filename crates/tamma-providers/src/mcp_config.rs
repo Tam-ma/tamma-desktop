@@ -7,7 +7,6 @@
 //! modified.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -169,32 +168,47 @@ impl McpConfigFile {
         specs: &[McpServerSpec],
         internal_tamma_env: &[(&str, &str)],
     ) -> Result<Self, ProviderError> {
+        Self::write_with_internal_and_project_servers(
+            private_root,
+            specs,
+            internal_tamma_env,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// Like [`Self::write_with_internal_tamma_env`], also merging explicitly approved project MCP
+    /// server definitions without ever overwriting `"tamma"` or any explicit server in `specs`.
+    pub(crate) fn write_with_internal_and_project_servers(
+        private_root: &Path,
+        specs: &[McpServerSpec],
+        internal_tamma_env: &[(&str, &str)],
+        approved_project_servers: &BTreeMap<String, Value>,
+    ) -> Result<Self, ProviderError> {
         validate_servers(specs)?;
         let dir = private_root.join("run");
-        let io = |e: std::io::Error| {
+        let io = |e: crate::error::HubError| {
             ProviderError::new(
                 ErrorKind::Unavailable,
-                format!("cannot write the session MCP config: {}", e.kind()),
+                format!("cannot write the session MCP config: {e}"),
             )
         };
-        std::fs::create_dir_all(&dir).map_err(io)?;
         let path = dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4().simple()));
+        let mut servers = match mcp_servers_json_with_internal_tamma_env(specs, internal_tamma_env)
+        {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        for (name, cfg) in approved_project_servers {
+            if !name.eq_ignore_ascii_case("tamma") && !servers.contains_key(name) {
+                servers.insert(name.clone(), cfg.clone());
+            }
+        }
         let body = serde_json::to_vec_pretty(&json!({
-            "mcpServers": mcp_servers_json_with_internal_tamma_env(specs, internal_tamma_env)
+            "mcpServers": Value::Object(servers)
         }))
         .map_err(|e| ProviderError::new(ErrorKind::Unknown, e.to_string()))?;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&path).map_err(io)?;
-        let guard = McpConfigFile { path };
-        f.write_all(&body).map_err(io)?;
-        f.sync_all().map_err(io)?;
-        Ok(guard)
+        crate::persist::write_bytes_atomic(&path, &body).map_err(io)?;
+        Ok(McpConfigFile { path })
     }
 
     pub fn path(&self) -> &Path {

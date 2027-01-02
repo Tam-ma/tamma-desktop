@@ -78,6 +78,7 @@ pub mod probers;
 pub mod process_tree;
 pub mod profiles;
 pub mod project_checks;
+pub mod project_claude;
 mod record_command;
 mod record_text;
 pub mod registry;

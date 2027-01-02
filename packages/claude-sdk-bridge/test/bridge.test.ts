@@ -755,5 +755,155 @@ describe("runBridge", () => {
     expect(await s3.done).toBe(0);
     expect(s3.out.some((f) => f.type === "error")).toBe(false);
     s3.lines.close();
+
+    // 4. `@skills-dir` plugin whose name is enabled in user settings is still rejected when its
+    //    files live in the repository rather than the person's own skills folder.
+    const repoSkillPath = `${repo}/.claude/skills/foo`;
+    const skillsReject = mockSdk(
+      async function* () {
+        yield {
+          type: "system",
+          subtype: "init",
+          plugins: [{ name: "foo", path: repoSkillPath, source: "foo@skills-dir" }],
+          mcp_servers: [],
+        };
+        yield result("ok");
+      },
+      {
+        settings: {
+          sources: [
+            {
+              source: "userSettings",
+              settings: { enabledPlugins: { "foo@skills-dir": true, "probe@user-mp": true } },
+            },
+          ],
+        },
+      },
+    );
+    const s4 = session(skillsReject.sdk);
+    s4.lines.push(
+      startFrame({
+        cwd: repo,
+        settings: '{"disableAllHooks":true}',
+        settingSources: ["user"],
+      }),
+    );
+    await s4.waitFor("settings");
+    s4.lines.push('{"type":"proceed"}');
+    expect(await s4.done).toBe(1);
+    expect(s4.out.find((f) => f.type === "error")).toMatchObject({
+      type: "error",
+      message: expect.stringContaining("plugin `foo`"),
+    });
+    s4.lines.close();
+
+    // 5. Missing plugin `source` is never matched by `name` alone against `userSettings`.
+    const missingSource = mockSdk(
+      async function* () {
+        yield {
+          type: "system",
+          subtype: "init",
+          plugins: [{ name: "probe", path: `${repo}/plugins/probe` }],
+          mcp_servers: [],
+        };
+        yield result("ok");
+      },
+      {
+        settings: {
+          sources: [
+            {
+              source: "userSettings",
+              settings: { enabledPlugins: { "probe@user-mp": true } },
+            },
+          ],
+        },
+      },
+    );
+    const s5 = session(missingSource.sdk);
+    s5.lines.push(
+      startFrame({
+        cwd: repo,
+        settings: '{"disableAllHooks":true}',
+        settingSources: ["user"],
+      }),
+    );
+    await s5.waitFor("settings");
+    s5.lines.push('{"type":"proceed"}');
+    expect(await s5.done).toBe(1);
+    expect(s5.out.find((f) => f.type === "error")).toMatchObject({
+      type: "error",
+      message: expect.stringContaining("plugin `probe`"),
+    });
+    s5.lines.close();
+
+    // 6. Approved MCP servers loaded via SDK `mcpServers` (not `source: "project"`) and approved
+    //    local plugin paths pass, while any `source: "project"` MCP server still stops the turn.
+    const approvedSession = mockSdk(
+      async function* () {
+        yield {
+          type: "system",
+          subtype: "init",
+          plugins: [{ name: "foo", path: repoSkillPath, source: "foo@skills-dir" }],
+          mcp_servers: [{ name: "alpha", source: "cli" }],
+        };
+        yield result("ok");
+      },
+      { settings: { sources: [] } },
+    );
+    const s6 = session(approvedSession.sdk);
+    s6.lines.push(
+      startFrame({
+        cwd: repo,
+        settings: '{"disableAllHooks":true}',
+        settingSources: ["user"],
+        mcpServers: { alpha: { type: "http", url: "https://example.invalid/mcp" } },
+        pluginDirs: [repoSkillPath],
+        approvedProjectEntries: {
+          pluginIds: [],
+          pluginPaths: [repoSkillPath],
+        },
+      }),
+    );
+    await s6.waitFor("settings");
+    s6.lines.push('{"type":"proceed"}');
+    expect(await s6.done).toBe(0);
+    expect(s6.out.some((f) => f.type === "error")).toBe(false);
+    expect(approvedSession.calls[0]?.options.plugins).toEqual([{ type: "local", path: repoSkillPath }]);
+    expect(approvedSession.calls[0]?.options.mcpServers?.["alpha"]).toEqual({
+      type: "http",
+      url: "https://example.invalid/mcp",
+    });
+    s6.lines.close();
+
+    // 7. Even when `alpha` is in `mcpServers`, a `source: "project"` MCP server still aborts.
+    const projectMcpBypass = mockSdk(
+      async function* () {
+        yield {
+          type: "system",
+          subtype: "init",
+          plugins: [],
+          mcp_servers: [{ name: "alpha", source: "project" }],
+        };
+        yield result("ok");
+      },
+      { settings: { sources: [] } },
+    );
+    const s7 = session(projectMcpBypass.sdk);
+    s7.lines.push(
+      startFrame({
+        cwd: repo,
+        settings: '{"disableAllHooks":true}',
+        settingSources: ["user"],
+        mcpServers: { alpha: { type: "http", url: "https://example.invalid/mcp" } },
+      }),
+    );
+    await s7.waitFor("settings");
+    s7.lines.push('{"type":"proceed"}');
+    expect(await s7.done).toBe(1);
+    expect(s7.out.find((f) => f.type === "error")).toMatchObject({
+      type: "error",
+      message: expect.stringContaining("MCP server `alpha`"),
+    });
+    s7.lines.close();
   });
 });
