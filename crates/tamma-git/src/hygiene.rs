@@ -620,7 +620,7 @@ pub fn apply(git: &Git, repo: &Path, p: &Proposal) -> Result<()> {
 }
 
 /// Splits paths into groups whose command line stays under [`ARGV_CHUNK_BYTES`].
-fn argv_chunks(paths: &[String]) -> Vec<&[String]> {
+pub(crate) fn argv_chunks(paths: &[String]) -> Vec<&[String]> {
     let mut out = Vec::new();
     let (mut start, mut bytes) = (0, 0);
     for (i, p) in paths.iter().enumerate() {
@@ -740,6 +740,455 @@ fn parse_raw(out: &[u8], into: &mut Vec<ChangedPath>) -> Result<()> {
             deleted: status.starts_with('D'),
         });
     }
+    Ok(())
+}
+
+/// Seeds a fresh temporary index file at `tmp_index` from `HEAD` (or empty before the first
+/// commit) so path staging can be previewed and checked without modifying the checkout's own
+/// `.git/index`.
+pub fn seed_temp_index(git: &Git, repo: &Path, tmp_index: &Path) -> Result<()> {
+    let head = head_commit(git, repo)?;
+    seed_temp_index_at(git, repo, head.as_deref(), tmp_index)
+}
+
+#[cfg(unix)]
+fn same_unix_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+
+#[cfg(not(unix))]
+fn same_unix_file_identity(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
+    true
+}
+
+fn same_index_snapshot(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let (Ok(am), Ok(bm)) = (a.modified(), b.modified()) else {
+        return false;
+    };
+    am == bm && same_unix_file_identity(a, b)
+}
+
+/// Copies a Git index file from `src` to `dst` while preserving `src`'s exact modified time.
+///
+/// Git's racily-clean detection compares each working-tree file's mtime against the index file's
+/// own mtime; a copy stamped with a newer mtime (as `std::fs::copy` produces on Linux) makes a
+/// same-size edit written in the same timestamp tick look unchanged, silently omitting it from
+/// `git add`. Retries briefly if `src` changes mid-copy, and fails closed if `src` keeps changing
+/// or if the timestamp cannot be read or applied.
+///
+/// Returns `Ok(None)` when `src` does not exist, or `Ok(Some(modified))` with the preserved mtime.
+pub(crate) fn copy_index_preserving_mtime(
+    src: &Path,
+    dst: &Path,
+) -> Result<Option<std::time::SystemTime>> {
+    use std::io::{Read, Write};
+
+    for attempt in 0..5 {
+        let meta_before = match std::fs::metadata(src) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let modified = meta_before.modified()?;
+        let mut src_file = match std::fs::File::open(src) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let meta_open = src_file.metadata()?;
+        if !same_index_snapshot(&meta_before, &meta_open) {
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
+            return Err(GitError::Conflict("git index changed while copying".into()));
+        }
+        let mut bytes = Vec::with_capacity(meta_open.len().min(64 * 1024 * 1024) as usize);
+        src_file.read_to_end(&mut bytes)?;
+        drop(src_file);
+
+        let meta_after = match std::fs::metadata(src) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !same_index_snapshot(&meta_before, &meta_after)
+            || bytes.len() as u64 != meta_before.len()
+        {
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
+            return Err(GitError::Conflict("git index changed while copying".into()));
+        }
+
+        let mut dst_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dst)?;
+        dst_file.write_all(&bytes)?;
+        dst_file.flush()?;
+        dst_file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(modified)
+                .set_accessed(modified),
+        )?;
+        return Ok(Some(modified));
+    }
+    Err(GitError::Conflict("git index changed while copying".into()))
+}
+
+/// Seeds a fresh temporary index file at `tmp_index` from `commit` (or empty when `None`).
+///
+/// Starts from a timestamp-preserving copy of the checkout's real index whenever it exists so
+/// tracked file timestamps, racily-clean detection, and sparse-checkout `skip-worktree` flags
+/// are preserved. Resets the temporary index to `commit` only if it does not already match
+/// `commit`.
+pub fn seed_temp_index_at(
+    git: &Git,
+    repo: &Path,
+    commit: Option<&str>,
+    tmp_index: &Path,
+) -> Result<()> {
+    let real_index = real_index_path(git, repo)?;
+    let copied = copy_index_preserving_mtime(&real_index, tmp_index)?.is_some();
+    if copied {
+        let head = head_commit(git, repo)?;
+        if head.as_deref() == commit && staged_in(git, repo, Some(tmp_index))?.is_empty() {
+            return Ok(());
+        }
+    }
+    let mut c = cmd(git, repo)
+        .index_file(tmp_index)
+        .args(["read-tree", "--reset"]);
+    c = match commit {
+        Some(h) => c.arg("--end-of-options").arg(h),
+        None => c.arg("--empty"),
+    };
+    c.run()?;
+    Ok(())
+}
+
+/// Returns every requested path (sorted, deduplicated) that still differs between `tree` and the
+/// working tree, using a minimal temporary index populated ONLY with the tree entries matching
+/// `raw_paths` (`ls-tree -r -z` -> `update-index -z --index-info` -> `update-index -q --refresh`),
+/// so stale stat caches cannot hide an uncommitted edit, deletion, or non-ignored untracked file
+/// while unrelated tracked files in the repository are never read or passed through filters.
+pub fn paths_differing_from_tree(
+    git: &Git,
+    repo: &Path,
+    tree: &str,
+    raw_paths: &[String],
+    work_dir: &Path,
+) -> Result<Vec<String>> {
+    if raw_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths = crate::nested::validate_checkout_paths(repo, raw_paths)?;
+    let verify_index = work_dir.join(format!("verify-index-{}", uuid::Uuid::now_v7()));
+
+    // Collect only the tree entries covered by `paths` (including subdirectories when a folder is
+    // named) so `update-index --refresh` never reads or filters unrelated tracked files.
+    let mut index_info = Vec::new();
+    for chunk in argv_chunks(&paths) {
+        let listed = cmd(git, repo)
+            .args(["ls-tree", "-r", "-z", "--end-of-options", tree, "--"])
+            .args(chunk)
+            .run()?;
+        for rec in split_nul(&listed.stdout) {
+            if rec.is_empty() {
+                continue;
+            }
+            let Some(tab) = rec.iter().position(|&b| b == b'\t') else {
+                return Err(GitError::Conflict(
+                    "unexpected git ls-tree record while verifying paths".into(),
+                ));
+            };
+            let meta = &rec[..tab];
+            let path = &rec[tab + 1..];
+            let mut parts = meta.splitn(3, |&b| b == b' ');
+            let (Some(mode), Some(_kind), Some(oid)) = (parts.next(), parts.next(), parts.next())
+            else {
+                return Err(GitError::Conflict(
+                    "malformed git ls-tree header while verifying paths".into(),
+                ));
+            };
+            index_info.extend_from_slice(mode);
+            index_info.push(b' ');
+            index_info.extend_from_slice(oid);
+            index_info.push(b'\t');
+            index_info.extend_from_slice(path);
+            index_info.push(0);
+        }
+    }
+
+    let mut differing = Vec::new();
+    if index_info.is_empty() {
+        cmd(git, repo)
+            .index_file(&verify_index)
+            .args(["read-tree", "--empty"])
+            .run()?;
+    } else {
+        cmd(git, repo)
+            .index_file(&verify_index)
+            .args(["update-index", "-z", "--index-info"])
+            .stdin(index_info)
+            .run()?;
+        // Populate stat info ONLY for the named entries whose working-tree content matches `tree`.
+        // Exit 1 only means one or more entries differ from the working tree.
+        let refresh = cmd(git, repo)
+            .index_file(&verify_index)
+            .args(["update-index", "-q", "--refresh"])
+            .run_allow_fail()?;
+        if !matches!(refresh.code, Some(0 | 1)) {
+            return Err(GitError::Command {
+                command: "update-index".into(),
+                code: refresh.code,
+                stderr: refresh.stderr,
+            });
+        }
+        let mut entries = Vec::new();
+        for chunk in argv_chunks(&paths) {
+            let diff = cmd(git, repo)
+                .index_file(&verify_index)
+                .args([
+                    "diff-files",
+                    "--raw",
+                    "-z",
+                    "--no-renames",
+                    "--no-abbrev",
+                    "--",
+                ])
+                .args(chunk)
+                .run()?;
+            parse_raw(&diff.stdout, &mut entries)?;
+        }
+        differing.extend(entries.into_iter().map(|e| e.path));
+    }
+
+    for chunk in argv_chunks(&paths) {
+        let others = cmd(git, repo)
+            .index_file(&verify_index)
+            .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
+            .args(chunk)
+            .run()?;
+        for raw in split_nul(&others.stdout) {
+            if !raw.is_empty() {
+                differing.push(String::from_utf8_lossy(raw).into_owned());
+            }
+        }
+    }
+    differing.sort();
+    differing.dedup();
+    Ok(differing)
+}
+
+/// Returns every requested path that still differs between what is staged in `index` and the
+/// working tree, without relying on `index`'s own stat cache.
+pub fn paths_differing_from_index(
+    git: &Git,
+    repo: &Path,
+    index: &Path,
+    raw_paths: &[String],
+    work_dir: &Path,
+) -> Result<Vec<String>> {
+    if raw_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tree = cmd(git, repo)
+        .index_file(index)
+        .arg("write-tree")
+        .run()?
+        .text();
+    paths_differing_from_tree(git, repo, &tree, raw_paths, work_dir)
+}
+
+fn real_index_path(git: &Git, repo: &Path) -> Result<std::path::PathBuf> {
+    let path = cmd(git, repo)
+        .args(["rev-parse", "--path-format=absolute", "--git-path", "index"])
+        .run()?
+        .text();
+    if path.is_empty() {
+        return Err(GitError::Conflict(
+            "could not resolve git index path".into(),
+        ));
+    }
+    Ok(std::path::PathBuf::from(path))
+}
+
+/// Removes a held `<index>.lock` file if not disarmed on atomic rename.
+struct IndexLockGuard {
+    lock_path: std::path::PathBuf,
+    disarmed: bool,
+}
+
+impl Drop for IndexLockGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        #[cfg(windows)]
+        if let Ok(m) = std::fs::metadata(&self.lock_path) {
+            let mut p = m.permissions();
+            if p.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                p.set_readonly(false);
+                let _ = std::fs::set_permissions(&self.lock_path, p);
+            }
+        }
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+/// Updates only the entries in `committed` in the checkout's real index under a single held
+/// `<index>.lock`, after a commit created from a temporary index has already advanced `HEAD`.
+///
+/// Both the check for concurrent external staging (`diff-index --cached <before>`) and the
+/// selective entry update (`update-index -z --index-info`) operate on a private copy of the
+/// locked index before atomically renaming `<index>.lock` into place, eliminating any race
+/// window between check and write. Any path whose real-index entry already differs from `before`
+/// (e.g., concurrently staged by a person, or already synced before a crash) is left untouched.
+pub fn sync_index_paths(
+    git: &Git,
+    repo: &Path,
+    before: Option<&str>,
+    committed: &ChangeSet,
+    work_dir: &Path,
+) -> Result<()> {
+    use std::io::Write;
+
+    if committed.entries.is_empty() {
+        return Ok(());
+    }
+    let real_index = real_index_path(git, repo)?;
+    let mut lock_os = real_index.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = std::path::PathBuf::from(lock_os);
+
+    // Acquire Git's own `index.lock` atomically (`O_CREAT | O_EXCL`), retrying briefly on
+    // transient contention with another Git client.
+    let mut lock_file = None;
+    for attempt in 0..5 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(f) => {
+                lock_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 4 => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut lock_file = lock_file.ok_or_else(|| {
+        GitError::Conflict("could not acquire git index.lock for index sync".into())
+    })?;
+    let mut guard = IndexLockGuard {
+        lock_path: lock_path.clone(),
+        disarmed: false,
+    };
+
+    // Snapshot the locked real index into a private temp file inside `work_dir` while preserving
+    // its exact mtime so `diff-index` and `update-index` see the exact locked bytes and timestamps
+    // without colliding with our `index.lock`.
+    let work_index = work_dir.join("sync-index");
+    let real_mtime = copy_index_preserving_mtime(&real_index, &work_index)?;
+    let had_real_index = real_mtime.is_some();
+    if !had_real_index {
+        cmd(git, repo)
+            .index_file(&work_index)
+            .args(["read-tree", "--empty"])
+            .run()?;
+    }
+
+    let base = match before {
+        Some(b) => b.to_owned(),
+        None => empty_tree(git, repo)?,
+    };
+    let diff_out = cmd(git, repo)
+        .index_file(&work_index)
+        .args([
+            "diff-index",
+            "--cached",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            "--end-of-options",
+            &base,
+        ])
+        .run()?;
+    let mut external = Vec::new();
+    parse_raw(&diff_out.stdout, &mut external)?;
+    let externally_staged: HashSet<&str> = external.iter().map(|e| e.path.as_str()).collect();
+
+    // Apply deletions before additions/updates so directory/file transitions never collide.
+    let mut payload = Vec::new();
+    for pass_deleted in [true, false] {
+        for entry in &committed.entries {
+            if entry.deleted != pass_deleted {
+                continue;
+            }
+            if externally_staged.contains(entry.path.as_str()) {
+                continue;
+            }
+            if entry.deleted {
+                payload.extend_from_slice(b"0 ");
+                payload.extend_from_slice(entry.blob.as_bytes());
+            } else {
+                payload.extend_from_slice(entry.mode.as_bytes());
+                payload.push(b' ');
+                payload.extend_from_slice(entry.blob.as_bytes());
+            }
+            payload.push(b'\t');
+            payload.extend_from_slice(entry.path.as_bytes());
+            payload.push(0);
+        }
+    }
+    if payload.is_empty() {
+        drop(lock_file);
+        return Ok(());
+    }
+
+    cmd(git, repo)
+        .index_file(&work_index)
+        .args(["update-index", "-z", "--index-info"])
+        .stdin(payload)
+        .run()?;
+
+    let updated_bytes = std::fs::read(&work_index)?;
+    lock_file.write_all(&updated_bytes)?;
+    lock_file.sync_all()?;
+    if let Some(modified) = real_mtime {
+        // Keep the real index's previous mtime so any untouched racily-clean entry in the
+        // working tree remains racily clean (synced entries have cleared stat cache).
+        lock_file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(modified)
+                .set_accessed(modified),
+        )?;
+    }
+    drop(lock_file);
+    let renamed = std::fs::rename(&lock_path, &real_index);
+    tamma_core::act_own::record(tamma_core::act_own::OwnAct::state_written(
+        &real_index,
+        updated_bytes.len(),
+        renamed.is_ok(),
+    ));
+    renamed?;
+    guard.disarmed = true;
     Ok(())
 }
 
@@ -1373,7 +1822,19 @@ pub fn commit_index(
     message: &str,
     hooks: Hooks<'_>,
 ) -> Result<Ran<String>> {
-    commit_index_as(git, repo, message, hooks, false)
+    commit_index_in_as(git, repo, None, message, hooks, false)
+}
+
+/// `git commit` of a private temporary index (`GIT_INDEX_FILE = index`) with `message`,
+/// without touching the checkout's real `.git/index`. Returns the new `HEAD`.
+pub fn commit_in_index(
+    git: &Git,
+    repo: &Path,
+    index: &Path,
+    message: &str,
+    hooks: Hooks<'_>,
+) -> Result<Ran<String>> {
+    commit_index_in_as(git, repo, Some(index), message, hooks, false)
 }
 
 /// [`commit_index`], as Tamma's fixed checkpoint identity when `checkpoint_identity` is set
@@ -1385,7 +1846,21 @@ pub fn commit_index_as(
     hooks: Hooks<'_>,
     checkpoint_identity: bool,
 ) -> Result<Ran<String>> {
+    commit_index_in_as(git, repo, None, message, hooks, checkpoint_identity)
+}
+
+fn commit_index_in_as(
+    git: &Git,
+    repo: &Path,
+    index: Option<&Path>,
+    message: &str,
+    hooks: Hooks<'_>,
+    checkpoint_identity: bool,
+) -> Result<Ran<String>> {
     let mut c = with_hooks(git, repo, hooks, HookEnv::Commit);
+    if let Some(index) = index {
+        c = c.index_file(index);
+    }
     if checkpoint_identity {
         c = c.checkpoint_identity();
     }
@@ -1935,5 +2410,235 @@ mod transport_tests {
         )
         .unwrap();
         assert_eq!(dir_proposal.untrack, ["logs/"]);
+    }
+
+    #[test]
+    fn seed_temp_index_and_sync_preserve_mtime_for_racy_same_size_edits() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        let git = Git::system().unwrap_or_else(|err| panic!("system Git unavailable: {err}"));
+        git.cmd(&repo)
+            .args(["init", "-q", "-b", "main"])
+            .run()
+            .unwrap();
+        git.cmd(&repo)
+            .args(["config", "user.email", "tamma-test@example.com"])
+            .run()
+            .unwrap();
+        git.cmd(&repo)
+            .args(["config", "user.name", "Tamma Test"])
+            .run()
+            .unwrap();
+        // Compare mtime + size only (ignoring ctime) so stamping `keep.txt` back to `t0`
+        // deterministically reproduces the exact same-second racy-clean skip on macOS and Linux.
+        git.cmd(&repo)
+            .args(["config", "core.trustctime", "false"])
+            .run()
+            .unwrap();
+
+        std::fs::write(repo.join("keep.txt"), "v1\n").unwrap();
+        std::fs::write(repo.join("other.txt"), "o1\n").unwrap();
+        git.cmd(&repo).args(["add", "-A"]).run().unwrap();
+        git.cmd(&repo)
+            .args(["commit", "-q", "-m", "seed"])
+            .run()
+            .unwrap();
+        let before = head_commit(&git, &repo).unwrap().unwrap();
+
+        // Stamp both files and `.git/index` to a fixed past second `t0` so the test is completely
+        // independent of OS timestamp granularity and wall-clock timing.
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let stamp = |p: &Path, t: std::time::SystemTime| {
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(t).set_accessed(t))
+                .unwrap();
+        };
+        let real_index = real_index_path(&git, &repo).unwrap();
+        stamp(&repo.join("keep.txt"), t0);
+        stamp(&repo.join("other.txt"), t0);
+        git.cmd(&repo)
+            .args(["update-index", "--refresh"])
+            .run()
+            .unwrap();
+        stamp(&real_index, t0);
+
+        // Same-size edits stamped back to `t0` (racily clean against `real_index` at `t0`).
+        std::fs::write(repo.join("keep.txt"), "v2\n").unwrap();
+        std::fs::write(repo.join("other.txt"), "o2\n").unwrap();
+        stamp(&repo.join("keep.txt"), t0);
+        stamp(&repo.join("other.txt"), t0);
+
+        // Control: a copy whose mtime is newer than `t0` (what `std::fs::copy` does on Linux)
+        // causes `git add` to skip the same-size racy edit on every platform, including macOS.
+        let stale_copy = work.join("stale-copy");
+        std::fs::copy(&real_index, &stale_copy).unwrap();
+        stamp(&stale_copy, t0 + Duration::from_secs(60));
+        crate::nested::stage_paths(&git, &repo, Some(&stale_copy), &["keep.txt".into()]).unwrap();
+        assert!(
+            staged_in(&git, &repo, Some(&stale_copy))
+                .unwrap()
+                .entries
+                .is_empty(),
+            "control: newer index mtime must reproduce the racy skip on macOS and Linux"
+        );
+        // Stat-cache-free verification still detects that `keep.txt` differs from `stale_copy`
+        // and from `before`.
+        assert_eq!(
+            paths_differing_from_index(&git, &repo, &stale_copy, &["keep.txt".into()], &work)
+                .unwrap(),
+            vec!["keep.txt".to_owned()],
+            "paths_differing_from_index must catch an uncommitted racy same-size edit"
+        );
+        assert_eq!(
+            paths_differing_from_tree(&git, &repo, &before, &["keep.txt".into()], &work).unwrap(),
+            vec!["keep.txt".to_owned()],
+            "paths_differing_from_tree must catch an uncommitted racy same-size edit"
+        );
+
+        // Fixed path: `seed_temp_index` preserves `t0`, so `stage_paths` stages `keep.txt`.
+        let tmp_index = work.join("tmp-index");
+        seed_temp_index(&git, &repo, &tmp_index).unwrap();
+        assert_eq!(
+            std::fs::metadata(&tmp_index).unwrap().modified().unwrap(),
+            t0
+        );
+        crate::nested::stage_paths(&git, &repo, Some(&tmp_index), &["keep.txt".into()]).unwrap();
+        assert!(
+            paths_differing_from_index(&git, &repo, &tmp_index, &["keep.txt".into()], &work)
+                .unwrap()
+                .is_empty(),
+            "paths_differing_from_index must be empty once keep.txt is staged"
+        );
+        let staged = staged_in(&git, &repo, Some(&tmp_index)).unwrap();
+        assert_eq!(staged.entries.len(), 1, "{staged:?}");
+        assert_eq!(staged.entries[0].path, "keep.txt");
+
+        let empty_hooks = work.join("empty-hooks");
+        std::fs::create_dir_all(&empty_hooks).unwrap();
+        let after = match commit_in_index(
+            &git,
+            &repo,
+            &tmp_index,
+            "racy edit",
+            Hooks::Off {
+                empty_dir: &empty_hooks,
+            },
+        )
+        .unwrap()
+        {
+            Ran::Done(oid) => oid,
+            Ran::Failed(msg) => panic!("commit failed: {msg}"),
+        };
+        assert!(
+            paths_differing_from_tree(&git, &repo, &after, &["keep.txt".into()], &work)
+                .unwrap()
+                .is_empty(),
+            "paths_differing_from_tree must be empty once keep.txt is committed"
+        );
+        assert_eq!(
+            git.cmd(&repo)
+                .args(["show", &format!("{after}:keep.txt")])
+                .run()
+                .unwrap()
+                .text(),
+            "v2"
+        );
+
+        // Sync `keep.txt` into the real index and prove untouched racy `other.txt` stays visible.
+        let recorded = committed(&git, &repo, Some(&before), &after).unwrap();
+        sync_index_paths(&git, &repo, Some(&before), &recorded, &work).unwrap();
+        assert_eq!(
+            std::fs::metadata(&real_index).unwrap().modified().unwrap(),
+            t0
+        );
+        let unstaged = git
+            .cmd(&repo)
+            .args(["diff", "--name-only"])
+            .run()
+            .unwrap()
+            .text();
+        assert_eq!(unstaged, "other.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_differing_from_tree_handles_folders_and_does_not_read_unrelated_tracked_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let work = root.join("work");
+        let hits = work.join("filter.hits");
+        let filter_script = work.join("counter-filter.sh");
+        let global_cfg = work.join("global.gitconfig");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(
+            &filter_script,
+            format!("#!/bin/sh\necho hit >> '{}'\ncat\n", hits.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&filter_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            &global_cfg,
+            format!(
+                "[filter \"counter\"]\n\tclean = {}\n",
+                filter_script.display()
+            ),
+        )
+        .unwrap();
+        let git = Git::system()
+            .unwrap()
+            .with_env("GIT_CONFIG_NOSYSTEM", "1")
+            .with_env("GIT_CONFIG_GLOBAL", &global_cfg);
+
+        let run = |args: &[&str]| {
+            git.cmd(&repo)
+                .checkpoint_identity()
+                .args(args)
+                .run()
+                .unwrap()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join(".gitattributes"), "*.counted filter=counter\n").unwrap();
+        std::fs::write(repo.join("unrelated.counted"), "payload\n").unwrap();
+        std::fs::write(repo.join("keep.txt"), "same\n").unwrap();
+        std::fs::write(repo.join("sub/clean.txt"), "clean\n").unwrap();
+        std::fs::write(repo.join("sub/dirty.txt"), "v1\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "init"]);
+        assert!(
+            hits.exists(),
+            "sanity: global clean filter must run when staging unrelated.counted"
+        );
+        std::fs::remove_file(&hits).unwrap();
+
+        let head_tree = run(&["rev-parse", "HEAD^{tree}"]).text();
+        std::fs::write(repo.join("sub/dirty.txt"), "v2\n").unwrap();
+        std::fs::write(repo.join("sub/new.txt"), "untracked\n").unwrap();
+
+        // Check `keep.txt` and folder `sub`: finds only `sub/dirty.txt` and `sub/new.txt`,
+        // omits unchanged `keep.txt` and `sub/clean.txt`, and NEVER invokes `unrelated.counted`'s
+        // clean filter.
+        let diff = paths_differing_from_tree(
+            &git,
+            &repo,
+            &head_tree,
+            &["keep.txt".into(), "sub".into()],
+            &work,
+        )
+        .unwrap();
+        assert_eq!(diff, vec!["sub/dirty.txt", "sub/new.txt"]);
+        assert!(
+            !hits.exists(),
+            "unrelated tracked file must not be read or filtered"
+        );
     }
 }

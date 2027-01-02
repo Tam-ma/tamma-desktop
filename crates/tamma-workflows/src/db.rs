@@ -666,16 +666,17 @@ fn migrate_14(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
             commit_oid TEXT,
             commit_files INTEGER,
             hook_files TEXT,
+            paths TEXT,
             created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS git_commit_push_runs_workflow ON git_commit_push_runs(workflow_id);
-        -- However a run ends (finished, failed or cancelled), its message and the hook file
-        -- names are not kept.
+        -- However a run ends (finished, failed or cancelled), its message, paths and the hook
+        -- file names are not kept.
         CREATE TRIGGER IF NOT EXISTS git_commit_push_runs_ended
         AFTER UPDATE OF status ON workflows
         WHEN NEW.status NOT IN ('running', 'waiting', 'escalated', 'pending')
         BEGIN
-            UPDATE git_commit_push_runs SET message = NULL, hook_files = NULL
+            UPDATE git_commit_push_runs SET message = NULL, hook_files = NULL, paths = NULL
             WHERE workflow_id = NEW.workflow_id;
         END;",
     )?;
@@ -884,6 +885,25 @@ fn held_flow_starts(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Ensures `git_commit_push_runs.paths` exists on upgraded databases and that the ended
+/// trigger wipes `paths` alongside `message` and `hook_files` when a run ends.
+fn git_commit_push_paths_column(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "git_commit_push_runs", "paths")? {
+        conn.execute_batch(
+            "ALTER TABLE git_commit_push_runs ADD COLUMN paths TEXT;
+             DROP TRIGGER IF EXISTS git_commit_push_runs_ended;
+             CREATE TRIGGER git_commit_push_runs_ended
+             AFTER UPDATE OF status ON workflows
+             WHEN NEW.status NOT IN ('running', 'waiting', 'escalated', 'pending')
+             BEGIN
+                 UPDATE git_commit_push_runs SET message = NULL, hook_files = NULL, paths = NULL
+                 WHERE workflow_id = NEW.workflow_id;
+             END;",
+        )?;
+    }
+    Ok(())
+}
+
 /// Tracks the lowered autonomy dial for runs that were open when the dial decreased,
 /// persisted in SQLite so the state survives between turns and across restarts.
 fn run_dial_floors_table(conn: &Connection) -> Result<()> {
@@ -964,6 +984,7 @@ pub fn open(path: &Path, now: &str) -> Result<Connection> {
     held_flow_starts(&conn)?;
     person_refusal_tables(&conn)?;
     run_dial_floors_table(&conn)?;
+    git_commit_push_paths_column(&conn)?;
     crate::blocks_v1::safety::ensure_tables(&conn)?;
     crate::blocks_v1::approvals::ensure_tables(&conn)?;
     crate::blocks_v1::one_move::ensure_tables(&conn)?;
@@ -1547,5 +1568,20 @@ mod tests {
             .pragma_query_value(None, "journal_mode", |r| r.get(0))
             .unwrap();
         assert_eq!(journal.to_ascii_lowercase(), "wal");
+    }
+
+    #[test]
+    fn existing_database_gains_git_commit_push_paths_column_and_trigger() {
+        let now = "2027-01-01T00:00:00Z";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        {
+            let conn = open(&path, now).unwrap();
+            conn.execute_batch("ALTER TABLE git_commit_push_runs DROP COLUMN paths;")
+                .unwrap();
+            assert!(!has_column(&conn, "git_commit_push_runs", "paths").unwrap());
+        }
+        let conn = open(&path, now).unwrap();
+        assert!(has_column(&conn, "git_commit_push_runs", "paths").unwrap());
     }
 }

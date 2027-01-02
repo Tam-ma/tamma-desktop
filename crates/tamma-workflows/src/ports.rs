@@ -2773,7 +2773,8 @@ impl ProcessRunner {
             return Ok(not_run("cancelled"));
         }
         // The command starts only after the probe reported that every limit applied.
-        let (child, stdout, _confined) = cmd.spawn()?.into_parts();
+        // Keep `_mount_lease` alive until `self.collect(...)` has waited for `bwrap` to exit.
+        let (child, stdout, _confined, _mount_lease) = cmd.spawn()?.into_parts();
         // Recorded for the run right after it starts, leading its own process group (the
         // sandbox starts every check in a new one); the record closes once it is collected.
         let _recorded = tamma_core::long_lived::started(
@@ -2834,7 +2835,16 @@ impl ProcessRunner {
             Ok(outcome) => outcome,
             Err(e) => {
                 tracing::warn!(code = e.code(), "a check could not start confined; not run");
-                refused(e.code())
+                if let Some(name) = e.protected_symlink_name() {
+                    not_run(format!(
+                        "refused: the check could not start inside the sandbox ({}): `{name}` is a \
+                         symbolic link inside a writable folder on Linux, which cannot be protected \
+                         from removal or replacement",
+                        e.code()
+                    ))
+                } else {
+                    refused(e.code())
+                }
             }
         }
     }

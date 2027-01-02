@@ -1680,3 +1680,839 @@ fn an_always_human_hook_asks_whatever_the_actions_level() {
         assert_eq!(out["outcome"], outcome, "dial {at}: {out}");
     }
 }
+
+#[test]
+fn paths_commits_exact_files_deletions_and_renames_without_touching_others() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(repo.join("keep.txt"), "v1\n").unwrap();
+    std::fs::write(repo.join("drop.txt"), "gone\n").unwrap();
+    std::fs::write(repo.join("old.txt"), "moved\n").unwrap();
+    std::fs::write(repo.join("other.txt"), "stay-unstaged\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "seed"]);
+
+    std::fs::write(repo.join("keep.txt"), "v2\n").unwrap();
+    std::fs::remove_file(repo.join("drop.txt")).unwrap();
+    std::fs::rename(repo.join("old.txt"), repo.join("new.txt")).unwrap();
+    std::fs::write(repo.join("other.txt"), "edited-unstaged\n").unwrap();
+
+    let wf = h.open();
+    dial(&wf, 75);
+    let out = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({
+            "hook_baseline": baseline(&repo),
+            "paths": ["keep.txt", "drop.txt", "old.txt", "new.txt"],
+        }),
+    );
+    assert_eq!(out["outcome"], "committed", "{out}");
+
+    let committed_files = git(&repo, &["show", "--name-only", "--format=", "HEAD"]);
+    let lines: Vec<&str> = committed_files.lines().collect();
+    assert!(lines.contains(&"keep.txt"), "{lines:?}");
+    assert!(lines.contains(&"drop.txt"), "{lines:?}");
+    assert!(lines.contains(&"new.txt"), "{lines:?}");
+    assert!(!lines.contains(&"other.txt"), "{lines:?}");
+
+    // `other.txt` remains unstaged in the working tree; index is clean.
+    assert_eq!(git(&repo, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(git(&repo, &["diff", "--name-only"]), "other.txt");
+
+    // Privacy: `paths` is wiped after the run ends and never leaks into events/receipts.
+    let stored_paths: Option<String> = db(&h)
+        .query_row(
+            "SELECT paths FROM git_commit_push_runs WHERE workflow_id = ?1",
+            [id(&out)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_paths, None);
+    assert_private(&h, &wf, &id(&out), &repo);
+    assert_receipts(&wf, &id(&out));
+}
+
+#[test]
+fn paths_blocks_secret_and_refuses_preexisting_staged_without_touching_index() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    dial(&wf, 75);
+
+    // 1. Secret file in `paths` is blocked and leaves the real `.git/index` completely clean.
+    std::fs::write(repo.join(format!("{CANARY}.env")), "SECRET=1\n").unwrap();
+    std::fs::write(repo.join("notes.txt"), "ok\n").unwrap();
+    let before = head(&repo);
+    let blocked = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({
+            "hook_baseline": baseline(&repo),
+            "paths": [format!("{CANARY}.env"), "notes.txt"],
+        }),
+    );
+    assert_eq!(blocked["outcome"], "blocked-secret", "{blocked}");
+    assert_eq!(head(&repo), before);
+    assert_eq!(
+        git(&repo, &["diff", "--cached", "--name-only"]),
+        "",
+        "blocked secret commit via paths must never leave files staged in real index"
+    );
+    assert_private(&h, &wf, &id(&blocked), &repo);
+
+    // 2. Pre-existing staged change (e.g. from the person in a shared project folder) is refused
+    //    with `already-staged` and is neither swept into a commit nor lost from the index.
+    std::fs::write(repo.join("person.txt"), "staged by person\n").unwrap();
+    git(&repo, &["add", "person.txt"]);
+    let already = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({
+            "hook_baseline": baseline(&repo),
+            "paths": ["notes.txt"],
+        }),
+    );
+    assert_eq!(already["outcome"], "failed", "{already}");
+    assert_eq!(already["reason"], "already-staged", "{already}");
+    assert_eq!(head(&repo), before);
+    assert_eq!(
+        git(&repo, &["diff", "--cached", "--name-only"]),
+        "person.txt",
+        "person's staged file must stay intact in index"
+    );
+}
+
+#[test]
+fn paths_approval_gate_leaves_index_clean_while_waiting_and_on_decline() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    dial(&wf, 20);
+    std::fs::write(repo.join("notes.txt"), "draft\n").unwrap();
+    let before = head(&repo);
+
+    let waiting = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({
+            "hook_baseline": baseline(&repo),
+            "paths": ["notes.txt"],
+        }),
+    );
+    assert_eq!(waiting["outcome"], "waiting-approval", "{waiting}");
+    assert_eq!(
+        git(&repo, &["diff", "--cached", "--name-only"]),
+        "",
+        "index stays untouched while approval card waits"
+    );
+    let task = common::pending_task(&wf, &id(&waiting));
+    assert_eq!(task["subject"]["files"], 1);
+    assert_private(&h, &wf, &id(&waiting), &repo);
+
+    // Declining leaves the index clean and HEAD unchanged.
+    wf.task_respond(
+        json!({
+            "task_id": task["task_id"],
+            "expected_revision": task["revision"],
+            "command_id": "cmd-decline-paths",
+            "response": "reject",
+            "reason": "no",
+        }),
+        "local:desktop",
+    )
+    .unwrap();
+    assert_eq!(head(&repo), before);
+    assert_eq!(git(&repo, &["diff", "--cached", "--name-only"]), "");
+
+    // Approving commits exactly `paths`.
+    let waiting2 = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({
+            "hook_baseline": baseline(&repo),
+            "paths": ["notes.txt"],
+        }),
+    );
+    assert_eq!(waiting2["outcome"], "waiting-approval", "{waiting2}");
+    let task2 = common::pending_task(&wf, &id(&waiting2));
+    wf.task_respond(
+        json!({
+            "task_id": task2["task_id"],
+            "expected_revision": task2["revision"],
+            "command_id": "cmd-approve-paths",
+            "response": "accept",
+        }),
+        "local:desktop",
+    )
+    .unwrap();
+    let done = wf
+        .git_commit_push_status(json!({"workflow_id": id(&waiting2)}))
+        .unwrap();
+    assert_eq!(done["outcome"], "committed", "{done}");
+    assert_ne!(head(&repo), before);
+    assert_eq!(
+        git(&repo, &["show", "--name-only", "--format=", "HEAD"]),
+        "notes.txt"
+    );
+}
+
+#[test]
+fn paths_rejects_invalid_and_escaping_paths() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    dial(&wf, 75);
+    let base = baseline(&repo);
+    for bad in [
+        "../outside.txt",
+        ".git/config",
+        "/etc/passwd",
+        "missing.txt",
+    ] {
+        let out = start_with(
+            &wf,
+            &repo,
+            "agent-commit",
+            false,
+            json!({
+                "hook_baseline": base,
+                "paths": [bad],
+            }),
+        );
+        assert_eq!(out["outcome"], "failed", "{bad}: {out}");
+        assert_eq!(out["reason"], "invalid-paths", "{bad}: {out}");
+    }
+}
+
+/// Blockers 3 & 4: committing with `paths` builds the commit from a private temporary index and
+/// updates only the committed paths in the real index afterwards, so concurrent human staging
+/// (including a partly staged file whose staged blob exists nowhere else) is preserved on both
+/// commit failure and commit success, and a moved HEAD is still refused.
+#[cfg(unix)]
+#[test]
+fn paths_preserves_person_midway_and_partial_staging_on_success_and_failure() {
+    let stage_human_in_real_index = r#"
+printf 'human-new\n' > human_new.txt
+env -u GIT_INDEX_FILE git add human_new.txt
+printf 'staged-hunk\n' > human_partial.txt
+blob=$(env -u GIT_INDEX_FILE git hash-object -w human_partial.txt)
+env -u GIT_INDEX_FILE git update-index --add --cacheinfo 100644,"$blob",human_partial.txt
+printf 'staged-hunk\nunstaged-hunk\n' > human_partial.txt
+"#;
+
+    let run_accepting_hook = |wf: &Workflows, repo: &Path, base: &Value| -> Value {
+        let out = start_with(
+            wf,
+            repo,
+            "agent-commit",
+            false,
+            json!({"hook_baseline": base, "paths": ["agent.txt"]}),
+        );
+        if out["outcome"] == "waiting-approval" {
+            let run_id = id(&out);
+            let task = common::pending_task(wf, &run_id);
+            common::respond(wf, &task, "accept", json!({}));
+            wf.git_commit_push_status(json!({"workflow_id": run_id}))
+                .unwrap()
+        } else {
+            out
+        }
+    };
+
+    // 1. Hook fails after a person stages `human_new.txt` and partly stages `human_partial.txt`:
+    //    the commit fails cleanly without discarding the person's staging or staging `agent.txt`.
+    {
+        let (h, repo) = Harness::new().with_git();
+        hook(
+            &repo,
+            "pre-commit",
+            &format!("{stage_human_in_real_index}\nexit 1\n"),
+        );
+        let base = baseline(&repo);
+        let wf = h.open();
+        dial(&wf, 100);
+        std::fs::write(repo.join("agent.txt"), "agent-v1\n").unwrap();
+        let before = head(&repo);
+
+        let out = run_accepting_hook(&wf, &repo, &base);
+        assert_eq!(out["outcome"], "failed", "{out}");
+        assert_eq!(out["reason"], "hook-failed", "{out}");
+        assert_eq!(head(&repo), before);
+        let staged = git(&repo, &["diff", "--cached", "--name-only"]);
+        assert!(staged.contains("human_new.txt"), "{staged}");
+        assert!(staged.contains("human_partial.txt"), "{staged}");
+        assert!(
+            !staged.contains("agent.txt"),
+            "agent.txt must never have been staged in the real index: {staged}"
+        );
+        assert_eq!(git(&repo, &["show", ":human_partial.txt"]), "staged-hunk");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("human_partial.txt")).unwrap(),
+            "staged-hunk\nunstaged-hunk\n"
+        );
+    }
+
+    // 2. Hook succeeds while a person concurrently stages `human_new.txt` and partly stages
+    //    `human_partial.txt`: only `agent.txt` is committed, `agent.txt` is synced clean in the
+    //    real index, and both human-staged files (including the partial hunk) stay intact.
+    {
+        let (h, repo) = Harness::new().with_git();
+        hook(
+            &repo,
+            "pre-commit",
+            &format!("{stage_human_in_real_index}\nexit 0\n"),
+        );
+        let base = baseline(&repo);
+        let wf = h.open();
+        dial(&wf, 100);
+        std::fs::write(repo.join("agent.txt"), "agent-v1\n").unwrap();
+        let before = head(&repo);
+
+        let out = run_accepting_hook(&wf, &repo, &base);
+        assert_eq!(out["outcome"], "committed", "{out}");
+        assert_ne!(head(&repo), before);
+        assert_eq!(
+            git(&repo, &["show", "--name-only", "--format=", "HEAD"]),
+            "agent.txt"
+        );
+        let staged = git(&repo, &["diff", "--cached", "--name-only"]);
+        assert!(staged.contains("human_new.txt"), "{staged}");
+        assert!(staged.contains("human_partial.txt"), "{staged}");
+        assert!(
+            !staged.contains("agent.txt"),
+            "committed agent.txt must be clean in real index: {staged}"
+        );
+        assert_eq!(git(&repo, &["show", ":human_partial.txt"]), "staged-hunk");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("human_partial.txt")).unwrap(),
+            "staged-hunk\nunstaged-hunk\n"
+        );
+    }
+
+    // 3. Branch HEAD moves concurrently during the commit: refused as `changed`, nothing kept on
+    //    top of the moved HEAD, and the person's staging is untouched.
+    {
+        let (h, repo) = Harness::new().with_git();
+        hook(
+            &repo,
+            "pre-commit",
+            &format!(
+                "{stage_human_in_real_index}\n\
+                 ref=$(git symbolic-ref HEAD)\n\
+                 c=$(git commit-tree HEAD^{{tree}} -p HEAD -m concurrent)\n\
+                 git update-ref \"$ref\" \"$c\"\n\
+                 exit 0\n"
+            ),
+        );
+        let base = baseline(&repo);
+        let wf = h.open();
+        dial(&wf, 100);
+        std::fs::write(repo.join("agent.txt"), "agent-v1\n").unwrap();
+        let before = head(&repo);
+
+        let out = run_accepting_hook(&wf, &repo, &base);
+        assert_eq!(out["outcome"], "failed", "{out}");
+        assert!(
+            matches!(out["reason"].as_str(), Some("changed" | "hook-failed")),
+            "moved HEAD during commit must be refused: {out}"
+        );
+        assert_eq!(head(&repo), before, "moved HEAD must be rolled back");
+        assert_eq!(git(&repo, &["show", ":human_partial.txt"]), "staged-hunk");
+        let staged = git(&repo, &["diff", "--cached", "--name-only"]);
+        assert!(staged.contains("human_new.txt"), "{staged}");
+        assert!(!staged.contains("agent.txt"), "{staged}");
+    }
+}
+
+/// Blocker 4: crash recovery with `paths` at each commit boundary never leaves files staged in
+/// `.git/index` (so restart never fails with spurious `already-staged`) and finishes syncing the
+/// committed paths into the real index without clobbering concurrent human staging.
+#[test]
+fn paths_crash_recovery_at_each_step_never_leaves_staged_files_or_clobbers_human_index() {
+    use rusqlite::params;
+
+    // 1. Crash after `committing = 1` was persisted, before `git commit` ran (`head == pre`):
+    //    because the real index was never modified, recovery clears `committing` and commits
+    //    cleanly on retry instead of failing with `already-staged`.
+    {
+        let (h, repo) = Harness::new().with_git();
+        let base = baseline(&repo);
+        let wf = h.open();
+        dial(&wf, 100);
+        std::fs::write(repo.join("agent.txt"), "agent-v1\n").unwrap();
+        let before = head(&repo);
+        let out = start_with(
+            &wf,
+            &repo,
+            "agent-commit",
+            false,
+            json!({"hook_baseline": base, "paths": ["agent.txt"]}),
+        );
+        assert_eq!(out["outcome"], "committed", "{out}");
+        let run = id(&out);
+        let branch = git(&repo, &["symbolic-ref", "--short", "HEAD"]);
+        drop(wf);
+
+        // Reset branch and real index back to `before` (keeping `agent.txt` in working tree),
+        // simulating a crash right after `committing = 1` before `git commit` executed.
+        git(&repo, &["reset", "--mixed", "-q", &before]);
+        std::fs::write(repo.join("agent.txt"), "agent-v1\n").unwrap();
+        assert_eq!(git(&repo, &["diff", "--cached", "--name-only"]), "");
+
+        let c = db(&h);
+        let outputs: String = c
+            .query_row(
+                "SELECT outputs FROM workflows WHERE workflow_id = ?1",
+                [&run],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut o: Value = serde_json::from_str(&outputs).unwrap();
+        for k in ["commit", "push", "report"] {
+            o.as_object_mut().unwrap().remove(k);
+        }
+        c.execute(
+            "UPDATE workflows SET status = 'running', stage_index = 3, outputs = ?2 WHERE workflow_id = ?1",
+            params![run, o.to_string()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE git_commit_push_runs SET commit_oid = NULL, committing = 1, pre_commit_head = ?2, pre_commit_branch = ?3, message = 'retry after crash', paths = ?4 WHERE workflow_id = ?1",
+            params![run, before, branch, json!(["agent.txt"]).to_string()],
+        )
+        .unwrap();
+        drop(c);
+
+        let wf = h.open();
+        wf.drive(&run).unwrap();
+        let st = wf
+            .git_commit_push_status(json!({"workflow_id": run}))
+            .unwrap();
+        assert_eq!(st["outcome"], "committed", "{st}");
+        assert_ne!(head(&repo), before);
+        assert_eq!(
+            git(&repo, &["show", "--name-only", "--format=", "HEAD"]),
+            "agent.txt"
+        );
+        assert_eq!(git(&repo, &["diff", "--cached", "--name-only"]), "");
+    }
+
+    // 2. Crash after `git commit` advanced HEAD from the temporary index, BEFORE `sync_index_paths`
+    //    and BEFORE `commit_oid` was recorded, while a person also staged `human.txt`: recovery
+    //    validates the commit, syncs only `agent.txt` in the real index, and keeps `human.txt`
+    //    staged.
+    {
+        let (h, repo) = Harness::new().with_git();
+        let base = baseline(&repo);
+        let wf = h.open();
+        dial(&wf, 100);
+        std::fs::write(repo.join("agent.txt"), "agent-v2\n").unwrap();
+        let before = head(&repo);
+        let out = start_with(
+            &wf,
+            &repo,
+            "agent-commit",
+            false,
+            json!({"hook_baseline": base, "paths": ["agent.txt"]}),
+        );
+        assert_eq!(out["outcome"], "committed", "{out}");
+        let run = id(&out);
+        let committed_head = head(&repo);
+        let branch = git(&repo, &["symbolic-ref", "--short", "HEAD"]);
+        let count_before = git(&repo, &["rev-list", "--count", "HEAD"]);
+        drop(wf);
+
+        // Put the real index back to `before` (simulating a crash after `commit_in_index` moved
+        // HEAD to `committed_head` but before `sync_index_paths` ran), plus a human-staged file.
+        git(&repo, &["read-tree", "--reset", &before]);
+        std::fs::write(repo.join("human.txt"), "staged-by-human\n").unwrap();
+        git(&repo, &["add", "human.txt"]);
+        assert!(
+            git(&repo, &["diff", "--cached", "--name-only"]).contains("agent.txt"),
+            "before recovery, unsynced real index differs from HEAD on agent.txt"
+        );
+
+        let c = db(&h);
+        let outputs: String = c
+            .query_row(
+                "SELECT outputs FROM workflows WHERE workflow_id = ?1",
+                [&run],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut o: Value = serde_json::from_str(&outputs).unwrap();
+        for k in ["commit", "push", "report"] {
+            o.as_object_mut().unwrap().remove(k);
+        }
+        c.execute(
+            "UPDATE workflows SET status = 'running', stage_index = 3, outputs = ?2 WHERE workflow_id = ?1",
+            params![run, o.to_string()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE git_commit_push_runs SET commit_oid = NULL, committing = 1, pre_commit_head = ?2, pre_commit_branch = ?3, message = 'm', paths = ?4 WHERE workflow_id = ?1",
+            params![run, before, branch, json!(["agent.txt"]).to_string()],
+        )
+        .unwrap();
+        drop(c);
+
+        let wf = h.open();
+        wf.drive(&run).unwrap();
+        let st = wf
+            .git_commit_push_status(json!({"workflow_id": run}))
+            .unwrap();
+        assert_eq!(st["outcome"], "committed", "{st}");
+        assert_eq!(head(&repo), committed_head);
+        assert_eq!(git(&repo, &["rev-list", "--count", "HEAD"]), count_before);
+        let staged_after = git(&repo, &["diff", "--cached", "--name-only"]);
+        assert_eq!(
+            staged_after.trim(),
+            "human.txt",
+            "recovery must sync agent.txt clean and preserve human.txt: {staged_after}"
+        );
+    }
+}
+
+/// Blocker 1 (workflow level): a repo-only filter driver (including the `git-crypt` shape where
+/// `.git/config` was already present at baseline) is refused as `unsafe-config` when committing
+/// with `paths` and never executes.
+#[cfg(unix)]
+#[test]
+fn paths_refuses_repo_only_and_git_crypt_filters_without_running_them() {
+    let (h, repo) = Harness::new().with_git();
+    let markers = h.base.join("filter-markers");
+    std::fs::create_dir_all(&markers).unwrap();
+
+    std::fs::write(
+        repo.join(".gitattributes"),
+        "*.crypt filter=git-crypt\n*.evil filter=evil\n",
+    )
+    .unwrap();
+    git(&repo, &["add", ".gitattributes"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "attrs"]);
+    git(
+        &repo,
+        &[
+            "config",
+            "filter.git-crypt.clean",
+            &format!("touch '{}/crypt-clean'; cat", markers.display()),
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "config",
+            "filter.git-crypt.smudge",
+            &format!("touch '{}/crypt-smudge'; cat", markers.display()),
+        ],
+    );
+    git(&repo, &["config", "filter.git-crypt.required", "true"]);
+    git(
+        &repo,
+        &[
+            "config",
+            "filter.evil.clean",
+            &format!("touch '{}/evil-clean'; cat", markers.display()),
+        ],
+    );
+
+    // Capture baseline AFTER the repo filters exist (the exact `git-crypt` checkout shape).
+    let base = baseline(&repo);
+    let wf = h.open();
+    dial(&wf, 100);
+    std::fs::write(repo.join("secret.crypt"), "plaintext\n").unwrap();
+    std::fs::write(repo.join("bad.evil"), "payload\n").unwrap();
+    let before = head(&repo);
+
+    for name in ["secret.crypt", "bad.evil"] {
+        let out = start_with(
+            &wf,
+            &repo,
+            "agent-commit",
+            false,
+            json!({"hook_baseline": base, "paths": [name]}),
+        );
+        assert_eq!(out["outcome"], "failed", "{name}: {out}");
+        assert_eq!(out["reason"], "unsafe-config", "{name}: {out}");
+    }
+    assert_eq!(head(&repo), before);
+    assert_eq!(
+        std::fs::read_dir(&markers).unwrap().count(),
+        0,
+        "repo-only / git-crypt filters must never execute"
+    );
+}
+
+/// Platform- and timing-independent regression test for the Linux index-copy mtime bug:
+/// explicitly stamps `keep.txt`, `other.txt`, and `.git/index` to a fixed past second `t0`, then
+/// makes same-size edits stamped back to `t0` so copying the index with a newer mtime would hide
+/// the edit even on macOS. Proves `keep.txt` is committed and untouched racy `other.txt` stays
+/// visible as modified in the working tree.
+#[test]
+fn paths_commits_racy_same_size_same_second_edit_regardless_of_os() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(repo.join("keep.txt"), "v1\n").unwrap();
+    std::fs::write(repo.join("other.txt"), "o1\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "seed"]);
+
+    let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let stamp = |p: &Path| {
+        let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(t0).set_accessed(t0))
+            .unwrap();
+    };
+    let real_index = Path::new(&git(
+        &repo,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    ))
+    .to_path_buf();
+    stamp(&repo.join("keep.txt"));
+    stamp(&repo.join("other.txt"));
+    git(&repo, &["update-index", "--refresh"]);
+    stamp(&real_index);
+
+    // Same-size edits stamped back to `t0` (racily clean against `.git/index` at `t0`).
+    std::fs::write(repo.join("keep.txt"), "v2\n").unwrap();
+    std::fs::write(repo.join("other.txt"), "o2\n").unwrap();
+    stamp(&repo.join("keep.txt"));
+    stamp(&repo.join("other.txt"));
+
+    let wf = h.open();
+    dial(&wf, 75);
+    let out = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({
+            "hook_baseline": baseline(&repo),
+            "paths": ["keep.txt"],
+        }),
+    );
+    assert_eq!(out["outcome"], "committed", "{out}");
+    assert_eq!(git(&repo, &["show", "HEAD:keep.txt"]), "v2");
+    assert_eq!(git(&repo, &["show", "HEAD:other.txt"]), "o1");
+    assert_eq!(git(&repo, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(git(&repo, &["diff", "--name-only"]), "other.txt");
+}
+
+/// If a requested file keeps differing from disk right after staging (even after one automatic
+/// restage), the commit is refused with `changed` before hooks or `git commit` ever run.
+#[cfg(unix)]
+#[test]
+fn paths_refuses_before_commit_when_requested_file_keeps_differing_from_disk() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    let (mut h, repo) = Harness::new().with_git();
+    let counter = h.base.join("filter-counter.txt");
+    let hook_marker = h.base.join("hook-ran.marker");
+    let filter_script = h.base.join("drift-filter.sh");
+    let global_cfg = h.base.join("gitconfig");
+    // A per-test global clean filter that emits different content on every read, simulating a
+    // file that keeps moving on disk across staging and the single retry.
+    std::fs::write(
+        &filter_script,
+        format!(
+            "#!/bin/sh\nprintf x >> '{c}'\nwc -c < '{c}'\n",
+            c = counter.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&filter_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        &global_cfg,
+        format!(
+            "[filter \"drift\"]\n\tclean = {}\n",
+            filter_script.display()
+        ),
+    )
+    .unwrap();
+    let custom_git = tamma_git::Git::system()
+        .unwrap()
+        .with_env("GIT_CONFIG_NOSYSTEM", "1")
+        .with_env("GIT_CONFIG_GLOBAL", &global_cfg);
+    let ws = tamma_git::Workspace::open_with(
+        custom_git,
+        tamma_git::WorkspaceConfig::new(h.base.join("state").join("worktrees")),
+    )
+    .unwrap();
+    h.workspace = Some(Arc::new(ws));
+
+    std::fs::write(repo.join(".gitattributes"), "*.drift filter=drift\n").unwrap();
+    git(&repo, &["add", ".gitattributes"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "attrs"]);
+    hook(
+        &repo,
+        "pre-commit",
+        &format!("touch '{}'\nexit 0\n", hook_marker.display()),
+    );
+    let base = baseline(&repo);
+    std::fs::write(repo.join("moving.drift"), "payload\n").unwrap();
+    let before = head(&repo);
+
+    let wf = h.open();
+    dial(&wf, 100);
+    let out = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({"hook_baseline": base, "paths": ["moving.drift"]}),
+    );
+    let run_id = id(&out);
+    let out = if out["outcome"] == "waiting-approval" {
+        let task = common::pending_task(&wf, &run_id);
+        common::respond(&wf, &task, "accept", json!({}));
+        wf.git_commit_push_status(json!({"workflow_id": run_id}))
+            .unwrap()
+    } else {
+        out
+    };
+    assert_eq!(out["outcome"], "failed", "{out}");
+    assert_eq!(out["reason"], "changed", "{out}");
+    assert_eq!(head(&repo), before, "no commit must be created");
+    assert!(
+        !hook_marker.exists(),
+        "pre-commit hook must never run when pre-commit staging check refuses"
+    );
+    // Attempt 1 (stage + diff-files) + attempt 2 restage (stage + diff-files) = at least 4 runs.
+    let filter_runs = std::fs::read(&counter).unwrap_or_default().len();
+    assert!(
+        filter_runs >= 4,
+        "expected restage once before refusing (filter_runs={filter_runs})"
+    );
+}
+
+/// When a pre-commit hook reformats a committed file on disk without staging it, the approved
+/// commit is kept as `committed` (not undone), the event records only the count of files with
+/// newer working-tree changes, and the file names are returned only via the tool's direct helper.
+#[cfg(unix)]
+#[test]
+fn paths_keeps_commit_and_reports_newer_working_files_when_hook_reformats_without_staging() {
+    let (h, repo) = Harness::new().with_git();
+    hook(
+        &repo,
+        "pre-commit",
+        "printf 'reformatted-by-hook\\n' > agent.txt\nexit 0\n",
+    );
+    let base = baseline(&repo);
+    let wf = h.open();
+    dial(&wf, 100);
+    std::fs::write(repo.join("agent.txt"), "agent-v1\n").unwrap();
+    let before = head(&repo);
+
+    let out = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({"hook_baseline": base, "paths": ["agent.txt"]}),
+    );
+    let run_id = id(&out);
+    let out = if out["outcome"] == "waiting-approval" {
+        let task = common::pending_task(&wf, &run_id);
+        common::respond(&wf, &task, "accept", json!({}));
+        wf.git_commit_push_status(json!({"workflow_id": run_id}))
+            .unwrap()
+    } else {
+        out
+    };
+    assert_eq!(out["outcome"], "committed", "{out}");
+    assert_ne!(head(&repo), before, "approved commit must be kept");
+    assert_eq!(
+        git(&repo, &["show", "HEAD:agent.txt"]),
+        "agent-v1",
+        "committed content must stay exactly what was approved"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("agent.txt")).unwrap(),
+        "reformatted-by-hook\n"
+    );
+    assert_eq!(git(&repo, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(git(&repo, &["diff", "--name-only"]), "agent.txt");
+
+    // Events carry only the count (never the filename); privacy & receipt contracts still hold.
+    let recorded = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|e| e.event_type == "REPO.COMMIT_PUSH.RECORDED")
+        .map(|e| e.payload.clone())
+        .expect("REPO.COMMIT_PUSH.RECORDED emitted");
+    assert_eq!(recorded["newer_working_files"], json!(1), "{recorded}");
+    assert!(
+        !recorded.to_string().contains("agent.txt"),
+        "event must carry count only, never file names: {recorded}"
+    );
+    assert_private(&h, &wf, &run_id, &repo);
+    assert_receipts(&wf, &run_id);
+
+    // Direct tool-answer helper returns the file names once, then clears them.
+    assert_eq!(
+        wf.git_commit_push_take_newer_files(&run_id),
+        Some(vec!["agent.txt".to_owned()])
+    );
+    assert_eq!(wf.git_commit_push_take_newer_files(&run_id), None);
+}
+
+/// Naming both a modified file and an already-committed unchanged file in `paths` succeeds: the
+/// unchanged file is not falsely reported as differing from the fresh verification index.
+#[test]
+fn paths_commit_succeeds_and_omits_unchanged_named_file_from_newer_files() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(repo.join("unchanged.txt"), "same\n").unwrap();
+    std::fs::write(repo.join("edited.txt"), "v1\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "seed"]);
+
+    let wf = h.open();
+    dial(&wf, 100);
+    std::fs::write(repo.join("edited.txt"), "v2\n").unwrap();
+    let before = head(&repo);
+
+    let out = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({"paths": ["edited.txt", "unchanged.txt"]}),
+    );
+    let run_id = id(&out);
+    assert_eq!(out["outcome"], "committed", "{out}");
+    assert_ne!(head(&repo), before);
+    assert_eq!(git(&repo, &["show", "HEAD:edited.txt"]), "v2");
+    assert_eq!(git(&repo, &["show", "HEAD:unchanged.txt"]), "same");
+    assert_eq!(
+        git(
+            &repo,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]
+        ),
+        "edited.txt"
+    );
+    assert_eq!(wf.git_commit_push_take_newer_files(&run_id), None);
+    let recorded = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|e| e.event_type == "REPO.COMMIT_PUSH.RECORDED")
+        .map(|e| e.payload.clone())
+        .expect("REPO.COMMIT_PUSH.RECORDED emitted");
+    assert_eq!(recorded["newer_working_files"], json!(0), "{recorded}");
+    assert!(
+        recorded.get("newer_working_files_unknown").is_none(),
+        "{recorded}"
+    );
+}

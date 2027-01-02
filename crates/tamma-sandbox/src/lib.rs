@@ -25,6 +25,7 @@ pub mod defaults;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+mod mounts;
 pub mod policy;
 pub mod probe;
 mod sandbox;
@@ -36,6 +37,9 @@ mod winplan;
 pub use backend::{
     platform_backend, platform_backends, Backend, BackendKind, LocalServerReach, ProbeLaunch,
     Unavailable,
+};
+pub use mounts::{
+    cleanup_mount_points, cleanup_recorded_mount_points, mount_lock_folders, MountLease,
 };
 pub use policy::{Deny, Network, Policy, PolicyBuilder, PolicyError, Proxy, Purpose, RunPaths};
 pub use probe::Check;

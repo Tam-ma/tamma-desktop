@@ -2679,6 +2679,7 @@ mod tests {
             sandbox_read_only: false,
             require_approval_gate: false,
             require_builtin_web_disabled: false,
+            require_command_sandbox: false,
         };
         for driver in [DriverKind::ClaudeAgent, DriverKind::Codex] {
             let h = HarnessDriver::new(HarnessSpec::for_driver(&driver));

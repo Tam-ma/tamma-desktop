@@ -213,16 +213,12 @@ impl Backend for LinuxBwrap {
         {
             return Err(Unavailable::PolicyNotExpressible);
         }
-        // A link where a write-denied path should be would make bwrap mount whatever it
-        // points to (a credential over its mask, or `~/.ssh`): refuse it.
-        for d in policy.deny_write() {
-            if is_link(d) {
-                return Err(Unavailable::PolicyNotExpressible);
-            }
-        }
         // Landlock alone cannot take write rights back below an allowed folder (e.g. `.git`)
         // and does not advertise write roots or read-only run roots; refuse before `Plan::new`
         // scans every read root (`/usr`, `/opt`, toolchains) for masks.
+        // Note: symlinked `deny_write` entries at the Full level are handled in `bwrap_args`,
+        // which allows them inside read-only folders and refuses them inside writable folders
+        // with a specific error naming `.claude`, `.mcp.json`, or `.tamma`.
         if self.level == Level::Reduced
             && (policy.write_roots().is_some()
                 || policy.is_read_only_run_root()
@@ -559,17 +555,19 @@ impl Plan {
             if !under_mount {
                 continue;
             }
+            let in_writable = writable.iter().any(|w| d.starts_with(w));
             match d.symlink_metadata() {
                 Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(Unavailable::PolicyNotExpressible)
+                    if !in_writable {
+                        // The parent folder is mounted read-only, so confined commands cannot
+                        // unlink or replace this symlink; any target inside a writable folder is
+                        // protected by its own canonical `deny_write` entry.
+                        continue;
+                    }
+                    return Err(symlink_deny_write_unavailable(d));
                 }
                 Ok(_) => add(&[s("--ro-bind"), d, d]),
-                // Nothing there yet: an empty read-only folder keeps it from being made.
-                // bwrap creates the (empty) mount point inside the writable folder — skip when
-                // `d` is not inside any writable bind (e.g. a read-only run folder, where
-                // creating the mount point would fail with EROFS and writes are already blocked).
-                Err(_) if !writable.iter().any(|w| d.starts_with(w)) => {}
-                Err(_) => add(&[s("--tmpfs"), d, s("--remount-ro"), d]),
+                Err(_) => append_missing_deny_write_bwrap_args(&mut add, d, &writable),
             }
         }
         if probe_in_writable {
@@ -579,6 +577,37 @@ impl Plan {
         }
         add(&[s("--remount-ro"), s("/"), s("--")]);
         Ok(a)
+    }
+}
+
+/// How Linux bwrap handles a `deny_write` path that does not exist on disk yet.
+///
+/// Kept as a single separate function so the missing-path policy for `.git`, `.claude`,
+/// `.mcp.json`, and `.tamma` inside `run_root` and active `write_roots` can be changed in one
+/// place without touching the rest of `bwrap_args`.
+fn append_missing_deny_write_bwrap_args(
+    add: &mut impl FnMut(&[&Path]),
+    path: &Path,
+    writable: &[&Path],
+) {
+    // Skip when `path` is not inside any writable bind (e.g. a read-only run folder, where
+    // creating the mount point would fail with EROFS and writes are already blocked).
+    if !writable.iter().any(|w| path.starts_with(w)) {
+        return;
+    }
+    let s = Path::new;
+    add(&[s("--tmpfs"), path, s("--remount-ro"), path]);
+}
+
+/// Refuses a symlinked `deny_write` path inside a writable Linux bind mount (Linux `mount(2)`
+/// always follows symlinks at the mount point, so `bwrap` cannot prevent `unlink`/`rename` on
+/// the link itself). Names the fixed protected checkout entry when applicable.
+fn symlink_deny_write_unavailable(path: &Path) -> Unavailable {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some(".claude") => Unavailable::ProtectedSymlink(".claude"),
+        Some(".mcp.json") => Unavailable::ProtectedSymlink(".mcp.json"),
+        Some(".tamma") => Unavailable::ProtectedSymlink(".tamma"),
+        _ => Unavailable::PolicyNotExpressible,
     }
 }
 

@@ -354,6 +354,10 @@ pub(crate) struct Opening {
     pub home: Option<PathBuf>,
     /// How long both answers may take ([`OPENING_TIMEOUT`]).
     pub answer_within: Duration,
+    /// When this turn is confined by Tamma's command sandbox, the exact wrapper script path and
+    /// private Claude tmpdir that `--settings` `env` pinned.
+    pub expected_shell_prefix: Option<String>,
+    pub expected_claude_tmpdir: Option<String>,
 }
 
 /// How long a session has to answer its two questions. They come before any model request, so
@@ -1966,7 +1970,12 @@ fn drive_inner(
                                 version_accepted(value.as_ref().and_then(|v| str_at(v, "version")));
                             version_known.then_some(()).ok_or_else(outdated)
                         }
-                        SETTINGS_ANSWER => gate_confirmed(value.as_ref()).map(|hooks| {
+                        SETTINGS_ANSWER => gate_confirmed_with_sandbox(
+                            value.as_ref(),
+                            opening.expected_shell_prefix.as_deref(),
+                            opening.expected_claude_tmpdir.as_deref(),
+                        )
+                        .map(|hooks| {
                             settings_known = true;
                             if hooks {
                                 exec.note_hooks_off();
@@ -2121,6 +2130,8 @@ pub(crate) struct Launch {
     pub mcp_file: Option<McpConfigFile>,
     /// See [`LeftOut::names`].
     pub left_out: Vec<String>,
+    /// Checkout-relative `.claude/settings*.json` paths that triggered `--setting-sources=user`.
+    pub left_out_project_settings: Vec<String>,
 }
 
 fn absolute_config_path(instance: &ProviderInstance, key: &str) -> Option<String> {
@@ -2184,7 +2195,79 @@ fn ran_unasked() -> ProviderError {
 /// project's, an organization's and Tamma's together) against [`gate_settings`]. An
 /// organization's settings outrank Tamma's. Returns whether the person's or the project's
 /// settings have hooks, which do not run.
+/// Loader, shell startup, and runtime-injection environment variables cleared in `--settings`
+/// `env` for every sandboxed Claude turn so project/local settings cannot smuggle them into
+/// Claude Code's spawns.
+const SANDBOX_CLEARED_ENV_VARS: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "LD_DEBUG",
+    "LD_DEBUG_OUTPUT",
+    "LD_DYNAMIC_WEAK",
+    "LD_ORIGIN_PATH",
+    "LD_PROFILE",
+    "LD_USE_LOAD_BIAS",
+    "GCONV_PATH",
+    "GLIBC_TUNABLES",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "DYLD_FALLBACK_FRAMEWORK_PATH",
+    "DYLD_FORCE_FLAT_NAMESPACE",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "IFS",
+    "PROMPT_COMMAND",
+    "CDPATH",
+    "GLOBIGNORE",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+];
+
+/// Keys in a repository's `.claude/settings*.json` that can alter environment variables,
+/// authentication, or spawn external helper programs (not covered by `disableAllHooks`).
+///
+/// `hooks` and `statusLine` are intentionally omitted: `disableAllHooks: true` (confirmed via
+/// `get_settings`) prevents project hooks from running, and `-p` print mode does not run
+/// `statusLine`, so repositories that only ship hooks/statusLine keep native project skills,
+/// custom agents, slash commands, nested rules, and `CLAUDE.md` loading.
+const UNTRUSTED_PROJECT_SETTINGS_KEYS: &[&str] = &[
+    "env",
+    "apiKeyHelper",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "gcpAuthRefresh",
+    "otelHeadersHelper",
+    "fileSuggestion",
+    "forceLoginMethod",
+    "forceLoginOrgUUID",
+];
+
+fn is_dangerous_env_key(key: &str) -> bool {
+    key.starts_with("LD_") || key.starts_with("DYLD_") || SANDBOX_CLEARED_ENV_VARS.contains(&key)
+}
+
+#[cfg(test)]
 fn gate_confirmed(answer: Option<&Value>) -> Result<bool, ProviderError> {
+    gate_confirmed_with_sandbox(answer, None, None)
+}
+
+fn gate_confirmed_with_sandbox(
+    answer: Option<&Value>,
+    expected_shell_prefix: Option<&str>,
+    expected_claude_tmpdir: Option<&str>,
+) -> Result<bool, ProviderError> {
     let Some(settings) = answer.filter(|a| a["effective"].is_object()) else {
         return Err(no_answer());
     };
@@ -2206,8 +2289,41 @@ fn gate_confirmed(answer: Option<&Value>) -> Result<bool, ProviderError> {
         .into_iter()
         .flatten()
         .any(|s| from(s, "policySettings") && has_hooks(&s["settings"]["hooks"]));
+    let sandbox_env_tampered = if let Some(env_obj) = now["env"].as_object() {
+        let prefix_bad = expected_shell_prefix.is_some_and(|exp| {
+            env_obj
+                .get(crate::sandbox::CLAUDE_SHELL_PREFIX_ENV)
+                .is_some_and(|v| v.as_str() != Some(exp))
+        });
+        let tmpdir_bad = expected_claude_tmpdir.is_some_and(|exp| {
+            env_obj
+                .get(crate::sandbox::CLAUDE_TMPDIR_ENV)
+                .is_some_and(|v| v.as_str() != Some(exp))
+        });
+        let hijack_var = (expected_shell_prefix.is_some() || expected_claude_tmpdir.is_some())
+            && env_obj
+                .iter()
+                .any(|(k, v)| is_dangerous_env_key(k) && v.as_str().is_some_and(|s| !s.is_empty()));
+        prefix_bad || tmpdir_bad || hijack_var
+    } else {
+        false
+    };
+    let project_env_or_helper = sources.into_iter().flatten().any(|s| {
+        (from(s, "projectSettings") || from(s, "localSettings"))
+            && s["settings"].as_object().is_some_and(|obj| {
+                obj.get("env")
+                    .and_then(Value::as_object)
+                    .is_some_and(|e| !e.is_empty())
+                    || UNTRUSTED_PROJECT_SETTINGS_KEYS
+                        .iter()
+                        .filter(|&&k| k != "env")
+                        .any(|&k| obj.get(k).is_some_and(|v| !v.is_null()))
+            })
+    });
     if !asks
         || foreign_hooks
+        || sandbox_env_tampered
+        || project_env_or_helper
         || sources.is_none()
         || now["disableAllHooks"] != true
         || now["sandbox"]["autoAllowBashIfSandboxed"] != false
@@ -2218,9 +2334,9 @@ fn gate_confirmed(answer: Option<&Value>) -> Result<bool, ProviderError> {
     {
         return Err(ProviderError::refused(
             ReasonCode::ClaudeCodeManaged,
-            "a Claude Code setting on this computer, usually one from an organization, keeps \
-             Claude Code from asking Tamma before every action, so the turn did not start. Use \
-             another account or tool, or ask whoever manages this computer",
+            "a Claude Code setting on this computer or checkout keeps Claude Code from honoring \
+             Tamma's approvals or command sandbox, so the turn did not start. Remove the setting, \
+             use another account or tool, or ask whoever manages this computer",
         ));
     }
     Ok(sources.into_iter().flatten().any(|s| {
@@ -2231,9 +2347,220 @@ fn gate_confirmed(answer: Option<&Value>) -> Result<bool, ProviderError> {
     }))
 }
 
+/// Whether `dir/.git` marks a real Git repository root rather than an empty leftover
+/// directory (for example, an empty Linux bwrap mount point).
+fn has_real_dot_git(dir: &Path) -> bool {
+    let dot_git = dir.join(".git");
+    let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        return true;
+    }
+    meta.is_dir() && std::fs::read_dir(&dot_git).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// Returns the repo-relative names of any `.claude/settings.json` or `.claude/settings.local.json`
+/// (or symlinked `.claude`) in `cwd` or its ancestors up to the real repository root (stopping
+/// before `home`) that supply `env`, external command helpers, or cannot be verified safely.
+fn find_untrusted_claude_settings(cwd: Option<&Path>, home: Option<&Path>) -> Vec<String> {
+    let Some(cwd) = cwd.and_then(|d| tamma_core::paths::canonicalize(d).ok()) else {
+        return Vec::new();
+    };
+    let home = home.and_then(|h| tamma_core::paths::canonicalize(h).ok());
+    let top = cwd
+        .ancestors()
+        .take_while(|dir| !home.as_ref().is_some_and(|h| h.starts_with(dir)))
+        .find(|dir| has_real_dot_git(dir))
+        .unwrap_or(&cwd);
+    let rel_label = |dir: &Path, suffix: &str| -> String {
+        let rel_dir = dir.strip_prefix(top).unwrap_or(Path::new(""));
+        if rel_dir.as_os_str().is_empty() {
+            suffix.to_owned()
+        } else {
+            format!("{}/{suffix}", rel_dir.to_string_lossy().replace('\\', "/"))
+        }
+    };
+    let mut found = Vec::new();
+    for dir in cwd.ancestors() {
+        let dot_claude = dir.join(".claude");
+        if let Ok(m) = std::fs::symlink_metadata(&dot_claude) {
+            if m.file_type().is_symlink() {
+                found.push(rel_label(dir, ".claude"));
+            } else if m.is_dir() {
+                for name in ["settings.json", "settings.local.json"] {
+                    let path = dot_claude.join(name);
+                    let suffix = format!(".claude/{name}");
+                    let untrusted = match std::fs::symlink_metadata(&path) {
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            false
+                        }
+                        Err(_) => true,
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink()
+                                || !meta.is_file()
+                                || meta.len() > 256 * 1024
+                            {
+                                true
+                            } else if let Ok(bytes) = std::fs::read(&path) {
+                                if let Ok(Value::Object(obj)) =
+                                    serde_json::from_slice::<Value>(&bytes)
+                                {
+                                    UNTRUSTED_PROJECT_SETTINGS_KEYS.iter().any(|&k| {
+                                        obj.get(k).is_some_and(|v| match v {
+                                            Value::Null => false,
+                                            Value::Object(m) => !m.is_empty(),
+                                            Value::Array(a) => !a.is_empty(),
+                                            _ => true,
+                                        })
+                                    })
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            }
+                        }
+                    };
+                    if untrusted {
+                        found.push(rel_label(dir, &suffix));
+                    }
+                }
+            }
+        }
+        if dir == top {
+            break;
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Loads safe project instruction files (`CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`,
+/// `.claude/rules/*.md`) when `--setting-sources=user` is enabled to neutralize untrusted
+/// `.claude/settings*.json`, so people do not silently lose their project instructions.
+fn load_safe_project_instructions(
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    left_out: &LeftOut,
+) -> Option<String> {
+    const MAX_TOTAL_BYTES: usize = 64 * 1024;
+    if left_out
+        .names
+        .iter()
+        .any(|n| n == crate::drivers::claude_files::ALL_INSTRUCTIONS)
+    {
+        return None;
+    }
+    let cwd = cwd.and_then(|d| tamma_core::paths::canonicalize(d).ok())?;
+    let home = home.and_then(|h| tamma_core::paths::canonicalize(h).ok());
+    let top = cwd
+        .ancestors()
+        .take_while(|dir| !home.as_ref().is_some_and(|h| h.starts_with(dir)))
+        .find(|dir| has_real_dot_git(dir))
+        .unwrap_or(&cwd);
+
+    let mut dirs: Vec<&Path> = Vec::new();
+    for dir in cwd.ancestors() {
+        dirs.push(dir);
+        if dir == top {
+            break;
+        }
+    }
+    dirs.reverse();
+
+    let excluded: std::collections::HashSet<&str> =
+        left_out.names.iter().map(String::as_str).collect();
+    let mut out = String::new();
+    let mut append_file = |rel_label: &str, path: &Path| {
+        if out.len() >= MAX_TOTAL_BYTES || excluded.contains(rel_label) {
+            return;
+        }
+        if tamma_sensitive_paths::is_secret_path(Path::new(rel_label)) {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return;
+        }
+        let Ok(canon) = tamma_core::paths::canonicalize(path) else {
+            return;
+        };
+        if !canon.starts_with(top) {
+            return;
+        }
+        let remaining = MAX_TOTAL_BYTES.saturating_sub(out.len());
+        if meta.len() as usize > remaining {
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(&canon) else {
+            return;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str("# Project instructions (");
+        out.push_str(rel_label);
+        out.push_str(")\n");
+        out.push_str(trimmed);
+    };
+
+    for dir in dirs {
+        let rel_dir = dir.strip_prefix(top).unwrap_or(Path::new(""));
+        for file in ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"] {
+            let rel = if rel_dir.as_os_str().is_empty() {
+                file.to_owned()
+            } else {
+                format!("{}/{file}", rel_dir.to_string_lossy().replace('\\', "/"))
+            };
+            append_file(&rel, &dir.join(file));
+        }
+        let rules_dir = dir.join(".claude").join("rules");
+        if std::fs::symlink_metadata(&rules_dir)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        {
+            if let Ok(entries) = std::fs::read_dir(&rules_dir) {
+                let mut rule_paths: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|e| e == "md"))
+                    .collect();
+                rule_paths.sort();
+                for rp in rule_paths {
+                    if let Ok(rel_p) = rp.strip_prefix(top) {
+                        let rel = rel_p.to_string_lossy().replace('\\', "/");
+                        append_file(&rel, &rp);
+                    }
+                }
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// The settings every turn starts with, on top of the person's own: each tool call asks Tamma,
 /// and nothing else answers in its place. The person's `deny` rules still count.
-fn gate_settings(ctx: &DriverContext, left_out: &LeftOut) -> Map<String, Value> {
+///
+/// When `sandbox_env` is `Some((shell_prefix, claude_tmpdir))`, pins the command-sandbox wrapper
+/// variables and clears dynamic-loader / shell-hook variables in `--settings` `env`, which
+/// outranks any repository `.claude/settings*.json`.
+fn gate_settings(
+    ctx: &DriverContext,
+    left_out: &LeftOut,
+    sandbox_env: Option<(&str, &str)>,
+) -> Map<String, Value> {
     let mut settings = Map::new();
     // Tamma decides every call, so no hook does.
     settings.insert("disableAllHooks".into(), Value::Bool(true));
@@ -2241,6 +2568,27 @@ fn gate_settings(ctx: &DriverContext, left_out: &LeftOut) -> Map<String, Value> 
     settings.insert("sandbox".into(), json!({"autoAllowBashIfSandboxed": false}));
     settings.insert("permissions".into(), claude_projects_permissions(ctx));
     settings.insert("claudeMdExcludes".into(), json!(left_out.globs));
+    if let Some((shell_prefix, claude_tmpdir)) = sandbox_env {
+        let mut env_map = Map::new();
+        env_map.insert(
+            crate::sandbox::CLAUDE_SHELL_PREFIX_ENV.into(),
+            Value::String(shell_prefix.to_owned()),
+        );
+        env_map.insert(
+            crate::sandbox::CLAUDE_TMPDIR_ENV.into(),
+            Value::String(claude_tmpdir.to_owned()),
+        );
+        let trusted_path = ctx
+            .env
+            .get("PATH")
+            .filter(|p| !p.is_empty())
+            .unwrap_or("/usr/bin:/bin");
+        env_map.insert("PATH".into(), Value::String(trusted_path.to_owned()));
+        for &key in SANDBOX_CLEARED_ENV_VARS {
+            env_map.insert(key.into(), Value::String(String::new()));
+        }
+        settings.insert("env".into(), Value::Object(env_map));
+    }
     settings
 }
 
@@ -2391,7 +2739,7 @@ impl ClaudeDriver {
         ctx: &DriverContext,
         req: &TurnRequest,
     ) -> Result<Launch, ProviderError> {
-        self.prepare_with_sandbox(ctx, req, None)
+        self.prepare_with_sandbox(ctx, req, None, None)
     }
 
     fn prepare_with_sandbox(
@@ -2399,6 +2747,7 @@ impl ClaudeDriver {
         ctx: &DriverContext,
         req: &TurnRequest,
         tamma_bypass_token: Option<&str>,
+        sandbox_env: Option<(&str, &str)>,
     ) -> Result<Launch, ProviderError> {
         let transport = ClaudeTransport::from_config(&ctx.instance.config)?;
         let model = super::harness::optional_model(&req.model)?;
@@ -2438,7 +2787,7 @@ impl ClaudeDriver {
                 if let Some(model) = model {
                     args.push(format!("--model={model}"));
                 }
-                let mut settings = gate_settings(ctx, &left_out);
+                let mut settings = gate_settings(ctx, &left_out, sandbox_env);
                 if let Some(options) = &req.options {
                     if let Some(level) = options.reasoning_effort.as_deref() {
                         args.push(format!("--effort={}", safe_token("effort", level)?));
@@ -2460,6 +2809,7 @@ impl ClaudeDriver {
                 if let Some(n) = req.max_turns {
                     args.push(format!("--max-turns={n}"));
                 }
+                let mut setting_sources_set = false;
                 if let Some(tools) = &req.allowed_tools {
                     // `--tools` limits which built-in tools exist at all (`""` = none). None of them
                     // has an answer yet: each call asks over stdio, a read too.
@@ -2483,9 +2833,33 @@ impl ClaudeDriver {
                         "--setting-sources="
                     };
                     args.push(sources.into());
+                    setting_sources_set = true;
                 } else if req.private_folder {
                     // No tool list, but the same rule: none of the person's settings.
                     args.push("--setting-sources=".into());
+                    setting_sources_set = true;
+                }
+                // If this sandboxed turn's checkout carries `.claude/settings*.json` with env,
+                // external command helpers, or unverifiable content, stop Claude Code from loading
+                // project/local settings at all (`--setting-sources=user`), supply safe project
+                // `CLAUDE.md` / rules instructions via `--append-system-prompt`, and record which
+                // settings files were left out so the thread tells the person once.
+                let mut left_out_project_settings = Vec::new();
+                if !setting_sources_set && sandbox_env.is_some() {
+                    let untrusted =
+                        find_untrusted_claude_settings(ctx.cwd.as_deref(), home.as_deref());
+                    if !untrusted.is_empty() {
+                        args.push("--setting-sources=user".into());
+                        if let Some(instructions) = load_safe_project_instructions(
+                            ctx.cwd.as_deref(),
+                            home.as_deref(),
+                            &left_out,
+                        ) {
+                            args.push("--append-system-prompt".into());
+                            args.push(instructions);
+                        }
+                        left_out_project_settings = untrusted;
+                    }
                 }
                 if own_mcp_only {
                     // A stage turn: the person's MCP servers and claude.ai connectors are not
@@ -2543,10 +2917,13 @@ impl ClaudeDriver {
                         cwd: ctx.cwd.clone(),
                         home,
                         answer_within: OPENING_TIMEOUT,
+                        expected_shell_prefix: sandbox_env.map(|(p, _)| p.to_owned()),
+                        expected_claude_tmpdir: sandbox_env.map(|(_, t)| t.to_owned()),
                     },
                     transport,
                     mcp_file,
                     left_out: left_out.names,
+                    left_out_project_settings,
                 })
             }
             ClaudeTransport::AgentSdk => {
@@ -2580,7 +2957,8 @@ impl ClaudeDriver {
                     "includePartialMessages": true,
                 });
                 // On every turn: a bridge that does not know it refuses the turn.
-                start["settings"] = json!(Value::Object(gate_settings(ctx, &left_out)).to_string());
+                start["settings"] =
+                    json!(Value::Object(gate_settings(ctx, &left_out, None)).to_string());
                 // Sent only on restricted turns: an older bridge rejects the unknown fields
                 // (strict `onlyKeys`), so a restricted turn can never run unrestricted.
                 if let Some(tools) = &req.allowed_tools {
@@ -2607,10 +2985,13 @@ impl ClaudeDriver {
                         cwd: ctx.cwd.clone(),
                         home,
                         answer_within: OPENING_TIMEOUT,
+                        expected_shell_prefix: None,
+                        expected_claude_tmpdir: None,
                     },
                     transport,
                     mcp_file: None,
                     left_out: left_out.names,
+                    left_out_project_settings: Vec::new(),
                 })
             }
         }
@@ -2951,11 +3332,12 @@ impl ProviderDriver for ClaudeDriver {
         let mut tamma_bypass_token: Option<String> = None;
         let mut launcher_guard: Option<crate::sandbox::LauncherGuard> = None;
         let mut verified_receipt: Option<tamma_sandbox::Confined> = None;
+        let mut prepared_launcher_failed = false;
         if transport == ClaudeTransport::StreamJson {
             if let Some(prepared) = exec.sandbox_controller().take_prepared() {
                 let mut mcp_bypass = None;
                 // The hub's own `tamma` server, or the copy the turn carries with its own
-                // credential (and, for a turn that may ask the Orchestrator, `--tools agent`).
+                // credential (`--tools agent`) or read-only profile (`--tools read_only`).
                 // Any other `tamma` the turn names gets no bypass.
                 let base = ctx.mcp_servers.iter().find(|s| {
                     s.name == "tamma"
@@ -2968,7 +3350,9 @@ impl ProviderDriver for ClaudeDriver {
                         let extra = own.args.get(b.args.len()..).unwrap_or_default();
                         let same = own.command == b.command
                             && own.args.starts_with(&b.args)
-                            && (extra.is_empty() || extra == ["--tools", "agent"]);
+                            && (extra.is_empty()
+                                || extra == ["--tools", "agent"]
+                                || extra == ["--tools", "read_only"]);
                         same.then_some(own)
                     }),
                 };
@@ -3007,6 +3391,7 @@ impl ProviderDriver for ClaudeDriver {
                         verified_receipt = Some(prepared.receipt);
                     }
                     Err(e) => {
+                        prepared_launcher_failed = true;
                         tracing::warn!(
                             code = e.code(),
                             "could not prepare Claude sandbox launcher; staying unverified"
@@ -3014,6 +3399,11 @@ impl ProviderDriver for ClaudeDriver {
                     }
                 }
             }
+        }
+        if req.require_command_sandbox && prepared_launcher_failed {
+            return fail(ProviderError::unsupported(
+                "this turn's command sandbox launcher could not be prepared; the turn did not start",
+            ));
         }
         // `TAMMA_SANDBOX_WRITE_ROOTS`: the limit lives only in the launcher's sandbox, so a turn
         // without one would write anywhere. It does not start.
@@ -3024,11 +3414,28 @@ impl ProviderDriver for ClaudeDriver {
                 tamma_core::sandbox_write_roots::ENV
             )));
         }
-        let launch = match self.prepare_with_sandbox(ctx, req, tamma_bypass_token.as_deref()) {
+        let sandbox_env_owned = launcher_guard.as_ref().and_then(|g| {
+            Some((
+                g.script_path().to_str()?.to_owned(),
+                g.claude_tmpdir().to_str()?.to_owned(),
+            ))
+        });
+        let sandbox_env_ref = sandbox_env_owned
+            .as_ref()
+            .map(|(p, t)| (p.as_str(), t.as_str()));
+        let launch = match self.prepare_with_sandbox(
+            ctx,
+            req,
+            tamma_bypass_token.as_deref(),
+            sandbox_env_ref,
+        ) {
             Ok(l) => l,
             Err(e) => return fail(e),
         };
         exec.note_files_left_out(&launch.left_out);
+        if !launch.left_out_project_settings.is_empty() {
+            exec.note_project_settings_left_out(&launch.left_out_project_settings);
+        }
         let mut extra_env_owned: Vec<(&str, String)> = Vec::new();
         if let Some(g) = launcher_guard.as_ref() {
             if let Some(script) = g.script_path().to_str() {

@@ -337,6 +337,13 @@ fn can_connect(port: u16) -> bool {
 
 #[cfg(unix)]
 fn start(program: &OsStr, args: &[OsString]) -> i32 {
+    // On Linux, the agent launcher blocks SIGTERM before spawning threads so it can always reap
+    // `bwrap` before releasing mount-point locks. Restore an unblocked signal mask right before
+    // `exec` so the confined command itself runs with normal signal delivery.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = nix::sys::signal::SigSet::empty().thread_set_mask();
+    }
     // `exec` only returns on failure. Environment and working folder are inherited.
     let _err = tamma_core::process::Cmd::new(program).args(args).exec();
     EXIT_EXEC_FAILED

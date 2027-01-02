@@ -77,6 +77,8 @@ enum ArgType {
     Int,
     Bool,
     HelpOptions,
+    /// A non-empty list of checkout-relative paths (`tamma_git_commit`'s `paths`).
+    PathList,
     /// A JSON object (an added MCP tool's own arguments), at most [`MAX_OBJECT_ARG_BYTES`].
     Object,
 }
@@ -365,12 +367,18 @@ pub static TOOLS: &[ToolDef] = &[
     // The checkout is the agent's own (from its token). Answers carry enums only.
     ToolDef {
         name: "tamma_git_commit",
-        description: "Commit what you staged (`git add` first) in your checkout, with `message`; `push: true` pushes the branch after. Tamma first checks by file name that no secret file (.env, keys, …) is staged, and stops if one is. When the project's automation level needs the person's OK, the answer is `needs_you`: check later with tamma_workflow_status. You cannot answer it yourself.",
+        description: "Commit changes in your checkout with `message`; `push: true` pushes the branch after. Pass `paths` (checkout-relative paths, including deleted paths and both old and new paths for renames) so Tamma stages and commits those exact files safely outside the sandbox — omit `paths` only if changes are already staged. Tamma first checks by file name that no secret file (.env, keys, …) is included, refuses to sweep in pre-existing staged changes when `paths` is given, and stops if a secret is found. When the project's automation level needs the person's OK, the answer is `needs_you`: check later with tamma_workflow_status. You cannot answer it yourself.",
         read_only: false,
         needs_agent_token: true,
         wait_timeout: false,
         args: &[
             req("message", "The commit message."),
+            Arg {
+                name: "paths",
+                ty: ArgType::PathList,
+                required: false,
+                description: "Checkout-relative file paths to stage and commit (required inside a sandboxed turn where `git add` cannot write `.git`). Include deleted paths for deletions and both old and new paths for renames. Omit only if your changes are already staged.",
+            },
             Arg {name: "push", ty: ArgType::Bool, required: false, description: "Push the branch after committing."},
         ],
         route: |_| "orc.tool.git.commit",
@@ -769,6 +777,17 @@ impl ToolDef {
                     json!({"type": "integer", "minimum": self.bounds(a.name).0, "maximum": self.bounds(a.name).1, "description": a.description})
                 }
                 ArgType::Bool => json!({"type": "boolean", "description": a.description}),
+                ArgType::PathList => json!({
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 512,
+                    "description": a.description,
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 4096
+                    }
+                }),
                 ArgType::Object => json!({
                     "type": "object",
                     "description": a.description,
@@ -860,6 +879,15 @@ impl ToolDef {
                     .as_u64()
                     .is_some_and(|n| (self.bounds(k).0..=self.bounds(k).1).contains(&n)),
                 ArgType::HelpOptions => valid_help_options(v),
+                ArgType::PathList => v.as_array().is_some_and(|arr| {
+                    !arr.is_empty()
+                        && arr.len() <= 512
+                        && arr.iter().all(|item| {
+                            item.as_str().is_some_and(|s| {
+                                !s.is_empty() && s.len() <= 4096 && !s.contains('\0')
+                            })
+                        })
+                }),
                 ArgType::Object => {
                     v.is_object()
                         && serde_json::to_vec(v).is_ok_and(|b| b.len() <= MAX_OBJECT_ARG_BYTES)
@@ -1737,6 +1765,22 @@ mod tests {
                 json!({"message": "Fix the parser", "push": true})
             )
         );
+        assert_eq!(
+            commit
+                .plan(&json!({"message": "Fix the parser", "paths": ["src/lib.rs", "old.rs"]}))
+                .unwrap(),
+            (
+                "orc.tool.git.commit",
+                json!({"message": "Fix the parser", "paths": ["src/lib.rs", "old.rs"]})
+            )
+        );
+        assert!(commit.plan(&json!({"message": "m", "paths": []})).is_err());
+        assert!(commit
+            .plan(&json!({"message": "m", "paths": [""]}))
+            .is_err());
+        assert!(commit
+            .plan(&json!({"message": "m", "paths": "src/lib.rs"}))
+            .is_err());
         assert!(
             commit.plan(&json!({"push": true})).is_err(),
             "message is required"
@@ -1747,6 +1791,7 @@ mod tests {
         assert!(commit.plan(&json!({"message": "m", "path": "x"})).is_err());
         let schema = commit.input_schema();
         assert_eq!(schema["properties"]["push"]["type"], "boolean");
+        assert_eq!(schema["properties"]["paths"]["type"], "array");
         let push = tool("tamma_git_push").unwrap();
         assert_eq!(push.plan(&Value::Null).unwrap().0, "orc.tool.git.push");
         assert!(push.plan(&json!({"force": true})).is_err());

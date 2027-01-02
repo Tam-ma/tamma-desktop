@@ -13,6 +13,18 @@ use tamma_providers::hub::SwitchRouteSpec;
 
 use crate::error::{codes, Result, ThreadsError};
 
+/// Cancellation / generation-fence predicate checked by [`HubProviders`] once a turn is
+/// registered in [`tamma_providers::turns::ActiveTurnRegistry`] (closing the window between
+/// attempt start and turn registration).
+#[derive(Clone)]
+pub struct CancelCheck(pub Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for CancelCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CancelCheck(..)")
+    }
+}
+
 /// One routed turn.
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
@@ -22,6 +34,9 @@ pub struct TurnRequest {
     /// can run (an empty model means any of that account's). Never saved by the hub.
     pub start_at: Option<(String, String)>,
     pub cwd: Option<std::path::PathBuf>,
+    /// The turn's private temp folder (`TMPDIR`), when it has one, so the hub confines the turn
+    /// with the command sandbox like workflow stage turns.
+    pub scratch_dir: Option<std::path::PathBuf>,
     pub role: String,
     /// The workflow run this thread belongs to, for usage totals.
     pub run_id: Option<String>,
@@ -30,6 +45,8 @@ pub struct TurnRequest {
     pub input: String,
     pub execution: Arc<tamma_providers::driver::TurnExecutionContext>,
     pub agent_token: Option<crate::messaging::AgentToken>,
+    /// Returns `true` when this attempt's thread was cancelled or fenced to a newer generation.
+    pub is_cancelled: Option<CancelCheck>,
 }
 
 /// The settled outcome of a turn.
@@ -223,6 +240,8 @@ impl ProviderPort for HubProviders {
         // Built only from values of the fields' own types; omitted fields have defaults.
         .expect("a turn spec built from typed fields deserializes");
         spec.cwd = req.cwd.clone();
+        spec.approval_policy.scratch_dir = req.scratch_dir.clone();
+        spec.require_command_sandbox = req.scratch_dir.is_some();
         spec.start_at =
             req.start_at
                 .as_ref()
@@ -254,14 +273,27 @@ impl ProviderPort for HubProviders {
             }
             spec.mcp_servers.push(server);
         }
+        let cancelled = || req.is_cancelled.as_ref().is_some_and(|check| (check.0)());
         let v = match &self.turns {
-            Some(turns) => turns.run_owned(
+            Some(turns) => turns.run_owned_unless(
                 &self.hub,
                 spec,
                 Some(&req.route),
                 Some(req.execution.clone()),
+                &cancelled,
             ),
-            None => self.hub.run_turn_streaming(spec, &req.execution),
+            None => {
+                if cancelled() {
+                    Ok(json!({
+                        "workflow_id": spec.workflow_id,
+                        "status": "cancelled",
+                        "output": "",
+                        "attempts": [],
+                    }))
+                } else {
+                    self.hub.run_turn_streaming(spec, &req.execution)
+                }
+            }
         }?;
         let status = v["status"].as_str().unwrap_or("failed").to_owned();
         let reason = (status != "completed").then(|| {

@@ -366,26 +366,29 @@ fn git_tool_call(
         .map_err(|_| refused("invalid or expired agent token"))?
         .ok_or_else(|| refused("This agent is not working in a repository."))?;
     let push_only = method == "orc.tool.git.push";
-    let started = wf.git_commit_push_start(
-        serde_json::json!({
-            "project_id": project_id,
-            "repo_path": checkout.path.to_string_lossy(),
-            "original_path": checkout.original.as_ref().map(|o| o.to_string_lossy().into_owned()),
-            "hook_baseline": checkout.hook_baseline,
-            "trigger": if push_only { "agent-push" } else { "agent-commit" },
-            "source": "agent-tool",
-            "message": raw["message"],
-            "push": push_only || raw["push"].as_bool() == Some(true),
-            "wait": true,
-        }),
-        &format!("agent:{thread_id}"),
-    )?;
+    let mut start_params = serde_json::json!({
+        "project_id": project_id,
+        "repo_path": checkout.path.to_string_lossy(),
+        "original_path": checkout.original.as_ref().map(|o| o.to_string_lossy().into_owned()),
+        "hook_baseline": checkout.hook_baseline,
+        "trigger": if push_only { "agent-push" } else { "agent-commit" },
+        "source": "agent-tool",
+        "message": raw["message"],
+        "push": push_only || raw["push"].as_bool() == Some(true),
+        "wait": true,
+    });
+    if !push_only {
+        if let Some(paths) = raw.get("paths").filter(|v| !v.is_null()) {
+            start_params["paths"] = paths.clone();
+        }
+    }
+    let started = wf.git_commit_push_start(start_params, &format!("agent:{thread_id}"))?;
     let outcome = started["outcome"].as_str().unwrap_or("failed");
     let note = match outcome {
         "committed" => "Committed.",
         "pushed" => "Pushed.",
-        "nothing-to-commit" => "Nothing is staged. Stage your changes with `git add`, then try again.",
-        "blocked-secret" => "Stopped: a file whose name marks it as a secret is staged or in the commits to push, so nothing was committed or pushed. Unstage it, add it to .gitignore, and try again. Tamma never opens it.",
+        "nothing-to-commit" => "Nothing to commit. Pass the checkout-relative file paths in `paths` (for example `paths: [\"src/lib.rs\"]`), or stage changes first if unsandboxed, then try again.",
+        "blocked-secret" => "Stopped: a file whose name marks it as a secret is staged or in the commits to push, so nothing was committed or pushed. Remove it from `paths` (or unstage it), add it to .gitignore, and try again. Tamma never opens it.",
         "waiting-approval" => "Waiting for the person's OK in Tamma Desktop. Check later with tamma_workflow_status; you cannot answer it yourself.",
         "declined" => "The person said no. Nothing was committed or pushed.",
         "running" => "Still running. Check later with tamma_workflow_status.",
@@ -393,12 +396,27 @@ fn git_tool_call(
     };
     let workflow_id = started["workflow_id"].as_str().unwrap_or_default();
     let output = wf.git_commit_push_take_output(workflow_id);
+    let newer_files = wf.git_commit_push_take_newer_files(workflow_id);
     let note = match (&output, outcome, started["reason"].as_str()) {
-        (Some(_), "failed", _) => "The commit or push failed; its output is below. Fix what it reports, stage the fix, and try again.",
+        (Some(_), "failed", _) => "The commit or push failed; its output is below. Fix what it reports and try again.",
         (None, "failed", Some("unsafe-config")) => "Stopped: this checkout's git folder, or its own git settings, now name a program for git to run (an SSH command, credential helper, signing program, filter, include, hooks path, or another git folder) that wasn't there when your checkout was made. Nothing was committed or pushed. Undo that change, or ask the person.",
-        (None, "failed", Some("changed")) => "Stopped: the branch changed while the commit was being made (a hook or another command moved it), so the commit was taken back or left alone. Nothing was pushed.",
+        (None, "failed", Some("already-staged")) => "Stopped: this checkout already has staged changes. Leave them alone and ask the person before committing with `paths`, so nothing they staged is swept in or lost.",
+        (None, "failed", Some("invalid-paths")) => "Stopped: one or more entries in `paths` could not be staged (paths must be checkout-relative, inside your checkout, with no `..`, symlink escapes, `.git`, nested repositories, or ignored/missing files).",
+        (None, "failed", Some("changed")) => "Stopped: the branch or files changed while the commit was being made, so the commit was taken back or left alone. Nothing was pushed.",
         (None, "failed", Some("detached")) => "HEAD is not on a branch. Check out a branch, then try again.",
         _ => note,
+    };
+    let newer_unknown = started["newer_working_files_unknown"].as_bool() == Some(true);
+    let note = match (&newer_files, newer_unknown, outcome) {
+        (Some(files), _, "committed" | "pushed") if !files.is_empty() => format!(
+            "{note} Note: {} committed file(s) have newer unsaved-in-Git changes on disk: {}.",
+            files.len(),
+            files.join(", ")
+        ),
+        (_, true, "committed" | "pushed") => format!(
+            "{note} Note: could not verify whether the committed files have newer unsaved-in-Git changes on disk; check git status."
+        ),
+        _ => note.to_owned(),
     };
     let mut answer = serde_json::json!({
         "tool": method.strip_prefix("orc.tool.").unwrap_or(method),
@@ -417,6 +435,11 @@ fn git_tool_call(
     });
     if let Some(output) = output {
         answer["output"] = Value::String(output);
+    }
+    if let Some(files) = newer_files.filter(|f| !f.is_empty()) {
+        answer["newer_working_files"] = serde_json::json!(files);
+    } else if newer_unknown {
+        answer["newer_working_files_unknown"] = Value::Bool(true);
     }
     Ok(answer)
 }

@@ -357,8 +357,9 @@ impl Policy {
         self.pinned_dirs_with_probe(None)
     }
 
-    /// Paths inside the run folder (or write roots / scratch) that stay unwritable (`.git` and
-    /// any worktree gitdir/commondir).
+    /// Paths inside the run folder (or active write roots / scratch) that stay unwritable:
+    /// `.git` (plus worktree gitdir/commondir), `.claude`, `.mcp.json`, `.tamma`, and any
+    /// symlink targets they resolve to inside writable folders.
     pub fn deny_write(&self) -> &[PathBuf] {
         &self.deny_write
     }
@@ -563,6 +564,22 @@ impl PolicyBuilder {
             if conflicts {
                 return Err(PolicyError::RootInDenied);
             }
+            if is_write_root {
+                // Only inspect segments outside `state_root` so a write root inside
+                // `~/.tamma/...` is not rejected for `state_root`'s own `.tamma` segment.
+                let checked = if in_state {
+                    root.strip_prefix(&state_root).unwrap_or(root)
+                } else {
+                    root.as_path()
+                };
+                let hits_protected = checked.components().any(|c| match c.as_os_str().to_str() {
+                    Some(s) => is_protected_checkout_component(s),
+                    None => true,
+                });
+                if hits_protected {
+                    return Err(PolicyError::RootInDenied);
+                }
+            }
         }
         // Merge nested write roots after validating every entry, keeping only the outermost.
         let write_roots = write_roots.map(|roots| {
@@ -623,7 +640,15 @@ impl PolicyBuilder {
         } else {
             write_roots.as_deref()
         };
-        let deny_write = git_deny_write(&run_root, &scratch, effective_write_roots);
+        let deny_write = checkout_deny_write(&run_root, &scratch, effective_write_roots);
+        if let Some(roots) = effective_write_roots {
+            if roots
+                .iter()
+                .any(|r| deny_write.iter().any(|dw| within(r, dw)))
+            {
+                return Err(PolicyError::RootInDenied);
+            }
+        }
         let env = default_env(&scratch, &self.network);
         Ok(Policy {
             purpose: self.purpose,
@@ -652,6 +677,22 @@ pub(crate) fn name_matches(component: &str, name: &str) -> bool {
     } else {
         component.starts_with(name)
     }
+}
+
+/// Top-level checkout entries that confined shell commands may never modify or create
+/// (beside `.git`): writing or planting them alters harness or tool settings; normal edits go
+/// through the file-edit tool, which asks.
+const PROTECTED_CHECKOUT_NAMES: &[&str] = &[".claude", ".mcp.json", ".tamma"];
+
+fn is_protected_checkout_component(component: &str) -> bool {
+    let check = |name: &str| {
+        if case_insensitive_fs() {
+            component.eq_ignore_ascii_case(name)
+        } else {
+            component == name
+        }
+    };
+    check(".git") || PROTECTED_CHECKOUT_NAMES.iter().any(|&n| check(n))
 }
 
 /// Reads the first trimmed non-empty line of a small regular file (at most 4 KiB) without
@@ -688,56 +729,96 @@ fn read_small_line(path: &Path) -> Option<String> {
     (!line.is_empty()).then(|| line.to_owned())
 }
 
-/// The run's `.git`, plus where it leads when that is inside the run, scratch, or any active
-/// write root: a `.git` link, a worktree's `gitdir:` file, or that worktree's shared
-/// `commondir`. Writing any of these would let a confined command plant a hook or config that
-/// Tamma's own git later runs unconfined.
-fn git_deny_write(
+/// Paths inside `run_root` and every active write root that confined shell commands may never
+/// modify or create:
+/// - `.git` (plus symlink targets, worktree `gitdir:` files, and shared `commondir` whenever
+///   they resolve inside `run_root`, `scratch`, or any active write root): writing any of these
+///   would plant hooks or config that Tamma's own git later runs unconfined.
+/// - `.claude`, `.mcp.json`, and `.tamma` (plus symlink targets of those entries or their
+///   settings files when they resolve inside any writable folder): writing or planting them
+///   would alter harness or tool settings; normal edits go through the file-edit tool, which asks.
+fn checkout_deny_write(
     run_root: &Path,
     scratch: &Path,
     write_roots: Option<&[PathBuf]>,
 ) -> Vec<PathBuf> {
-    let dot_git = run_root.join(".git");
-    let mut out = vec![dot_git.clone()];
+    let mut out = Vec::new();
     let inside = |p: &Path| {
         within(p, run_root)
             || within(p, scratch)
             || write_roots.into_iter().flatten().any(|r| within(p, r))
     };
-    if let Ok(real) = std::fs::canonicalize(&dot_git) {
-        if real != dot_git && inside(&real) {
-            out.push(real.clone());
-        }
-        // A worktree's `.git` file: `gitdir: <path>`. Read the resolved `real` path (so a `.git`
-        // symlink to a regular worktree file still protects its `gitdir:`/`commondir` on macOS);
-        // `read_small_line` enforces regular files only, 4 KiB cap, and non-blocking open.
-        if let Some(dir) = read_small_line(&real)
-            .as_deref()
-            .and_then(|l| l.strip_prefix("gitdir:"))
-            .map(str::trim)
-        {
-            let dir = Path::new(dir);
-            let dir = if dir.is_absolute() {
-                dir.to_path_buf()
-            } else {
-                run_root.join(dir)
-            };
-            if let Some(r) = crate::defaults::resolve(&dir) {
-                if inside(&r) {
-                    out.push(r.clone());
+
+    for root in
+        std::iter::once(run_root).chain(write_roots.into_iter().flatten().map(PathBuf::as_path))
+    {
+        let dot_git = root.join(".git");
+        out.push(dot_git.clone());
+        if let Ok(real) = std::fs::canonicalize(&dot_git) {
+            if real != dot_git && inside(&real) {
+                out.push(real.clone());
+            }
+            // A worktree's `.git` file: `gitdir: <path>`. Read the resolved `real` path (so a
+            // `.git` symlink to a regular worktree file still protects its `gitdir:`/`commondir`
+            // on macOS); `read_small_line` enforces regular files only, 4 KiB cap, and
+            // non-blocking open.
+            if let Some(dir) = read_small_line(&real)
+                .as_deref()
+                .and_then(|l| l.strip_prefix("gitdir:"))
+                .map(str::trim)
+            {
+                let dir = Path::new(dir);
+                let dir = if dir.is_absolute() {
+                    dir.to_path_buf()
+                } else {
+                    root.join(dir)
+                };
+                if let Some(r) = crate::defaults::resolve(&dir) {
+                    if inside(&r) {
+                        out.push(r.clone());
+                    }
+                    // Also protect the shared Git directory (`commondir`) if it lives inside any
+                    // writable folder: that is where worktree hooks and shared config live.
+                    if let Some(common_raw) = read_small_line(&r.join("commondir")) {
+                        let common = Path::new(&common_raw);
+                        let common = if common.is_absolute() {
+                            common.to_path_buf()
+                        } else {
+                            r.join(common)
+                        };
+                        if let Some(c) = crate::defaults::resolve(&common) {
+                            if inside(&c) {
+                                out.push(c);
+                            }
+                        }
+                    }
                 }
-                // Also protect the shared Git directory (`commondir`) if it lives inside any
-                // writable folder: that is where worktree hooks and shared config live.
-                if let Some(common_raw) = read_small_line(&r.join("commondir")) {
-                    let common = Path::new(&common_raw);
-                    let common = if common.is_absolute() {
-                        common.to_path_buf()
-                    } else {
-                        r.join(common)
-                    };
-                    if let Some(c) = crate::defaults::resolve(&common) {
-                        if inside(&c) {
-                            out.push(c);
+            }
+        }
+
+        for &name in PROTECTED_CHECKOUT_NAMES {
+            let p = root.join(name);
+            out.push(p.clone());
+            if let Ok(real) = std::fs::canonicalize(&p) {
+                if real != p && inside(&real) {
+                    out.push(real);
+                }
+            }
+            if std::fs::symlink_metadata(&p)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            {
+                let subfiles: &[&str] = match name {
+                    ".claude" => &["settings.json", "settings.local.json"],
+                    ".tamma" => &["local.toml", "config.json"],
+                    _ => &[],
+                };
+                for &sub in subfiles {
+                    let sp = p.join(sub);
+                    if std::fs::symlink_metadata(&sp).is_ok_and(|m| m.file_type().is_symlink()) {
+                        if let Ok(real) = std::fs::canonicalize(&sp) {
+                            if inside(&real) && !within(&real, &p) {
+                                out.push(real);
+                            }
                         }
                     }
                 }
@@ -934,6 +1015,9 @@ mod tests {
         );
         assert!(policy.read_links().is_empty());
         assert!(policy.deny_write().contains(&run.join(".git")));
+        assert!(policy.deny_write().contains(&run.join(".claude")));
+        assert!(policy.deny_write().contains(&run.join(".mcp.json")));
+        assert!(policy.deny_write().contains(&run.join(".tamma")));
         assert!(policy.deny_read().contains(&Deny::Path(state)));
         assert!(policy.deny_read().contains(&Deny::Name(".env".to_owned())));
         assert!(
@@ -1270,9 +1354,123 @@ mod tests {
             },
         )
         .without_home_toolchains()
-        .write_roots(vec![ws])
+        .write_roots(vec![ws.clone()])
         .build()
         .expect("policy3");
-        assert_eq!(policy3.deny_write(), &[run.join(".git")]);
+        assert!(policy3.deny_write().contains(&run.join(".git")));
+        assert!(!policy3.deny_write().contains(&fifo));
+        assert!(!policy3.deny_write().contains(&main_git));
+        for name in [".git", ".claude", ".mcp.json", ".tamma"] {
+            assert!(policy3.deny_write().contains(&run.join(name)));
+            assert!(policy3.deny_write().contains(&ws.join(name)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_checkout_names_cover_write_roots_symlinks_pinning_and_reject_nested_write_roots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        let home = root.join("home");
+        let state = home.join(".tamma");
+        let run = state.join("worktrees/wt-prot");
+        let scratch = state.join("scratch/wt-prot");
+        let ws = root.join("workspace");
+        let linked_claude_target = ws.join("shared/cfg/claude-real");
+        let linked_settings_target = ws.join("shared/sub/settings-target.json");
+        for d in [
+            &run,
+            &scratch,
+            &linked_claude_target,
+            linked_settings_target.parent().unwrap(),
+        ] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(&linked_settings_target, "{}").expect("write");
+        // Symlinked `.claude` in `run_root` pointing into `ws`, plus a symlinked
+        // `.claude/settings.json` inside `ws/.claude` pointing to a sibling subfolder in `ws`.
+        std::os::unix::fs::symlink(&linked_claude_target, run.join(".claude")).expect("link1");
+        std::fs::create_dir_all(ws.join(".claude")).expect("ws .claude");
+        std::os::unix::fs::symlink(&linked_settings_target, ws.join(".claude/settings.json"))
+            .expect("link2");
+
+        let builder = || {
+            Policy::builder(
+                Purpose::AgentCommand,
+                RunPaths {
+                    run_root: run.clone(),
+                    scratch: scratch.clone(),
+                    home: home.clone(),
+                    state_root: state.clone(),
+                },
+            )
+            .without_home_toolchains()
+        };
+
+        let policy = builder()
+            .write_roots(vec![ws.clone()])
+            .build()
+            .expect("policy");
+        for name in [".git", ".claude", ".mcp.json", ".tamma"] {
+            assert!(policy.deny_write().contains(&run.join(name)));
+            assert!(policy.deny_write().contains(&ws.join(name)));
+        }
+        assert!(
+            policy.deny_write().contains(&linked_claude_target),
+            "symlinked .claude target inside write root must be denied: {:?}",
+            policy.deny_write()
+        );
+        assert!(
+            policy.deny_write().contains(&linked_settings_target),
+            "symlinked .claude/settings.json target inside write root must be denied: {:?}",
+            policy.deny_write()
+        );
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let pinned = policy.pinned_dirs();
+            for anc in [
+                ws.join("shared"),
+                ws.join("shared/cfg"),
+                ws.join("shared/sub"),
+            ] {
+                assert!(
+                    pinned.contains(&anc),
+                    "intermediate ancestor {anc:?} must be pinned: {pinned:?}"
+                );
+            }
+        }
+
+        // Inactive write roots under `read_only_run_root` must not leak into `deny_write`.
+        let ro_policy = builder()
+            .write_roots(vec![ws.clone()])
+            .read_only_run_root()
+            .build()
+            .expect("ro_policy");
+        assert!(!ro_policy.deny_write().contains(&ws.join(".claude")));
+        assert!(!ro_policy.deny_write().contains(&linked_claude_target));
+
+        // Write roots on or inside `.git`, `.claude`, `.tamma`, or a symlinked target are refused.
+        for bad in [
+            ws.join(".claude"),
+            ws.join(".tamma/sub"),
+            ws.join(".git/hooks"),
+            linked_claude_target.clone(),
+        ] {
+            std::fs::create_dir_all(&bad).expect("mkdir bad");
+            assert_eq!(
+                builder()
+                    .write_roots(vec![bad.clone()])
+                    .build()
+                    .unwrap_err(),
+                PolicyError::RootInDenied,
+                "write root {bad:?} must be refused"
+            );
+        }
+
+        // A write root under `state_root` (`~/.tamma/out`) is NOT rejected for `state_root`'s own
+        // `.tamma` segment.
+        let in_state_out = state.join("out");
+        std::fs::create_dir_all(&in_state_out).expect("mkdir out");
+        assert!(builder().write_roots(vec![in_state_out]).build().is_ok());
     }
 }

@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 571 | 454 |
+| fs_write | 576 | 457 |
 | network | 130 | 117 |
-| durable_state | 989 | 507 |
-| **all** | **1693** | **1078** |
+| durable_state | 992 | 508 |
+| **all** | **1701** | **1082** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -127,6 +127,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
+| `mounts.rs` | `open_lock_file`: 1 fs_write; `remove_empty_mount_points`: 1 fs_write | none |
 | `probe.rs` | `can_connect`: 1 network; `can_create`: 2 fs_write | none |
 | `probe_reports.rs` | `connection_check_recognizes_its_own_local_sentinel`: 1 network; `filesystem_and_execution_checks_report_ordinary_os_results`: 1 fs_write | none |
 | `sandbox.rs` | `ensure_canary`: 2 fs_write; `prepare`: 1 network; `private_dir`: 2 fs_write; `start_with`: 1 fs_write | none |
@@ -139,9 +140,9 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `checkpoint.rs` | `copy_index`: 2 fs_write; `snapshot_with_git`: 2 fs_write | none |
+| `checkpoint.rs` | `snapshot_with_git`: 2 fs_write | none |
 | `deps.rs` | `copy_tree_isolated_inner`: 5 fs_write; `create_contained_path_no_follow`: 1 fs_write; `create_link`: 3 fs_write; `remove_dir_tree_no_follow`: 4 fs_write; `remove_worktree_dep_entry_non_unix`: 3 fs_write | none |
-| `hygiene.rs` | `apply`: 3 fs_write | none |
+| `hygiene.rs` | `apply`: 3 fs_write; `copy_index_preserving_mtime`: 1 fs_write; `drop`: 2 fs_write; `sync_index_paths`: 2 fs_write | (event via helper) |
 | `init.rs` | `take`: 1 fs_write; `undo`: 1 fs_write | none |
 | `lib.rs` | `empty_hooks_dir`: 1 fs_write; `open_with`: 2 fs_write; `secure_dir`: 1 fs_write | none |
 | `program_answers.rs` | `write`: 4 fs_write | none |
@@ -190,7 +191,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `db.rs` | `backup_once`: 1 durable_state; `held_flow_starts`: 1 durable_state; `migrate_1`: 1 durable_state; `migrate_10`: 1 durable_state; `migrate_11`: 1 durable_state; `migrate_12`: 1 durable_state; `migrate_13`: 1 durable_state; `migrate_14`: 1 durable_state; `migrate_15`: 1 durable_state; `migrate_16`: 1 durable_state; `migrate_17`: 1 durable_state; `migrate_18`: 1 durable_state; `migrate_19`: 1 durable_state; `migrate_2`: 2 durable_state; `migrate_20`: 1 durable_state; `migrate_21`: 1 durable_state; `migrate_22`: 1 durable_state; `migrate_23`: 1 durable_state; `migrate_3`: 1 durable_state; `migrate_4`: 1 durable_state; `migrate_5`: 1 durable_state; `migrate_6`: 1 durable_state; `migrate_7`: 1 durable_state; `migrate_8`: 1 durable_state; `migrate_9`: 1 durable_state; `open`: 1 durable_state; `open_readonly`: 1 durable_state; `person_refusal_tables`: 1 durable_state; `run_dial_floors_table`: 1 durable_state; `set_version`: 1 durable_state; `split_orc_state`: 4 durable_state | none [ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
+| `db.rs` | `backup_once`: 1 durable_state; `git_commit_push_paths_column`: 1 durable_state; `held_flow_starts`: 1 durable_state; `migrate_1`: 1 durable_state; `migrate_10`: 1 durable_state; `migrate_11`: 1 durable_state; `migrate_12`: 1 durable_state; `migrate_13`: 1 durable_state; `migrate_14`: 1 durable_state; `migrate_15`: 1 durable_state; `migrate_16`: 1 durable_state; `migrate_17`: 1 durable_state; `migrate_18`: 1 durable_state; `migrate_19`: 1 durable_state; `migrate_2`: 2 durable_state; `migrate_20`: 1 durable_state; `migrate_21`: 1 durable_state; `migrate_22`: 1 durable_state; `migrate_23`: 1 durable_state; `migrate_3`: 1 durable_state; `migrate_4`: 1 durable_state; `migrate_5`: 1 durable_state; `migrate_6`: 1 durable_state; `migrate_7`: 1 durable_state; `migrate_8`: 1 durable_state; `migrate_9`: 1 durable_state; `open`: 1 durable_state; `open_readonly`: 1 durable_state; `person_refusal_tables`: 1 durable_state; `run_dial_floors_table`: 1 durable_state; `set_version`: 1 durable_state; `split_orc_state`: 4 durable_state | none [ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
 
 ## Dev runs: build, test and serve processes, reports
 
@@ -299,7 +300,7 @@ acts **Tamma itself** performs outside a turn.
 | `projects.rs` | `project_change`: 4 durable_state | PROJECT.REGISTRATION.RECORDED, PROJECT.REGISTRATION.REMOVED [PROJECT.GIT.INITIALIZED, PROJECT.GIT.PROGRAMS_ANSWERED, PROJECT.JEV_REASONING.CHANGED] |
 | `prompts.rs` | `config_prompt_reset`: 1 fs_write; `config_prompt_set`: 2 fs_write; `write_atomic`: 4 fs_write | (event via helper) |
 | `service.rs` | `open`: 2 fs_write; `receipt_store`: 1 durable_state; `recover`: 4 durable_state | THREAD.ATTEMPT.INTERRUPTED |
-| `tree.rs` | `apply_steer`: 1 durable_state; `attach_orch`: 1 durable_state; `begin_attempt`: 6 durable_state; `cleanup_workspace`: 1 fs_write; `enqueue`: 1 durable_state; `fail`: 2 durable_state; `finish_attempt`: 8 durable_state; `interrupt`: 4 durable_state; `note_resume_blocked`: 1 durable_state; `notify_parent`: 2 durable_state; `process_wakes`: 3 durable_state; `record_completed_turn`: 3 durable_state; `record_outputs`: 3 durable_state; `set_state`: 1 durable_state; `settle_drained`: 1 durable_state; `thread_cancel`: 7 durable_state; `thread_create`: 1 durable_state; `thread_merge_back`: 2 durable_state; `thread_respond`: 2 durable_state | (event via helper), SUBTHREAD.OUTPUT.APPENDED, SUBTHREAD.STATUS.CHANGED, SUBTHREAD.STEER.REPLIED, SUBTHREAD.STEER.SUBMITTED, THREAD.APPROVAL.RESOLVED, THREAD.ATTEMPT.FENCED, THREAD.ATTEMPT.STARTED, THREAD.ATTEMPT.SUPERSEDED, THREAD.ATTEMPT.SUSPENDED, THREAD.CANCEL.REQUESTED, THREAD.CANCEL.SETTLED, THREAD.CHILD.SIGNALLED, THREAD.CREATE.COMMITTED, THREAD.INTERVENTION.MIRRORED, THREAD.MESSAGE.DELIVERED, THREAD.PARENT.WOKEN, THREAD.RESUME.BLOCKED, THREAD.ROLE.UPDATED, THREAD.STATE.CHANGED, THREAD.STEER.APPLIED, THREAD.TRANSFER.COMMITTED, THREAD.TURN.COMPLETED [CHECKPOINT.CAPTURE.SUCCEEDED, THREAD.MESSAGE.QUEUED, THREAD.PROVIDER.SWITCHED] |
+| `tree.rs` | `apply_steer`: 1 durable_state; `attach_orch`: 1 durable_state; `begin_attempt`: 6 durable_state; `cleanup_workspace`: 1 fs_write; `enqueue`: 1 durable_state; `fail`: 2 durable_state; `finish_attempt`: 8 durable_state; `finish_deferred_worktree_removal`: 1 durable_state; `interrupt`: 4 durable_state; `note_resume_blocked`: 1 durable_state; `notify_parent`: 2 durable_state; `process_wakes`: 3 durable_state; `record_completed_turn`: 3 durable_state; `record_outputs`: 3 durable_state; `record_project_settings_notice`: 1 durable_state; `set_state`: 1 durable_state; `settle_drained`: 1 durable_state; `thread_cancel`: 7 durable_state; `thread_create`: 1 durable_state; `thread_merge_back`: 2 durable_state; `thread_respond`: 2 durable_state | (event via helper), SUBTHREAD.OUTPUT.APPENDED, SUBTHREAD.STATUS.CHANGED, SUBTHREAD.STEER.REPLIED, SUBTHREAD.STEER.SUBMITTED, THREAD.APPROVAL.RESOLVED, THREAD.ATTEMPT.FENCED, THREAD.ATTEMPT.STARTED, THREAD.ATTEMPT.SUPERSEDED, THREAD.ATTEMPT.SUSPENDED, THREAD.CANCEL.REQUESTED, THREAD.CANCEL.SETTLED, THREAD.CHILD.SIGNALLED, THREAD.CREATE.COMMITTED, THREAD.INTERVENTION.MIRRORED, THREAD.MESSAGE.DELIVERED, THREAD.NOTICE, THREAD.PARENT.WOKEN, THREAD.RESUME.BLOCKED, THREAD.ROLE.UPDATED, THREAD.STATE.CHANGED, THREAD.STEER.APPLIED, THREAD.TRANSFER.COMMITTED, THREAD.TURN.COMPLETED [CHECKPOINT.CAPTURE.SUCCEEDED, THREAD.MESSAGE.QUEUED, THREAD.PROVIDER.SWITCHED] |
 
 ## Connectors and plugins (forge, publish, vault, cache)
 

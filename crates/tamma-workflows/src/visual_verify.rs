@@ -1136,6 +1136,9 @@ pub struct PreviewProcessGuard {
     /// Keeps any sandbox network handle alive until after the process group is stopped.
     #[cfg(unix)]
     _network: Option<tamma_providers::sandbox::CheckNetwork>,
+    /// Keeps Linux bwrap mount-point locks held until after the preview server is killed and reaped.
+    #[cfg(unix)]
+    _mount_lease: Option<tamma_sandbox::MountLease>,
 }
 
 impl PreviewProcessGuard {
@@ -1145,6 +1148,7 @@ impl PreviewProcessGuard {
         recorded: tamma_core::long_lived::Recorded,
         scratch: Option<tempfile::TempDir>,
         #[cfg(unix)] network: Option<tamma_providers::sandbox::CheckNetwork>,
+        #[cfg(unix)] mount_lease: Option<tamma_sandbox::MountLease>,
     ) -> Self {
         let pid = child.id();
         let _pid_guard = agent_pids.register(pid);
@@ -1156,6 +1160,8 @@ impl PreviewProcessGuard {
             _scratch: scratch,
             #[cfg(unix)]
             _network: network,
+            #[cfg(unix)]
+            _mount_lease: mount_lease,
         }
     }
 
@@ -10980,7 +10986,7 @@ fn start_preview_command_with_probe(
                     cmd.env("HOST", "127.0.0.1");
                 }
                 cmd.current_dir(cwd).stderr(Stdio::piped());
-                let (child, stdout, _confined) = cmd
+                let (child, stdout, _confined, mount_lease) = cmd
                     .spawn()
                     .map_err(|e| PreviewStartError::SandboxFailed {
                         code: e.code(),
@@ -11002,6 +11008,7 @@ fn start_preview_command_with_probe(
                     recorded,
                     Some(scratch),
                     Some(network),
+                    Some(mount_lease),
                 );
                 (guard, Some(Box::new(stdout) as Box<dyn Read + Send>))
             }
@@ -11067,6 +11074,8 @@ fn start_preview_command_with_probe(
                     child,
                     agent_pids,
                     recorded,
+                    None,
+                    #[cfg(unix)]
                     None,
                     #[cfg(unix)]
                     None,

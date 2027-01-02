@@ -96,7 +96,11 @@ fn expired_watchers_clear_live_children_and_persist_the_failure_for_waiters() {
         ..Default::default()
     };
     let gen_id = ws
-        .register_deps_install(id, blocked_child(&rec.worktree_path), &mut pending)
+        .register_deps_install(
+            id,
+            RunningDepsInstall::unconfined(blocked_child(&rec.worktree_path)),
+            &mut pending,
+        )
         .unwrap()
         .unwrap();
     // Recover both the initial wait lock and the guard returned by the condvar.
@@ -279,8 +283,12 @@ fn install_registration_discards_children_when_a_row_or_manifest_is_unavailable(
     let rec = ws.create(&req).unwrap();
     let mut pending = DepsRecord::default();
     assert_eq!(
-        ws.register_deps_install("unknown", blocked_child(&rec.worktree_path), &mut pending)
-            .unwrap(),
+        ws.register_deps_install(
+            "unknown",
+            RunningDepsInstall::unconfined(blocked_child(&rec.worktree_path)),
+            &mut pending
+        )
+        .unwrap(),
         None
     );
     let manifest = ws.layout.manifest();
@@ -289,7 +297,7 @@ fn install_registration_discards_children_when_a_row_or_manifest_is_unavailable(
     std::fs::create_dir(&manifest).unwrap();
     let result = ws.register_deps_install(
         &rec.worktree_id,
-        blocked_child(&rec.worktree_path),
+        RunningDepsInstall::unconfined(blocked_child(&rec.worktree_path)),
         &mut pending,
     );
     assert!(matches!(result, Err(crate::GitError::Io(_))));

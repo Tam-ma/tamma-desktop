@@ -171,7 +171,8 @@ pub struct Workspace {
     setup: OnceLock<setup::SetupHooks>,
     running_setups: Mutex<std::collections::HashMap<String, std::process::Child>>,
     deps_hooks: Mutex<deps::DepsHooks>,
-    running_deps_installs: Mutex<std::collections::HashMap<String, (u64, std::process::Child)>>,
+    running_deps_installs:
+        Mutex<std::collections::HashMap<String, (u64, setup::RunningDepsInstall)>>,
     deps_install_gen: std::sync::atomic::AtomicU64,
     deps_done: std::sync::Arc<(Mutex<()>, std::sync::Condvar)>,
 }

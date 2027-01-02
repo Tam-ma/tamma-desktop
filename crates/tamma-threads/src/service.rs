@@ -51,6 +51,9 @@ pub const FAULT_POINTS: &[&str] = &[
     "wake.before_process",
     // Commit an attempt intent but "crash" before the provider turn runs.
     "drive.before_turn",
+    // Right before dispatching the provider turn (after begin_attempt and workspace setup,
+    // before ActiveTurnRegistry registers the turn): callback point for cancel-race tests.
+    "drive.before_provider",
     // Commit a child's checkout intent but "crash" before the checkout is made.
     "checkout.before",
     // Between the worktree flow's check of a recorded repository and the checkout made from
@@ -59,6 +62,9 @@ pub const FAULT_POINTS: &[&str] = &[
     // After agent messaging is worked out for a thread and before the transaction that relies
     // on it (a callback point: see [`Faults::on`]).
     "messaging.after_read",
+    // During startup recovery, after checkout reconciliation succeeds and right before the
+    // terminal shared scratch sweep runs (a callback point: see [`Faults::on`]).
+    "recover.before_scratch_sweep",
 ];
 
 /// A callback run when its fault point is passed.
@@ -235,11 +241,32 @@ pub const METHODS: &[&str] = &[
 
 pub(crate) type LiveSteer = (String, std::sync::mpsc::Sender<()>);
 
+/// Active turn holds on a `shared` thread's private scratch folder: while `active > 0`,
+/// cancellation/terminal cleanup marks `remove_pending` and defers deletion until the last
+/// active turn releases its guard.
+#[derive(Debug, Default)]
+pub(crate) struct SharedScratchHold {
+    pub active: usize,
+    pub remove_pending: bool,
+    pub worktree_id: Option<String>,
+}
+
+/// Active turn holds on a managed worktree: while `active > 0` (either the worktree's own turn
+/// or a `shared` child running inside it), cancellation defers deleting the worktree and its
+/// scratch hierarchy until the last active user releases its lease.
+#[derive(Debug, Default)]
+pub(crate) struct WorktreeHold {
+    pub active: usize,
+    pub remove_pending: bool,
+}
+
 /// The thread runtime.
 pub struct Threads {
     pub(crate) cfg: ThreadsConfig,
     pub(crate) conn: Arc<Mutex<Connection>>,
     pub(crate) steer_channels: Mutex<HashMap<String, std::sync::mpsc::Sender<LiveSteer>>>,
+    pub(crate) shared_scratch_holds: Mutex<HashMap<String, SharedScratchHold>>,
+    pub(crate) worktree_holds: Mutex<HashMap<String, WorktreeHold>>,
     pub(crate) changed: std::sync::Condvar,
     sink: EventSink,
     flush_lock: Mutex<()>,
@@ -307,6 +334,8 @@ impl Threads {
             cfg,
             conn: Arc::new(Mutex::new(conn)),
             steer_channels: Mutex::default(),
+            shared_scratch_holds: Mutex::default(),
+            worktree_holds: Mutex::default(),
             changed: Default::default(),
             sink,
             flush_lock: Mutex::new(()),
@@ -458,6 +487,8 @@ impl Threads {
             Ok((rows.len(), threads))
         })?;
         let checkouts = self.reconcile_pending_checkouts()?;
+        self.faults().pass("recover.before_scratch_sweep");
+        let _ = self.sweep_terminal_shared_scratches();
         let woken = self.process_wakes()?;
         self.flush();
         if self.cfg.auto_drive {
