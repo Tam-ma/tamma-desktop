@@ -571,14 +571,15 @@ impl Workflows {
             "Package install tried to contact a local, link-local, metadata, or reserved address that cannot be allowed.".to_owned()
         };
 
-        let gate_state = self.tx(|tx| {
+        let (attempt, gate_state) = self.tx(|tx| {
+            let attempt = blocked_hosts_attempt(tx, &wf.project_id, &deps.blocked_hosts)?;
             let gate = Gate {
                 workflow_id: &wf.workflow_id,
                 generation: wf.generation,
                 gate: GATE_BLOCKED,
                 subject_id: worktree_id,
                 subject_revision: &subject_rev,
-                attempt: 1,
+                attempt,
             };
             let request = json!({
                 "kind": GATE_BLOCKED,
@@ -593,7 +594,10 @@ impl Workflows {
             if let Some(resp) = &bm.response {
                 let decision = resp["decision"].as_str().unwrap_or("reject").to_owned();
                 let action = resp["action"].as_str().map(str::to_owned);
-                return Ok((Some((decision, action)), bm.bookmark_id, String::new()));
+                return Ok((
+                    attempt,
+                    (Some((decision, action)), bm.bookmark_id, String::new()),
+                ));
             }
             let task = create_task(
                 tx,
@@ -624,7 +628,7 @@ impl Workflows {
                 },
                 &now,
             )?;
-            Ok((None, bm.bookmark_id, task.task_id))
+            Ok((attempt, (None, bm.bookmark_id, task.task_id)))
         })?;
 
         match gate_state {
@@ -664,15 +668,19 @@ impl Workflows {
                             if !done.blocked_hosts.is_empty() {
                                 let new_rev =
                                     blocked_hosts_revision(plan_digest, &done.blocked_hosts);
-                                if new_rev == subject_rev {
-                                    // Same blocked set after retry: stop with a clear message and
-                                    // no automatic loop.
+                                let new_attempt = self.read(|c| {
+                                    blocked_hosts_attempt(c, &wf.project_id, &done.blocked_hosts)
+                                })?;
+                                if new_rev == subject_rev && new_attempt == attempt {
+                                    // Same blocked set after retry (and no host was revoked in
+                                    // Settings): stop with a clear message and no automatic loop.
                                     return Ok(DepsGate::Failed(format_still_blocked_message(
                                         &done.blocked_hosts,
                                     )));
                                 }
-                                // A different blocked set appeared: open a fresh card (but never
-                                // auto-consume an already-answered bookmark).
+                                // Either a different blocked set appeared or a host was revoked in
+                                // Settings: open a fresh card (but never auto-consume an
+                                // already-answered bookmark).
                                 return self.gate_blocked_hosts_deps_install(
                                     wf,
                                     ws,
@@ -1041,6 +1049,39 @@ impl Workflows {
         }
         self.ensure_deps_ready_for_exec(worktree_id)
     }
+}
+
+/// Computes the durable bookmark attempt number for `blocked`. Starts at 1 and increments for
+/// each revoked `install_proxy_hosts` entry matching a currently allowlistable blocked `(host, port)`
+/// in this project or computer-wide. If the person removes a site in Settings later and the same
+/// install is blocked again, Tamma asks with a fresh card; otherwise the one-retry rule holds.
+fn blocked_hosts_attempt(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    blocked: &[BlockedInstallHost],
+) -> Result<i64> {
+    let mut revocations: i64 = 0;
+    let mut seen: Vec<(&str, u16)> = Vec::new();
+    for b in blocked {
+        if !b.reason.can_user_allow() {
+            continue;
+        }
+        let key = (b.host.as_str(), b.port);
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM install_proxy_hosts
+             WHERE revoked_at IS NOT NULL
+               AND (scope = 'computer' OR (scope = 'project' AND project_id = ?1))
+               AND host = ?2 AND IFNULL(port, 443) = ?3",
+            rusqlite::params![project_id, b.host, i64::from(b.port)],
+            |r| r.get(0),
+        )?;
+        revocations = revocations.saturating_add(count);
+    }
+    Ok(1i64.saturating_add(revocations))
 }
 
 fn blocked_hosts_revision(plan_digest: &str, blocked: &[BlockedInstallHost]) -> String {

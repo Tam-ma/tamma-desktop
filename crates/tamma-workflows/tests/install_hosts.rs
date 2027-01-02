@@ -538,3 +538,126 @@ fn choosing_run_without_protection_on_blocked_card_routes_to_existing_unconfined
         .unwrap()
         .contains("files and tokens"));
 }
+
+#[test]
+fn removing_site_in_settings_opens_a_fresh_blocked_host_card_if_blocked_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@example.invalid"],
+        &["config", "user.name", "Test"],
+    ] {
+        git.cmd(&repo).args(args).run().unwrap();
+    }
+    std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    git.cmd(&repo).args(["add", "-A"]).run().unwrap();
+    git.cmd(&repo).args(["commit", "-m", "init"]).run().unwrap();
+
+    let ws = Arc::new(Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap());
+    ws.set_deps_hooks(DepsHooks {
+        install_sandbox: None,
+        ..DepsHooks::default()
+    });
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-revoke-reask".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+
+    let blocked = vec![BlockedInstallHost {
+        host: "npm.corp.internal".into(),
+        port: 8443,
+        reason: BlockedReason::HostNotAllowed,
+        requester: Some("npm".into()),
+    }];
+    ws.mark_deps_awaiting_blocked_host_approval(&rec.worktree_id, blocked.clone(), false)
+        .unwrap();
+
+    let mut cfg = WorkflowsConfig::new(tmp.path().join("workflows"), AgentPidRegistry::new());
+    cfg.ports.workspace = Some(Arc::clone(&ws));
+    let wf = Workflows::open(cfg, tamma_workflows::events::null_sink()).unwrap();
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISS-REVOKE",
+                "project_id": "proj-revoke",
+                "repo_path": repo.to_string_lossy(),
+                "dry_run": true,
+            }),
+            "local-uid:1",
+        )
+        .unwrap();
+    let row = WorkflowRow {
+        workflow_id: started["workflow_id"].as_str().unwrap().to_owned(),
+        definition_id: "adl.plan".into(),
+        definition_version: 1,
+        issue_id: "ISS-REVOKE".into(),
+        project_id: "proj-revoke".into(),
+        correlation_id: "corr-revoke".into(),
+        status: "running".into(),
+        generation: 0,
+        stage_index: 0,
+        dry_run: false,
+        params: json!({"repo_path": repo}),
+        graph: Vec::new(),
+        accepted: Default::default(),
+        outputs: Default::default(),
+        escalation: None,
+        occurrence_id: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // 1. First blocked card opens and person allows npm.corp.internal:8443.
+    let DepsGate::Wait { task_id: first_task, .. } = wf
+        .before_step_deps_check(&row, &rec.worktree_id, StepClass::TestOrRun)
+        .unwrap()
+    else {
+        panic!("expected first Wait");
+    };
+    wf.task_respond_from(
+        json!({
+            "task_id": first_task,
+            "expected_revision": 1,
+            "command_id": "cmd-allow-first",
+            "response": "accept",
+            "allow_install_hosts": [{"host": "npm.corp.internal", "port": 8443}],
+        }),
+        "local-uid:1",
+        true,
+    )
+    .unwrap();
+
+    // 2. Person later removes npm.corp.internal:8443 in Settings.
+    let listed = wf
+        .governance_install_hosts_list(json!({"project_id": "proj-revoke"}))
+        .unwrap();
+    let entry_id = listed["hosts"][0]["entry_id"].as_str().unwrap().to_owned();
+    wf.governance_install_hosts_remove(json!({"entry_id": entry_id}), "local-uid:1")
+        .unwrap();
+    assert!(wf.install_hosts_for_project(Some("proj-revoke")).is_empty());
+
+    // 3. Same install is blocked on npm.corp.internal:8443 again -> MUST open a fresh card!
+    ws.mark_deps_awaiting_blocked_host_approval(&rec.worktree_id, blocked, false)
+        .unwrap();
+    let next = wf
+        .before_step_deps_check(&row, &rec.worktree_id, StepClass::TestOrRun)
+        .unwrap();
+    let DepsGate::Wait { task_id: second_task, .. } = next else {
+        panic!("expected a fresh Wait card after removing host in Settings, got {next:?}");
+    };
+    assert_ne!(second_task, first_task);
+}
