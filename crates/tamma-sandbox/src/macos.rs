@@ -165,8 +165,11 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
     // Lookups of the folders above everything allowed (no listing, no reading).
     let roots = [policy.run_root(), policy.scratch()];
     let write_roots = policy.write_roots().unwrap_or(&[]);
-    // The run and scratch folders, or the write roots and the scratch folder.
-    let writable = policy.writable_dirs();
+    // Outermost writable folders: run + scratch, or write roots + scratch, or scratch only.
+    let writable = policy.merged_writable_dirs();
+    if writable.iter().any(|d| crate::policy::within(probe, d)) {
+        return Err(Unavailable::PolicyNotExpressible);
+    }
     let mut ancestors: Vec<PathBuf> = Vec::new();
     for r in roots
         .iter()
@@ -268,11 +271,21 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
     }
     p.push_str(" (regex #\"^/dev/fd/[0-9]+$\"))\n");
 
-    // 6. Unwritable paths inside the run folder.
+    // 6. Unwritable paths inside the run folder (and worktree shared git folders), plus literal
+    //    pins on intermediate folders below a writable root so `run_root`, `scratch`, `.git`,
+    //    and their ancestors cannot be renamed, removed, or symlink-swapped.
     if !policy.deny_write().is_empty() {
         p.push_str("(deny file-write*");
         for d in policy.deny_write() {
             let _ = write!(p, " (subpath {})", lit(d)?);
+        }
+        p.push_str(")\n");
+    }
+    let pinned = policy.pinned_dirs();
+    if !pinned.is_empty() {
+        p.push_str("(deny file-write*");
+        for dir in &pinned {
+            let _ = write!(p, " (literal {})", lit(dir)?);
         }
         p.push_str(")\n");
     }

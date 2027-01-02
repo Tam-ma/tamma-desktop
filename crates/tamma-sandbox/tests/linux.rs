@@ -1532,16 +1532,22 @@ fn write_roots_keep_dot_git_protected_when_a_root_contains_it() {
     assert!(!fx.run.join("moved-git").exists());
     assert!(!fx.run.join("hl-git").exists());
 
-    // 2. Write root == ancestor strictly containing the run folder.
+    // 2. Write root == ancestor strictly containing the run folder and scratch folder: normal work
+    //    inside succeeds, while renaming or replacing the run folder, any intermediate parent,
+    //    the scratch folder, or `.git` all fail.
     let parent = fx.root.join("workspace");
-    let nested_run = parent.join("repo");
+    let mid = parent.join("a");
+    let nested_run = mid.join("repo");
+    let scratch_mid = parent.join("tmp-parent");
+    let nested_scratch = scratch_mid.join("scratch");
     std::fs::create_dir_all(nested_run.join(".git/hooks")).unwrap();
     std::fs::write(nested_run.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(&nested_scratch).unwrap();
     let ancestor_policy = Policy::builder(
         Purpose::AgentCommand,
         RunPaths {
             run_root: nested_run.clone(),
-            scratch: fx.scratch.clone(),
+            scratch: nested_scratch.clone(),
             home: fx.home.clone(),
             state_root: fx.state.clone(),
         },
@@ -1553,29 +1559,117 @@ fn write_roots_keep_dot_git_protected_when_a_root_contains_it() {
         &sb,
         &ancestor_policy,
         &format!(
-            "echo sib > '{p}/sibling.txt' && echo in-run > new.txt && echo OK; \
-             echo pwn > .git/hooks/pre-commit 2>/dev/null; \
-             echo pwn > .git/HEAD 2>/dev/null; \
-             rm -rf .git 2>/dev/null; \
-             mv .git moved-git 2>/dev/null; true",
-            p = parent.display()
+            concat!(
+                "echo sib > '{p}/sibling.txt' && echo mid > '{m}/mid.txt' ",
+                "&& echo in-run > new.txt && mkdir -p sub && echo s > sub/f && mv sub/f sub/g ",
+                "&& echo tmp > \"$TMPDIR/t.txt\" && echo OK; ",
+                "echo pwn > .git/hooks/pre-commit 2>/dev/null; ",
+                "echo pwn > .git/HEAD 2>/dev/null; ",
+                "rm -rf .git 2>/dev/null; ",
+                "mv .git moved-git 2>/dev/null; ",
+                "mv '{r}' '{m}/repo.old' 2>/dev/null && echo MV_REPO; ",
+                "mv '{m}' '{p}/a.old' 2>/dev/null && echo MV_MID; ",
+                "mv '{s}' '{sm}/scratch.old' 2>/dev/null && echo MV_SCRATCH; ",
+                "mv '{sm}' '{p}/tmp-parent.old' 2>/dev/null && echo MV_SCRATCH_MID; ",
+                "rmdir '{r}' 2>/dev/null && echo RM_REPO; ",
+                "rmdir '{m}' 2>/dev/null && echo RM_MID; ",
+                "true"
+            ),
+            p = parent.display(),
+            m = mid.display(),
+            r = nested_run.display(),
+            s = nested_scratch.display(),
+            sm = scratch_mid.display(),
         ),
     );
-    assert_eq!(stdout(&out), "OK\n");
+    let text = stdout(&out);
+    assert_eq!(text, "OK\n", "unexpected escape output: {text}");
     assert_eq!(
         std::fs::read_to_string(parent.join("sibling.txt")).unwrap(),
         "sib\n"
     );
     assert_eq!(
+        std::fs::read_to_string(mid.join("mid.txt")).unwrap(),
+        "mid\n"
+    );
+    assert_eq!(
         std::fs::read_to_string(nested_run.join("new.txt")).unwrap(),
         "in-run\n"
     );
+    assert_eq!(
+        std::fs::read_to_string(nested_scratch.join("t.txt")).unwrap(),
+        "tmp\n"
+    );
+    assert!(nested_run.is_dir() && mid.is_dir() && nested_scratch.is_dir());
+    assert!(!mid.join("repo.old").exists());
+    assert!(!parent.join("a.old").exists());
+    assert!(!scratch_mid.join("scratch.old").exists());
+    assert!(!parent.join("tmp-parent.old").exists());
     assert!(!nested_run.join(".git/hooks/pre-commit").exists());
     assert_eq!(
         std::fs::read_to_string(nested_run.join(".git/HEAD")).unwrap(),
         "ref: refs/heads/main\n"
     );
     assert!(!nested_run.join("moved-git").exists());
+
+    // 2b. A worktree's shared `.git` (`commondir`) inside a write root stays read-only and its
+    //     parent folders cannot be renamed, while normal files beside `.git` stay writable.
+    let wt_ws = fx.root.join("wt-workspace");
+    let main_repo = wt_ws.join("repos/main");
+    let main_git = main_repo.join(".git");
+    let wt_git = main_git.join("worktrees/r1");
+    let wt_run = fx.root.join("wt-checkout");
+    std::fs::create_dir_all(main_git.join("hooks")).unwrap();
+    std::fs::create_dir_all(&wt_git).unwrap();
+    std::fs::create_dir_all(&wt_run).unwrap();
+    std::fs::write(main_git.join("config"), "[core]\n").unwrap();
+    std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+    std::fs::write(
+        wt_run.join(".git"),
+        format!("gitdir: {}\n", wt_git.display()),
+    )
+    .unwrap();
+    let wt_policy = Policy::builder(
+        Purpose::AgentCommand,
+        RunPaths {
+            run_root: wt_run.clone(),
+            scratch: fx.scratch.clone(),
+            home: fx.home.clone(),
+            state_root: fx.state.clone(),
+        },
+    )
+    .write_roots(vec![wt_ws.clone()])
+    .build()
+    .unwrap();
+    let out = run_full_with_policy(
+        &sb,
+        &wt_policy,
+        &format!(
+            concat!(
+                "echo ok > '{mr}/src.txt' && echo OK; ",
+                "echo pwn > '{mg}/hooks/pre-commit' 2>/dev/null && echo WROTE_HOOK; ",
+                "echo pwn > '{mg}/config' 2>/dev/null && echo WROTE_CFG; ",
+                "mv '{mr}' '{ws}/repos/main.old' 2>/dev/null && echo MV_MAIN; ",
+                "mv '{ws}/repos' '{ws}/repos.old' 2>/dev/null && echo MV_REPOS; ",
+                "true"
+            ),
+            mr = main_repo.display(),
+            mg = main_git.display(),
+            ws = wt_ws.display(),
+        ),
+    );
+    assert_eq!(stdout(&out), "OK\n");
+    assert_eq!(
+        std::fs::read_to_string(main_repo.join("src.txt")).unwrap(),
+        "ok\n"
+    );
+    assert!(!main_git.join("hooks/pre-commit").exists());
+    assert_eq!(
+        std::fs::read_to_string(main_git.join("config")).unwrap(),
+        "[core]\n"
+    );
+    assert!(!wt_ws.join("repos/main.old").exists());
+    assert!(!wt_ws.join("repos.old").exists());
 
     // 3. Write root == run folder without `.git`: creating `.git` stays blocked.
     let no_git_run = fx.root.join("no-git-run");
@@ -1644,6 +1738,8 @@ fn write_roots_keep_dot_git_protected_when_a_root_contains_it() {
 #[test]
 fn relative_missing_or_too_broad_write_roots_are_refused() {
     let fx = Fx::new();
+    let env_dir = fx.outside.join(".env.d/out");
+    std::fs::create_dir_all(&env_dir).unwrap();
     for (roots, want) in [
         (
             vec![PathBuf::from("relative/out")],
@@ -1658,6 +1754,7 @@ fn relative_missing_or_too_broad_write_roots_are_refused() {
         (vec![fx.home.clone()], PolicyError::RootTooBroad),
         (vec![fx.state.clone()], PolicyError::RootTooBroad),
         (vec![fx.home.join(".ssh")], PolicyError::RootInDenied),
+        (vec![env_dir], PolicyError::RootInDenied),
         (Vec::new(), PolicyError::PathMissing),
     ] {
         let got = fx
@@ -1667,10 +1764,73 @@ fn relative_missing_or_too_broad_write_roots_are_refused() {
             .unwrap_err();
         assert_eq!(got, want, "{roots:?}");
     }
+    // Shared Linux socket directories themselves are refused; folders below them stay allowed.
+    for shared in ["/tmp", "/run", "/dev/shm", "/var/run"] {
+        let p = PathBuf::from(shared);
+        if p.is_dir() {
+            assert_eq!(
+                fx.policy_builder()
+                    .write_roots(vec![p.clone()])
+                    .build()
+                    .unwrap_err(),
+                PolicyError::RootTooBroad,
+                "{shared} must be refused as a write root"
+            );
+        }
+    }
 
     let Some(sb) = full_sandbox(&fx) else {
         return;
     };
+
+    // Nested write roots merge to the outermost and cannot be redirected via a symlink swap.
+    let w1 = fx.outside.join("nested-w1");
+    let inner = w1.join("x/y");
+    let secret = fx.outside.join("nested-secret");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::write(secret.join("keep.txt"), "orig").unwrap();
+    let nested_policy = fx
+        .policy_builder()
+        .write_roots(vec![inner, w1.clone()])
+        .build()
+        .unwrap();
+    assert_eq!(nested_policy.write_roots(), Some(&[w1.clone()][..]));
+    let out = run_full_with_policy(
+        &sb,
+        &nested_policy,
+        &format!(
+            "echo ok > '{w}/ok.txt' && rm -rf '{w}/x' && ln -s '{s}' '{w}/x'; \
+             echo pwn > '{w}/x/keep.txt' 2>/dev/null; true",
+            w = w1.display(),
+            s = secret.display()
+        ),
+    );
+    assert!(out.status.success());
+    assert_eq!(std::fs::read_to_string(w1.join("ok.txt")).unwrap(), "ok\n");
+    assert_eq!(
+        std::fs::read_to_string(secret.join("keep.txt")).unwrap(),
+        "orig"
+    );
+
+    // A write root holding the sandbox probe binary is refused.
+    if let Some(probe_dir) = Path::new(PROBE).parent() {
+        if let Ok(probe_policy) = fx
+            .policy_builder()
+            .write_roots(vec![probe_dir.to_path_buf()])
+            .build()
+        {
+            assert_eq!(
+                sb.command(
+                    &probe_policy,
+                    Path::new("/bin/true"),
+                    std::iter::empty::<&str>()
+                )
+                .unwrap_err(),
+                Unavailable::PolicyNotExpressible
+            );
+        }
+    }
 
     // A write root removed after `Policy::build` must fail closed, never widen writes.
     let vanished = fx.outside.join("vanished");
@@ -1695,7 +1855,8 @@ fn relative_missing_or_too_broad_write_roots_are_refused() {
     assert!(spawned.is_err(), "vanished write root must fail closed");
     assert!(!marker.exists());
 
-    // A write root replaced by a symlink after `Policy::build` must be refused before bwrap runs.
+    // A write root (or an intermediate ancestor of one) replaced by a symlink after `Policy::build`
+    // must be refused before bwrap runs.
     let swapped = fx.outside.join("swapped");
     std::fs::create_dir_all(&swapped).unwrap();
     let policy = fx
@@ -1707,6 +1868,27 @@ fn relative_missing_or_too_broad_write_roots_are_refused() {
     std::os::unix::fs::symlink(&fx.outside, &swapped).unwrap();
     let err = sb
         .command(&policy, Path::new("/bin/true"), std::iter::empty::<&str>())
+        .unwrap_err();
+    assert_eq!(err, Unavailable::PolicyNotExpressible);
+
+    let anc_parent = fx.outside.join("anc-parent");
+    let anc_leaf = anc_parent.join("leaf");
+    let anc_decoy = fx.outside.join("anc-decoy");
+    std::fs::create_dir_all(&anc_leaf).unwrap();
+    std::fs::create_dir_all(anc_decoy.join("leaf")).unwrap();
+    let anc_policy = fx
+        .policy_builder()
+        .write_roots(vec![anc_leaf])
+        .build()
+        .unwrap();
+    std::fs::remove_dir_all(&anc_parent).unwrap();
+    std::os::unix::fs::symlink(&anc_decoy, &anc_parent).unwrap();
+    let err = sb
+        .command(
+            &anc_policy,
+            Path::new("/bin/true"),
+            std::iter::empty::<&str>(),
+        )
         .unwrap_err();
     assert_eq!(err, Unavailable::PolicyNotExpressible);
 }

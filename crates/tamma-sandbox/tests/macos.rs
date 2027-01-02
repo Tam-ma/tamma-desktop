@@ -1105,6 +1105,239 @@ fn relative_missing_or_too_broad_write_roots_are_refused() {
     }
 }
 
+/// A root that strictly contains the run folder (or scratch folder) must not let a command
+/// rename or replace the run folder, any parent between the root and it, or the scratch folder,
+/// while normal work inside still succeeds.
+#[test]
+fn a_write_root_containing_the_run_cannot_rename_it_or_its_parents() {
+    let f = fixture();
+    let workspace = f.outside.join("workspace");
+    let mid = workspace.join("a");
+    let repo = mid.join("repo");
+    let scratch_mid = workspace.join("tmp-parent");
+    let scratch = scratch_mid.join("scratch");
+    std::fs::create_dir_all(repo.join(".git").join("hooks")).unwrap();
+    std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    let sb = sandbox(&f);
+    let p = Policy::builder(
+        Purpose::AgentCommand,
+        RunPaths {
+            run_root: repo.clone(),
+            scratch: scratch.clone(),
+            home: f.home.clone(),
+            state_root: f.state.clone(),
+        },
+    )
+    .write_roots(vec![workspace.clone()])
+    .build()
+    .unwrap();
+
+    // Normal work inside the run folder, parent, and scratch folder still succeeds.
+    let (code, out, err) = sh(
+        &sb,
+        &p,
+        &format!(
+            "echo ok > new.txt && mkdir -p sub/inner && echo deep > sub/inner/f.txt \
+             && mv sub/inner/f.txt sub/inner/g.txt && rm sub/inner/g.txt \
+             && echo sib > '{mid}/sibling.txt' && echo top > '{ws}/top.txt' \
+             && echo tmp > \"$TMPDIR/t.txt\" && cat new.txt",
+            mid = mid.display(),
+            ws = workspace.display(),
+        ),
+    );
+    assert_eq!((code, out.as_str()), (0, "ok\n"), "{err}");
+
+    // Renaming or removing the run folder, a parent folder, or the scratch folder must fail.
+    for (desc, cmd_str) in [
+        (
+            "rename run folder",
+            format!("mv '{}' '{}/repo.old'", repo.display(), mid.display()),
+        ),
+        (
+            "rename parent folder",
+            format!("mv '{}' '{}/a.old'", mid.display(), workspace.display()),
+        ),
+        (
+            "rename scratch folder",
+            format!(
+                "mv '{}' '{}/scratch.old'",
+                scratch.display(),
+                scratch_mid.display()
+            ),
+        ),
+        (
+            "rename scratch parent",
+            format!(
+                "mv '{}' '{}/tmp-parent.old'",
+                scratch_mid.display(),
+                workspace.display()
+            ),
+        ),
+        ("remove run folder", format!("rm -rf '{}'", repo.display())),
+        (
+            "remove parent folder",
+            format!("rm -rf '{}'", mid.display()),
+        ),
+        (
+            "write dot git hook",
+            format!("echo pwn > '{}/.git/hooks/post-checkout'", repo.display()),
+        ),
+    ] {
+        let (code, out, err) = sh(&sb, &p, &cmd_str);
+        assert_ne!(
+            code, 0,
+            "{desc} unexpectedly succeeded: out={out} err={err}"
+        );
+    }
+    assert!(repo.is_dir() && repo.join(".git").is_dir());
+    assert!(!repo.join(".git/hooks/post-checkout").exists());
+    assert!(!mid.join("repo.old").exists());
+    assert!(!workspace.join("a.old").exists());
+    assert!(scratch.is_dir());
+    assert!(!scratch_mid.join("scratch.old").exists());
+    assert!(!workspace.join("tmp-parent.old").exists());
+    assert_eq!(
+        std::fs::read_to_string(repo.join(".git").join("HEAD")).unwrap(),
+        "ref: refs/heads/main\n"
+    );
+}
+
+/// Nested write roots merge to the outermost, a worktree's shared `.git` inside a write root
+/// stays read-only with its parents pinned, write roots holding the probe or under `.env*` are
+/// refused, and an ancestor replaced by a symlink after policy build is refused at launch.
+#[test]
+fn write_roots_nested_worktree_git_probe_env_and_symlink_swap_are_handled() {
+    use tamma_sandbox::PolicyError;
+    let f = fixture();
+    let sb = sandbox(&f);
+
+    // 1. Nested write roots merge to outermost; replacing the inner dir with a link cannot widen writes.
+    let w1 = f.outside.join("w1");
+    let inner = w1.join("x/y");
+    let secret_dir = f.outside.join("secret-dir");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(secret_dir.join("keep.txt"), "orig").unwrap();
+    let p = policy(&f)
+        .write_roots(vec![inner.clone(), w1.clone()])
+        .build()
+        .unwrap();
+    assert_eq!(p.write_roots(), Some(&[w1.clone()][..]));
+    let (code, _, err) = sh(
+        &sb,
+        &p,
+        &format!(
+            "echo ok > '{w1}/ok.txt' && rm -rf '{w1}/x' && ln -s '{sec}' '{w1}/x'; \
+             echo pwn > '{w1}/x/keep.txt' 2>/dev/null; true",
+            w1 = w1.display(),
+            sec = secret_dir.display()
+        ),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(w1.join("ok.txt")).unwrap(), "ok\n");
+    assert_eq!(
+        std::fs::read_to_string(secret_dir.join("keep.txt")).unwrap(),
+        "orig"
+    );
+
+    // 2. Worktree shared `.git` (`commondir`) inside a write root stays read-only and its parent
+    //    cannot be renamed, while normal writes beside `.git` succeed.
+    let ws = f.outside.join("wt-workspace");
+    let main_repo = ws.join("repos/main");
+    let main_git = main_repo.join(".git");
+    let wt_git = main_git.join("worktrees/run-1");
+    std::fs::create_dir_all(main_git.join("hooks")).unwrap();
+    std::fs::create_dir_all(&wt_git).unwrap();
+    std::fs::write(main_git.join("config"), "[core]\n").unwrap();
+    std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+    std::fs::write(
+        f.run.join(".git"),
+        format!("gitdir: {}\n", wt_git.display()),
+    )
+    .unwrap();
+    let p = policy(&f).write_roots(vec![ws.clone()]).build().unwrap();
+    let (code, _, err) = sh(
+        &sb,
+        &p,
+        &format!("echo ok > '{}/src.txt'", main_repo.display()),
+    );
+    assert_eq!(code, 0, "{err}");
+    for (desc, cmd_str) in [
+        (
+            "write shared hook",
+            format!("echo pwn > '{}/hooks/pre-commit'", main_git.display()),
+        ),
+        (
+            "write shared config",
+            format!("echo pwn > '{}/config'", main_git.display()),
+        ),
+        (
+            "rename shared repo",
+            format!(
+                "mv '{}' '{}/repos/main.old'",
+                main_repo.display(),
+                ws.display()
+            ),
+        ),
+        (
+            "rename shared repos parent",
+            format!("mv '{}/repos' '{}/repos.old'", ws.display(), ws.display()),
+        ),
+    ] {
+        let (code, out, err) = sh(&sb, &p, &cmd_str);
+        assert_ne!(
+            code, 0,
+            "{desc} unexpectedly succeeded: out={out} err={err}"
+        );
+    }
+    assert!(!main_git.join("hooks/pre-commit").exists());
+    assert_eq!(
+        std::fs::read_to_string(main_git.join("config")).unwrap(),
+        "[core]\n"
+    );
+
+    // 3. Write root under a `.env*` folder is refused clearly.
+    let env_dir = f.outside.join(".env.d/out");
+    std::fs::create_dir_all(&env_dir).unwrap();
+    assert_eq!(
+        policy(&f).write_roots(vec![env_dir]).build().unwrap_err(),
+        PolicyError::RootInDenied
+    );
+
+    // 4. Write root holding the probe binary is refused.
+    let probe_dir = f.outside.join("probe-bin");
+    std::fs::create_dir_all(&probe_dir).unwrap();
+    let fake_probe = probe_dir.join("probe");
+    std::fs::write(&fake_probe, "").unwrap();
+    let probe_policy = policy(&f).write_roots(vec![probe_dir]).build().unwrap();
+    assert_eq!(
+        tamma_sandbox::macos::render(&probe_policy, &fake_probe),
+        Err(Unavailable::PolicyNotExpressible)
+    );
+
+    // 5. Recorded write root whose intermediate ancestor was replaced with a symlink after build
+    //    is refused before spawning.
+    let parent = f.outside.join("swap-parent");
+    let child = parent.join("out");
+    let decoy = f.outside.join("decoy");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::create_dir_all(decoy.join("out")).unwrap();
+    let swap_policy = policy(&f).write_roots(vec![child]).build().unwrap();
+    std::fs::remove_dir_all(&parent).unwrap();
+    std::os::unix::fs::symlink(&decoy, &parent).unwrap();
+    assert_eq!(
+        sb.command(
+            &swap_policy,
+            Path::new("/bin/true"),
+            std::iter::empty::<&str>()
+        )
+        .unwrap_err(),
+        Unavailable::PolicyNotExpressible
+    );
+}
+
 /// Reading-only steps (`read_only_run_root`): reading the project and writing `TMPDIR` work;
 /// writing to the project folder is denied by Seatbelt.
 #[test]

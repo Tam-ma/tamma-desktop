@@ -246,6 +246,23 @@ impl Sandbox {
         {
             return Err(Unavailable::PolicyNotExpressible);
         }
+        // Recorded canonical directories must still resolve to themselves (no component replaced
+        // by a symlink or deleted since the policy was built) and must never hold the probe.
+        if !crate::policy::resolves_to_self(policy.run_root())
+            || !crate::policy::resolves_to_self(policy.scratch())
+            || policy
+                .write_roots()
+                .is_some_and(|roots| !roots.iter().all(|r| crate::policy::resolves_to_self(r)))
+        {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        if policy
+            .writable_dirs()
+            .iter()
+            .any(|d| crate::policy::within(&self.probe, d))
+        {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
         let nonce = nonce()?;
         let write_canary = self.dir.join(format!("write-{nonce}"));
         // The checks prove nothing unless, from out here, the canary is readable and the
