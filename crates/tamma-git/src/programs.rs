@@ -802,7 +802,7 @@ fn signs(settings: &[Setting], command: &[OsString]) -> bool {
 
 /// A folder of hooks that can't be: git looks for `<it>/<hook>`. On Windows `NUL/<hook>` can be
 /// a real folder a project brought, so it is under a file there: this program's own.
-fn no_hooks() -> String {
+pub fn no_hooks() -> String {
     if cfg!(windows) {
         if let Some(program) = std::env::current_exe()
             .ok()
