@@ -134,6 +134,14 @@ acts **Tamma itself** performs outside a turn.
 | `windows/launcher.rs` | `ensure_zone`: 1 fs_write; `probe_copy`: 3 fs_write; `real_dir`: 1 fs_write | none |
 | `windows/mod.rs` | `revoke_run`: 1 fs_write | none |
 
+## Per-install package proxy: outbound connections for sandboxed installs, local listener, and socket cleanup
+
+`crates/tamma-git/src/install_proxy.rs`. **Event after:** `resolve_and_connect` is Tamma contacting outside package sites on behalf of a sandboxed dependency install, covered by the install's own record (`ACT.PROCESS.STARTED` with `deps.install` and `WORKTREE.SETUP.RESULT`, plus local blocked-host records and computer-only approval cards for refused sites); the per-install proxy listener, setup-log writes, and socket folder cleanup are a gap: no act event yet.
+
+| File | Function: sites | Event today |
+|---|---|---|
+| `install_proxy.rs` | `append_log_best_effort`: 2 fs_write; `cleanup_stale_proxy_dirs`: 2 fs_write; `drop`: 1 fs_write; `resolve_and_connect`: 1 network; `start_linux_unix_bridge`: 5 fs_write, 1 network; `start_loopback`: 1 network | none |
+
 ## Tamma's own git: checkpoints, worktrees, merge back, restore, hooks, dependency installs
 
 `crates/tamma-git/`. **Event after:** every git run is ACT.PROCESS.STARTED with the subcommand's action id (the runner builds on `Cmd`), beside the family events at the caller (THREAD.TRANSFER.COMMITTED, CHECKPOINT and WORKTREE events); a git act an agent runs is ACT.GIT.* through observation; file writes are a gap: no act event yet.
@@ -144,7 +152,6 @@ acts **Tamma itself** performs outside a turn.
 | `deps.rs` | `copy_tree_isolated_inner`: 5 fs_write; `create_contained_path_no_follow`: 1 fs_write; `create_link`: 3 fs_write; `remove_dir_tree_no_follow`: 4 fs_write; `remove_worktree_dep_entry_non_unix`: 3 fs_write | none |
 | `hygiene.rs` | `apply`: 3 fs_write | none |
 | `init.rs` | `take`: 1 fs_write; `undo`: 1 fs_write | none |
-| `install_proxy.rs` | `append_log_best_effort`: 2 fs_write; `cleanup_stale_proxy_dirs`: 2 fs_write; `drop`: 1 fs_write; `resolve_and_connect`: 1 network; `start_linux_unix_bridge`: 5 fs_write, 1 network; `start_loopback`: 1 network | none |
 | `lib.rs` | `empty_hooks_dir`: 1 fs_write; `open_with`: 2 fs_write; `secure_dir`: 1 fs_write | none |
 | `program_answers.rs` | `write`: 4 fs_write | none |
 | `registry.rs` | `save`: 3 fs_write | none |

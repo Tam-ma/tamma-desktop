@@ -661,3 +661,142 @@ fn removing_site_in_settings_opens_a_fresh_blocked_host_card_if_blocked_again() 
     };
     assert_ne!(second_task, first_task);
 }
+
+#[test]
+fn removing_site_in_settings_while_card_is_waiting_closes_stale_card() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = tamma_git::Git::system().unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@example.invalid"],
+        &["config", "user.name", "Test"],
+    ] {
+        git.cmd(&repo).args(args).run().unwrap();
+    }
+    std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    git.cmd(&repo).args(["add", "-A"]).run().unwrap();
+    git.cmd(&repo).args(["commit", "-m", "init"]).run().unwrap();
+
+    let ws = Arc::new(Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap());
+    ws.set_deps_hooks(DepsHooks {
+        install_sandbox: None,
+        ..DepsHooks::default()
+    });
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-supersede".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+
+    let blocked = vec![BlockedInstallHost {
+        host: "npm.corp.internal".into(),
+        port: 8443,
+        reason: BlockedReason::PrivateAddress,
+        requester: Some("npm".into()),
+    }];
+    ws.mark_deps_awaiting_blocked_host_approval(&rec.worktree_id, blocked, false)
+        .unwrap();
+
+    let mut cfg = WorkflowsConfig::new(tmp.path().join("workflows"), AgentPidRegistry::new());
+    cfg.ports.workspace = Some(Arc::clone(&ws));
+    let wf = Workflows::open(cfg, tamma_workflows::events::null_sink()).unwrap();
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISS-SUPERSEDE",
+                "project_id": "proj-supersede",
+                "repo_path": repo.to_string_lossy(),
+                "dry_run": true,
+            }),
+            "local-uid:1",
+        )
+        .unwrap();
+    let row = WorkflowRow {
+        workflow_id: started["workflow_id"].as_str().unwrap().to_owned(),
+        definition_id: "adl.plan".into(),
+        definition_version: 1,
+        issue_id: "ISS-SUPERSEDE".into(),
+        project_id: "proj-supersede".into(),
+        correlation_id: "corr-supersede".into(),
+        status: "running".into(),
+        generation: 0,
+        stage_index: 0,
+        dry_run: false,
+        params: json!({"repo_path": repo}),
+        graph: Vec::new(),
+        accepted: Default::default(),
+        outputs: Default::default(),
+        escalation: None,
+        occurrence_id: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // Host exists in Settings (without allow_private), so the blocked card opens at attempt 1.
+    let added = wf
+        .governance_install_hosts_add(
+            json!({
+                "host": "npm.corp.internal:8443",
+                "project_id": "proj-supersede",
+            }),
+            "local-uid:1",
+        )
+        .unwrap();
+    let entry_id = added["entry_id"].as_str().unwrap().to_owned();
+
+    let DepsGate::Wait { task_id: first_task, .. } = wf
+        .before_step_deps_check(&row, &rec.worktree_id, StepClass::TestOrRun)
+        .unwrap()
+    else {
+        panic!("expected first Wait card");
+    };
+
+    // While first_task is still waiting in the inbox, the person removes the site in Settings.
+    wf.governance_install_hosts_remove(json!({"entry_id": entry_id}), "local-uid:1")
+        .unwrap();
+
+    // Next step check opens attempt 2 and MUST close first_task so no stale card stays pending.
+    let DepsGate::Wait { task_id: second_task, .. } = wf
+        .before_step_deps_check(&row, &rec.worktree_id, StepClass::TestOrRun)
+        .unwrap()
+    else {
+        panic!("expected second Wait card");
+    };
+    assert_ne!(second_task, first_task);
+
+    let pending = wf.task_inbox_local(json!({"state": "pending"})).unwrap();
+    let pending_ids: Vec<&str> = pending["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["task_id"].as_str())
+        .collect();
+    assert_eq!(pending_ids, vec![second_task.as_str()]);
+
+    // Answering the superseded first card must be rejected.
+    assert!(wf
+        .task_respond_from(
+            json!({
+                "task_id": first_task,
+                "expected_revision": 1,
+                "command_id": "cmd-answer-stale",
+                "response": "accept",
+                "allow_install_hosts": [{"host": "npm.corp.internal", "port": 8443}],
+            }),
+            "local-uid:1",
+            true,
+        )
+        .is_err());
+}

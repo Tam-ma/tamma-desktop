@@ -31,6 +31,8 @@ SUBSYSTEMS = [
      GAP + " (Tamma config and account state; candidates for an ACT.CONFIG.CHANGED family)"),
     ("crates/tamma-sandbox/", "OS sandbox backends (Seatbelt, Landlock, Windows) and probes",
      "ACT.SANDBOX.CREATED / REMOVED from the turn that uses it; probes and profile files are a " + GAP),
+    ("crates/tamma-git/src/install_proxy.rs", "Per-install package proxy: outbound connections for sandboxed installs, local listener, and socket cleanup",
+     "`resolve_and_connect` is Tamma contacting outside package sites on behalf of a sandboxed dependency install, covered by the install's own record (`ACT.PROCESS.STARTED` with `deps.install` and `WORKTREE.SETUP.RESULT`, plus local blocked-host records and computer-only approval cards for refused sites); the per-install proxy listener, setup-log writes, and socket folder cleanup are a " + GAP),
     ("crates/tamma-git/", "Tamma's own git: checkpoints, worktrees, merge back, restore, hooks, dependency installs",
      "every git run is ACT.PROCESS.STARTED with the subcommand's action id (the runner builds on `Cmd`), beside the family events at the caller (THREAD.TRANSFER.COMMITTED, CHECKPOINT and WORKTREE events); a git act an agent runs is ACT.GIT.* through observation; file writes are a " + GAP),
     ("crates/tamma-store/", "The event store itself: events, projections, blobs, backups",

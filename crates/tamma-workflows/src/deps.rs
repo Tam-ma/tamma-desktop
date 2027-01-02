@@ -599,6 +599,17 @@ impl Workflows {
                     (Some((decision, action)), bm.bookmark_id, String::new()),
                 ));
             }
+            // Supersede any earlier pending blocked-host card for this worktree (for example,
+            // when a site is removed in Settings while an older attempt's card is still waiting)
+            // so the inbox never keeps a stale card whose answer would be ignored.
+            close_superseded_blocked_host_cards(
+                tx,
+                &wf.workflow_id,
+                wf.generation,
+                worktree_id,
+                &bm.bookmark_id,
+                &now,
+            )?;
             let task = create_task(
                 tx,
                 &bm.bookmark_id,
@@ -1049,6 +1060,43 @@ impl Workflows {
         }
         self.ensure_deps_ready_for_exec(worktree_id)
     }
+}
+
+/// Closes any earlier open `GATE_BLOCKED` bookmark and cancels its pending task for this
+/// `(workflow_id, generation, worktree_id)` other than `keep_bookmark_id`, so removing a site in
+/// Settings while an earlier card is waiting never leaves a stale duplicate in the inbox.
+fn close_superseded_blocked_host_cards(
+    tx: &rusqlite::Connection,
+    workflow_id: &str,
+    generation: i64,
+    worktree_id: &str,
+    keep_bookmark_id: &str,
+    now: &str,
+) -> Result<()> {
+    let stale: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT bookmark_id FROM bookmarks
+             WHERE workflow_id = ?1 AND generation = ?2 AND gate = ?3
+               AND subject_id = ?4 AND bookmark_id <> ?5 AND closed_at IS NULL",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![
+                workflow_id,
+                generation,
+                GATE_BLOCKED,
+                worktree_id,
+                keep_bookmark_id
+            ],
+            |r| r.get(0),
+        )?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let superseded = json!({"decision": "superseded"});
+    for old_bm_id in stale {
+        crate::tasks::cancel_task_for_bookmark(tx, &old_bm_id, now)?;
+        let _ = crate::tasks::consume_bookmark(tx, &old_bm_id, "superseded", &superseded, now)?;
+    }
+    Ok(())
 }
 
 /// Computes the durable bookmark attempt number for `blocked`. Starts at 1 and increments for

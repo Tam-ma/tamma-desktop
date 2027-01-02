@@ -1273,23 +1273,47 @@ impl Workspace {
                 )
             })?;
             let (mut child, mut stdout, _receipt) = verified.into_parts();
+            // Drain both stderr and stdout pipes until EOF so the installer never blocks on a
+            // full pipe buffer or hits EPIPE. Note: if a background descendant outlives the
+            // install and keeps a pipe FD open, its drain thread stays alive until that child
+            // exits (same as stdout; `kill_tree` tears down the process group when the install
+            // ends). If cloning the log handle fails, drain into `io::sink()` instead of dropping
+            // the pipe.
             if let Some(mut stderr) = child.stderr.take() {
-                if let Ok(mut err_log) = log.try_clone() {
-                    let _ = std::thread::Builder::new()
-                        .name("tamma-deps-stderr".into())
-                        .spawn(move || {
-                            let _ = std::io::copy(&mut stderr, &mut err_log);
-                        });
+                let err_log = log.try_clone().ok();
+                let spawned = std::thread::Builder::new()
+                    .name("tamma-deps-stderr".into())
+                    .spawn(move || match err_log {
+                        Some(mut dst) => {
+                            let _ = std::io::copy(&mut stderr, &mut dst);
+                        }
+                        None => {
+                            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+                        }
+                    });
+                if spawned.is_err() {
+                    kill_tree(&mut child);
+                    drop(proxy);
+                    return Err(std::io::Error::other(
+                        "could not start stderr drain thread for dependency install",
+                    ));
                 }
             }
             // Drain the probe's stdout pipe into the setup log so the installer never blocks on
-            // a full pipe buffer.
-            let _ = std::thread::Builder::new()
+            // a full pipe buffer (same background-child lifetime note as stderr above).
+            let stdout_spawned = std::thread::Builder::new()
                 .name("tamma-deps-stdout".into())
                 .spawn(move || {
                     let mut log = log;
                     let _ = std::io::copy(&mut stdout, &mut log);
                 });
+            if stdout_spawned.is_err() {
+                kill_tree(&mut child);
+                drop(proxy);
+                return Err(std::io::Error::other(
+                    "could not start stdout drain thread for dependency install",
+                ));
+            }
             return Ok(SpawnedDepsInstall {
                 child,
                 proxy: Some(proxy),
