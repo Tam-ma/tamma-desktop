@@ -47,6 +47,29 @@ type BinaryVersionCacheKey = (String, u64, u64);
 static BINARY_VERSION_CACHE: OnceLock<Mutex<HashMap<BinaryVersionCacheKey, String>>> =
     OnceLock::new();
 
+/// Maps a canonical AI role ID to the human-readable label shown in Settings → Roles.
+/// Unknown custom roles are returned verbatim without backticks.
+pub fn settings_role_display_name(role: &str) -> &str {
+    match role.trim() {
+        "orchestrator" => "Orchestrator",
+        "product_owner" => "Product owner",
+        "developer" => "Developer",
+        "devops" => "DevOps",
+        "sre" => "SRE",
+        "tester" => "Tester",
+        "architect" => "Architect",
+        "reviewer" => "Reviewer",
+        "pentester" => "Pentester",
+        "tech_writer" => "Tech writer",
+        "ux_designer" => "UX designer",
+        "researcher" => "Researcher",
+        "dba" => "DBA",
+        "scrum_master" => "Scrum master",
+        "support" => "Support",
+        other => other,
+    }
+}
+
 /// Default executable name for each canonical CLI driver when account config omits `binary`/`command`.
 fn default_driver_binary(driver: &str) -> &'static str {
     match driver {
@@ -2531,15 +2554,17 @@ impl DaemonStepExecutor {
             ));
         }
 
-        // CC13: no AI can be used — explain truthfully why and where to change it.
+        // CC13: no AI can be used — explain truthfully why and where to change it, using the
+        // human-readable role name shown in Settings (never raw backtick-quoted IDs).
+        let role_label = settings_role_display_name(effective_role);
         let no_ai_reason = if ranked_entries.is_empty() {
             format!(
-                "No AI model is listed in the ranking for role `{effective_role}`. \
-                 Add one in Settings → AI roles."
+                "No AI model is listed in the ranking for {role_label}. \
+                 Add one in Settings → AI accounts → Roles."
             )
         } else {
             format!(
-                "All AI accounts in the ranking for role `{effective_role}` are signed out, \
+                "All AI accounts in the ranking for {role_label} are signed out, \
                  disabled, or cannot run this step. Check Settings → AI accounts."
             )
         };

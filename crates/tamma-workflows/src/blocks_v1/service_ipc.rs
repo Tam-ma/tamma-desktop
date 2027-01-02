@@ -640,7 +640,7 @@ fn load_last_answered_flow_card(
              WHERE run_id = ?1
                AND card_kind = 'flow_question'
                AND answered = 1
-               AND answered_choice NOT IN ('__superseded__', '__void_reask__')
+               AND answered_choice NOT IN ('__superseded__', '__void_reask__', '__run_ended__')
              ORDER BY answered_at DESC, rowid DESC
              LIMIT 1",
             params![run_id],
@@ -651,6 +651,58 @@ fn load_last_answered_flow_card(
         Some(id) => load_open_card(conn, &id),
         None => Ok(None),
     }
+}
+
+/// Single authoritative transaction helper for every path that transitions a `blocks.v1` run to
+/// `LocalRunState::Ended`. Promotes any held report-time messages to `draft_message`, clears
+/// in-flight/pending report markers, marks `LocalRunState::Ended`, records an unseen end report,
+/// clears any pending start, closes remaining unanswered cards for `run_id` only with
+/// `'__run_ended__'` (never treated as a person answer), consumes any queued card actions for
+/// `run_id` only, and removes transient per-run hold/waiting/exclusion state.
+fn mark_run_ended_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    outcome: &str,
+    detail: Option<&str>,
+    privs: &[String],
+    now: &str,
+) -> Result<()> {
+    let mut move_st = one_move::load_state(tx, run_id)?;
+    let _ = promote_report_messages_in_tx(tx, &mut move_st, true, privs, now)?;
+    move_st.begun = BegunState::RunAlreadyFinished;
+    move_st.pending_report = None;
+    move_st.report_in_flight = false;
+    move_st.late_no_hold = false;
+    move_st.late_no_stop_pressed = false;
+    one_move::save_state(tx, &move_st, now)?;
+    restart_recovery::upsert_local_run_in_tx(tx, run_id, LocalRunState::Ended, now)?;
+    upsert_unseen_end_report_in_tx(tx, run_id, outcome, detail, now)?;
+    restart_recovery::clear_sent_start_by_run_id_in_tx(tx, run_id, now)?;
+    tx.execute(
+        "UPDATE blocks_v1_open_cards
+         SET answered = 1, answered_choice = '__run_ended__', answered_at = ?2
+         WHERE run_id = ?1 AND answered = 0",
+        params![run_id, now],
+    )?;
+    tx.execute(
+        "UPDATE blocks_v1_card_actions
+         SET consumed = 1
+         WHERE run_id = ?1 AND consumed = 0",
+        params![run_id],
+    )?;
+    tx.execute(
+        "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1",
+        params![run_id],
+    )?;
+    tx.execute(
+        "DELETE FROM blocks_v1_waiting_reasons WHERE run_id = ?1",
+        params![run_id],
+    )?;
+    tx.execute(
+        "DELETE FROM blocks_v1_step_excluded_ais WHERE run_id = ?1",
+        params![run_id],
+    )?;
+    Ok(())
 }
 
 /// Records that a step of `run_id` explicitly deleted `file_path` (T2: a missing file counts as
@@ -3517,8 +3569,13 @@ impl Workflows {
             WorkflowError::invalid(format!("invalid blocks_v1.open_card params: {e}"))
         })?;
         self.read(|conn| {
+            let local_state = restart_recovery::get_local_run_state(conn, &p.run_id)?;
             let last_answer = derive_last_answer_state(conn, &p.run_id)?;
-            let card = Self::load_latest_open_card_json(conn, &p.run_id)?;
+            let card = if local_state == Some(LocalRunState::Ended) {
+                None
+            } else {
+                Self::load_latest_open_card_json(conn, &p.run_id)?
+            };
             let waiting_reason: Option<String> = conn
                 .query_row(
                     "SELECT reason FROM blocks_v1_waiting_reasons WHERE run_id = ?1",
@@ -3527,10 +3584,16 @@ impl Workflows {
                 )
                 .optional()?;
             let draft_message = one_move::load_state(conn, &p.run_id)?.draft_message;
+            let end_report = if local_state == Some(LocalRunState::Ended) {
+                build_unseen_end_report_json(conn, &p.run_id)?
+            } else {
+                None
+            };
             Ok(json!({
                 "run_id": p.run_id,
                 "last_answer": last_answer,
                 "card": card.unwrap_or(Value::Null),
+                "end_report": end_report.unwrap_or(Value::Null),
                 "waiting_reason": waiting_reason,
                 "draft_message": draft_message,
             }))
@@ -3761,35 +3824,23 @@ impl Workflows {
                                     .and_then(|e| e.current_block_json)
                                     .is_some();
                             if !has_block || is_refused_end_ack {
-                                let _ = promote_report_messages_in_tx(
-                                    &tx, &mut st, true, &privs, &now,
-                                )?;
-                                st.begun = BegunState::RunAlreadyFinished;
-                                restart_recovery::upsert_local_run_in_tx(
-                                    &tx,
-                                    &saved_card.run_id,
-                                    LocalRunState::Ended,
-                                    &now,
-                                )?;
                                 let end_outcome = match saved_card.card_kind.as_str() {
                                     "run_refused" => "refused",
                                     "broken_form_ended" => "broken_off",
                                     _ => "stopped",
                                 };
-                                upsert_unseen_end_report_in_tx(
+                                one_move::save_state(&tx, &st, &now)?;
+                                mark_run_ended_in_tx(
                                     &tx,
                                     &saved_card.run_id,
                                     end_outcome,
                                     None,
+                                    &privs,
                                     &now,
                                 )?;
-                                restart_recovery::clear_sent_start_by_run_id_in_tx(
-                                    &tx,
-                                    &saved_card.run_id,
-                                    &now,
-                                )?;
+                            } else {
+                                one_move::save_state(&tx, &st, &now)?;
                             }
-                            one_move::save_state(&tx, &st, &now)?;
                             ("action_applied", 1)
                         }
                         AppCardAction::LateNoStopIt => {
@@ -4930,7 +4981,11 @@ impl Workflows {
             let mut rows = Vec::with_capacity(raw_rows.len());
             for (run_id, state_str, updated_at, project_id) in raw_rows {
                 let st = LocalRunState::from_str_checked(&state_str);
-                let open_card = Self::load_latest_open_card_json(conn, &run_id)?;
+                let open_card = if st == LocalRunState::Ended {
+                    None
+                } else {
+                    Self::load_latest_open_card_json(conn, &run_id)?
+                };
                 let last_answer = derive_last_answer_state(conn, &run_id)?;
                 let waiting_reason: Option<String> = conn
                     .query_row(
@@ -4940,7 +4995,7 @@ impl Workflows {
                     )
                     .optional()?;
                 let draft_message = one_move::load_state(conn, &run_id)?.draft_message;
-                let end_report = if st == LocalRunState::Ended && open_card.is_none() {
+                let end_report = if st == LocalRunState::Ended {
                     build_unseen_end_report_json(conn, &run_id)?
                 } else {
                     None
@@ -5287,26 +5342,8 @@ impl Workflows {
                         if clear_accepted_report {
                             one_move::clear_accepted_report_in_tx(&tx, &exp.run_id, &now)?;
                         }
-                        let mut move_st = one_move::load_state(&tx, &exp.run_id)?;
-                        // Z7 & BB8: all messages that arrived during a report that ended the run
-                        // become `draft_message` in the same transaction (never auto-starts a new run).
-                        let _ =
-                            promote_report_messages_in_tx(&tx, &mut move_st, true, &privs, &now)?;
-                        move_st.begun = BegunState::RunAlreadyFinished;
-                        move_st.pending_report = None;
-                        move_st.report_in_flight = false;
-                        move_st.late_no_hold = false;
-                        move_st.late_no_stop_pressed = false;
-                        one_move::save_state(&tx, &move_st, &now)?;
-                        restart_recovery::upsert_local_run_in_tx(
-                            &tx,
-                            &exp.run_id,
-                            LocalRunState::Ended,
-                            &now,
-                        )?;
                         let end_outcome = if was_stopped { "stopped" } else { "done" };
-                        upsert_unseen_end_report_in_tx(&tx, &exp.run_id, end_outcome, None, &now)?;
-                        restart_recovery::clear_sent_start_by_run_id_in_tx(&tx, &exp.run_id, &now)?;
+                        mark_run_ended_in_tx(&tx, &exp.run_id, end_outcome, None, &privs, &now)?;
                         save_run_expectation_in_tx(&tx, exp, &now)?;
                         tx.commit()?;
                         return Ok(Ok(None));
@@ -5431,29 +5468,7 @@ impl Workflows {
         self.with_conn_mut(|conn| {
             global_run_locks().with_lock(run_id, || {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let mut move_st = one_move::load_state(&tx, run_id)?;
-                let _ = promote_report_messages_in_tx(&tx, &mut move_st, true, &privs, &now)?;
-                move_st.begun = BegunState::RunAlreadyFinished;
-                move_st.pending_report = None;
-                move_st.report_in_flight = false;
-                move_st.late_no_hold = false;
-                move_st.late_no_stop_pressed = false;
-                one_move::save_state(&tx, &move_st, &now)?;
-                restart_recovery::upsert_local_run_in_tx(&tx, run_id, LocalRunState::Ended, &now)?;
-                upsert_unseen_end_report_in_tx(&tx, run_id, "stopped", None, &now)?;
-                restart_recovery::clear_sent_start_by_run_id_in_tx(&tx, run_id, &now)?;
-                tx.execute(
-                    "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1",
-                    params![run_id],
-                )?;
-                tx.execute(
-                    "DELETE FROM blocks_v1_waiting_reasons WHERE run_id = ?1",
-                    params![run_id],
-                )?;
-                tx.execute(
-                    "DELETE FROM blocks_v1_step_excluded_ais WHERE run_id = ?1",
-                    params![run_id],
-                )?;
+                mark_run_ended_in_tx(&tx, run_id, "stopped", None, &privs, &now)?;
                 tx.commit()?;
                 Ok(())
             })
@@ -7360,18 +7375,11 @@ impl Workflows {
         detail: Option<&str>,
     ) -> Result<()> {
         let now = now_iso();
+        let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
             global_run_locks().with_lock(run_id, || {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let mut move_st = one_move::load_state(&tx, run_id)?;
-                move_st.begun = BegunState::RunAlreadyFinished;
-                move_st.pending_report = None;
-                move_st.report_in_flight = false;
-                move_st.late_no_hold = false;
-                move_st.late_no_stop_pressed = false;
-                one_move::save_state(&tx, &move_st, &now)?;
-                restart_recovery::upsert_local_run_in_tx(&tx, run_id, LocalRunState::Ended, &now)?;
-                upsert_unseen_end_report_in_tx(&tx, run_id, outcome, detail, &now)?;
+                mark_run_ended_in_tx(&tx, run_id, outcome, detail, &privs, &now)?;
                 tx.commit()?;
                 Ok(())
             })

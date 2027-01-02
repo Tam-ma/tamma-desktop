@@ -27,7 +27,7 @@ use tamma_brain_client::blocks_v1::{
 };
 use tamma_workflows::blocks_v1::approvals::{CardAnswer, LiveWorkSnapshot, ShownCard};
 use tamma_workflows::blocks_v1::driver::{DriverOutcome, DriverPort, ServerBlock};
-use tamma_workflows::blocks_v1::one_move::{self, OutboundAction};
+use tamma_workflows::blocks_v1::one_move::{self, BegunState, OutboundAction};
 use tamma_workflows::blocks_v1::pre_start::PreStartInput;
 use tamma_workflows::blocks_v1::restart_recovery::RestartDecision;
 use tamma_workflows::blocks_v1::runner::AiStepReply;
@@ -952,7 +952,11 @@ impl BlocksV1RunLoop {
             .await
         {
             RunsCallOutcome::Ok(_) => {
-                let _ = self.wf.blocks_v1_on_end_accepted(run_id);
+                let _ = self.wf.blocks_v1_mark_run_ended_with_outcome(
+                    run_id,
+                    "broken_off",
+                    Some(&reason),
+                );
                 LoopTickOutcome::Refused { reason }
             }
             RunsCallOutcome::Refused { code, .. } => {
@@ -1229,6 +1233,11 @@ impl BlocksV1RunLoop {
             .wf
             .blocks_v1_load_move_state(run_id)
             .map_err(|e| e.message)?;
+        if matches!(initial_move.begun, BegunState::RunAlreadyFinished) {
+            return Ok(LoopTickOutcome::RunEnded {
+                ended: "ended".to_owned(),
+            });
+        }
         let initial_outbound = one_move::next_outbound_action(&initial_move);
         if matches!(initial_outbound, OutboundAction::SendEnd) {
             // If an unanswered `run_refused` card is already open (server previously refused

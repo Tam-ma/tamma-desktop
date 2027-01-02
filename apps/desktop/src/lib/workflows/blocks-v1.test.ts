@@ -327,9 +327,8 @@ describe('blocks.v1 screens (PR 6)', () => {
         lastAnswerState: { ...baseState, effect: 'work_on_it_again' },
       },
     });
-    expect(screen.getByTestId('blocks-v1-last-answer-meta').textContent).toContain('You');
-    expect(screen.getByTestId('blocks-v1-last-answer-meta').textContent).toContain(
-      'Ship this draft',
+    expect(screen.getByTestId('blocks-v1-last-answer-meta').textContent?.trim()).toBe(
+      'You: Ship this draft',
     );
 
     // Required choices on `unreadable_message`, `who_checks`, and `where_block_mismatch`:
