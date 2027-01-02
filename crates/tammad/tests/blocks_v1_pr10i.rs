@@ -442,11 +442,18 @@ async fn x3_x4_x7_refused_start_account_isolation_and_report_426_late_no() {
         .unwrap();
     let ref_cid = ref_card["card"]["card_id"].as_str().unwrap().to_owned();
     assert!(
-        ref_card["card"]["display"]["status_line"]
+        ref_card["card"]["display"]["more"]
             .as_str()
             .unwrap_or("")
             .contains("not_built_yet"),
-        "X10: refusal card status_line must contain server refusal code"
+        "X10: refusal card Details (`more`) must preserve server refusal code"
+    );
+    assert!(
+        !ref_card["card"]["display"]["status_line"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not_built_yet"),
+        "refusal card status_line must stay in plain words"
     );
     let end_ans = wf
         .blocks_v1_answer(json!({ "card_id": ref_cid, "button_id": "end_the_run" }))

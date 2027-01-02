@@ -5620,7 +5620,7 @@ impl Workflows {
                 false,
             ),
             "other_form_version" => (
-                "This flow uses a newer format that this copy of Tamma Desktop cannot run. Please update Tamma Desktop."
+                "This flow uses another form version that this copy of Tamma Desktop cannot run. Please update Tamma Desktop."
                     .to_owned(),
                 false,
                 false,

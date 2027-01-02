@@ -93,10 +93,10 @@ fn point1_trial_canonicalizes_symlinked_base_dir_and_passes_with_standin() {
     let link_base = tmp.path().join("link-base");
     std::os::unix::fs::symlink(&real_base, &link_base).unwrap();
 
-    // Stand-in Claude script speaking stream-json control handshake + empty-tools `system/init`.
-    let bin_dir = tmp.path().join("bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    let claude_script = bin_dir.join("claude-standin");
+    // Stand-in Claude script in its own separate temp dir (outside Tamma's providers dir)
+    // speaking stream-json control handshake + empty-tools `system/init`.
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let claude_script = bin_tmp.path().join("claude-standin");
     std::fs::write(
         &claude_script,
         r#"#!/usr/bin/env python3
@@ -529,9 +529,15 @@ fn point7_all_contract_refusal_codes_have_plain_sentences_and_details_code() {
     for code in contract_codes {
         let (sentence, _allow_retry, _allow_local_end) =
             Workflows::blocks_v1_refusal_card_copy(code);
+        if code.contains('_') {
+            assert!(
+                !sentence.contains(code),
+                "plain sentence for `{code}` must not expose raw snake_case code: {sentence}"
+            );
+        }
         assert!(
-            !sentence.contains(code),
-            "plain sentence for `{code}` must not expose raw snake_case code: {sentence}"
+            !sentence.contains('_'),
+            "plain sentence for `{code}` must not contain raw snake_case identifiers: {sentence}"
         );
         assert!(
             !sentence.contains('`'),
@@ -546,10 +552,12 @@ fn point7_all_contract_refusal_codes_have_plain_sentences_and_details_code() {
             .unwrap();
         let status = oc["card"]["display"]["status_line"].as_str().unwrap_or("");
         let more = oc["card"]["display"]["more"].as_str().unwrap_or("");
-        assert!(
-            !status.contains(code),
-            "status_line must stay plain for {code}"
-        );
+        if code.contains('_') {
+            assert!(
+                !status.contains(code),
+                "status_line must stay plain for {code}"
+            );
+        }
         assert!(
             more.contains(code),
             "Details (`more`) must include code `{code}`, got: {more}"
