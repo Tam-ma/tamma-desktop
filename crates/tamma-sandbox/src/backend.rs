@@ -93,6 +93,9 @@ pub enum Unavailable {
     /// The backend cannot express a rule of this policy.
     #[error("sandbox.policy_not_expressible")]
     PolicyNotExpressible,
+    /// A write root contains the sandbox probe binary.
+    #[error("sandbox.probe_in_write_root")]
+    ProbeInWriteRoot,
     /// The program is not an absolute path, or the working folder is outside the run.
     #[error("sandbox.program_rejected")]
     ProgramRejected,
@@ -128,6 +131,7 @@ impl Unavailable {
             Unavailable::StateDir => "sandbox.state_dir",
             Unavailable::PolicyInvalid => "sandbox.policy_invalid",
             Unavailable::PolicyNotExpressible => "sandbox.policy_not_expressible",
+            Unavailable::ProbeInWriteRoot => "sandbox.probe_in_write_root",
             Unavailable::ProgramRejected => "sandbox.program_rejected",
             Unavailable::EnvRejected => "sandbox.env_rejected",
             Unavailable::SpawnFailed => "sandbox.spawn_failed",
