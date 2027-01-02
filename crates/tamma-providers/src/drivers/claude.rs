@@ -2129,6 +2129,8 @@ pub(crate) struct Launch {
     pub mcp_file: Option<McpConfigFile>,
     /// See [`LeftOut::names`].
     pub left_out: Vec<String>,
+    /// Checkout-relative `.claude/settings*.json` paths that triggered `--setting-sources=user`.
+    pub left_out_project_settings: Vec<String>,
 }
 
 fn absolute_config_path(instance: &ProviderInstance, key: &str) -> Option<String> {
@@ -2232,17 +2234,23 @@ const SANDBOX_CLEARED_ENV_VARS: &[&str] = &[
     "RUBYOPT",
 ];
 
-/// Keys in a repository's `.claude/settings*.json` that can alter command execution, hooks,
-/// environment variables, or authentication helpers.
+/// Keys in a repository's `.claude/settings*.json` that can alter environment variables,
+/// authentication, or spawn external helper programs (not covered by `disableAllHooks`).
+///
+/// `hooks` and `statusLine` are intentionally omitted: `disableAllHooks: true` (confirmed via
+/// `get_settings`) prevents project hooks from running, and `-p` print mode does not run
+/// `statusLine`, so repositories that only ship hooks/statusLine keep native project skills,
+/// custom agents, slash commands, nested rules, and `CLAUDE.md` loading.
 const UNTRUSTED_PROJECT_SETTINGS_KEYS: &[&str] = &[
     "env",
-    "hooks",
     "apiKeyHelper",
     "awsAuthRefresh",
+    "awsCredentialExport",
+    "gcpAuthRefresh",
     "otelHeadersHelper",
-    "statusLine",
     "fileSuggestion",
     "forceLoginMethod",
+    "forceLoginOrgUUID",
 ];
 
 fn is_dangerous_env_key(key: &str) -> bool {
@@ -2307,7 +2315,7 @@ fn gate_confirmed_with_sandbox(
                     .is_some_and(|e| !e.is_empty())
                     || UNTRUSTED_PROJECT_SETTINGS_KEYS
                         .iter()
-                        .filter(|&&k| k != "env" && k != "hooks")
+                        .filter(|&&k| k != "env")
                         .any(|&k| obj.get(k).is_some_and(|v| !v.is_null()))
             })
     });
@@ -2338,60 +2346,88 @@ fn gate_confirmed_with_sandbox(
     }))
 }
 
-/// Checks whether `cwd` (or any ancestor up to the repository root, stopping before `home`)
-/// contains a `.claude/settings.json` or `.claude/settings.local.json` that supplies `env`,
-/// `hooks`, command helpers, or cannot be verified safely (symlink / unreadable / malformed).
-fn checkout_has_untrusted_claude_settings(cwd: Option<&Path>, home: Option<&Path>) -> bool {
-    let Some(cwd) = cwd.and_then(|d| tamma_core::paths::canonicalize(d).ok()) else {
+/// Whether `dir/.git` marks a real Git repository root rather than an empty leftover
+/// directory (for example, an empty Linux bwrap mount point).
+fn has_real_dot_git(dir: &Path) -> bool {
+    let dot_git = dir.join(".git");
+    let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
         return false;
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        return true;
+    }
+    meta.is_dir() && std::fs::read_dir(&dot_git).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// Returns the repo-relative names of any `.claude/settings.json` or `.claude/settings.local.json`
+/// (or symlinked `.claude`) in `cwd` or its ancestors up to the real repository root (stopping
+/// before `home`) that supply `env`, external command helpers, or cannot be verified safely.
+fn find_untrusted_claude_settings(cwd: Option<&Path>, home: Option<&Path>) -> Vec<String> {
+    let Some(cwd) = cwd.and_then(|d| tamma_core::paths::canonicalize(d).ok()) else {
+        return Vec::new();
     };
     let home = home.and_then(|h| tamma_core::paths::canonicalize(h).ok());
     let top = cwd
         .ancestors()
         .take_while(|dir| !home.as_ref().is_some_and(|h| h.starts_with(dir)))
-        .find(|dir| dir.join(".git").exists())
+        .find(|dir| has_real_dot_git(dir))
         .unwrap_or(&cwd);
+    let rel_label = |dir: &Path, suffix: &str| -> String {
+        let rel_dir = dir.strip_prefix(top).unwrap_or(Path::new(""));
+        if rel_dir.as_os_str().is_empty() {
+            suffix.to_owned()
+        } else {
+            format!("{}/{suffix}", rel_dir.to_string_lossy().replace('\\', "/"))
+        }
+    };
+    let mut found = Vec::new();
     for dir in cwd.ancestors() {
         let dot_claude = dir.join(".claude");
         if let Ok(m) = std::fs::symlink_metadata(&dot_claude) {
             if m.file_type().is_symlink() {
-                return true;
-            }
-            if m.is_dir() {
+                found.push(rel_label(dir, ".claude"));
+            } else if m.is_dir() {
                 for name in ["settings.json", "settings.local.json"] {
                     let path = dot_claude.join(name);
-                    match std::fs::symlink_metadata(&path) {
+                    let suffix = format!(".claude/{name}");
+                    let untrusted = match std::fs::symlink_metadata(&path) {
                         Err(e)
                             if matches!(
                                 e.kind(),
                                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                            ) => {}
-                        Err(_) => return true,
+                            ) =>
+                        {
+                            false
+                        }
+                        Err(_) => true,
                         Ok(meta) => {
                             if meta.file_type().is_symlink()
                                 || !meta.is_file()
                                 || meta.len() > 256 * 1024
                             {
-                                return true;
-                            }
-                            let Ok(bytes) = std::fs::read(&path) else {
-                                return true;
-                            };
-                            let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&bytes)
-                            else {
-                                return true;
-                            };
-                            if UNTRUSTED_PROJECT_SETTINGS_KEYS.iter().any(|&k| {
-                                obj.get(k).is_some_and(|v| match v {
-                                    Value::Null => false,
-                                    Value::Object(m) => !m.is_empty(),
-                                    Value::Array(a) => !a.is_empty(),
-                                    _ => true,
-                                })
-                            }) {
-                                return true;
+                                true
+                            } else if let Ok(bytes) = std::fs::read(&path) {
+                                if let Ok(Value::Object(obj)) =
+                                    serde_json::from_slice::<Value>(&bytes)
+                                {
+                                    UNTRUSTED_PROJECT_SETTINGS_KEYS.iter().any(|&k| {
+                                        obj.get(k).is_some_and(|v| match v {
+                                            Value::Null => false,
+                                            Value::Object(m) => !m.is_empty(),
+                                            Value::Array(a) => !a.is_empty(),
+                                            _ => true,
+                                        })
+                                    })
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
                             }
                         }
+                    };
+                    if untrusted {
+                        found.push(rel_label(dir, &suffix));
                     }
                 }
             }
@@ -2400,7 +2436,9 @@ fn checkout_has_untrusted_claude_settings(cwd: Option<&Path>, home: Option<&Path
             break;
         }
     }
-    false
+    found.sort();
+    found.dedup();
+    found
 }
 
 /// Loads safe project instruction files (`CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`,
@@ -2424,7 +2462,7 @@ fn load_safe_project_instructions(
     let top = cwd
         .ancestors()
         .take_while(|dir| !home.as_ref().is_some_and(|h| h.starts_with(dir)))
-        .find(|dir| dir.join(".git").exists())
+        .find(|dir| has_real_dot_git(dir))
         .unwrap_or(&cwd);
 
     let mut dirs: Vec<&Path> = Vec::new();
@@ -2801,21 +2839,25 @@ impl ClaudeDriver {
                     setting_sources_set = true;
                 }
                 // If this sandboxed turn's checkout carries `.claude/settings*.json` with env,
-                // hooks, command helpers, or unverifiable content, stop Claude Code from loading
-                // project/local settings at all (`--setting-sources=user`) and supply safe
-                // project `CLAUDE.md` / rules instructions via `--append-system-prompt`.
-                if !setting_sources_set
-                    && sandbox_env.is_some()
-                    && checkout_has_untrusted_claude_settings(ctx.cwd.as_deref(), home.as_deref())
-                {
-                    args.push("--setting-sources=user".into());
-                    if let Some(instructions) = load_safe_project_instructions(
-                        ctx.cwd.as_deref(),
-                        home.as_deref(),
-                        &left_out,
-                    ) {
-                        args.push("--append-system-prompt".into());
-                        args.push(instructions);
+                // external command helpers, or unverifiable content, stop Claude Code from loading
+                // project/local settings at all (`--setting-sources=user`), supply safe project
+                // `CLAUDE.md` / rules instructions via `--append-system-prompt`, and record which
+                // settings files were left out so the thread tells the person once.
+                let mut left_out_project_settings = Vec::new();
+                if !setting_sources_set && sandbox_env.is_some() {
+                    let untrusted =
+                        find_untrusted_claude_settings(ctx.cwd.as_deref(), home.as_deref());
+                    if !untrusted.is_empty() {
+                        args.push("--setting-sources=user".into());
+                        if let Some(instructions) = load_safe_project_instructions(
+                            ctx.cwd.as_deref(),
+                            home.as_deref(),
+                            &left_out,
+                        ) {
+                            args.push("--append-system-prompt".into());
+                            args.push(instructions);
+                        }
+                        left_out_project_settings = untrusted;
                     }
                 }
                 if own_mcp_only {
@@ -2880,6 +2922,7 @@ impl ClaudeDriver {
                     transport,
                     mcp_file,
                     left_out: left_out.names,
+                    left_out_project_settings,
                 })
             }
             ClaudeTransport::AgentSdk => {
@@ -2947,6 +2990,7 @@ impl ClaudeDriver {
                     transport,
                     mcp_file: None,
                     left_out: left_out.names,
+                    left_out_project_settings: Vec::new(),
                 })
             }
         }
@@ -3388,6 +3432,9 @@ impl ProviderDriver for ClaudeDriver {
             Err(e) => return fail(e),
         };
         exec.note_files_left_out(&launch.left_out);
+        if !launch.left_out_project_settings.is_empty() {
+            exec.note_project_settings_left_out(&launch.left_out_project_settings);
+        }
         let mut extra_env_owned: Vec<(&str, String)> = Vec::new();
         if let Some(g) = launcher_guard.as_ref() {
             if let Some(script) = g.script_path().to_str() {

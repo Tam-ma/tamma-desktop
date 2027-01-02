@@ -2446,3 +2446,53 @@ fn paths_keeps_commit_and_reports_newer_working_files_when_hook_reformats_withou
     );
     assert_eq!(wf.git_commit_push_take_newer_files(&run_id), None);
 }
+
+/// Naming both a modified file and an already-committed unchanged file in `paths` succeeds: the
+/// unchanged file is not falsely reported as differing from the fresh verification index.
+#[test]
+fn paths_commit_succeeds_and_omits_unchanged_named_file_from_newer_files() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(repo.join("unchanged.txt"), "same\n").unwrap();
+    std::fs::write(repo.join("edited.txt"), "v1\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "seed"]);
+
+    let wf = h.open();
+    dial(&wf, 100);
+    std::fs::write(repo.join("edited.txt"), "v2\n").unwrap();
+    let before = head(&repo);
+
+    let out = start_with(
+        &wf,
+        &repo,
+        "edit with unchanged path named",
+        false,
+        json!({"paths": ["edited.txt", "unchanged.txt"]}),
+    );
+    let run_id = id(&out);
+    assert_eq!(out["outcome"], "committed", "{out}");
+    assert_ne!(head(&repo), before);
+    assert_eq!(git(&repo, &["show", "HEAD:edited.txt"]), "v2");
+    assert_eq!(git(&repo, &["show", "HEAD:unchanged.txt"]), "same");
+    assert_eq!(
+        git(
+            &repo,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]
+        ),
+        "edited.txt"
+    );
+    assert_eq!(wf.git_commit_push_take_newer_files(&run_id), None);
+    let recorded = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|e| e.event_type == "REPO.COMMIT_PUSH.RECORDED")
+        .map(|e| e.payload.clone())
+        .expect("REPO.COMMIT_PUSH.RECORDED emitted");
+    assert_eq!(recorded["newer_working_files"], json!(0), "{recorded}");
+    assert!(
+        recorded.get("newer_working_files_unknown").is_none(),
+        "{recorded}"
+    );
+}

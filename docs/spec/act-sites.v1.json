@@ -5265,6 +5265,22 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-sandbox/src/mounts.rs",
+      "function": "open_lock_file",
+      "kind": "fs_write",
+      "site": "let file = std::fs::OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-sandbox/src/mounts.rs",
+      "function": "remove_empty_mount_points",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_dir(&p);"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-sandbox/src/probe.rs",
       "function": "can_connect",
       "kind": "network",
@@ -6757,6 +6773,16 @@
       "events": [],
       "file": "crates/tamma-threads/src/tree.rs",
       "function": "record_outputs",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "THREAD.NOTICE"
+      ],
+      "file": "crates/tamma-threads/src/tree.rs",
+      "function": "record_project_settings_notice",
       "kind": "durable_state",
       "site": "tx.execute("
     },

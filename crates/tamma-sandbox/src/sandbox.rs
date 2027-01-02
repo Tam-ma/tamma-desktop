@@ -21,6 +21,7 @@ use tamma_core::process::Cmd;
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 use crate::backend::{Backend, BackendKind, LocalServerReach, ProbeLaunch, Unavailable};
+use crate::mounts::MountLease;
 use crate::policy::{Policy, Purpose, RunPaths};
 use crate::probe::{self, Mode, ProbeArgs};
 
@@ -311,6 +312,19 @@ impl Sandbox {
             backend_args: Vec::new(),
             mode,
         };
+        // On Linux bwrap, acquire SHARED mount-point locks BEFORE `self.backend.wrap` inspects
+        // which `deny_write` paths exist on disk, preventing races with another command's `rmdir`
+        // cleanup and keeping mount points protected until `bwrap` itself is waited for.
+        #[cfg(target_os = "linux")]
+        let mount_lease = if self.backend.kind() == BackendKind::LinuxBwrap {
+            let folders = crate::mounts::mount_lock_folders(policy);
+            MountLease::acquire(&self.state_root, &folders)?
+        } else {
+            MountLease::empty()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mount_lease = MountLease::empty();
+
         let launch = ProbeLaunch::new(self.probe.clone(), probe::build_args(&args));
         let mut command = self.backend.wrap(policy, launch)?;
         command.act_as("shell.run.sandboxed");
@@ -333,6 +347,7 @@ impl Sandbox {
             report_timeout: self.report_timeout,
             inherit_process_group: false,
             on_spawn: None,
+            mount_lease,
         })
     }
 }
@@ -355,6 +370,7 @@ pub struct SandboxedCommand {
     report_timeout: Duration,
     inherit_process_group: bool,
     on_spawn: Option<OnSpawnHook>,
+    mount_lease: MountLease,
 }
 
 impl std::fmt::Debug for SandboxedCommand {
@@ -455,6 +471,7 @@ impl SandboxedCommand {
             self.command.process_group(0);
         }
         let inherit_pg = self.inherit_process_group;
+        let mount_lease = self.mount_lease;
         let mut child = self
             .command
             .spawn_std(|cmd| {
@@ -492,16 +509,20 @@ impl SandboxedCommand {
         drop(self.sentinel);
         match verdict {
             Ok(stdout) => Ok(VerifiedChild {
-                child,
-                stdout,
-                receipt: Confined {
-                    spawn_id: self.nonce,
-                    backend: self.kind,
-                },
-                inherited_group: inherit_pg,
+                inner: Some(VerifiedChildInner {
+                    child,
+                    stdout,
+                    receipt: Confined {
+                        spawn_id: self.nonce,
+                        backend: self.kind,
+                    },
+                    inherited_group: inherit_pg,
+                    mount_lease,
+                }),
             }),
             Err(e) => {
                 kill_spawned(&mut child, inherit_pg);
+                drop(mount_lease);
                 Err(e)
             }
         }
@@ -569,7 +590,7 @@ fn kill_group(_pid: u32) {}
 
 /// Waits for `child`'s output for at most `limit`; kills its group after that.
 fn wait_bounded(child: VerifiedChild, limit: Duration) -> Result<Output, Unavailable> {
-    let pid = child.child.id();
+    let pid = child.inner_ref().child.id();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(child.wait_with_output());
@@ -603,47 +624,80 @@ impl Confined {
     }
 }
 
-/// A running command whose confinement was checked. Its stdout continues after the report.
 #[derive(Debug)]
-pub struct VerifiedChild {
+struct VerifiedChildInner {
     child: Child,
     stdout: BufReader<ChildStdout>,
     receipt: Confined,
     inherited_group: bool,
+    mount_lease: MountLease,
+}
+
+/// A running command whose confinement was checked. Its stdout continues after the report.
+///
+/// Holds the Linux bwrap [`MountLease`] until after `child` (`bwrap` itself) has been waited for.
+/// If dropped while `child` is still running, kills and reaps `child` before releasing the lease.
+#[derive(Debug)]
+pub struct VerifiedChild {
+    inner: Option<VerifiedChildInner>,
 }
 
 impl VerifiedChild {
+    fn inner_ref(&self) -> &VerifiedChildInner {
+        self.inner
+            .as_ref()
+            .expect("VerifiedChild is always populated before Drop or into_parts")
+    }
+
+    fn inner_mut(&mut self) -> &mut VerifiedChildInner {
+        self.inner
+            .as_mut()
+            .expect("VerifiedChild is always populated before Drop or into_parts")
+    }
+
     pub fn receipt(&self) -> &Confined {
-        &self.receipt
+        &self.inner_ref().receipt
     }
 
     /// The command's stdout, after the report line.
     pub fn stdout(&mut self) -> &mut BufReader<ChildStdout> {
-        &mut self.stdout
+        &mut self.inner_mut().stdout
     }
 
     /// The process (stdin, stderr, wait). Its stdout is [`Self::stdout`]; to stop it use
     /// [`Self::kill`], which also stops its descendants.
     pub fn child(&mut self) -> &mut Child {
-        &mut self.child
+        &mut self.inner_mut().child
     }
 
     /// Kills the command and everything it started (its process group, on Unix, unless it
     /// inherited the caller's process group).
     pub fn kill(&mut self) {
-        kill_spawned(&mut self.child, self.inherited_group);
+        let inner = self.inner_mut();
+        kill_spawned(&mut inner.child, inner.inherited_group);
     }
 
-    /// The process, its stdout after the report, and the receipt, for a caller that reads and
-    /// waits itself. Stopping it is then the caller's: on Unix it leads its own process group
-    /// (unless it inherited the caller's), so stop that whole group, never the process alone.
-    pub fn into_parts(self) -> (Child, BufReader<ChildStdout>, Confined) {
-        (self.child, self.stdout, self.receipt)
+    /// The process, its stdout after the report, the receipt, and the [`MountLease`], for a
+    /// caller that reads and waits itself. Keep the [`MountLease`] alive until after `child` has
+    /// been waited for so Linux mount-point cleanup never runs while `bwrap` is still live.
+    /// Stopping it is the caller's: on Unix it leads its own process group (unless it inherited
+    /// the caller's), so stop that whole group, never the process alone.
+    pub fn into_parts(mut self) -> (Child, BufReader<ChildStdout>, Confined, MountLease) {
+        let inner = self
+            .inner
+            .take()
+            .expect("VerifiedChild is always populated before into_parts");
+        (inner.child, inner.stdout, inner.receipt, inner.mount_lease)
     }
 
-    /// Reads stdout (and stderr, if piped) to the end and waits.
+    /// Reads stdout (and stderr, if piped) to the end and waits, releasing [`MountLease`] only
+    /// after `child` (`bwrap`) has exited.
     pub fn wait_with_output(mut self) -> std::io::Result<Output> {
-        let stderr = self.child.stderr.take().map(|mut e| {
+        let mut inner = self
+            .inner
+            .take()
+            .expect("VerifiedChild is always populated before wait_with_output");
+        let stderr = inner.child.stderr.take().map(|mut e| {
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
                 let _ = e.read_to_end(&mut buf);
@@ -651,14 +705,36 @@ impl VerifiedChild {
             })
         });
         let mut stdout = Vec::new();
-        self.stdout.read_to_end(&mut stdout)?;
-        let status = self.child.wait()?;
+        let read_res = inner.stdout.read_to_end(&mut stdout);
+        let status = match read_res {
+            Ok(_) => inner.child.wait(),
+            Err(e) => {
+                kill_spawned(&mut inner.child, inner.inherited_group);
+                drop(inner.mount_lease);
+                return Err(e);
+            }
+        };
         let stderr = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+        // `inner.child` has been waited for; now release `SHARED` lock and clean up if last.
+        drop(inner.mount_lease);
         Ok(Output {
-            status,
+            status: status?,
             stdout,
             stderr,
         })
+    }
+}
+
+impl Drop for VerifiedChild {
+    fn drop(&mut self) {
+        if let Some(mut inner) = self.inner.take() {
+            if matches!(inner.child.try_wait(), Ok(None)) {
+                kill_spawned(&mut inner.child, inner.inherited_group);
+            }
+            drop(inner.child);
+            drop(inner.stdout);
+            drop(inner.mount_lease);
+        }
     }
 }
 

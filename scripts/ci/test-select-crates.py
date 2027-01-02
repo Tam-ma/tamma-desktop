@@ -900,6 +900,7 @@ class ThisRepoTests(unittest.TestCase):
         "crates/tamma-providers/src/orchestrator_judge/tests.rs: .claude/settings.json": "a path in a judged command",
         "crates/tamma-providers/tests/codex_and_acp.rs: .codex/hooks.json": "path inside a temporary project",
         "crates/tamma-providers/tests/codex_and_acp.rs: .gemini/settings.json": "joined to a temporary home",
+        "crates/tamma-threads/tests/tree.rs: .claude/settings.json": "settings file name reported in a thread notice under test",
         "crates/tamma-workflows/src/repo_files.rs: .github/workflows": "a folder name the classifier matches",
         "crates/tamma-workflows/src/status_fix_stale.rs: docs/stories/epic-D15/story-D15-26/D15-26-status-answer-and-right-pane-overview.md": "a document path in a recorded event",
         "crates/tamma-workflows/src/visual_verify.rs: apps/desktop/src-tauri/tauri.conf.json": "joined to a temporary monorepo",

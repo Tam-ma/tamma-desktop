@@ -2133,6 +2133,8 @@ pub struct TurnExecutionContext {
     hooks_off: Arc<AtomicBool>,
     /// See [`Self::note_files_left_out`].
     left_out: Arc<Mutex<Vec<String>>>,
+    /// See [`Self::note_project_settings_left_out`].
+    left_out_project_settings: Arc<Mutex<Vec<String>>>,
     /// True once any tool call event has been streamed during the current attempt.
     tool_activity: Arc<AtomicBool>,
     /// True once the current attempt was allowed a tool call that may change something
@@ -2443,6 +2445,7 @@ impl TurnExecutionContext {
         TurnExecutionContext {
             hooks_off: Arc::default(),
             left_out: Arc::default(),
+            left_out_project_settings: Arc::default(),
             tamma_tools,
             rate_limits,
             tool_activity,
@@ -2659,6 +2662,23 @@ impl TurnExecutionContext {
     /// Takes what the last attempt left out ([`Self::note_files_left_out`]).
     pub fn take_files_left_out(&self) -> Vec<String> {
         self.left_out
+            .lock()
+            .map(|mut names| std::mem::take(&mut *names))
+            .unwrap_or_default()
+    }
+
+    /// Project `.claude/settings*.json` files that caused Tamma to isolate project settings
+    /// (`--setting-sources=user`) for this attempt, so the thread can tell the person once.
+    pub fn note_project_settings_left_out(&self, files: &[String]) {
+        if let Ok(mut left_out) = self.left_out_project_settings.lock() {
+            *left_out = files.to_vec();
+        }
+    }
+
+    /// Takes the project settings files left out of the last attempt
+    /// ([`Self::note_project_settings_left_out`]).
+    pub fn take_project_settings_left_out(&self) -> Vec<String> {
+        self.left_out_project_settings
             .lock()
             .map(|mut names| std::mem::take(&mut *names))
             .unwrap_or_default()

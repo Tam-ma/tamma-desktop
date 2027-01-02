@@ -446,16 +446,24 @@ pub fn stage_paths(
 }
 
 /// Refuses any path outside a sparse checkout's cone (or carrying the `skip-worktree` bit in the
-/// index), so naming an unmaterialized sparse path can never stage a spurious deletion.
+/// index), so naming an unmaterialized sparse path can never stage a spurious deletion. Fails
+/// closed if any check command cannot run.
 fn refuse_outside_sparse_cone<'a>(
     cmd: &impl Fn() -> crate::runner::GitCmd<'a>,
     paths: &[String],
 ) -> Result<()> {
-    let sparse_on = cmd()
+    let sparse_cfg = cmd()
         .args(["config", "--bool", "--get", "core.sparseCheckout"])
-        .run_allow_fail()?
-        .text()
-        .eq_ignore_ascii_case("true");
+        .run_allow_fail()?;
+    let sparse_on = match sparse_cfg.code {
+        Some(0) => sparse_cfg.text().eq_ignore_ascii_case("true"),
+        Some(1) => false,
+        _ => {
+            return Err(GitError::Conflict(
+                "could not read sparse-checkout configuration".into(),
+            ));
+        }
+    };
     if sparse_on {
         let mut stdin = Vec::new();
         for p in paths {
@@ -466,35 +474,32 @@ fn refuse_outside_sparse_cone<'a>(
             .args(["sparse-checkout", "check-rules", "--stdin", "-z"])
             .stdin(stdin)
             .run_allow_fail()?;
-        if check.success() {
-            let allowed: HashSet<&[u8]> =
-                split_nul(&check.stdout).filter(|b| !b.is_empty()).collect();
-            for p in paths {
-                if !allowed.contains(p.as_bytes()) {
-                    return Err(GitError::Conflict(
-                        "path is outside sparse-checkout cone".into(),
-                    ));
-                }
+        if !check.success() {
+            return Err(GitError::Conflict(
+                "could not verify sparse-checkout rules".into(),
+            ));
+        }
+        let allowed: HashSet<&[u8]> = split_nul(&check.stdout).filter(|b| !b.is_empty()).collect();
+        for p in paths {
+            if !allowed.contains(p.as_bytes()) {
+                return Err(GitError::Conflict(
+                    "path is outside sparse-checkout cone".into(),
+                ));
             }
         }
     }
     // Also inspect `skip-worktree` flags (`S `) directly in the index.
-    let specs: Vec<Vec<u8>> = paths
-        .iter()
-        .map(|p| [&b":(top,literal)"[..], p.as_bytes()].concat())
-        .collect();
-    let ls = cmd()
-        .args([
-            "ls-files",
-            "-v",
-            "-z",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ])
-        .env("GIT_LITERAL_PATHSPECS", "0")
-        .stdin(nul_list(specs.iter().map(Vec::as_slice)))
-        .run_allow_fail()?;
-    if ls.success() {
+    for chunk in crate::hygiene::argv_chunks(paths) {
+        let ls = cmd()
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .args(["ls-files", "-v", "-z", "--"])
+            .args(chunk)
+            .run_allow_fail()?;
+        if !ls.success() {
+            return Err(GitError::Conflict(
+                "could not inspect index skip-worktree flags".into(),
+            ));
+        }
         for rec in split_nul(&ls.stdout) {
             if rec.starts_with(b"S ") || rec.starts_with(b"s ") {
                 return Err(GitError::Conflict(
@@ -1065,5 +1070,41 @@ mod tests {
             0,
             "staging must never run repo filters, fsmonitor, or hooks"
         );
+    }
+
+    #[test]
+    fn stage_paths_refuses_skip_worktree_path_even_without_sparse_checkout_config() {
+        let git = Git::system().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            git.cmd(&repo)
+                .checkpoint_identity()
+                .args(args)
+                .run()
+                .unwrap()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("keep.txt"), "base\n").unwrap();
+        std::fs::write(repo.join("skipped.txt"), "base\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "base"]);
+        // Mark `skipped.txt` with `skip-worktree` without setting `core.sparseCheckout=true`.
+        run(&["update-index", "--skip-worktree", "skipped.txt"]);
+        std::fs::remove_file(repo.join("skipped.txt")).unwrap();
+
+        let idx = root.join("stage.idx");
+        crate::hygiene::seed_temp_index(&git, &repo, &idx).unwrap();
+        let err = super::stage_paths(&git, &repo, Some(&idx), &["skipped.txt".into()]).unwrap_err();
+        assert!(
+            matches!(err, crate::GitError::Conflict(_)),
+            "skip-worktree path must be refused: {err:?}"
+        );
+
+        // Normal tracked file still stages cleanly.
+        std::fs::write(repo.join("keep.txt"), "updated\n").unwrap();
+        super::stage_paths(&git, &repo, Some(&idx), &["keep.txt".into()]).unwrap();
     }
 }

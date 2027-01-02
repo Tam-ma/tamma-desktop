@@ -450,6 +450,8 @@ impl CommandSandbox {
                 pgids_dir: PathBuf::new(),
                 scratch: policy.scratch().to_path_buf(),
                 claude_tmpdir: PathBuf::new(),
+                state_root: self.state_root.clone(),
+                mount_cleanup_folders: tamma_sandbox::mount_lock_folders(policy),
                 local_servers,
                 local_servers_unavailable,
                 _tamma_ports: tamma_ports,
@@ -601,6 +603,10 @@ pub struct LauncherGuard {
     pgids_dir: PathBuf,
     scratch: PathBuf,
     claude_tmpdir: PathBuf,
+    state_root: PathBuf,
+    /// Writable checkout / write-root folders whose Linux bwrap empty mount points should be
+    /// swept once this turn ends (no-op on macOS/Windows).
+    mount_cleanup_folders: Vec<PathBuf>,
     local_servers: LocalServers,
     /// Why the turn's commands got no local servers although the setting is on.
     local_servers_unavailable: Option<&'static str>,
@@ -766,6 +772,11 @@ impl Drop for LauncherGuard {
         }
         if made(&self.claude_tmpdir) {
             let _ = std::fs::remove_dir_all(&self.claude_tmpdir);
+        }
+        // Sweep any empty Linux bwrap mount-point folders left if a launcher was SIGKILLed
+        // mid-turn (no-op when another sandbox still holds the shared lock, or off Linux).
+        if !self.mount_cleanup_folders.is_empty() && made(&self.state_root) {
+            tamma_sandbox::cleanup_mount_points(&self.state_root, &self.mount_cleanup_folders);
         }
     }
 }
@@ -1421,7 +1432,15 @@ pub fn exec_main_with(args: &[OsString]) -> i32 {
         Ok(code) => code,
         Err(unavail) => {
             record_failure(&mut marker_file, unavail.code());
-            eprintln!("tamma-sandbox: command refused ({})", unavail.code());
+            if let Some(name) = unavail.protected_symlink_name() {
+                eprintln!(
+                    "tamma-sandbox: command refused ({}): `{name}` is a symbolic link inside a \
+                     writable folder, which Linux cannot protect from removal or replacement",
+                    unavail.code()
+                );
+            } else {
+                eprintln!("tamma-sandbox: command refused ({})", unavail.code());
+            }
             tamma_sandbox::probe::EXIT_CHECK_FAILED
         }
     }
@@ -1870,12 +1889,47 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
 
         let mut verified = cmd.spawn()?;
         let _receipt = verified.receipt();
+        // On Linux, catch `SIGTERM` after `bwrap` has spawned (so `bwrap` and its confined
+        // children keep normal unblocked `SIGTERM`) and forward `SIGKILL` to `bwrap`'s PID.
+        // That guarantees `run_confined` always waits for `bwrap` to exit before `verified`
+        // drops its `MountLease` and releases the shared mount-point lock during turn teardown.
+        #[cfg(target_os = "linux")]
+        let (term_received, bwrap_pid) = {
+            use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+            let term_received = Arc::new(AtomicBool::new(false));
+            let bwrap_pid = Arc::new(AtomicI32::new(
+                i32::try_from(verified.child().id()).unwrap_or(0),
+            ));
+            let mut mask = nix::sys::signal::SigSet::empty();
+            mask.add(nix::sys::signal::Signal::SIGTERM);
+            if mask.thread_block().is_ok() {
+                let term_flag = Arc::clone(&term_received);
+                let pid_slot = Arc::clone(&bwrap_pid);
+                let _ = std::thread::Builder::new()
+                    .name("tamma-sandbox-sigterm".into())
+                    .spawn(move || {
+                        if mask.wait().is_ok() {
+                            term_flag.store(true, Ordering::SeqCst);
+                            let pid = pid_slot.load(Ordering::SeqCst);
+                            if pid > 0 {
+                                let _ = nix::sys::signal::kill(
+                                    nix::unistd::Pid::from_raw(pid),
+                                    nix::sys::signal::Signal::SIGKILL,
+                                );
+                            }
+                        }
+                    });
+            }
+            (term_received, bwrap_pid)
+        };
         // Record the per-turn wrapper-seen handshake into the pre-created `(dev, ino)`-verified
         // marker AFTER `tamma-sandbox` has confirmed confinement. If the handshake channel was
         // tampered with, immediately kill and reap the confined child before failing closed.
         if let Err(e) =
             write_verified_seen_marker(&cfg.seen_marker, cfg.seen_marker_id, &cfg.seen_nonce)
         {
+            #[cfg(target_os = "linux")]
+            bwrap_pid.store(0, std::sync::atomic::Ordering::SeqCst);
             let _ = verified.child().kill();
             let _ = verified.child().wait();
             return Err(e);
@@ -1903,12 +1957,21 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
             .child()
             .wait()
             .map_err(|_| Unavailable::SpawnFailed);
+        #[cfg(target_os = "linux")]
+        bwrap_pid.store(0, std::sync::atomic::Ordering::SeqCst);
         if let Some(relay) = stderr_relay {
             relay.finish();
         }
         let status = status?;
         if let Some(relay) = cwd_relay {
             relay.deliver();
+        }
+        // Explicitly drop `verified` after `wait()` so its `MountLease` releases the shared
+        // lock and sweeps any empty Linux bwrap mount points before `run_confined` returns.
+        drop(verified);
+        #[cfg(target_os = "linux")]
+        if term_received.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(128 + 15);
         }
         Ok(match status.code() {
             Some(c) => c,

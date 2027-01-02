@@ -89,28 +89,45 @@ async fn f13_the_daemons_shutdown_writes_the_queued_records_before_the_store_clo
     seed_journal(&home, "r3-flush", BACKLOG);
     let daemon = home.start().await;
     daemon.shutdown().await;
-    let stored = stored_with(&home, "r3-flush");
-    let open = open_in_journal(&home, "r3-flush");
-    assert!(stored > 0, "the shutdown stored nothing");
+    let mut stored = stored_with(&home, "r3-flush");
+    let mut open = open_in_journal(&home, "r3-flush");
+    assert!(
+        stored > 0,
+        "the first shutdown stored nothing ({stored} stored, {open} open)"
+    );
     assert_eq!(
         stored + open,
         BACKLOG,
-        "{stored} in the store and {open} open in the journal"
+        "after start 1: {stored} in the store and {open} open in the journal"
     );
-    // The next starts store what the first left, each record once.
-    for _ in 0..10 {
-        if open_in_journal(&home, "r3-flush") == 0 {
-            break;
-        }
+    // Keep restarting while the open count strictly goes down; fail immediately if any restart
+    // loses records or makes no progress.
+    let mut restart = 1usize;
+    while open > 0 {
+        restart += 1;
+        let prev_open = open;
         let daemon = home.start().await;
         daemon.shutdown().await;
+        stored = stored_with(&home, "r3-flush");
+        open = open_in_journal(&home, "r3-flush");
+        assert_eq!(
+            stored + open,
+            BACKLOG,
+            "after restart {restart}: {stored} in the store and {open} open in the journal"
+        );
+        assert!(
+            open < prev_open,
+            "restart {restart} made no progress: {stored} in the store and {open} open in the journal (was {prev_open} open)"
+        );
     }
     assert_eq!(
-        stored_with(&home, "r3-flush"),
-        BACKLOG,
-        "records in the store after the restarts"
+        stored, BACKLOG,
+        "records in the store after {restart} starts ({stored} stored, {open} open)"
     );
-    assert_eq!(open_in_journal(&home, "r3-flush"), 0, "records still open");
+    assert_eq!(
+        open, 0,
+        "records still open after {restart} starts ({stored} stored, {open} open)"
+    );
 }
 
 /// F3. A record that reached the store but was not marked done (the kill came between the two)

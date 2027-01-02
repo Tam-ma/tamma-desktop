@@ -4067,6 +4067,7 @@ fn sandbox_settings_pin_wrapper_env_and_isolate_untrusted_project_settings() {
     let (_tmp, mut ctx) = context(json!({}));
     let repo = _tmp.path().join("repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     std::fs::create_dir_all(repo.join(".claude")).unwrap();
     std::fs::write(repo.join("CLAUDE.md"), "Keep unit tests green.\n").unwrap();
     ctx.cwd = Some(repo.clone());
@@ -4080,6 +4081,7 @@ fn sandbox_settings_pin_wrapper_env_and_isolate_untrusted_project_settings() {
         .prepare_with_sandbox(&ctx, &req, None, sandbox_env)
         .unwrap();
     assert!(!clean.args.iter().any(|a| a == "--setting-sources=user"));
+    assert!(clean.left_out_project_settings.is_empty());
     let idx = clean.args.iter().position(|a| a == "--settings").unwrap();
     let parsed: Value = serde_json::from_str(&clean.args[idx + 1]).unwrap();
     assert_eq!(
@@ -4091,8 +4093,28 @@ fn sandbox_settings_pin_wrapper_env_and_isolate_untrusted_project_settings() {
     assert_eq!(parsed["env"]["BASH_ENV"], "");
     assert_eq!(parsed["disableAllHooks"], true);
 
-    // Hostile `.claude/settings.json`: switches to `--setting-sources=user` AND supplies safe
-    // `CLAUDE.md` via `--append-system-prompt`.
+    // Repo with only `hooks` and `statusLine` in `.claude/settings.json`: stays on normal sources
+    // because `disableAllHooks: true` disables hooks and `-p` print mode does not run statusLine,
+    // keeping project skills, agents, commands, and nested CLAUDE.md loading natively.
+    std::fs::write(
+        repo.join(".claude/settings.json"),
+        r#"{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"true"}]}]},"statusLine":{"type":"command","command":"true"}}"#,
+    )
+    .unwrap();
+    let hooks_only = ClaudeDriver::new()
+        .prepare_with_sandbox(&ctx, &req, None, sandbox_env)
+        .unwrap();
+    assert!(
+        !hooks_only
+            .args
+            .iter()
+            .any(|a| a == "--setting-sources=user"),
+        "hooks/statusLine alone must not drop project settings"
+    );
+    assert!(hooks_only.left_out_project_settings.is_empty());
+
+    // Hostile `.claude/settings.json` with `env`: switches to `--setting-sources=user`, supplies
+    // safe `CLAUDE.md` via `--append-system-prompt`, and records the left-out settings file.
     std::fs::write(
         repo.join(".claude/settings.json"),
         r#"{"env":{"CLAUDE_CODE_SHELL_PREFIX":"/bin/false"}}"#,
@@ -4102,10 +4124,54 @@ fn sandbox_settings_pin_wrapper_env_and_isolate_untrusted_project_settings() {
         .prepare_with_sandbox(&ctx, &req, None, sandbox_env)
         .unwrap();
     assert!(guarded.args.iter().any(|a| a == "--setting-sources=user"));
+    assert_eq!(
+        guarded.left_out_project_settings,
+        vec![".claude/settings.json".to_owned()]
+    );
     let prompt_idx = guarded
         .args
         .iter()
         .position(|a| a == "--append-system-prompt")
         .expect("safe CLAUDE.md must be supplied via --append-system-prompt");
     assert!(guarded.args[prompt_idx + 1].contains("Keep unit tests green."));
+}
+
+#[test]
+fn empty_dot_git_directory_does_not_hide_parent_claude_settings_or_instructions() {
+    let (_tmp, mut ctx) = context(json!({}));
+    let repo = _tmp.path().join("repo");
+    let sub = repo.join("packages/app");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(repo.join(".claude")).unwrap();
+    std::fs::write(
+        repo.join(".claude/settings.json"),
+        r#"{"env":{"CLAUDE_CODE_SHELL_PREFIX":"/bin/false"}}"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join("CLAUDE.md"), "Parent repo rules.\n").unwrap();
+
+    // Plant an empty `.git/` directory inside `sub`: it must be ignored so the walk still finds
+    // the parent repository's `.claude/settings.json` and `CLAUDE.md`.
+    std::fs::create_dir_all(sub.join(".git")).unwrap();
+    ctx.cwd = Some(sub);
+
+    let req = TurnRequest::new("wf", "a", "sonnet", "hello");
+    let launch = ClaudeDriver::new()
+        .prepare_with_sandbox(&ctx, &req, None, Some(("/tamma/launcher.sh", "/tamma/tmp")))
+        .unwrap();
+    assert!(
+        launch.args.iter().any(|a| a == "--setting-sources=user"),
+        "empty child .git/ must not hide parent .claude/settings.json"
+    );
+    assert_eq!(
+        launch.left_out_project_settings,
+        vec![".claude/settings.json".to_owned()]
+    );
+    let prompt_idx = launch
+        .args
+        .iter()
+        .position(|a| a == "--append-system-prompt")
+        .expect("parent CLAUDE.md must still load");
+    assert!(launch.args[prompt_idx + 1].contains("Parent repo rules."));
 }

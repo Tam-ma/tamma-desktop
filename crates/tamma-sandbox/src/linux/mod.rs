@@ -559,9 +559,16 @@ impl Plan {
             if !under_mount {
                 continue;
             }
+            let in_writable = writable.iter().any(|w| d.starts_with(w));
             match d.symlink_metadata() {
                 Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(Unavailable::PolicyNotExpressible)
+                    if !in_writable {
+                        // The parent folder is mounted read-only, so confined commands cannot
+                        // unlink or replace this symlink; any target inside a writable folder is
+                        // protected by its own canonical `deny_write` entry.
+                        continue;
+                    }
+                    return Err(symlink_deny_write_unavailable(d));
                 }
                 Ok(_) => add(&[s("--ro-bind"), d, d]),
                 Err(_) => append_missing_deny_write_bwrap_args(&mut a, d, &writable),
@@ -592,6 +599,18 @@ fn append_missing_deny_write_bwrap_args(args: &mut Vec<PathBuf>, path: &Path, wr
     args.push(path.to_path_buf());
     args.push(PathBuf::from("--remount-ro"));
     args.push(path.to_path_buf());
+}
+
+/// Refuses a symlinked `deny_write` path inside a writable Linux bind mount (Linux `mount(2)`
+/// always follows symlinks at the mount point, so `bwrap` cannot prevent `unlink`/`rename` on
+/// the link itself). Names the fixed protected checkout entry when applicable.
+fn symlink_deny_write_unavailable(path: &Path) -> Unavailable {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some(".claude") => Unavailable::ProtectedSymlink(".claude"),
+        Some(".mcp.json") => Unavailable::ProtectedSymlink(".mcp.json"),
+        Some(".tamma") => Unavailable::ProtectedSymlink(".tamma"),
+        _ => Unavailable::PolicyNotExpressible,
+    }
 }
 
 /// `true` when `p` itself is a symbolic link.

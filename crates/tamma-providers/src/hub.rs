@@ -10225,48 +10225,60 @@ impl ProviderHub {
                         sb.build_turn_policy(&run_root, &scratch, write_roots)
                     };
                     match built {
-                        Ok((policy, read_only)) => match sb.verify_turn(&policy) {
-                            Ok(receipt) => {
-                                tracing::debug!(
-                                    backend = receipt.backend().code(),
-                                    spawn_id = receipt.spawn_id(),
-                                    "turn sandbox verified for dispatch"
-                                );
-                                // A private-folder or read-only turn only reads/answers: it runs
-                                // no servers.
-                                let local_server = self.local_test_server_enabled()
-                                    && !dispatch.request.private_folder
-                                    && !dispatch.request.sandbox_read_only;
-                                e.sandbox_controller().set_prepared(
-                                    crate::sandbox::PreparedTurnSandbox {
-                                        sandbox: sb,
-                                        policy,
-                                        read_only,
-                                        receipt,
-                                        local_server,
-                                    },
-                                );
-                            }
-                            Err(err) => {
-                                if spec.require_command_sandbox {
+                        Ok((policy, read_only)) => {
+                            match sb.verify_turn(&policy) {
+                                Ok(receipt) => {
+                                    tracing::debug!(
+                                        backend = receipt.backend().code(),
+                                        spawn_id = receipt.spawn_id(),
+                                        "turn sandbox verified for dispatch"
+                                    );
+                                    // A private-folder or read-only turn only reads/answers: it runs
+                                    // no servers.
+                                    let local_server = self.local_test_server_enabled()
+                                        && !dispatch.request.private_folder
+                                        && !dispatch.request.sandbox_read_only;
+                                    e.sandbox_controller().set_prepared(
+                                        crate::sandbox::PreparedTurnSandbox {
+                                            sandbox: sb,
+                                            policy,
+                                            read_only,
+                                            receipt,
+                                            local_server,
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    if spec.require_command_sandbox {
+                                        tracing::warn!(
+                                            code = err.code(),
+                                            "turn sandbox verification failed; failing closed"
+                                        );
+                                        let mut inner = self.lock();
+                                        let _ = inner.attempts.finish(&dispatch.fence);
+                                        inner.state.cost.release(&dispatch.fence.attempt_id);
+                                        let _ = self.save(&inner);
+                                        let msg = match err.protected_symlink_name() {
+                                        Some(name) => format!(
+                                            "command sandbox cannot protect `{name}` because it is \
+                                             a symbolic link inside a writable checkout folder on \
+                                             Linux (confined commands could remove or replace the \
+                                             link); replace the `{name}` symlink with a real file \
+                                             or folder, or run read-only"
+                                        ),
+                                        None => "command sandbox verification failed for this turn; \
+                                                 it did not start"
+                                            .to_owned(),
+                                    };
+                                        return Err(HubError::internal(msg));
+                                    }
                                     tracing::warn!(
                                         code = err.code(),
-                                        "turn sandbox verification failed; failing closed"
+                                        "turn sandbox verification failed; staying unverified"
                                     );
-                                    let mut inner = self.lock();
-                                    let _ = inner.attempts.finish(&dispatch.fence);
-                                    inner.state.cost.release(&dispatch.fence.attempt_id);
-                                    let _ = self.save(&inner);
-                                    return Err(HubError::internal(
-                                        "command sandbox verification failed for this turn; it did not start",
-                                    ));
                                 }
-                                tracing::warn!(
-                                    code = err.code(),
-                                    "turn sandbox verification failed; staying unverified"
-                                );
                             }
-                        },
+                        }
                         Err(err) => {
                             if spec.require_command_sandbox {
                                 tracing::warn!(

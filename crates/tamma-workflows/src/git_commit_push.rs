@@ -1079,33 +1079,43 @@ impl Workflows {
             .get("stage")
             .and_then(|v| v["files"].as_u64())
             .unwrap_or(0);
-        let newer_working_files = wf
+        let newer_working_files_unknown = wf
             .outputs
             .get("commit")
-            .and_then(|v| v["newer_working_files"].as_u64())
-            .unwrap_or(0);
+            .and_then(|v| v["newer_working_files_unknown"].as_bool())
+            .unwrap_or(false);
+        let newer_working_files = if newer_working_files_unknown {
+            Value::Null
+        } else {
+            json!(wf
+                .outputs
+                .get("commit")
+                .and_then(|v| v["newer_working_files"].as_u64())
+                .unwrap_or(0))
+        };
+        let mut payload = json!({
+            "projectId": wf.project_id,
+            "workflowId": wf.workflow_id,
+            "workflow_id": wf.workflow_id,
+            "stepId": step_id,
+            "trigger": trigger_of(wf),
+            "source": source_of(wf),
+            "outcome": outcome,
+            "secret": counts.secret,
+            "generated": counts.generated,
+            "local": counts.local,
+            "files": files,
+            "newer_working_files": newer_working_files,
+            "push": push_asked(wf),
+        });
+        if newer_working_files_unknown {
+            payload["newer_working_files_unknown"] = Value::Bool(true);
+        }
         self.tx(|tx| {
-            ev(
-                EVENT,
-                json!({
-                    "projectId": wf.project_id,
-                    "workflowId": wf.workflow_id,
-                    "workflow_id": wf.workflow_id,
-                    "stepId": step_id,
-                    "trigger": trigger_of(wf),
-                    "source": source_of(wf),
-                    "outcome": outcome,
-                    "secret": counts.secret,
-                    "generated": counts.generated,
-                    "local": counts.local,
-                    "files": files,
-                    "newer_working_files": newer_working_files,
-                    "push": push_asked(wf),
-                }),
-            )
-            .tag("projectId", &wf.project_id)
-            .tag("workflowId", &wf.workflow_id)
-            .emit(tx)
+            ev(EVENT, payload)
+                .tag("projectId", &wf.project_id)
+                .tag("workflowId", &wf.workflow_id)
+                .emit(tx)
         })
     }
 
@@ -1480,27 +1490,29 @@ impl Workflows {
                 return failed("changed");
             }
         }
-        let newer_files = match requested_paths {
-            Some(paths) => Self::cp_stage_git(co)
-                .ok()
-                .and_then(|stage_git| {
-                    let work_dir = self.cp_temp_index_dir().ok()?;
-                    hy::paths_differing_from_tree(
-                        &stage_git,
-                        &co.repo,
-                        &after,
-                        paths,
-                        work_dir.path(),
-                    )
-                    .ok()
-                })
-                .unwrap_or_default(),
-            None => Vec::new(),
+        let (newer_working_files, newer_working_files_unknown) = match requested_paths {
+            Some(paths) => match Self::cp_stage_git(co).and_then(|stage_git| {
+                let work_dir = self.cp_temp_index_dir()?;
+                hy::paths_differing_from_tree(&stage_git, &co.repo, &after, paths, work_dir.path())
+                    .map_err(|e| WorkflowError::internal(e.to_string()))
+            }) {
+                Ok(files) => {
+                    let count = files.len() as u64;
+                    if !files.is_empty() {
+                        keep_newer_files(&wf.workflow_id, files);
+                    }
+                    (json!(count), false)
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        workflow_id = %wf.workflow_id,
+                        "could not verify whether committed files have newer working-tree changes"
+                    );
+                    (Value::Null, true)
+                }
+            },
+            None => (json!(0_u64), false),
         };
-        let newer_count = newer_files.len() as u64;
-        if !newer_files.is_empty() {
-            keep_newer_files(&wf.workflow_id, newer_files);
-        }
         let files = recorded.entries.len() as i64;
         self.cp_update(
             wf,
@@ -1510,11 +1522,15 @@ impl Workflows {
                 ("committing", 0_i64.into()),
             ],
         )?;
-        Ok(done(json!({
+        let mut out = json!({
             "outcome": "committed",
             "files": files,
-            "newer_working_files": newer_count,
-        })))
+            "newer_working_files": newer_working_files,
+        });
+        if newer_working_files_unknown {
+            out["newer_working_files_unknown"] = Value::Bool(true);
+        }
+        Ok(done(out))
     }
 
     /// A restart found a commit started and not recorded. `HEAD` off the branch it started on,
@@ -1931,7 +1947,7 @@ impl Workflows {
                 Some(json!({"step_id": s.id(), "outcome": o}))
             })
             .collect();
-        Ok(json!({
+        let mut status = json!({
             "workflow_id": workflow_id,
             "project_id": wf.project_id,
             "state": state,
@@ -1945,7 +1961,16 @@ impl Workflows {
                 "local": counts.local,
             },
             "steps": steps,
-        }))
+        });
+        if wf
+            .outputs
+            .get("commit")
+            .and_then(|v| v["newer_working_files_unknown"].as_bool())
+            .unwrap_or(false)
+        {
+            status["newer_working_files_unknown"] = Value::Bool(true);
+        }
+        Ok(status)
     }
 
     /// The Brain receipts for a run, in the contract's shape only:

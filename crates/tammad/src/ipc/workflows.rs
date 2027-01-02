@@ -406,11 +406,15 @@ fn git_tool_call(
         (None, "failed", Some("detached")) => "HEAD is not on a branch. Check out a branch, then try again.",
         _ => note,
     };
-    let note = match (&newer_files, outcome) {
-        (Some(files), "committed" | "pushed") if !files.is_empty() => format!(
+    let newer_unknown = started["newer_working_files_unknown"].as_bool() == Some(true);
+    let note = match (&newer_files, newer_unknown, outcome) {
+        (Some(files), _, "committed" | "pushed") if !files.is_empty() => format!(
             "{note} Note: {} committed file(s) have newer unsaved-in-Git changes on disk: {}.",
             files.len(),
             files.join(", ")
+        ),
+        (_, true, "committed" | "pushed") => format!(
+            "{note} Note: could not verify whether the committed files have newer unsaved-in-Git changes on disk; check git status."
         ),
         _ => note.to_owned(),
     };
@@ -434,6 +438,8 @@ fn git_tool_call(
     }
     if let Some(files) = newer_files.filter(|f| !f.is_empty()) {
         answer["newer_working_files"] = serde_json::json!(files);
+    } else if newer_unknown {
+        answer["newer_working_files_unknown"] = Value::Bool(true);
     }
     Ok(answer)
 }

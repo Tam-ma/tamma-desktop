@@ -2052,3 +2052,361 @@ fn read_only_run_root_blocks_project_writes_with_and_without_git() {
         );
     }
 }
+
+const MOUNT_NAMES: [&str; 4] = [".git", ".claude", ".mcp.json", ".tamma"];
+
+fn assert_no_mount_points_remain(dir: &Path) {
+    for name in MOUNT_NAMES {
+        assert!(
+            std::fs::symlink_metadata(dir.join(name)).is_err(),
+            "leftover mount point {name} in {}",
+            dir.display()
+        );
+    }
+}
+
+#[test]
+fn fresh_non_git_folder_blocks_protected_names_and_leaves_no_mount_points() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let fresh = fx.root.join("fresh-non-git");
+    std::fs::create_dir(&fresh).unwrap();
+    let policy = Policy::builder(
+        Purpose::AgentCommand,
+        RunPaths {
+            run_root: fresh.clone(),
+            scratch: fx.scratch.clone(),
+            home: fx.home.clone(),
+            state_root: fx.state.clone(),
+        },
+    )
+    .build()
+    .unwrap();
+    let out = run_full_with_policy(
+        &sb,
+        &policy,
+        concat!(
+            "echo ok > ok.txt; ",
+            "mkdir -p .git/hooks 2>/dev/null && echo WROTE_GIT; ",
+            "mkdir -p .claude && echo x > .claude/settings.json 2>/dev/null && echo WROTE_CLAUDE; ",
+            "echo x > .mcp.json 2>/dev/null && echo WROTE_MCP; ",
+            "mkdir -p .tamma && echo x > .tamma/x 2>/dev/null && echo WROTE_TAMMA; ",
+            "echo DONE"
+        ),
+    );
+    assert_eq!(stdout(&out), "DONE\n");
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("ok.txt")).unwrap(),
+        "ok\n"
+    );
+    assert_no_mount_points_remain(&fresh);
+}
+
+#[test]
+fn concurrent_commands_keep_protection_and_last_one_cleans_up() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let fresh = fx.root.join("fresh-concurrent");
+    std::fs::create_dir(&fresh).unwrap();
+    let policy = Policy::builder(
+        Purpose::AgentCommand,
+        RunPaths {
+            run_root: fresh.clone(),
+            scratch: fx.scratch.clone(),
+            home: fx.home.clone(),
+            state_root: fx.state.clone(),
+        },
+    )
+    .build()
+    .unwrap();
+    let a_ready = fx.scratch.join("a_ready");
+    let b_done = fx.scratch.join("b_done");
+    let script_a = format!(
+        "touch {ready}; \
+         i=0; while [ ! -f {go} ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i+1)); done; \
+         mkdir -p .claude/x 2>/dev/null && echo WROTE_CLAUDE_DIR; \
+         echo x > .claude/settings.json 2>/dev/null && echo WROTE_CLAUDE_FILE; \
+         echo x > .mcp.json 2>/dev/null && echo WROTE_MCP; \
+         echo x > .tamma/x 2>/dev/null && echo WROTE_TAMMA; \
+         echo x > .git/x 2>/dev/null && echo WROTE_GIT; \
+         echo A_DONE",
+        ready = a_ready.display(),
+        go = b_done.display(),
+    );
+    let mut cmd_a = sb
+        .command(&policy, Path::new("/bin/sh"), ["-c", &script_a])
+        .unwrap();
+    cmd_a.current_dir(&fresh).stderr(Stdio::piped());
+    let child_a = cmd_a.spawn().expect("spawn A");
+
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !a_ready.exists() {
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "timed out waiting for command A to start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // Run short command B while A is live: B finishes first and must NOT remove A's mount points.
+    let out_b = run_full_with_policy(&sb, &policy, "echo B_DONE");
+    assert_eq!(stdout(&out_b), "B_DONE\n");
+
+    // Let A attempt writes after B has exited.
+    std::fs::write(&b_done, "go\n").unwrap();
+    let out_a = child_a.wait_with_output().unwrap();
+    assert!(
+        out_a.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    assert_eq!(stdout(&out_a), "A_DONE\n");
+    assert_no_mount_points_remain(&fresh);
+}
+
+#[test]
+fn background_child_after_shell_exit_leaves_no_mount_points() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let fresh = fx.root.join("fresh-bg");
+    std::fs::create_dir(&fresh).unwrap();
+    let policy = Policy::builder(
+        Purpose::AgentCommand,
+        RunPaths {
+            run_root: fresh.clone(),
+            scratch: fx.scratch.clone(),
+            home: fx.home.clone(),
+            state_root: fx.state.clone(),
+        },
+    )
+    .build()
+    .unwrap();
+    let out = run_full_with_policy(
+        &sb,
+        &policy,
+        "(sleep 0.2; mkdir -p .claude/x 2>/dev/null; echo x > .mcp.json 2>/dev/null) & echo EXITED",
+    );
+    assert_eq!(stdout(&out), "EXITED\n");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_no_mount_points_remain(&fresh);
+}
+
+#[test]
+fn ancestor_write_root_holding_run_folder_leaves_no_mount_points() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let ws = fx.root.join("fresh-ws");
+    let proj = ws.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let policy = Policy::builder(
+        Purpose::AgentCommand,
+        RunPaths {
+            run_root: proj.clone(),
+            scratch: fx.scratch.clone(),
+            home: fx.home.clone(),
+            state_root: fx.state.clone(),
+        },
+    )
+    .write_roots(vec![ws.clone()])
+    .build()
+    .unwrap();
+    let out = run_full_with_policy(
+        &sb,
+        &policy,
+        &format!(
+            "echo ok > ok.txt && echo ok > {ws}/ok.txt; \
+             echo x > .claude/settings.json 2>/dev/null && echo WROTE_PROJ_CLAUDE; \
+             echo x > .mcp.json 2>/dev/null && echo WROTE_PROJ_MCP; \
+             echo x > {ws}/.claude/settings.json 2>/dev/null && echo WROTE_WS_CLAUDE; \
+             echo x > {ws}/.mcp.json 2>/dev/null && echo WROTE_WS_MCP; \
+             echo DONE",
+            ws = ws.display()
+        ),
+    );
+    assert_eq!(stdout(&out), "DONE\n");
+    assert_eq!(
+        std::fs::read_to_string(proj.join("ok.txt")).unwrap(),
+        "ok\n"
+    );
+    assert_eq!(std::fs::read_to_string(ws.join("ok.txt")).unwrap(), "ok\n");
+    assert_no_mount_points_remain(&proj);
+    assert_no_mount_points_remain(&ws);
+}
+
+#[test]
+fn concurrent_project_check_and_agent_command_share_mount_lock() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let fresh = fx.root.join("fresh-check-and-agent");
+    std::fs::create_dir(&fresh).unwrap();
+    let paths = RunPaths {
+        run_root: fresh.clone(),
+        scratch: fx.scratch.clone(),
+        home: fx.home.clone(),
+        state_root: fx.state.clone(),
+    };
+    let check_policy = Policy::builder(Purpose::ProjectCheck, paths.clone())
+        .build()
+        .unwrap();
+    let agent_policy = Policy::builder(Purpose::AgentCommand, paths)
+        .build()
+        .unwrap();
+    let check_ready = fx.scratch.join("check_ready");
+    let agent_done = fx.scratch.join("agent_done");
+    let check_script = format!(
+        "touch {ready}; \
+         i=0; while [ ! -f {go} ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i+1)); done; \
+         mkdir -p .claude/x 2>/dev/null && echo WROTE_CLAUDE; \
+         echo x > .mcp.json 2>/dev/null && echo WROTE_MCP; \
+         echo CHECK_DONE",
+        ready = check_ready.display(),
+        go = agent_done.display(),
+    );
+    let mut check_cmd = sb
+        .command(&check_policy, Path::new("/bin/sh"), ["-c", &check_script])
+        .unwrap();
+    check_cmd.current_dir(&fresh).stderr(Stdio::piped());
+    // Exercise `into_parts()` exactly as `LocalRunner::run_confined` does, holding the lease
+    // until after the child is waited on.
+    let (mut check_child, mut check_stdout, _receipt, check_lease) =
+        check_cmd.spawn().expect("spawn project check").into_parts();
+
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !check_ready.exists() {
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "timed out waiting for project check to start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let agent_out = run_full_with_policy(&sb, &agent_policy, "echo AGENT_DONE");
+    assert_eq!(stdout(&agent_out), "AGENT_DONE\n");
+
+    std::fs::write(&agent_done, "go\n").unwrap();
+    let mut check_out_text = String::new();
+    std::io::Read::read_to_string(&mut check_stdout, &mut check_out_text).unwrap();
+    let status = check_child.wait().unwrap();
+    drop(check_lease);
+    assert!(status.success());
+    assert_eq!(check_out_text, "CHECK_DONE\n");
+    assert_no_mount_points_remain(&fresh);
+}
+
+#[test]
+fn protected_checkout_symlinks_in_writable_dir_are_refused_naming_the_link() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    for (name, make_dir) in [(".claude", true), (".mcp.json", false), (".tamma", true)] {
+        let outside_target = fx.outside.join(format!("ext-{name}"));
+        let inside_target = fx.run.join(format!("int-{name}"));
+        if make_dir {
+            std::fs::create_dir_all(&outside_target).unwrap();
+            std::fs::create_dir_all(&inside_target).unwrap();
+        } else {
+            std::fs::write(&outside_target, "{}\n").unwrap();
+            std::fs::write(&inside_target, "{}\n").unwrap();
+        }
+        let link = fx.run.join(name);
+        for target in [&outside_target, &inside_target] {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let err = sb
+                .command(&fx.policy(), Path::new("/bin/true"), Vec::<String>::new())
+                .unwrap_err();
+            assert_eq!(
+                err,
+                Unavailable::ProtectedSymlink(name),
+                "expected ProtectedSymlink({name}) for target {}",
+                target.display()
+            );
+            assert_eq!(err.protected_symlink_name(), Some(name));
+        }
+        std::fs::remove_file(&link).unwrap();
+    }
+}
+
+#[test]
+fn protected_checkout_symlink_in_read_only_run_root_allows_command_and_denies_writable_target() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let out_root = fx.root.join("disjoint-out");
+    let writable_claude_target = out_root.join("linked-claude");
+    std::fs::create_dir_all(&writable_claude_target).unwrap();
+    std::fs::write(writable_claude_target.join("settings.json"), "{}\n").unwrap();
+    let outside_mcp = fx.outside.join("shared-mcp.json");
+    std::fs::write(&outside_mcp, "{}\n").unwrap();
+
+    std::os::unix::fs::symlink(&writable_claude_target, fx.run.join(".claude")).unwrap();
+    std::os::unix::fs::symlink(&outside_mcp, fx.run.join(".mcp.json")).unwrap();
+
+    // `run_root` is read-only because `write_roots` is disjoint (`out_root`).
+    // The symlinks in `run_root` cannot be unlinked/replaced, AND `.claude`'s target inside
+    // `out_root` must also stay read-only.
+    let policy = fx
+        .policy_builder()
+        .write_roots(vec![out_root.clone()])
+        .build()
+        .unwrap();
+    let out = run_full_with_policy(
+        &sb,
+        &policy,
+        &format!(
+            "echo ok > {out}/ok.txt; \
+             rm -f .claude 2>/dev/null && echo RM_CLAUDE; \
+             rm -f .mcp.json 2>/dev/null && echo RM_MCP; \
+             echo evil > {target}/settings.json 2>/dev/null && echo WROTE_TARGET; \
+             echo DONE",
+            out = out_root.display(),
+            target = writable_claude_target.display(),
+        ),
+    );
+    assert_eq!(stdout(&out), "DONE\n");
+    assert_eq!(
+        std::fs::read_to_string(out_root.join("ok.txt")).unwrap(),
+        "ok\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(writable_claude_target.join("settings.json")).unwrap(),
+        "{}\n"
+    );
+    assert!(fx
+        .run
+        .join(".claude")
+        .symlink_metadata()
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(fx
+        .run
+        .join(".mcp.json")
+        .symlink_metadata()
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+#[test]
+fn settings_symlink_inside_real_claude_dir_denies_writable_target() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let target = fx.run.join("shared-settings.json");
+    std::fs::write(&target, "{\"ok\":true}\n").unwrap();
+    std::fs::create_dir_all(fx.run.join(".claude")).unwrap();
+    std::os::unix::fs::symlink(&target, fx.run.join(".claude/settings.json")).unwrap();
+
+    let out = run_full(
+        &sb,
+        &fx,
+        "echo ok > work.txt; \
+         echo evil > shared-settings.json 2>/dev/null && echo WROTE_TARGET; \
+         rm -f .claude/settings.json 2>/dev/null && echo RM_LINK; \
+         echo DONE",
+    );
+    assert_eq!(stdout(&out), "DONE\n");
+    assert_eq!(
+        std::fs::read_to_string(fx.run.join("work.txt")).unwrap(),
+        "ok\n"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"ok\":true}\n");
+}

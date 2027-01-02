@@ -2805,3 +2805,84 @@ fn provider_panic_clears_driving_flag_so_thread_can_be_driven_again() {
     );
     assert_eq!(state(&t, &tid), "idle");
 }
+
+/// When a turn isolates untrusted project Claude settings (`--setting-sources=user`), the thread
+/// tells the person once in plain words which settings file was left out and what no longer applies.
+#[test]
+fn strict_project_settings_notice_is_recorded_once_in_thread() {
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct LeftOutSettingsProvider;
+
+    impl tamma_threads::ProviderPort for LeftOutSettingsProvider {
+        fn inventory(&self) -> tamma_threads::Result<Vec<Value>> {
+            Ok(Vec::new())
+        }
+
+        fn turn(
+            &self,
+            req: &tamma_threads::TurnRequest,
+        ) -> tamma_threads::Result<tamma_threads::TurnResult> {
+            req.execution
+                .note_project_settings_left_out(&[".claude/settings.json".into()]);
+            Ok(tamma_threads::TurnResult {
+                status: "completed".into(),
+                output: "ok".into(),
+                instance_id: Some("claude-work".into()),
+                model: Some("claude-opus-5-5".into()),
+                requested_model: Some("claude-opus-5-5".into()),
+                reported_model: Some("claude-opus-5-5".into()),
+                handoff: None,
+                attempts: Vec::new(),
+                output_tokens: 1,
+                reason: None,
+            })
+        }
+    }
+
+    let fx = Fx::new();
+    let mut cfg = fx.config();
+    cfg.providers = Arc::new(LeftOutSettingsProvider);
+    let t = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
+
+    let tid = ok(
+        &t,
+        "thread.create",
+        json!({
+            "title": "Settings notice",
+            "role": "orc",
+            "project_id": "payments",
+            "repo_path": fx.repo_str(),
+            "workspace_mode": "shared",
+        }),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Run two turns; both report `.claude/settings.json` left out, but the notice appears once.
+    for text in ["First turn", "Second turn"] {
+        ok(&t, "thread.queue", json!({"thread_id": tid, "text": text}));
+        ok(&t, "thread.drive", json!({"thread_id": tid}));
+    }
+
+    let msgs = ok(&t, "thread.messages", json!({"thread_id": tid}))["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let notices: Vec<&Value> = msgs
+        .iter()
+        .filter(|m| m["kind"] == "message" && m["mode"] == "notice")
+        .collect();
+    assert_eq!(
+        notices.len(),
+        1,
+        "notice must appear exactly once: {msgs:?}"
+    );
+    let body = notices[0]["body"].as_str().unwrap();
+    assert!(body.contains(".claude/settings.json"), "{body}");
+    assert!(body.contains("Project skills"), "{body}");
+    assert!(body.contains("CLAUDE.md"), "{body}");
+    assert_eq!(notices[0]["sender_kind"], "system");
+}

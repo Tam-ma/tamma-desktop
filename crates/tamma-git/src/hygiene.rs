@@ -620,7 +620,7 @@ pub fn apply(git: &Git, repo: &Path, p: &Proposal) -> Result<()> {
 }
 
 /// Splits paths into groups whose command line stays under [`ARGV_CHUNK_BYTES`].
-fn argv_chunks(paths: &[String]) -> Vec<&[String]> {
+pub(crate) fn argv_chunks(paths: &[String]) -> Vec<&[String]> {
     let mut out = Vec::new();
     let (mut start, mut bytes) = (0, 0);
     for (i, p) in paths.iter().enumerate() {
@@ -878,8 +878,9 @@ pub fn seed_temp_index_at(
 }
 
 /// Returns every requested path (sorted, deduplicated) that still differs between `tree` and the
-/// working tree, using a fresh stat-cache-free index built from `tree` so timestamp/size stat
-/// caches can never hide an uncommitted edit, deletion, or non-ignored untracked file.
+/// working tree, using a fresh index built from `tree` and refreshed via `update-index -q --refresh`
+/// so stale stat caches can never hide an uncommitted edit, deletion, or non-ignored untracked
+/// file while unchanged tracked files are not falsely flagged.
 pub fn paths_differing_from_tree(
     git: &Git,
     repo: &Path,
@@ -896,46 +897,48 @@ pub fn paths_differing_from_tree(
         .index_file(&verify_index)
         .args(["read-tree", "--end-of-options", tree])
         .run()?;
-    let mut specs = Vec::new();
-    for p in &paths {
-        specs.extend_from_slice(b":(top,literal)");
-        specs.extend_from_slice(p.as_bytes());
-        specs.push(0);
-    }
-    let diff = cmd(git, repo)
+    // Populate stat info for files whose working-tree content matches `tree`. Exit 1 only means
+    // one or more entries differ from the working tree; any other exit code is a real failure.
+    let refresh = cmd(git, repo)
         .index_file(&verify_index)
-        .args([
-            "diff-files",
-            "--raw",
-            "-z",
-            "--no-renames",
-            "--no-abbrev",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ])
-        .env("GIT_LITERAL_PATHSPECS", "0")
-        .stdin(specs.clone())
-        .run()?;
+        .args(["update-index", "-q", "--refresh"])
+        .run_allow_fail()?;
+    if !matches!(refresh.code, Some(0 | 1)) {
+        return Err(GitError::Command {
+            subcommand: "update-index".into(),
+            code: refresh.code,
+            stderr: refresh.stderr,
+        });
+    }
+
     let mut entries = Vec::new();
-    parse_raw(&diff.stdout, &mut entries)?;
+    for chunk in argv_chunks(&paths) {
+        let diff = cmd(git, repo)
+            .index_file(&verify_index)
+            .args([
+                "diff-files",
+                "--raw",
+                "-z",
+                "--no-renames",
+                "--no-abbrev",
+                "--",
+            ])
+            .args(chunk)
+            .run()?;
+        parse_raw(&diff.stdout, &mut entries)?;
+    }
     let mut differing: Vec<String> = entries.into_iter().map(|e| e.path).collect();
 
-    let others = cmd(git, repo)
-        .index_file(&verify_index)
-        .args([
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ])
-        .env("GIT_LITERAL_PATHSPECS", "0")
-        .stdin(specs)
-        .run()?;
-    for raw in split_nul(&others.stdout) {
-        if !raw.is_empty() {
-            differing.push(String::from_utf8_lossy(raw).into_owned());
+    for chunk in argv_chunks(&paths) {
+        let others = cmd(git, repo)
+            .index_file(&verify_index)
+            .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
+            .args(chunk)
+            .run()?;
+        for raw in split_nul(&others.stdout) {
+            if !raw.is_empty() {
+                differing.push(String::from_utf8_lossy(raw).into_owned());
+            }
         }
     }
     differing.sort();

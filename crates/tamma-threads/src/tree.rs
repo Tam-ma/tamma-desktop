@@ -446,6 +446,53 @@ pub(crate) fn enqueue(
     Ok((id, ordinal))
 }
 
+/// Records a plain-English notice once per thread when Tamma had to leave out untrusted project
+/// Claude settings (`--setting-sources=user`), naming which file(s) were left out and what no
+/// longer applies.
+fn record_project_settings_notice(
+    tx: &Transaction<'_>,
+    row: &ThreadRow,
+    files: &[String],
+) -> Result<()> {
+    let already: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND mode = 'notice' AND sender_kind = 'system' AND body LIKE 'Left out project Claude settings%')",
+        [&row.thread_id],
+        |r| Ok(r.get::<_, i64>(0)? != 0),
+    )?;
+    if already {
+        return Ok(());
+    }
+    let list = files.join(", ");
+    let text = format!(
+        "Left out project Claude settings ({list}) because they define environment variables or \
+         external command helpers that could bypass Tamma's sandbox. Project skills, custom \
+         agents, slash commands, and settings from {list} do not apply in this thread; project \
+         CLAUDE.md and .claude/rules/*.md instructions still load."
+    );
+    let id = Uuid::now_v7().to_string();
+    let ordinal = next_ordinal(tx, &row.thread_id)?;
+    tx.execute(
+        "INSERT INTO thread_messages (message_id, thread_id, ordinal, mode, body, state, generation, created_at, sender_kind)
+         VALUES (?1, ?2, ?3, 'notice', ?4, 'done', ?5, ?6, 'system')",
+        params![id, row.thread_id, ordinal, text, row.generation, now()],
+    )?;
+    ev(
+        "THREAD.NOTICE",
+        json!({
+            "threadId": row.thread_id,
+            "projectId": row.project_id,
+            "messageId": id,
+            "kind": "project_settings_left_out",
+            "files": files,
+            "text": text,
+        }),
+    )
+    .tag("threadId", &row.thread_id)
+    .tag("projectId", &row.project_id)
+    .emit(tx)?;
+    Ok(())
+}
+
 /// What a thread does once its queue is empty: a one-shot child completes (or opens its
 /// approval gate); everything else idles.
 pub(crate) fn settle_drained(tx: &Transaction<'_>, row: &mut ThreadRow) -> Result<()> {
@@ -2581,6 +2628,7 @@ impl Threads {
 
     /// Settles an attempt. Returns `true` when the drive loop should stop.
     fn finish_attempt(&self, intent: &AttemptIntent, result: Result<TurnResult>) -> Result<bool> {
+        let left_out_settings = intent.request.execution.take_project_settings_left_out();
         self.tx(|tx| {
             let mut row = load_thread(tx, &intent.thread_id)?;
             let attempt_state: String = tx.query_row(
@@ -2601,6 +2649,9 @@ impl Threads {
                 .tag("threadId", &row.thread_id)
                 .emit(tx)?;
                 return Ok(row.cancel_fenced || is_terminal(&row.work_state));
+            }
+            if !left_out_settings.is_empty() {
+                record_project_settings_notice(tx, &row, &left_out_settings)?;
             }
             match result {
                 Err(e) => {

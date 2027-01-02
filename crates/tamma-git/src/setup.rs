@@ -105,6 +105,22 @@ pub fn port_base(worktree_id: &str) -> u16 {
     20_000 + (n as u16) * 10
 }
 
+/// An active dependency install child paired with its sandbox mount-point lease (Linux bwrap).
+/// Terminating via [`Self::terminate_and_release`] guarantees the process tree is killed and
+/// reaped BEFORE the mount lease drops and tries to clean up empty mount-point folders.
+#[derive(Debug)]
+pub(crate) struct RunningDepsInstall {
+    pub(crate) child: Child,
+    _mount_lease: Option<tamma_sandbox::MountLease>,
+}
+
+impl RunningDepsInstall {
+    fn terminate_and_release(mut self) {
+        kill_tree(&mut self.child);
+        // `_mount_lease` drops right after `kill_tree` has killed and waited on `child`.
+    }
+}
+
 impl Workspace {
     /// Installs the setup resolver and status notifier. Without them no setup runs.
     pub fn set_setup_hooks(self: &Arc<Self>, resolve: SetupResolver, notify: SetupNotifier) {
@@ -269,7 +285,9 @@ impl Workspace {
             .clone()
     }
 
-    fn running_deps_installs(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u64, Child)>> {
+    fn running_deps_installs(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, (u64, RunningDepsInstall)>> {
         self.running_deps_installs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -551,13 +569,13 @@ impl Workspace {
             return Ok(record);
         };
         match self.spawn_deps_install(rec, project_root, plan, allow_unconfined) {
-            Ok(child) => {
+            Ok(install) => {
                 // Serialize `gen_id` allocation, manifest `install_gen` persistence, and
                 // `running_deps_installs` registration under the `running_deps_installs` lock
                 // (lock order: `running_deps_installs` -> `manifest`), so a slower older
                 // registration can NEVER overwrite a newer `install_gen` and strand `"installing"`.
                 let Some(gen_id) =
-                    self.register_deps_install(&rec.worktree_id, child, &mut record)?
+                    self.register_deps_install(&rec.worktree_id, install, &mut record)?
                 else {
                     return Ok(record);
                 };
@@ -575,7 +593,7 @@ impl Workspace {
                             .get(&rec.worktree_id)
                             .is_some_and(|(g, _)| *g == gen_id)
                         {
-                            let child = running.remove(&rec.worktree_id).map(|(_, c)| c);
+                            let install = running.remove(&rec.worktree_id).map(|(_, c)| c);
                             record.outcome = DepsOutcome::Failed;
                             record.pending_reason = None;
                             record.install_gen = None;
@@ -589,13 +607,13 @@ impl Workspace {
                                 }
                                 Ok(())
                             });
-                            child
+                            install
                         } else {
                             None
                         }
                     };
-                    if let Some(mut child) = removed {
-                        kill_tree(&mut child);
+                    if let Some(install) = removed {
+                        install.terminate_and_release();
                     }
                     self.notify_deps_done();
                 }
@@ -617,12 +635,12 @@ impl Workspace {
 
     /// Atomically allocates the next monotonic `install_gen` (floored above any persisted
     /// `install_gen` on disk so daemon restarts always advance monotonically), persists `record`
-    /// to the manifest, and inserts `(gen_id, child)` into `running_deps_installs` while holding
+    /// to the manifest, and inserts `(gen_id, install)` into `running_deps_installs` while holding
     /// `running_deps_installs`. Kills any superseded child after releasing the lock.
     fn register_deps_install(
         &self,
         worktree_id: &str,
-        mut child: Child,
+        install: RunningDepsInstall,
         record: &mut DepsRecord,
     ) -> Result<Option<u64>> {
         let mut running = self.running_deps_installs();
@@ -630,22 +648,22 @@ impl Workspace {
         record.pending_reason = Some("installing".into());
         match allocate_and_persist_deps_install_gen(self, worktree_id, counter_gen, record) {
             Ok(Some(gen_id)) => {
-                let prev = running.insert(worktree_id.to_owned(), (gen_id, child));
+                let prev = running.insert(worktree_id.to_owned(), (gen_id, install));
                 drop(running);
-                if let Some((_, mut prev_child)) = prev {
-                    kill_tree(&mut prev_child);
+                if let Some((_, prev_install)) = prev {
+                    prev_install.terminate_and_release();
                 }
                 Ok(Some(gen_id))
             }
             Ok(None) => {
                 drop(running);
-                kill_tree(&mut child);
+                install.terminate_and_release();
                 self.notify_deps_done();
                 Ok(None)
             }
             Err(err) => {
                 drop(running);
-                kill_tree(&mut child);
+                install.terminate_and_release();
                 self.notify_deps_done();
                 Err(err)
             }
@@ -693,8 +711,8 @@ impl Workspace {
         }
 
         // Stop any in-flight install for the stale inputs.
-        if let Some((_, mut child)) = self.running_deps_installs().remove(worktree_id) {
-            kill_tree(&mut child);
+        if let Some((_, install)) = self.running_deps_installs().remove(worktree_id) {
+            install.terminate_and_release();
             self.notify_deps_done();
         }
 
@@ -913,25 +931,26 @@ impl Workspace {
         };
 
         match self.spawn_deps_install(&rec, &project_root, &plan, allow_unconfined) {
-            Ok(mut child) => {
+            Ok(mut install) => {
                 let deadline = Instant::now() + SETUP_TIMEOUT;
                 let ok = loop {
-                    match child.try_wait() {
+                    match install.child.try_wait() {
                         Ok(Some(status)) => break status.success(),
                         Ok(None) if Instant::now() >= deadline => {
-                            kill_tree(&mut child);
+                            kill_tree(&mut install.child);
                             break false;
                         }
                         Ok(None) => std::thread::sleep(Duration::from_millis(50)),
                         Err(_) => {
-                            kill_tree(&mut child);
+                            kill_tree(&mut install.child);
                             break false;
                         }
                     }
                 };
                 // Always kill the process group after exit so any background process spawned by an
-                // install script cannot survive after the install finishes.
-                kill_tree(&mut child);
+                // install script cannot survive after the install finishes, then drop any mount
+                // lease once bwrap has been reaped.
+                install.terminate_and_release();
                 if ok {
                     record.mode = plan.mode_after_install;
                     record.outcome = DepsOutcome::Ready;
@@ -1036,7 +1055,7 @@ impl Workspace {
         project_root: &Path,
         plan: &DepsInstallPlan,
         allow_unconfined: bool,
-    ) -> std::io::Result<Child> {
+    ) -> std::io::Result<RunningDepsInstall> {
         let (program, args) = plan.argv.split_first().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty install argv")
         })?;
@@ -1118,7 +1137,7 @@ impl Workspace {
                     format!("dependency install sandbox failed to start: {e}"),
                 )
             })?;
-            let (child, mut stdout, _receipt) = verified.into_parts();
+            let (child, mut stdout, _receipt, mount_lease) = verified.into_parts();
             // Drain the probe's stdout pipe into the setup log so the installer never blocks on
             // a full pipe buffer.
             let _ = std::thread::Builder::new()
@@ -1127,7 +1146,10 @@ impl Workspace {
                     let mut log = log;
                     let _ = std::io::copy(&mut stdout, &mut log);
                 });
-            return Ok(child);
+            return Ok(RunningDepsInstall {
+                child,
+                _mount_lease: Some(mount_lease),
+            });
         }
 
         let mut cmd = Cmd::new(&resolved);
@@ -1149,7 +1171,10 @@ impl Workspace {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         // The package manager may have just been installed or updated.
-        cmd.spawn_retrying()
+        cmd.spawn_retrying().map(|child| RunningDepsInstall {
+            child,
+            _mount_lease: None,
+        })
     }
 
     /// Records a status and notifies, only while the worktree still exists.
@@ -1175,8 +1200,8 @@ impl Workspace {
             kill_tree(&mut child);
         }
         let deps_child = self.running_deps_installs().remove(worktree_id);
-        if let Some((_, mut child)) = deps_child {
-            kill_tree(&mut child);
+        if let Some((_, install)) = deps_child {
+            install.terminate_and_release();
             self.notify_deps_done();
         }
     }
@@ -1337,7 +1362,7 @@ fn watch_deps_install(
         let Some(ws) = ws.upgrade() else { return };
         let step = {
             let mut running = ws.running_deps_installs();
-            let Some((cur_gen, child)) = running.get_mut(&id) else {
+            let Some((cur_gen, install)) = running.get_mut(&id) else {
                 ws.notify_deps_done();
                 return;
             };
@@ -1346,20 +1371,26 @@ fn watch_deps_install(
                 ws.notify_deps_done();
                 return;
             }
-            let step = match child.try_wait() {
+            let step = match install.child.try_wait() {
                 Ok(Some(status)) => Some((Outcome::Exited(status), false)),
                 Ok(None) if Instant::now() >= deadline => Some((Outcome::TimedOut, true)),
                 Ok(None) => None,
                 Err(_) => Some((Outcome::WaitFailed, true)),
             };
-            step.map(|(outcome, kill)| (outcome, kill, running.remove(&id).map(|(_, child)| child)))
+            step.map(|(outcome, kill)| {
+                (
+                    outcome,
+                    kill,
+                    running.remove(&id).map(|(_, install)| install),
+                )
+            })
         };
         match step {
-            Some((outcome, _kill, child)) => {
+            Some((outcome, _kill, install)) => {
                 // Always kill the process group after exit so background processes spawned by
-                // install scripts cannot outlive the install.
-                if let Some(mut child) = child {
-                    kill_tree(&mut child);
+                // install scripts cannot outlive the install, then drop any mount lease.
+                if let Some(install) = install {
+                    install.terminate_and_release();
                 }
                 break (ws, outcome);
             }
