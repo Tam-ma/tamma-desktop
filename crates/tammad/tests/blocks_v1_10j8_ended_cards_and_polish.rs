@@ -373,6 +373,42 @@ impl StepExecutor for NoopExecutor {
     }
 }
 
+async fn read_full_http_request(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    loop {
+        let Ok(n) = stream.read(&mut tmp).await else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                for line in hdr.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(he) = header_end {
+            if buf.len() >= he + content_len {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 async fn spawn_already_ended_report_server(
     where_hits: Arc<AtomicUsize>,
     report_hits: Arc<AtomicUsize>,
@@ -389,10 +425,8 @@ async fn spawn_already_ended_report_server(
             let report_c = report_hits.clone();
             let rid = run_id.clone();
             tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = vec![0u8; 8192];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                use tokio::io::AsyncWriteExt;
+                let req = read_full_http_request(&mut stream).await;
                 let (status, body) = if req.contains("POST /v1/runs/where") {
                     where_c.fetch_add(1, Ordering::SeqCst);
                     (
@@ -410,7 +444,19 @@ async fn spawn_already_ended_report_server(
                                 "title": "Block 1",
                                 "state": {},
                                 "options": ["done"],
-                                "inside": { "stages": [] },
+                                "inside": {
+                                    "stages": [
+                                        {
+                                            "stage_id": "t1",
+                                            "kind": "task",
+                                            "title": "Work step",
+                                            "role": "developer",
+                                            "prompt": "Write draft",
+                                            "options": ["done"],
+                                            "routes": { "done": { "end": "done" } }
+                                        }
+                                    ]
+                                },
                                 "routes": { "done": { "end": "completed" } }
                             },
                             "parts": {},
@@ -444,13 +490,14 @@ async fn spawn_already_ended_report_server(
                     body
                 );
                 let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
             });
         }
     });
     format!("http://{addr}")
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn condition3_inflight_answer_when_run_ends_no_error_card_no_resend_after_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let wf = open_wf(tmp.path());
