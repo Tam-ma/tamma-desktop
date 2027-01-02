@@ -27,10 +27,12 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tamma_brain_client::blocks_v1::BlocksV1Client;
 use tamma_brain_client::HttpSettings;
+use tamma_workflows::blocks_v1::approvals::{CardAnswer, ShownCard};
+use tamma_workflows::blocks_v1::one_move;
 use tamma_workflows::blocks_v1::pre_start::{PreStartInput, ProgramVerification};
 use tamma_workflows::blocks_v1::runner::AiStepReply;
 use tamma_workflows::blocks_v1::service_ipc::{
-    OpenCardButton, OpenCardSpec, PersistedRunExpectation,
+    OpenCardSpec, PersistedRunExpectation, SavedCardButton,
 };
 use tamma_workflows::{Workflows, WorkflowsConfig};
 use tammad::blocks_v1_executor::settings_role_display_name;
@@ -59,6 +61,12 @@ fn find_run<'a>(list: &'a Value, run_id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("run {run_id} not found in blocks_v1.list: {list}"))
 }
 
+fn register_run(wf: &Workflows, run_id: &str, acct: &str) {
+    wf.blocks_v1_save_run_local_meta(run_id, Some("proj-1"), None)
+        .unwrap();
+    wf.blocks_v1_save_run_account(run_id, acct).unwrap();
+}
+
 fn open_flow_card(wf: &Workflows, run_id: &str, card_id: &str, qid: &str, step_id: &str) {
     wf.blocks_v1_open_card(OpenCardSpec {
         card_id: card_id.to_owned(),
@@ -71,38 +79,38 @@ fn open_flow_card(wf: &Workflows, run_id: &str, card_id: &str, qid: &str, step_i
         version: "1".to_owned(),
         reads: vec![],
         tracked_files: vec![],
-        shown_version: 0,
-        shown_digest: String::new(),
-        shown_open_points: vec![],
         work_showable: true,
         offers_tick: false,
         buttons: vec![
-            OpenCardButton {
+            SavedCardButton {
                 id: "yes_good".to_owned(),
-                label: "Yes — good".to_owned(),
-                app_word: "Yes".to_owned(),
                 is_yes: true,
                 is_no: false,
+                is_handover: false,
                 takes_words: "none".to_owned(),
+                next_step: "end".to_owned(),
+                app_word: "Yes".to_owned(),
+                label: "Yes — good".to_owned(),
             },
-            OpenCardButton {
+            SavedCardButton {
                 id: "no_stop".to_owned(),
-                label: "No, end the run".to_owned(),
-                app_word: "No, end the run".to_owned(),
                 is_yes: false,
                 is_no: true,
+                is_handover: false,
                 takes_words: "none".to_owned(),
+                next_step: "end".to_owned(),
+                app_word: "No, end the run".to_owned(),
+                label: "No, end the run".to_owned(),
             },
         ],
         block_json: None,
-        card_display: json!({
-            "question": "Approve draft?",
-            "status_line": "Nothing is open",
-        }),
-        previous_driver_state_json: None,
-        settled_point_ids_json: None,
-        late_no_needs_words: false,
-        block_number: 1,
+        card_display_json: Some(
+            json!({
+                "question": "Approve draft?",
+                "status_line": "Nothing is open",
+            })
+            .to_string(),
+        ),
     })
     .unwrap();
 }
@@ -118,8 +126,7 @@ fn condition1_and_5_closed_card_not_an_answer_preserves_earlier_answer_and_other
     let run_no_prior = "cccccccc-cccc-4ccc-8ccc-ccccccccccc3";
 
     for r in [run_a, run_b, run_no_prior] {
-        wf.blocks_v1_save_run_account(r, acct, Some("proj-1"))
-            .unwrap();
+        register_run(&wf, r, acct);
     }
 
     // Run A: answer card 1 with "Yes — good", then open card 2 (unanswered).
@@ -182,8 +189,7 @@ fn condition2_every_end_path_closes_open_cards_and_surfaces_end_report() {
 
     // Path 1: server's own end / stop from another computer via `blocks_v1_save_expectation_and_block(..., ended=true)`
     let run_server_end = "11111111-2222-4333-8444-555555555501";
-    wf.blocks_v1_save_run_account(run_server_end, acct, Some("proj-1"))
-        .unwrap();
+    register_run(&wf, run_server_end, acct);
     open_flow_card(&wf, run_server_end, "card-srv-1", "q1", "b1/ask1");
     let exp = PersistedRunExpectation {
         run_id: run_server_end.to_owned(),
@@ -191,11 +197,10 @@ fn condition2_every_end_path_closes_open_cards_and_surfaces_end_report() {
         flow: "demo".to_owned(),
         version: "1".to_owned(),
         current_block_json: None,
-        local_expectation_json: json!({
-            "run_inputs": {},
-            "next_block_number": 2,
-        })
-        .to_string(),
+        reported_block_routes_json: None,
+        run_inputs_json: "{}".to_owned(),
+        reported_state_json: "{}".to_owned(),
+        exhausted_outer_counters_json: "[]".to_owned(),
         last_server_fingerprint: None,
     };
     wf.blocks_v1_save_expectation_and_block(&exp, None, 1, true, true)
@@ -204,8 +209,7 @@ fn condition2_every_end_path_closes_open_cards_and_surfaces_end_report() {
 
     // Path 2: refused start card -> person clicks "End the run"
     let run_refused = "11111111-2222-4333-8444-555555555502";
-    wf.blocks_v1_save_run_account(run_refused, acct, Some("proj-1"))
-        .unwrap();
+    register_run(&wf, run_refused, acct);
     let ref_cid = wf
         .blocks_v1_record_refusal_card_for_code(
             run_refused,
@@ -221,8 +225,7 @@ fn condition2_every_end_path_closes_open_cards_and_surfaces_end_report() {
 
     // Path 3: explicit `blocks_v1_mark_run_ended_with_outcome`
     let run_explicit = "11111111-2222-4333-8444-555555555503";
-    wf.blocks_v1_save_run_account(run_explicit, acct, Some("proj-1"))
-        .unwrap();
+    register_run(&wf, run_explicit, acct);
     open_flow_card(&wf, run_explicit, "card-exp-1", "q1", "b1/ask1");
     wf.blocks_v1_mark_run_ended_with_outcome(run_explicit, "broken_off", Some("bad form"))
         .unwrap();
@@ -247,6 +250,7 @@ fn condition2_every_end_path_closes_open_cards_and_surfaces_end_report() {
             oc["card"].is_null(),
             "blocks_v1.open_card must be null for {rid}"
         );
+        assert_eq!(oc["end_report"]["outcome"], expected_outcome);
     }
 }
 
@@ -257,13 +261,12 @@ fn condition4_legacy_ended_run_with_stale_open_card_still_shows_end_report() {
     let acct = "acct-10j8-c4";
     let run_legacy = "44444444-4444-4444-8444-444444444404";
 
-    wf.blocks_v1_save_run_account(run_legacy, acct, Some("proj-1"))
-        .unwrap();
+    register_run(&wf, run_legacy, acct);
     // Simulate a DB written by `552d862b3`: run ended + unseen end report, then a stale
     // `answered = 0` row still present in `blocks_v1_open_cards`.
     wf.blocks_v1_mark_run_ended_with_outcome(run_legacy, "stopped", None)
         .unwrap();
-    let db_path = tmp.path().join("workflows.sqlite");
+    let db_path = wf.blocks_v1_db_path();
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     conn.execute(
         "INSERT INTO blocks_v1_open_cards (
@@ -297,6 +300,7 @@ fn condition4_legacy_ended_run_with_stale_open_card_still_shows_end_report() {
         .blocks_v1_get_open_card(json!({ "run_id": run_legacy }))
         .unwrap();
     assert!(oc["card"].is_null());
+    assert_eq!(oc["end_report"]["outcome"], "stopped");
 }
 
 #[derive(Debug)]
@@ -337,6 +341,22 @@ impl StepExecutor for NoopExecutor {
             },
             Some("done".to_owned()),
         )
+    }
+
+    fn answer_question(&mut self, _stage: &Value, _card: &ShownCard) -> CardAnswer {
+        CardAnswer::Choice {
+            option_id: "yes_good".to_owned(),
+            words: None,
+            tick_checked: false,
+        }
+    }
+
+    fn run_look_with_text(&mut self, _stage: &Value) -> (Option<String>, String) {
+        (None, String::new())
+    }
+
+    fn run_record(&mut self, _stage: &Value) -> (String, String) {
+        ("done".to_owned(), String::new())
     }
 }
 
@@ -413,8 +433,7 @@ async fn condition3_inflight_answer_when_run_ends_no_error_card_no_resend_after_
     let acct = "acct-10j8-c3";
     let run_id = "33333333-3333-4333-8333-333333333303";
 
-    wf.blocks_v1_save_run_account(run_id, acct, Some("proj-1"))
-        .unwrap();
+    register_run(&wf, run_id, acct);
     open_flow_card(&wf, run_id, "card-c3-1", "q1", "b1/ask1");
 
     // Persist a saved expectation AND a pending report (simulating an answer already on its way).
@@ -426,42 +445,33 @@ async fn condition3_inflight_answer_when_run_ends_no_error_card_no_resend_after_
         current_block_json: Some(
             json!({ "number": 1, "flow": "demo", "version": "1" }).to_string(),
         ),
-        local_expectation_json: json!({
-            "run_inputs": {},
-            "next_block_number": 1,
-        })
-        .to_string(),
+        reported_block_routes_json: None,
+        run_inputs_json: "{}".to_owned(),
+        reported_state_json: "{}".to_owned(),
+        exhausted_outer_counters_json: "[]".to_owned(),
         last_server_fingerprint: None,
     };
     wf.blocks_v1_save_expectation_and_block(&exp, None, 1, false, false)
         .unwrap()
         .unwrap();
 
-    // Save a pending report in `blocks_v1_one_move` directly as if an answer was just queued.
-    let db_path = tmp.path().join("workflows.sqlite");
+    // Save a valid `RunsReportRequest` via `one_move::save_pending_report`.
+    let db_path = wf.blocks_v1_db_path();
     {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
         let report_body = json!({
-            "run_id": run_id,
             "computer": "11111111-1111-4111-8111-111111111111",
+            "run_id": run_id,
+            "flow": "demo",
+            "version": "1",
+            "block": "b1",
             "number": 1,
             "result": "done",
-            "answers": { "q1": "yes_good" },
+            "state": {},
         })
         .to_string();
-        conn.execute(
-            "INSERT INTO blocks_v1_one_move (
-                run_id, stopped_by_person, needs_where_recheck, pending_report,
-                report_in_flight, late_no_hold, late_no_stop_pressed,
-                report_had_uncertain_send, begun_state, updated_at
-             ) VALUES (?1, 0, 0, ?2, 0, 0, 0, 0, 'in_progress', '2027-01-01T00:00:00Z')
-             ON CONFLICT(run_id) DO UPDATE SET
-                pending_report = excluded.pending_report,
-                needs_where_recheck = 0,
-                begun_state = 'in_progress'",
-            rusqlite::params![run_id, report_body],
-        )
-        .unwrap();
+        one_move::save_pending_report(&mut conn, run_id, &report_body, "2027-01-01T00:00:00Z")
+            .unwrap();
     }
 
     let where_hits = Arc::new(AtomicUsize::new(0));

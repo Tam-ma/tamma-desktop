@@ -3584,10 +3584,16 @@ impl Workflows {
                 )
                 .optional()?;
             let draft_message = one_move::load_state(conn, &p.run_id)?.draft_message;
+            let end_report = if local_state == Some(LocalRunState::Ended) {
+                build_unseen_end_report_json(conn, &p.run_id)?
+            } else {
+                None
+            };
             Ok(json!({
                 "run_id": p.run_id,
                 "last_answer": last_answer,
                 "card": card.unwrap_or(Value::Null),
+                "end_report": end_report.unwrap_or(Value::Null),
                 "waiting_reason": waiting_reason,
                 "draft_message": draft_message,
             }))
