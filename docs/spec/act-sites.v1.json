@@ -7567,14 +7567,6 @@
       "site": "conn.execute("
     },
     {
-      "count": 3,
-      "events": [],
-      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
-      "function": "blocks_v1_on_end_accepted",
-      "kind": "durable_state",
-      "site": "tx.execute("
-    },
-    {
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
@@ -7717,6 +7709,14 @@
       "function": "load_who_checks_grant_readonly",
       "kind": "durable_state",
       "site": "let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;"
+    },
+    {
+      "count": 5,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "mark_run_ended_in_tx",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 2,

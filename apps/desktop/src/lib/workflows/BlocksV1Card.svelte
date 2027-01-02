@@ -242,7 +242,7 @@
     <div class="blocks-v1-last-answer-bar" data-testid="blocks-v1-last-answer-bar">
       {#if lastAnswerBtn.summary || lastAnswerBtn.author}
         <span class="blocks-v1-last-answer-meta" data-testid="blocks-v1-last-answer-meta">
-          {#if lastAnswerBtn.author}{lastAnswerBtn.author === 'person' ? 'You' : lastAnswerBtn.author}: {/if}{lastAnswerBtn.summary ?? ''}
+          {#if lastAnswerBtn.author}{`${lastAnswerBtn.author === 'person' ? 'You' : lastAnswerBtn.author}: `}{/if}{lastAnswerBtn.summary ?? ''}
         </span>
       {/if}
       <button
