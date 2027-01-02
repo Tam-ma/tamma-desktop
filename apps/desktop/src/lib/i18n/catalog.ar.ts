@@ -1300,6 +1300,7 @@ export const ar: Record<MessageKey, string> = {
   "threadNotice.noSandbox.tool_unsupported": "تعمل الأوامر في هذه المحادثة من دون بيئة Tamma المعزولة للأوامر لأن هذه الأداة لا تدعمها. لا يزال Tamma يسألك قبل تشغيل الأوامر.",
   "threadNotice.noSandbox.turn_setup_failed": "تعمل الأوامر في هذه المحادثة من دون بيئة Tamma المعزولة للأوامر لأنه تعذّر إعدادها لهذا الدور. لا يزال Tamma يسألك قبل تشغيل الأوامر.",
   "threadNotice.projectSettingsLeftOut": "أُوقفت إعدادات Claude وخوادم MCP وإضافات هذا المشروع في هذه المحادثة (بسبب {files})، إلى جانب مهاراته ووكلائه وأوامره. لا تنطبق سوى ملفات CLAUDE.md في هذا المجلد أو أعلاه والقواعد الرئيسية. إذا أردت استخدام خادم MCP هنا، أضِفه من إعدادات MCP في Tamma.",
+  "threadNotice.projectSettingsLeftOut.parentMcp": "قد تكون الخوادم في ملف .mcp.json في مجلد أعلى خوادم أعددتها بنفسك؛ يمكنك إضافتها في إعدادات MCP في Tamma.",
   "threadNotice.projectSettingsLeftOut.localMcp": "كما أُوقفت خوادم MCP التي أضفتها إلى Claude Code لهذا المشروع فقط.",
   "threadNotice.projectSettingsLeftOut.claudeMdImports": "لا تُحمَّل الملفات المستوردة في CLAUDE.md باستخدام @.",
   "approval.allowOnce": "السماح مرة واحدة",

@@ -2140,6 +2140,8 @@ pub struct ProjectSettingsLeftOut {
     /// Whether loaded project `CLAUDE.md` / rules files contain `@` file imports, which are not
     /// expanded when project settings are isolated.
     pub has_claude_md_imports: bool,
+    /// Whether isolation was triggered (at least in part) by a parent folder's `.mcp.json`.
+    pub has_parent_mcp: bool,
 }
 
 impl ProjectSettingsLeftOut {
@@ -2698,6 +2700,7 @@ impl TurnExecutionContext {
             files: files.to_vec(),
             has_local_claude_mcp: false,
             has_claude_md_imports: false,
+            has_parent_mcp: false,
         });
     }
 

@@ -2631,6 +2631,9 @@ struct UntrustedProjectConfig {
 /// `.mcp.json` or cannot be inspected (no absolute paths are recorded).
 const PARENT_MCP_LABEL: &str = "a parent folder's .mcp.json";
 
+/// General label used when the working folder's real path cannot be resolved (no absolute paths).
+const UNREADABLE_FOLDER_LABEL: &str = "an unreadable folder path";
+
 /// Whether `skills_dir` (`.claude/skills`) is a symlink, unreadable, or contains any child
 /// directory (or symlink) with a `.claude-plugin/plugin.json` manifest (links included).
 fn has_skill_dir_plugin_manifest(skills_dir: &Path) -> bool {
@@ -2716,7 +2719,7 @@ fn find_untrusted_claude_settings(
             return UntrustedProjectConfig::default();
         }
         Err(_) => {
-            found.push(PARENT_MCP_LABEL.to_owned());
+            found.push(UNREADABLE_FOLDER_LABEL.to_owned());
             raw_cwd.to_path_buf()
         }
     };
@@ -2870,9 +2873,52 @@ struct ClaudeJsonProjectEntry {
     mcp_servers: std::collections::HashMap<String, serde::de::IgnoredAny>,
 }
 
+/// Resolves the main repository root when `repo_root` is a linked Git worktree whose `.git` is
+/// a file (`gitdir: <main>/.git/worktrees/<name>`). Returns `None` for normal repositories or
+/// unreadable/unrecognized `.git` files.
+fn main_repo_root_of_worktree(repo_root: &Path) -> Option<PathBuf> {
+    let dot_git = repo_root.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let raw_gitdir = text.trim().strip_prefix("gitdir:")?.trim();
+    if raw_gitdir.is_empty() {
+        return None;
+    }
+    let gitdir = if Path::new(raw_gitdir).is_absolute() {
+        PathBuf::from(raw_gitdir)
+    } else {
+        repo_root.join(raw_gitdir)
+    };
+    let common_dir = std::fs::read_to_string(gitdir.join("commondir"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            if Path::new(&raw).is_absolute() {
+                PathBuf::from(raw)
+            } else {
+                gitdir.join(raw)
+            }
+        })
+        .or_else(|| {
+            let parent = gitdir.parent()?;
+            (parent.file_name()?.to_str() == Some("worktrees"))
+                .then(|| parent.parent().map(Path::to_path_buf))
+                .flatten()
+        })?;
+    let resolved = tamma_core::paths::canonicalize(&common_dir).unwrap_or(common_dir);
+    (resolved.file_name()?.to_str() == Some(".git"))
+        .then(|| resolved.parent().map(Path::to_path_buf))
+        .flatten()
+}
+
 /// Returns whether the person has any project-scoped MCP server configured for this repository in
-/// their own Claude Code config (`$CLAUDE_CONFIG_DIR/.claude.json` or `~/.claude.json`). Reads
-/// only server names (never values) and logs nothing.
+/// their own Claude Code config (`$CLAUDE_CONFIG_DIR/.claude.json` or `~/.claude.json`). For
+/// linked worktrees, also checks the main repository root where Claude Code stores `claude mcp
+/// add` entries. Reads only server names (never values) and logs nothing.
 fn has_local_claude_mcp_servers(
     cwd: Option<&Path>,
     repo_root: Option<&Path>,
@@ -2897,8 +2943,9 @@ fn has_local_claude_mcp_servers(
     let Ok(parsed) = serde_json::from_slice::<ClaudeJsonProjects>(&bytes) else {
         return false;
     };
+    let main_root = repo_root.and_then(main_repo_root_of_worktree);
     let mut keys: Vec<String> = Vec::new();
-    for candidate in [repo_root, cwd].into_iter().flatten() {
+    for candidate in [repo_root, main_root.as_deref(), cwd].into_iter().flatten() {
         keys.push(candidate.to_string_lossy().into_owned());
         if let Ok(canon) = tamma_core::paths::canonicalize(candidate) {
             keys.push(canon.to_string_lossy().into_owned());
@@ -3364,6 +3411,7 @@ impl ClaudeDriver {
                         home.as_deref(),
                     );
                     left_out_project_settings = crate::driver::ProjectSettingsLeftOut {
+                        has_parent_mcp: project_scan.files.iter().any(|f| f == PARENT_MCP_LABEL),
                         files: project_scan.files.clone(),
                         has_local_claude_mcp,
                         has_claude_md_imports: safe.has_imports,
@@ -3506,6 +3554,7 @@ impl ClaudeDriver {
                         home.as_deref(),
                     );
                     left_out_project_settings = crate::driver::ProjectSettingsLeftOut {
+                        has_parent_mcp: project_scan.files.iter().any(|f| f == PARENT_MCP_LABEL),
                         files: project_scan.files.clone(),
                         has_local_claude_mcp,
                         has_claude_md_imports: safe.has_imports,

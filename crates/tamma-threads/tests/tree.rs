@@ -2890,6 +2890,10 @@ fn strict_project_settings_notice_is_recorded_once_in_thread() {
     assert!(body.contains("skills, agents, and commands"), "{body}");
     assert!(body.contains("CLAUDE.md"), "{body}");
     assert!(
+        !body.contains("parent folder's .mcp.json may be ones you set up yourself"),
+        "parent MCP line must be omitted when absent: {body}"
+    );
+    assert!(
         !body.contains("only for this project"),
         "local MCP line must be omitted when absent: {body}"
     );
@@ -2912,9 +2916,10 @@ fn strict_project_settings_notice_is_recorded_once_in_thread() {
         ) -> tamma_threads::Result<tamma_threads::TurnResult> {
             req.execution.note_project_settings_left_out_details(
                 tamma_providers::driver::ProjectSettingsLeftOut {
-                    files: vec![".mcp.json".into()],
+                    files: vec!["a parent folder's .mcp.json".into()],
                     has_local_claude_mcp: true,
                     has_claude_md_imports: true,
+                    has_parent_mcp: true,
                 },
             );
             Ok(tamma_threads::TurnResult {
@@ -2965,6 +2970,13 @@ fn strict_project_settings_notice_is_recorded_once_in_thread() {
         .unwrap()["body"]
         .as_str()
         .unwrap();
+    assert!(
+        body2.contains(
+            "Servers in a parent folder's .mcp.json may be ones you set up yourself; you can add \
+             them in Tamma's MCP settings."
+        ),
+        "{body2}"
+    );
     assert!(
         body2.contains(
             "MCP servers you added to Claude Code only for this project were left off too"

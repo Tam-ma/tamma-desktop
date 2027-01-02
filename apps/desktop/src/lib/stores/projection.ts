@@ -374,6 +374,9 @@ export function threadNoticeText(p: Payload): string | null {
       : "";
     if (files) {
       const parts = [i18n.t("threadNotice.projectSettingsLeftOut", { files })];
+      if (p["hasParentMcp"] === true) {
+        parts.push(i18n.t("threadNotice.projectSettingsLeftOut.parentMcp"));
+      }
       if (p["hasLocalClaudeMcp"] === true) {
         parts.push(i18n.t("threadNotice.projectSettingsLeftOut.localMcp"));
       }

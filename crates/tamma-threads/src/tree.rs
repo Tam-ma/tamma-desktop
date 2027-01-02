@@ -469,6 +469,12 @@ fn record_project_settings_notice(
          folder or above and top-level rules still apply. If you want to use an MCP server here, \
          add it in Tamma's MCP settings."
     );
+    if info.has_parent_mcp {
+        text.push_str(
+            " Servers in a parent folder's .mcp.json may be ones you set up yourself; you can add \
+             them in Tamma's MCP settings.",
+        );
+    }
     if info.has_local_claude_mcp {
         text.push_str(
             " MCP servers you added to Claude Code only for this project were left off too.",
@@ -492,6 +498,7 @@ fn record_project_settings_notice(
             "messageId": id,
             "kind": "project_settings_left_out",
             "files": info.files,
+            "hasParentMcp": info.has_parent_mcp,
             "hasLocalClaudeMcp": info.has_local_claude_mcp,
             "hasClaudeMdImports": info.has_claude_md_imports,
             "text": text,

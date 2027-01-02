@@ -4543,6 +4543,7 @@ fn parent_mcp_json_above_git_root_superproject_linked_worktree_and_skills_plugin
         launch.left_out_project_settings.files,
         vec![PARENT_MCP_LABEL.to_owned()]
     );
+    assert!(launch.left_out_project_settings.has_parent_mcp);
     assert!(
         launch
             .left_out_project_settings
@@ -4596,6 +4597,7 @@ fn parent_mcp_json_above_git_root_superproject_linked_worktree_and_skills_plugin
         wt_launch.left_out_project_settings.files,
         vec![".mcp.json".to_owned()]
     );
+    assert!(!wt_launch.left_out_project_settings.has_parent_mcp);
     // Parent `.mcp.json` above the linked worktree also isolates with general label.
     std::fs::remove_file(wt_dir.join(".mcp.json")).unwrap();
     std::fs::write(
@@ -4756,8 +4758,39 @@ fn local_claude_mcp_and_claude_md_imports_flags_only_set_when_present() {
     let with_both = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
     assert!(with_both.left_out_project_settings.has_local_claude_mcp);
     assert!(with_both.left_out_project_settings.has_claude_md_imports);
+    assert!(!with_both.left_out_project_settings.has_parent_mcp);
     // Neither command nor secret values from `.claude.json` are ever copied onto CLI args.
     assert!(with_both
+        .args
+        .iter()
+        .all(|a| !a.contains("secret-cmd") && !a.contains("must-never-appear-in-args")));
+
+    // Linked worktree: Claude Code stores `claude mcp add` under the main repo root, so
+    // `has_local_claude_mcp` must still be true when running inside a linked worktree.
+    let wt_gitdir = repo.join(".git/worktrees/wt-local");
+    std::fs::create_dir_all(&wt_gitdir).unwrap();
+    std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+    let wt = _tmp.path().join("wt-local");
+    let wt_sub = wt.join("pkg");
+    std::fs::create_dir_all(&wt_sub).unwrap();
+    std::fs::write(
+        wt.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        wt.join(".mcp.json"),
+        r#"{"mcpServers":{"proj":{"command":"./proj.sh"}}}"#,
+    )
+    .unwrap();
+    ctx.cwd = Some(wt_sub);
+    let wt_launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    assert!(wt_launch.args.iter().any(|a| a == "--setting-sources=user"));
+    assert!(
+        wt_launch.left_out_project_settings.has_local_claude_mcp,
+        "linked worktree must detect local Claude MCP servers filed under the main repo root"
+    );
+    assert!(wt_launch
         .args
         .iter()
         .all(|a| !a.contains("secret-cmd") && !a.contains("must-never-appear-in-args")));
@@ -5037,4 +5070,38 @@ fn unreadable_parent_folder_isolates_instead_of_failing_turns() {
             launch.left_out_project_settings.files
         );
     }
+
+    // 3. When the working folder's own real path cannot be resolved (symlink loop inside a clean
+    //    readable parent), isolate without labeling it as "a parent folder's .mcp.json".
+    let loop_a = outer.join("loop-a");
+    let loop_b = outer.join("loop-b");
+    std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+    std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+    ctx.cwd = Some(loop_a);
+    let loop_launch = ClaudeDriver::new()
+        .prepare(&ctx, &req)
+        .expect("unresolvable working folder must isolate rather than error");
+    assert!(loop_launch
+        .args
+        .iter()
+        .any(|a| a == "--setting-sources=user"));
+    assert!(
+        loop_launch
+            .left_out_project_settings
+            .files
+            .iter()
+            .any(|f| f == UNREADABLE_FOLDER_LABEL),
+        "expected unreadable-folder label: {:?}",
+        loop_launch.left_out_project_settings.files
+    );
+    assert!(
+        loop_launch
+            .left_out_project_settings
+            .files
+            .iter()
+            .all(|f| f != PARENT_MCP_LABEL),
+        "working folder canonicalize failure must not be labeled as parent .mcp.json: {:?}",
+        loop_launch.left_out_project_settings.files
+    );
+    assert!(!loop_launch.left_out_project_settings.has_parent_mcp);
 }
