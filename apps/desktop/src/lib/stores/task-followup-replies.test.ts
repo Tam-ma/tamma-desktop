@@ -58,3 +58,51 @@ it("rejects a stale option before sending it to the daemon and leaves the card p
   expect(store.pendingDecisions[0]?.taskRevision).toBe(3);
   expect(request).toHaveBeenCalledTimes(1);
 });
+
+it("hides Escalate on computer_only action cards and keeps it hidden across partial updates", async () => {
+  const store = new DaemonStore();
+  const computerOnlyTask = {
+    task_id: "task-unconfined-check",
+    project_id: "docs",
+    kind: "action",
+    title: "Run this project check without the sandbox lock?",
+    state: "pending",
+    revision: 1,
+    severity: "always_escalate",
+    subject: { kind: "action", action_key: "shell.run.local", computer_only: true, inline_wait: true },
+  };
+  const normalActionTask = {
+    task_id: "task-normal-action",
+    project_id: "docs",
+    kind: "action",
+    title: "Run shell command?",
+    state: "pending",
+    revision: 1,
+    subject: { kind: "action", action_key: "shell.run.local", inline_wait: true },
+  };
+  const request = vi
+    .spyOn(store, "request")
+    .mockResolvedValueOnce({ tasks: [computerOnlyTask, normalActionTask] })
+    // Partial update omitting `subject` must still keep `computerOnly` and hide `escalate`.
+    .mockResolvedValueOnce({ tasks: [{ task_id: computerOnlyTask.task_id, revision: 2 }, normalActionTask] });
+
+  await store.refreshTasks();
+  const co = store.pendingDecisions.find(d => d.id === computerOnlyTask.task_id);
+  const normal = store.pendingDecisions.find(d => d.id === normalActionTask.task_id);
+  expect(co?.computerOnly).toBe(true);
+  expect(co?.options.map(o => o.id)).toEqual(["accept", "request_revision", "reject"]);
+  expect(normal?.options.map(o => o.id)).toEqual(["accept", "request_revision", "reject", "escalate"]);
+
+  // Submitting `escalate` against a computer_only card is rejected locally before any RPC.
+  expect(await store.answerDecision(computerOnlyTask.task_id, "escalate")).toMatchObject({
+    state: "denied",
+    code: "TASK.INVALID_OPTION",
+  });
+  expect(request).toHaveBeenCalledTimes(1);
+
+  // Still hidden after a partial inbox update that omits `subject`.
+  await store.refreshTasks();
+  const coAfter = store.pendingDecisions.find(d => d.id === computerOnlyTask.task_id);
+  expect(coAfter?.computerOnly).toBe(true);
+  expect(coAfter?.options.map(o => o.id)).toEqual(["accept", "request_revision", "reject"]);
+});

@@ -1733,3 +1733,178 @@ fn escalated_non_computer_only_inline_card_strips_markers_and_default_wait_answe
     run_case(false, "same-process");
     run_case(true, "across-restart");
 }
+
+/// While a `StageDef::Cloud` stage holds the workflow's `DriveClaim`, answering an escalated
+/// action card with `wait` omitted must still match `cloud_action` (as on main) and return
+/// immediately before the Cloud driver releases the claim, never blocking for `DRIVE_WAIT`.
+#[test]
+fn escalated_cloud_action_default_wait_answer_returns_while_cloud_drive_holds_claim() {
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tamma_workflows::engine::WorkflowRow;
+    use tamma_workflows::service::{CloudCatalogEntry, CloudCatalogResult, CloudPlanner};
+
+    struct HoldCloudPlanner {
+        started: Mutex<Option<std::sync::mpsc::Sender<WorkflowRow>>>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl CloudPlanner for HoldCloudPlanner {
+        fn enabled(&self) -> tamma_workflows::Result<bool> {
+            Ok(true)
+        }
+        fn validate_request(&self, _: &str) -> tamma_workflows::Result<()> {
+            Ok(())
+        }
+        fn start(&self, row: &WorkflowRow, _: &str) -> tamma_workflows::Result<String> {
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(row.clone());
+            }
+            Ok("remote-cloud-hold".into())
+        }
+        fn status(&self, _: &str) -> tamma_workflows::Result<String> {
+            if self.release.load(Ordering::Acquire) {
+                Ok("completed".into())
+            } else {
+                Ok("running".into())
+            }
+        }
+        fn cancel(&self, _: &str) -> tamma_workflows::Result<()> {
+            Ok(())
+        }
+        fn catalog(&self) -> tamma_workflows::Result<CloudCatalogResult> {
+            Ok(CloudCatalogResult::Loaded(vec![CloudCatalogEntry {
+                id: "repo-audit".into(),
+                title: "Repo audit".into(),
+                description: None,
+                workflow_version: Some("2.0.0".into()),
+                tier: "full".into(),
+                delivers_changes: false,
+                roles: vec!["developer".into()],
+                available: true,
+                unavailable_reason: None,
+            }]))
+        }
+    }
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = Arc::new(h.open());
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let release = Arc::new(AtomicBool::new(false));
+    wf.set_cloud_planner(Arc::new(HoldCloudPlanner {
+        started: Mutex::new(Some(started_tx)),
+        release: release.clone(),
+    }));
+    // Dial 0 so `ask_cloud_action` opens a non-`computer_only` action card on this Cloud stage.
+    wf.governance_dial_set(json!({"value": 0, "surface": "settings"}), "local:test")
+        .unwrap();
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "tamma-ai.repo-audit",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Audit the repo.",
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wid = started["workflow_id"].as_str().unwrap().to_owned();
+
+    // Drive the Cloud stage on a background thread so it actively holds the real `DriveClaim`.
+    let wf_driver = wf.clone();
+    let wid_driver = wid.clone();
+    let (drive_tx, drive_rx) = std::sync::mpsc::channel();
+    let driver = std::thread::spawn(move || {
+        let _ = drive_tx.send(wf_driver.drive(&wid_driver));
+    });
+
+    let row = started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Cloud stage must start and hold the DriveClaim");
+
+    // Open a non-`computer_only` inline action card on the running Cloud workflow.
+    let wf_waiter = wf.clone();
+    let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _ = wait_tx.send(wf_waiter.ask_cloud_action(
+            Some(&row),
+            "shell.run.local",
+            "Run shell command?",
+            None,
+            || false,
+        ));
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let orig_card = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "inline action card on Cloud stage never opened"
+        );
+        let inbox = wf
+            .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+            .unwrap();
+        if let Some(t) = inbox["tasks"]
+            .as_array()
+            .and_then(|a| a.iter().find(|t| t["subject"]["inline_wait"] == true))
+        {
+            break t.clone();
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    // Escalate the action card while the Cloud driver still holds the DriveClaim.
+    let escalated = wf
+        .task_respond(
+            json!({
+                "task_id": orig_card["task_id"],
+                "expected_revision": orig_card["revision"],
+                "command_id": "cloud-esc-1",
+                "response": "escalate",
+                "reason": "person to review",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let esc_task = escalated["escalation_task"].clone();
+    assert_eq!(esc_task["kind"], "action");
+    assert!(esc_task["subject"].get("inline_wait").is_none());
+    let waiter_ans = wait_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("inline waiter must finish on escalate")
+        .unwrap();
+    waiter.join().unwrap();
+    assert_eq!(waiter_ans, tamma_workflows::engine::CloudAnswer::Refused);
+
+    // Answer the escalated Cloud action card with `wait` omitted BEFORE releasing the Cloud
+    // DriveClaim: must return immediately via `cloud_action`, never blocking for `DRIVE_WAIT`.
+    let (resp_tx, resp_rx) = std::sync::mpsc::channel();
+    let wf_resp = wf.clone();
+    let responder = std::thread::spawn(move || {
+        let _ = resp_tx.send(wf_resp.task_respond(
+            json!({
+                "task_id": esc_task["task_id"],
+                "expected_revision": esc_task["revision"],
+                "command_id": "cloud-esc-accept",
+                "response": "accept",
+            }),
+            "local:test",
+        ));
+    });
+
+    let resp = resp_rx.recv_timeout(Duration::from_secs(3));
+    // Always release the held Cloud driver so cleanup finishes even if the assertion fails.
+    release.store(true, Ordering::Release);
+    let _ = drive_rx.recv_timeout(Duration::from_secs(5));
+    let _ = driver.join();
+
+    let resp = resp
+        .expect("default-wait answer on escalated Cloud action must return before DriveClaim is released")
+        .unwrap();
+    responder.join().unwrap();
+    assert_eq!(resp["resumed"], true);
+    assert_eq!(resp["workflow"]["status"], "running");
+}

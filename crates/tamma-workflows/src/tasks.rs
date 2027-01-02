@@ -1555,13 +1555,13 @@ impl Workflows {
                 // Any wait-in-place action card (`inline_wait`: cloud turns, unconfined project
                 // checks, unconfined previews) is already polled by an active drive/step. Joining
                 // that drive here would deadlock a client trying to answer the next inline card.
-                // Never apply this skip to a resumed `user_escalation`, so answering an escalation
-                // drives the run as on main.
+                // Never apply the `inline_wait` skip to a resumed `user_escalation`, while keeping
+                // `cloud_action` identical to main (action card + running + Cloud stage) so a
+                // default-wait answer does not block on a live Cloud driver holding the claim.
                 let inline_wait = !resumed_escalation
                     && response["task"]["subject"].get("escalated_from").is_none()
                     && response["task"]["subject"]["inline_wait"] == true;
                 let cloud_action = !inline_wait
-                    && !resumed_escalation
                     && response["task"]["kind"] == "action"
                     && self.read(|db| {
                         let row = crate::engine::load_workflow(db, &wf)?;
