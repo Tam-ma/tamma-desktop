@@ -9,7 +9,10 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
+getrandom.workspace = true
 regex.workspace = true
+subtle.workspace = true
 tamma-core.workspace = true
 tamma-sandbox.workspace = true
 tamma-secrets.workspace = true

@@ -33,6 +33,7 @@ pub mod error;
 pub mod hook_setup;
 pub mod hygiene;
 pub mod init;
+pub mod install_proxy;
 pub mod nested;
 pub mod observe;
 pub mod program_answers;
@@ -58,10 +59,11 @@ pub use attribution::{Attribution, AttributionStatus};
 pub use checkpoint::{IncomingBoundary, IntegrationMode, Snapshot, TurnCheckpoint};
 pub use deps::{
     CowSupport, DepsAction, DepsEventSummary, DepsHooks, DepsInstallPlan, DepsInstallRun, DepsMode,
-    DepsOutcome, DepsRecheck, DepsRecord, DetectedProject, Ecosystem, MatchEvaluation,
-    NoMatchReason, RuntimeIdentity, RuntimeProbe, ShareBackend, SharePlan, SystemRuntimeProbe,
-    SystemShareBackend,
+    DepsOutcome, DepsRecheck, DepsRecord, DetectedProject, Ecosystem, InstallHostsProvider,
+    MatchEvaluation, NoMatchReason, RuntimeIdentity, RuntimeProbe, ShareBackend, SharePlan,
+    SystemRuntimeProbe, SystemShareBackend,
 };
+pub use install_proxy::{AllowedInstallHost, BlockedInstallHost, BlockedReason, InstallProxy};
 pub use diff::{DiffCursor, DiffPage, DiffRequest, FileDiff, Hunk, RowKind};
 pub use error::{GitError, RestoreRefusal, Result};
 pub use reconcile::ReconcileReport;
@@ -171,7 +173,8 @@ pub struct Workspace {
     setup: OnceLock<setup::SetupHooks>,
     running_setups: Mutex<std::collections::HashMap<String, std::process::Child>>,
     deps_hooks: Mutex<deps::DepsHooks>,
-    running_deps_installs: Mutex<std::collections::HashMap<String, (u64, std::process::Child)>>,
+    install_hosts_provider: Mutex<Option<deps::InstallHostsProvider>>,
+    running_deps_installs: Mutex<std::collections::HashMap<String, setup::RunningDepsInstall>>,
     deps_install_gen: std::sync::atomic::AtomicU64,
     deps_done: std::sync::Arc<(Mutex<()>, std::sync::Condvar)>,
 }
@@ -214,6 +217,7 @@ impl Workspace {
             setup: OnceLock::new(),
             running_setups: Mutex::default(),
             deps_hooks: Mutex::new(deps::DepsHooks::default()),
+            install_hosts_provider: Mutex::new(None),
             running_deps_installs: Mutex::default(),
             deps_install_gen: std::sync::atomic::AtomicU64::new(initial_deps_gen),
             deps_done: std::sync::Arc::new((Mutex::new(()), std::sync::Condvar::new())),

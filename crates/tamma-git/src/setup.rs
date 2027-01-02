@@ -18,11 +18,29 @@ use sha2::{Digest, Sha256};
 
 use crate::deps::{
     self, DepsHooks, DepsInstallPlan, DepsInstallRun, DepsMode, DepsOutcome, DepsRecheck,
-    DepsRecord, Ecosystem, MatchEvaluation, NoMatchReason,
+    DepsRecord, Ecosystem, InstallHostsProvider, MatchEvaluation, NoMatchReason,
 };
 use crate::error::Result;
+use crate::install_proxy::{
+    collect_allowed_hosts, BlockedInstallHost, InstallProxy, InstallProxyConfig,
+};
 use crate::registry::WorktreeRecord;
 use crate::Workspace;
+
+/// A running background dependency install and its per-install proxy (stopped when dropped).
+#[derive(Debug)]
+pub(crate) struct RunningDepsInstall {
+    pub(crate) gen_id: u64,
+    pub(crate) child: Child,
+    pub(crate) proxy: Option<InstallProxy>,
+}
+
+/// Result of spawning one dependency install process plus its per-install proxy.
+#[derive(Debug)]
+struct SpawnedDepsInstall {
+    child: Child,
+    proxy: Option<InstallProxy>,
+}
 
 /// How long a setup command may run before it is stopped and marked failed.
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(600);
@@ -120,6 +138,22 @@ impl Workspace {
     /// implementations with deferred installs and `sandbox_write_confined = false`.
     pub fn set_deps_hooks(&self, hooks: DepsHooks) {
         *self.deps_hooks.lock().unwrap_or_else(|p| p.into_inner()) = hooks;
+    }
+
+    /// Configures the person-only provider for additional package install hosts. Must ONLY read
+    /// person-managed daemon storage (never repository files or environment variables).
+    pub fn set_install_hosts_provider(&self, provider: Option<InstallHostsProvider>) {
+        *self
+            .install_hosts_provider
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = provider;
+    }
+
+    fn install_hosts_provider_snapshot(&self) -> Option<InstallHostsProvider> {
+        self.install_hosts_provider
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// True when the configured dependency hooks certify that child processes run inside a
@@ -269,7 +303,9 @@ impl Workspace {
             .clone()
     }
 
-    fn running_deps_installs(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u64, Child)>> {
+    fn running_deps_installs(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, RunningDepsInstall>> {
         self.running_deps_installs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -499,6 +535,8 @@ impl Workspace {
             dep_bin_pins: std::collections::BTreeMap::new(),
             pending_reason: Some("awaiting_approval".into()),
             install_gen: None,
+            blocked_hosts: Vec::new(),
+            upstream_proxy_detected: false,
         }
     }
 
@@ -551,13 +589,17 @@ impl Workspace {
             return Ok(record);
         };
         match self.spawn_deps_install(rec, project_root, plan, allow_unconfined) {
-            Ok(child) => {
+            Ok(spawned_install) => {
                 // Serialize `gen_id` allocation, manifest `install_gen` persistence, and
                 // `running_deps_installs` registration under the `running_deps_installs` lock
                 // (lock order: `running_deps_installs` -> `manifest`), so a slower older
                 // registration can NEVER overwrite a newer `install_gen` and strand `"installing"`.
-                let Some(gen_id) =
-                    self.register_deps_install(&rec.worktree_id, child, &mut record)?
+                let Some(gen_id) = self.register_deps_install_with_proxy(
+                    &rec.worktree_id,
+                    spawned_install.child,
+                    spawned_install.proxy,
+                    &mut record,
+                )?
                 else {
                     return Ok(record);
                 };
@@ -573,9 +615,9 @@ impl Workspace {
                         let mut running = self.running_deps_installs();
                         if running
                             .get(&rec.worktree_id)
-                            .is_some_and(|(g, _)| *g == gen_id)
+                            .is_some_and(|r| r.gen_id == gen_id)
                         {
-                            let child = running.remove(&rec.worktree_id).map(|(_, c)| c);
+                            let entry = running.remove(&rec.worktree_id);
                             record.outcome = DepsOutcome::Failed;
                             record.pending_reason = None;
                             record.install_gen = None;
@@ -589,13 +631,14 @@ impl Workspace {
                                 }
                                 Ok(())
                             });
-                            child
+                            entry
                         } else {
                             None
                         }
                     };
-                    if let Some(mut child) = removed {
-                        kill_tree(&mut child);
+                    if let Some(mut entry) = removed {
+                        kill_tree(&mut entry.child);
+                        drop(entry.proxy);
                     }
                     self.notify_deps_done();
                 }
@@ -617,12 +660,23 @@ impl Workspace {
 
     /// Atomically allocates the next monotonic `install_gen` (floored above any persisted
     /// `install_gen` on disk so daemon restarts always advance monotonically), persists `record`
-    /// to the manifest, and inserts `(gen_id, child)` into `running_deps_installs` while holding
-    /// `running_deps_installs`. Kills any superseded child after releasing the lock.
+    /// to the manifest, and inserts the running install into `running_deps_installs` while holding
+    /// `running_deps_installs`. Kills any superseded child and drops its proxy after releasing the lock.
+    #[cfg(test)]
     fn register_deps_install(
         &self,
         worktree_id: &str,
+        child: Child,
+        record: &mut DepsRecord,
+    ) -> Result<Option<u64>> {
+        self.register_deps_install_with_proxy(worktree_id, child, None, record)
+    }
+
+    fn register_deps_install_with_proxy(
+        &self,
+        worktree_id: &str,
         mut child: Child,
+        proxy: Option<InstallProxy>,
         record: &mut DepsRecord,
     ) -> Result<Option<u64>> {
         let mut running = self.running_deps_installs();
@@ -630,22 +684,32 @@ impl Workspace {
         record.pending_reason = Some("installing".into());
         match allocate_and_persist_deps_install_gen(self, worktree_id, counter_gen, record) {
             Ok(Some(gen_id)) => {
-                let prev = running.insert(worktree_id.to_owned(), (gen_id, child));
+                let prev = running.insert(
+                    worktree_id.to_owned(),
+                    RunningDepsInstall {
+                        gen_id,
+                        child,
+                        proxy,
+                    },
+                );
                 drop(running);
-                if let Some((_, mut prev_child)) = prev {
-                    kill_tree(&mut prev_child);
+                if let Some(mut prev_entry) = prev {
+                    kill_tree(&mut prev_entry.child);
+                    drop(prev_entry.proxy);
                 }
                 Ok(Some(gen_id))
             }
             Ok(None) => {
                 drop(running);
                 kill_tree(&mut child);
+                drop(proxy);
                 self.notify_deps_done();
                 Ok(None)
             }
             Err(err) => {
                 drop(running);
                 kill_tree(&mut child);
+                drop(proxy);
                 self.notify_deps_done();
                 Err(err)
             }
@@ -692,9 +756,10 @@ impl Workspace {
             return Ok(DepsRecheck::Unchanged(prev));
         }
 
-        // Stop any in-flight install for the stale inputs.
-        if let Some((_, mut child)) = self.running_deps_installs().remove(worktree_id) {
-            kill_tree(&mut child);
+        // Stop any in-flight install (and its proxy) for the stale inputs.
+        if let Some(mut entry) = self.running_deps_installs().remove(worktree_id) {
+            kill_tree(&mut entry.child);
+            drop(entry.proxy);
             self.notify_deps_done();
         }
 
@@ -910,10 +975,12 @@ impl Workspace {
             dep_bin_pins: std::collections::BTreeMap::new(),
             pending_reason: None,
             install_gen: None,
+            blocked_hosts: Vec::new(),
+            upstream_proxy_detected: false,
         };
 
         match self.spawn_deps_install(&rec, &project_root, &plan, allow_unconfined) {
-            Ok(mut child) => {
+            Ok(SpawnedDepsInstall { mut child, proxy }) => {
                 let deadline = Instant::now() + SETUP_TIMEOUT;
                 let ok = loop {
                     match child.try_wait() {
@@ -930,12 +997,32 @@ impl Workspace {
                     }
                 };
                 // Always kill the process group after exit so any background process spawned by an
-                // install script cannot survive after the install finishes.
+                // install script cannot survive after the install finishes, then immediately stop
+                // the per-install proxy so its one-time credential stops working.
                 kill_tree(&mut child);
+                let (blocked_hosts, upstream_proxy_detected) = if let Some(proxy) = proxy {
+                    proxy.stop();
+                    let blocked = proxy.blocked_hosts();
+                    let upstream = proxy.suspected_upstream_proxy();
+                    drop(proxy);
+                    (blocked, upstream)
+                } else {
+                    (Vec::new(), false)
+                };
                 if ok {
                     record.mode = plan.mode_after_install;
                     record.outcome = DepsOutcome::Ready;
                     record.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
+                } else {
+                    record.blocked_hosts = blocked_hosts;
+                    record.upstream_proxy_detected = upstream_proxy_detected;
+                    if upstream_proxy_detected {
+                        let _ = append_log(
+                            &self.setup_log_path(worktree_id),
+                            "[tamma] direct upstream connections failed while an outbound proxy is configured on this computer; Tamma's install proxy does not chain through a company outbound proxy yet\n",
+                            false,
+                        );
+                    }
                 }
             }
             Err(_) => {
@@ -980,6 +1067,26 @@ impl Workspace {
         deps.outcome = DepsOutcome::Failed;
         deps.pending_reason = Some("awaiting_unconfined_approval".into());
         deps.install_gen = None;
+        self.set_deps_record(worktree_id, deps.clone())?;
+        self.emit_deps_event(worktree_id);
+        Ok(deps)
+    }
+
+    /// Marks a failed sandboxed dependency install as awaiting computer-only approval for the
+    /// hosts blocked by Tamma's per-install proxy.
+    pub fn mark_deps_awaiting_blocked_host_approval(
+        &self,
+        worktree_id: &str,
+        blocked_hosts: Vec<BlockedInstallHost>,
+        upstream_proxy_detected: bool,
+    ) -> Result<DepsRecord> {
+        let rec = self.get(worktree_id)?;
+        let mut deps = rec.deps.unwrap_or_default();
+        deps.outcome = DepsOutcome::Failed;
+        deps.pending_reason = Some("awaiting_blocked_host_approval".into());
+        deps.install_gen = None;
+        deps.blocked_hosts = blocked_hosts;
+        deps.upstream_proxy_detected = upstream_proxy_detected;
         self.set_deps_record(worktree_id, deps.clone())?;
         self.emit_deps_event(worktree_id);
         Ok(deps)
@@ -1036,7 +1143,7 @@ impl Workspace {
         project_root: &Path,
         plan: &DepsInstallPlan,
         allow_unconfined: bool,
-    ) -> std::io::Result<Child> {
+    ) -> std::io::Result<SpawnedDepsInstall> {
         let (program, args) = plan.argv.split_first().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty install argv")
         })?;
@@ -1079,6 +1186,17 @@ impl Workspace {
                     "worktree scratch folder unavailable for sandboxed dependency install",
                 )
             })?;
+            let host_provider = self.install_hosts_provider_snapshot();
+            let allowed_hosts = collect_allowed_hosts(project_root, host_provider.as_deref());
+            let proxy_cfg = InstallProxyConfig::new(allowed_hosts)
+                .with_log_path(log_path.clone())
+                .with_default_requester(program);
+            let proxy = InstallProxy::start_for_sandbox(&sb, proxy_cfg).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("dependency install proxy failed to start: {e}"),
+                )
+            })?;
             let mut builder = tamma_sandbox::Policy::builder(
                 tamma_sandbox::Purpose::DependencyInstall,
                 tamma_sandbox::RunPaths {
@@ -1088,7 +1206,15 @@ impl Workspace {
                     state_root: sb.state_root().to_path_buf(),
                 },
             )
-            .outbound_internet(true);
+            .proxy_with_auth(
+                proxy.port(),
+                proxy.allowed_host_names(),
+                proxy.auth_credentials().to_owned(),
+            );
+            #[cfg(target_os = "linux")]
+            if let Some(net_id) = proxy.linux_proxy_network() {
+                builder = builder.proxy_network(net_id);
+            }
             if let Some(bin_dir) = resolved.parent() {
                 if bin_dir.is_dir() && bin_dir != sb.home() && bin_dir != Path::new("/") {
                     builder = builder.read_only(bin_dir.to_path_buf());
@@ -1127,7 +1253,10 @@ impl Workspace {
                     let mut log = log;
                     let _ = std::io::copy(&mut stdout, &mut log);
                 });
-            return Ok(child);
+            return Ok(SpawnedDepsInstall {
+                child,
+                proxy: Some(proxy),
+            });
         }
 
         let mut cmd = Cmd::new(&resolved);
@@ -1149,7 +1278,8 @@ impl Workspace {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         // The package manager may have just been installed or updated.
-        cmd.spawn_retrying()
+        let child = cmd.spawn_retrying()?;
+        Ok(SpawnedDepsInstall { child, proxy: None })
     }
 
     /// Records a status and notifies, only while the worktree still exists.
@@ -1174,9 +1304,10 @@ impl Workspace {
         if let Some(mut child) = child {
             kill_tree(&mut child);
         }
-        let deps_child = self.running_deps_installs().remove(worktree_id);
-        if let Some((_, mut child)) = deps_child {
-            kill_tree(&mut child);
+        let deps_entry = self.running_deps_installs().remove(worktree_id);
+        if let Some(mut entry) = deps_entry {
+            kill_tree(&mut entry.child);
+            drop(entry.proxy);
             self.notify_deps_done();
         }
     }
@@ -1333,35 +1464,46 @@ fn watch_deps_install(
     timeout: Duration,
 ) {
     let deadline = Instant::now() + timeout;
-    let (ws, outcome) = loop {
+    let (ws, outcome, blocked_hosts, upstream_proxy_detected) = loop {
         let Some(ws) = ws.upgrade() else { return };
         let step = {
             let mut running = ws.running_deps_installs();
-            let Some((cur_gen, child)) = running.get_mut(&id) else {
+            let Some(entry) = running.get_mut(&id) else {
                 ws.notify_deps_done();
                 return;
             };
             // A newer install or recheck superseded this watcher: exit without touching state.
-            if *cur_gen != gen_id {
+            if entry.gen_id != gen_id {
                 ws.notify_deps_done();
                 return;
             }
-            let step = match child.try_wait() {
+            let step = match entry.child.try_wait() {
                 Ok(Some(status)) => Some((Outcome::Exited(status), false)),
                 Ok(None) if Instant::now() >= deadline => Some((Outcome::TimedOut, true)),
                 Ok(None) => None,
                 Err(_) => Some((Outcome::WaitFailed, true)),
             };
-            step.map(|(outcome, kill)| (outcome, kill, running.remove(&id).map(|(_, child)| child)))
+            step.map(|(outcome, kill)| (outcome, kill, running.remove(&id)))
         };
         match step {
-            Some((outcome, _kill, child)) => {
+            Some((outcome, _kill, entry)) => {
                 // Always kill the process group after exit so background processes spawned by
-                // install scripts cannot outlive the install.
-                if let Some(mut child) = child {
-                    kill_tree(&mut child);
-                }
-                break (ws, outcome);
+                // install scripts cannot outlive the install, then stop the per-install proxy.
+                let (blocked, upstream) = if let Some(mut entry) = entry {
+                    kill_tree(&mut entry.child);
+                    if let Some(proxy) = entry.proxy {
+                        proxy.stop();
+                        let b = proxy.blocked_hosts();
+                        let u = proxy.suspected_upstream_proxy();
+                        drop(proxy);
+                        (b, u)
+                    } else {
+                        (Vec::new(), false)
+                    }
+                } else {
+                    (Vec::new(), false)
+                };
+                break (ws, outcome, blocked, upstream);
             }
             None => {
                 drop(ws);
@@ -1374,6 +1516,13 @@ fn watch_deps_install(
         &format!("\n[tamma] deps install {outcome}\n"),
         false,
     );
+    if !outcome.ok() && upstream_proxy_detected {
+        let _ = append_log(
+            &ws.setup_log_path(&id),
+            "[tamma] direct upstream connections failed while an outbound proxy is configured on this computer; Tamma's install proxy does not chain through a company outbound proxy yet\n",
+            false,
+        );
+    }
     let updated = finalize_deps_install_record(
         &ws,
         &id,
@@ -1381,6 +1530,8 @@ fn watch_deps_install(
         &expected_plan_digest,
         mode_after_install,
         &outcome,
+        blocked_hosts,
+        upstream_proxy_detected,
     );
     if updated {
         ws.emit_deps_event(&id);
@@ -1421,6 +1572,7 @@ fn allocate_and_persist_deps_install_gen(
 /// Atomically transitions a worktree's `DepsRecord` out of `"installing"` ONLY if it still
 /// matches the exact `(gen_id, expected_plan_digest, "installing")` tuple that this watcher
 /// started for. Prevents a stale watcher from marking a newer install of the same plan as `Ready`.
+#[allow(clippy::too_many_arguments)]
 fn finalize_deps_install_record(
     ws: &Workspace,
     id: &str,
@@ -1428,6 +1580,8 @@ fn finalize_deps_install_record(
     expected_plan_digest: &str,
     mode_after_install: DepsMode,
     outcome: &Outcome,
+    blocked_hosts: Vec<BlockedInstallHost>,
+    upstream_proxy_detected: bool,
 ) -> bool {
     let mut updated = false;
     let _ = ws.mutate(|m| {
@@ -1456,6 +1610,8 @@ fn finalize_deps_install_record(
                 deps.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
                 deps.pending_reason = None;
                 deps.install_gen = None;
+                deps.blocked_hosts.clear();
+                deps.upstream_proxy_detected = false;
             } else {
                 // Inputs drifted during background install: never mark Ready!
                 deps.outcome = DepsOutcome::Pending;
@@ -1466,6 +1622,8 @@ fn finalize_deps_install_record(
             deps.outcome = DepsOutcome::Failed;
             deps.pending_reason = None;
             deps.install_gen = None;
+            deps.blocked_hosts = blocked_hosts.clone();
+            deps.upstream_proxy_detected = upstream_proxy_detected;
         }
         rec.updated_at = tamma_core::now_rfc3339();
         updated = true;
@@ -1613,6 +1771,8 @@ mod tests {
             same_digest,
             DepsMode::Installed,
             &ok_outcome,
+            Vec::new(),
+            false,
         ));
         let after_stale = ws
             .get(&rec.worktree_id)
@@ -1631,6 +1791,8 @@ mod tests {
             same_digest,
             DepsMode::Installed,
             &ok_outcome,
+            Vec::new(),
+            false,
         ));
         let after_current = ws
             .get(&rec.worktree_id)
