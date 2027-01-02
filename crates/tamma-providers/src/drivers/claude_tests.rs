@@ -4308,9 +4308,11 @@ fn project_mcp_and_plugin_settings_are_isolated_across_matrix_with_and_without_s
 
 #[test]
 fn agent_sdk_isolates_project_settings_and_strict_mcp_by_role() {
+    // Absolute on every OS; preparing a turn never opens it.
+    let bridge = std::env::temp_dir().join("claude-sdk-bridge.mjs");
     let (_tmp, mut ctx) = context(json!({
         "transport": "agent_sdk",
-        "bridge_command": "/opt/tamma/claude-sdk-bridge.mjs",
+        "bridge_command": bridge.to_string_lossy(),
     }));
     let repo = _tmp.path().join("repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
