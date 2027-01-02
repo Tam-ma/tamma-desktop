@@ -1026,7 +1026,7 @@ async fn verify_completion(
     let mut after = json!("0");
     let mut checkpoints = std::collections::BTreeSet::new();
     let mut gates = Vec::new();
-    let mut cards = Vec::new();
+    let mut cards: Vec<(Value, bool)> = Vec::new();
     let mut delivered = false;
     let mut replied = false;
     let mut billed = std::collections::BTreeSet::new();
@@ -1047,7 +1047,10 @@ async fn verify_completion(
                 gates.push(p["task_id"].clone());
             }
             if e["type"] == "LAWH.DECISION.PUBLISHED" {
-                cards.push(p["decisionId"].clone());
+                cards.push((
+                    p["decisionId"].clone(),
+                    p["subject"]["computer_only"] == true,
+                ));
             }
             if e["type"] == "CHECKPOINT.CAPTURE.SUCCEEDED" && p["projectId"] == project_id {
                 assert_eq!(p["state"], "sealed");
@@ -1080,10 +1083,69 @@ async fn verify_completion(
         billed.into_iter().collect::<Vec<_>>(),
         ["fixture", "fixture-reviewer"]
     );
-    #[cfg(not(windows))]
     if dial.is_some() {
-        assert_eq!(gates, expected_cards);
-        assert_eq!(cards, expected_cards);
+        let all_tasks = call(
+            &mut c,
+            "task.inbox",
+            json!({"workflow_id": id, "state": "all", "limit": 200}),
+        )
+        .await;
+        let tasks = all_tasks["tasks"].as_array().unwrap();
+        assert!(
+            tasks.len() < 200,
+            "unexpectedly many tasks: {}",
+            tasks.len()
+        );
+        let tasks_by_id: std::collections::HashMap<String, &Value> = tasks
+            .iter()
+            .filter_map(|t| Some((t["task_id"].as_str()?.to_owned(), t)))
+            .collect();
+        let mut computer_only_gates = std::collections::HashSet::new();
+        let mut regular_gates = Vec::new();
+        for task_id in &gates {
+            let tid = task_id.as_str().expect("TASK.GATE.OPENED task_id string");
+            let task = tasks_by_id
+                .get(tid)
+                .unwrap_or_else(|| panic!("task {tid} missing from task.inbox"));
+            if task["subject"]["computer_only"] == true {
+                assert_eq!(
+                    task["action_key"], "shell.run.local",
+                    "unexpected computer_only gate: {task}"
+                );
+                computer_only_gates.insert(tid.to_owned());
+            } else {
+                regular_gates.push(task_id.clone());
+            }
+        }
+        if daemon.sandbox_verified() {
+            assert!(
+                computer_only_gates.is_empty(),
+                "verified sandbox must not open computer_only check gates: {computer_only_gates:?}"
+            );
+        }
+        assert_eq!(regular_gates, expected_cards);
+        // `LAWH.DECISION.PUBLISHED` is Desktop's local decision-inbox projection event (not remote
+        // Lawh publication): every computer-only check card carries `subject.computer_only == true`
+        // for Desktop's local UI, and excluding only those leaves `expected_cards`.
+        let mut regular_cards = Vec::new();
+        for (decision_id, is_computer_only) in &cards {
+            let did = decision_id
+                .as_str()
+                .expect("LAWH.DECISION.PUBLISHED decisionId string");
+            if computer_only_gates.contains(did) {
+                assert!(
+                    *is_computer_only,
+                    "computer_only gate {did} published without subject.computer_only == true"
+                );
+            } else {
+                assert!(
+                    !*is_computer_only,
+                    "unexpected computer_only LAWH.DECISION.PUBLISHED card {did} not in gates"
+                );
+                regular_cards.push(decision_id.clone());
+            }
+        }
+        assert_eq!(regular_cards, expected_cards);
     }
     if revise {
         assert!(replied, "missing correlated final reply");
