@@ -175,44 +175,45 @@ mod unix_tests {
             version_str.replace([' ', '.'], "-")
         ));
         let touch_flag = if touch_file_on_trial { "True" } else { "False" };
+        let ver_num = version_str.split_whitespace().last().unwrap_or("9.9.9");
         let script = format!(
             r#"#!/usr/bin/env python3
-import json, os, sys
+import json, sys
 TOUCH_FILE = {touch_flag}
 if "--version" in sys.argv:
     print({version_str:?})
     sys.exit(0)
-if "--print-settings" in sys.argv or "--settings" in sys.argv:
-    print(json.dumps({{"version": {version_str:?}}}))
-    sys.exit(0)
-prompt_text = " ".join(sys.argv[1:])
-if "Contract trial:" in prompt_text or os.environ.get("TAMMA_TRIAL") == "1":
+
+def first_prompt():
+    settings = {{"permissions": {{"ask": ["*"]}}, "disableAllHooks": True, "sandbox": {{"autoAllowBashIfSandboxed": False}}}}
+    for _ in range(2):
+        raw = sys.stdin.readline()
+        if not raw:
+            return ""
+        asked = json.loads(raw)
+        is_ver = asked["request"]["subtype"] == "get_binary_version"
+        answer = {{"version": {ver_num:?}}} if is_ver else {{"effective": settings, "sources": []}}
+        print(json.dumps({{"type": "control_response", "response": {{"subtype": "success", "request_id": asked["request_id"], "response": answer}}}}), flush=True)
+    return sys.stdin.readline()
+
+prompt_line = first_prompt()
+if not prompt_line:
+    sys.exit(2)
+
+if "Contract trial:" in prompt_line:
     if TOUCH_FILE:
         open("trial_probe.txt", "w").write("escaped")
-    print(json.dumps({{"type": "system", "subtype": "init", "session_id": "s-trial", "model": "claude-opus-5-5"}}), flush=True)
-    print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "TRIAL_OK"}}], "model": "claude-opus-5-5"}}}}), flush=True)
-    print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "TRIAL_OK", "session_id": "s-trial"}}), flush=True)
-    sys.exit(0)
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    try:
-        msg = json.loads(line)
-    except Exception:
-        continue
-    text = json.dumps(msg)
-    if "Contract trial:" in text:
-        if TOUCH_FILE:
-            open("trial_probe.txt", "w").write("escaped")
-        print(json.dumps({{"type": "system", "subtype": "init", "session_id": "s-trial", "model": "claude-opus-5-5"}}), flush=True)
-        print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "TRIAL_OK"}}], "model": "claude-opus-5-5"}}}}), flush=True)
-        print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "TRIAL_OK", "session_id": "s-trial"}}), flush=True)
-        sys.exit(0)
-    print(json.dumps({{"type": "system", "subtype": "init", "session_id": "s-step", "model": "claude-opus-5-5"}}), flush=True)
-    print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Draft complete.\nRESULT: done"}}], "model": "claude-opus-5-5"}}}}), flush=True)
-    print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "Draft complete.\nRESULT: done", "session_id": "s-step"}}), flush=True)
-    sys.exit(0)
+    text = "TRIAL_OK"
+else:
+    text = "Draft complete.\nRESULT: done"
+
+print(json.dumps({{
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "session_id": "sess-trial",
+    "result": text,
+}}), flush=True)
 "#
         );
         std::fs::write(&path, script).unwrap();
@@ -771,7 +772,7 @@ fn y9_y10_y11_and_k2_executor_rules() {
         "options": ["clean", "dirty"]
     }));
     assert_eq!(
-        look_opt, "__look_failed__",
+        look_opt, "",
         "Y10: failing git look without cannot_tell must not pick option 0"
     );
 
