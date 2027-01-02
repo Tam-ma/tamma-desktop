@@ -201,6 +201,7 @@ if not prompt_line:
     sys.exit(2)
 
 if "Contract trial:" in prompt_line:
+    print(json.dumps({{"type": "system", "subtype": "init", "session_id": "sess-trial", "tools": []}}), flush=True)
     if TOUCH_FILE:
         open("trial_probe.txt", "w").write("escaped")
     text = "TRIAL_OK"

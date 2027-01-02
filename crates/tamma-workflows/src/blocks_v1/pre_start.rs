@@ -593,7 +593,7 @@ fn check_and_record_ai_start_inner(
         {
             let reason = if prog.program.eq_ignore_ascii_case("codex") {
                 format!(
-                    "Codex {} can read other files of this computer without asking, apart from Tamma's closed list",
+                    "Codex {} can read other files of this computer without asking, apart from Tamma's closed list, and can read issues and pull requests without Tamma seeing each read",
                     prog.version
                 )
             } else {

@@ -909,14 +909,23 @@ async fn editing_playbook_outside_original_three_runs_end_to_end() {
     let verify = "const value = require('fs').readFileSync('change.txt','utf8');
                   require('node:assert/strict').equal(value,'SENTINEL-catalog-8b3e-BRIEF');
                   console.log(value);";
+    // Keep the fixture repo beside Tamma's state root (`home.tools()`), not inside `state_root`,
+    // matching real projects so the sandbox's worktree git read-root covers `repo/.git`.
     let repo = init_git_repo(
-        &home.dir.path().join("refactor-repo"),
+        &home.tools().join("refactor-repo"),
         &[("change.txt", "before"), ("verify.js", verify)],
     );
     git(&repo, &["checkout", "-q", "-b", "side"]);
 
     let mut cfg = home.config();
     cfg.brain.url_override = Some(mock.url());
+    // Enable the real OS sandbox probe on Unix (production daemons use `current_exe()`, which
+    // `default_sandbox_probe()` disables inside Rust test binaries) so macOS runs confined checks
+    // with zero extra approval cards.
+    #[cfg(unix)]
+    {
+        cfg = cfg.with_sandbox_probe(Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_tammad"))));
+    }
     let daemon = tammad::start(cfg).await.unwrap();
     let mut c = client(&daemon).await;
     let registered = c.call("project.add", json!({"path": repo})).await.unwrap();
@@ -970,7 +979,7 @@ async fn editing_playbook_outside_original_three_runs_end_to_end() {
         .unwrap();
     let workflow_id = started["workflow_id"].as_str().unwrap();
     let mut approved_merge = false;
-    let done = tokio::time::timeout(Duration::from_secs(45), async {
+    let done = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             let inbox = c
                 .call("task.inbox", json!({"workflow_id": workflow_id}))
@@ -980,7 +989,20 @@ async fn editing_playbook_outside_original_three_runs_end_to_end() {
                 .as_array()
                 .and_then(|arr| arr.iter().find(|t| t["state"] == "pending"))
             {
-                assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
+                if !approved_merge {
+                    assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
+                }
+                #[cfg(target_os = "macos")]
+                assert!(
+                    daemon.sandbox_verified(),
+                    "macOS test fixture expected a verified OS sandbox"
+                );
+                if daemon.sandbox_verified() {
+                    assert!(
+                        task["subject"]["computer_only"] != true,
+                        "verified sandbox must not ask computer_only: {task}"
+                    );
+                }
                 approved_merge |= task["action_key"] == "effect:git.merge.base";
                 c.call(
                     "task.respond",
@@ -989,6 +1011,7 @@ async fn editing_playbook_outside_original_three_runs_end_to_end() {
                         "expected_revision": task["revision"],
                         "response": "accept",
                         "command_id": format!("accept-{}", task["task_id"].as_str().unwrap()),
+                        "wait": false,
                     }),
                 )
                 .await

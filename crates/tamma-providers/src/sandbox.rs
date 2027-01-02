@@ -338,6 +338,38 @@ impl CommandSandbox {
         Ok((policy, CheckNetwork { _network: network }))
     }
 
+    /// Same as [`Self::check_policy`], plus macOS FSEvents file watching (`file_watch`) when
+    /// local servers are enabled, so confined preview dev servers (Vite, Next.js, Node
+    /// `fs.watch`) can watch files inside the run folder without granting FSEvents to ordinary
+    /// project checks or agent shell turns.
+    #[cfg(unix)]
+    pub fn preview_policy(
+        &self,
+        run_root: &Path,
+        scratch: &Path,
+        local_servers: bool,
+    ) -> Result<(Policy, CheckNetwork), Unavailable> {
+        let TurnLocalServers {
+            local_servers,
+            network,
+            ..
+        } = self.turn_local_servers(local_servers);
+        let (builder, _) = self
+            .policy_builder(run_root, scratch)
+            .map_err(|_| Unavailable::PolicyInvalid)?;
+        let builder = match local_servers {
+            LocalServers::Off => builder,
+            LocalServers::HostLoopback => builder
+                .local_servers()
+                .file_watch()
+                .tamma_ports(tamma_core::tamma_ports::registered_tamma_ports()),
+            #[cfg(target_os = "linux")]
+            LocalServers::RunNetwork(id) => builder.run_network(id),
+        };
+        let policy = builder.build().map_err(|_| Unavailable::PolicyInvalid)?;
+        Ok((policy, CheckNetwork { _network: network }))
+    }
+
     /// One of Tamma's own runs of a confirmed project check (`npm run test`, `cargo test`),
     /// confined as the agent's own shell commands are (TAM-110): [`Self::check_policy`] and the
     /// environment a turn's shell command gets ([`confined_env`]), never the daemon's own

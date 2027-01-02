@@ -788,6 +788,10 @@ fn a_coding_step_keeps_the_measured_test_report_and_counts_only_new_tests_in_an_
                 report: None,
             }
         }
+
+        fn is_confined(&self) -> bool {
+            true
+        }
     }
     let existing = "#[test]\nfn invoices() { assert!(true); }\n";
     let updated = format!("{existing}#[test]\nfn euro_cents() {{ cents(); }}\n");
@@ -940,6 +944,10 @@ fn a_pre_upgrade_run_that_red_measures_again_records_the_current_hash() {
                 full_output: None,
                 report: None,
             }
+        }
+
+        fn is_confined(&self) -> bool {
+            true
         }
     }
     let (mut h, repo) = Harness::new().with_git();

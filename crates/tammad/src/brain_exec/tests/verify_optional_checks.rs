@@ -100,7 +100,8 @@ async fn verify_in(
         required_checks: checks.iter().map(|s| (*s).to_owned()).collect(),
         checks: vec![],
     };
-    #[cfg(windows)]
+    // Explicit test-fixture opt-in for unsandboxed `world()` runners (Linux CI without user
+    // namespaces, Windows, or sandbox-less test worlds).
     let _approver = {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_bg = stop.clone();
@@ -116,7 +117,16 @@ async fn verify_in(
                 {
                     if let Some(tasks) = inbox["tasks"].as_array() {
                         for t in tasks {
-                            if t["subject"]["computer_only"] == true {
+                            if t["subject"]["computer_only"] == true
+                                && matches!(
+                                    t["action_key"].as_str(),
+                                    Some(
+                                        "test.run"
+                                            | "test.run.unsandboxed_modified"
+                                            | "shell.run.local"
+                                    )
+                                )
+                            {
                                 if let (Some(tid), Some(rev)) =
                                     (t["task_id"].as_str(), t["revision"].as_i64())
                                 {
@@ -385,4 +395,124 @@ async fn a_project_check_the_closing_gate_turned_away_says_tamma_is_stopping() {
     );
     assert!(!verified);
     assert!(!wt.path().join("check-ran").exists());
+}
+
+/// Regression: when a cloud `brain_exec::verify_gate` step is waiting on an unanswered
+/// computer-only inline card with NO load gate configured, daemon shutdown (`close_load_gate`)
+/// must unblock the waiting blocking thread promptly and return `STOPPING` without running
+/// the check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_with_unanswered_inline_check_card_ends_brain_exec_promptly() {
+    let w = world().await;
+    // Deliberately no `set_load_gate` and no auto-approver: the card stays open until shutdown.
+    let base = w.executor("acme/gridcalc#10");
+    let mut row = base.workflow.clone().unwrap();
+    let touch = ["touch", "check-ran"];
+    for (key, value) in node_checks(&touch).as_object().unwrap() {
+        row.params[key] = value.clone();
+    }
+    let wid = row.workflow_id.clone();
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = std::fs::canonicalize(tmp.path()).unwrap();
+    std::fs::write(
+        wt.join("package.json"),
+        r#"{"scripts":{"test":"node t.js","lint":"eslint ."}}"#,
+    )
+    .unwrap();
+    let exec = Arc::new(DaemonExecutor::new(
+        Some(w.hub.clone()),
+        Some(wt.clone()),
+        Arc::downgrade(&w.wf),
+        Some(row),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    ));
+    exec.worktree.set(wt.clone()).unwrap();
+
+    let exec_bg = exec.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        let directive = StepDirective {
+            step_id: "verify".into(),
+            step_seq: 4,
+            stage_id: "verify".into(),
+            pack_version: "tamma-elsa@1.0.0".into(),
+            workflow_version: "desktop-issue-cycle@5".into(),
+            role: Role::Tester,
+            recommended_tier: ModelTier::Balanced,
+            compiled_brief: String::new(),
+            acceptance_checks: vec![],
+            exact_calls: vec![],
+            max_retries: 1,
+            directive_hash: "0".repeat(64),
+            expires_at_ms: 0,
+            watermark_id: String::new(),
+            review_vote: None,
+            output_schema: None,
+            labels: Vec::new(),
+            step_kind: None,
+            narration: None,
+            timeout_ms: None,
+            poll_interval_ms: None,
+            retry_policy: None,
+            approval_policy: None,
+            reads_stages: Vec::new(),
+            output: None,
+            hash: None,
+            for_each: None,
+            brief_fill: None,
+            after_calls: None,
+            seats: Vec::new(),
+            pass: None,
+            count_targets: None,
+            prompt: None,
+        };
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-verify-shutdown",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        let call = ExactCall::VerifyGate {
+            gate_id: "verify".into(),
+            required_checks: vec!["test".into()],
+            checks: vec![],
+        };
+        exec_bg.execute(&ctx, &call)
+    });
+
+    // Wait until brain_exec opens its computer-only inline card.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "brain_exec never opened a computer_only inline card"
+        );
+        let inbox =
+            w.wf.task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+                .unwrap();
+        if inbox["tasks"]
+            .as_array()
+            .is_some_and(|t| t.iter().any(|c| c["subject"]["computer_only"] == true))
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    // Trigger shutdown (what `daemon.shutdown()` calls) while the card is unanswered.
+    w.wf.close_load_gate();
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), handle)
+        .await
+        .expect("brain_exec waiting on unanswered inline card must end promptly on shutdown")
+        .unwrap();
+    assert_eq!(
+        (outcome.status, outcome.note.as_deref()),
+        (CallStatus::Failed, Some(tamma_brain_client::STOPPING)),
+        "expected STOPPING on shutdown with unanswered card, got {outcome:?}"
+    );
+    assert!(
+        !wt.join("check-ran").exists(),
+        "unapproved check must never run on shutdown"
+    );
 }

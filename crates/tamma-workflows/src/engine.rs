@@ -4415,7 +4415,7 @@ impl Workflows {
             // caller observes the outcome of its own command, not a mid-drive snapshot.
             let deadline = std::time::Instant::now() + DRIVE_WAIT;
             let mut driving = lock(&self.driving);
-            while driving.contains_key(workflow_id) {
+            while driving.contains_key(workflow_id) && self.unless_shutting_down().is_ok() {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
                     break;
@@ -10188,6 +10188,51 @@ impl Workflows {
         .map(CloudAnswer::allows)
     }
 
+    /// Like [`Self::authorize_cloud_action_described`], preserving [`CloudAnswer::NotAsked`]
+    /// so callers can distinguish daemon shutdown or cancellation from a person declining.
+    pub fn authorize_cloud_action_described_answer(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        action: &str,
+        level: u8,
+        title: &str,
+        card: CardSummary<'_>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<CloudAnswer> {
+        self.authorize_cloud_action_inner(
+            workflow,
+            action,
+            Some(level),
+            title,
+            Some(card),
+            false,
+            false,
+            cancelled,
+        )
+    }
+
+    /// Like [`Self::authorize_cloud_action_by_policy_described`], preserving
+    /// [`CloudAnswer::NotAsked`] so callers can distinguish shutdown/cancel from decline.
+    pub fn authorize_cloud_action_by_policy_described_answer(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        action: &str,
+        title: &str,
+        card: CardSummary<'_>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<CloudAnswer> {
+        self.authorize_cloud_action_inner(
+            workflow,
+            action,
+            None,
+            title,
+            Some(card),
+            false,
+            false,
+            cancelled,
+        )
+    }
+
     /// Asks the person **on this computer only** (`ALWAYS_HUMAN`, `computer_only = true`):
     /// never auto-approved by any automation level, rule, Orchestrator, or paired phone.
     pub fn authorize_cloud_action_computer_only(
@@ -10198,6 +10243,20 @@ impl Workflows {
         card: CardSummary<'_>,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
+        self.authorize_cloud_action_computer_only_answer(workflow, action, title, card, cancelled)
+            .map(CloudAnswer::allows)
+    }
+
+    /// Three-way variant of [`Self::authorize_cloud_action_computer_only`], preserving
+    /// [`CloudAnswer::NotAsked`] when interrupted by shutdown or cancellation.
+    pub fn authorize_cloud_action_computer_only_answer(
+        &self,
+        workflow: Option<&WorkflowRow>,
+        action: &str,
+        title: &str,
+        card: CardSummary<'_>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<CloudAnswer> {
         self.authorize_cloud_action_inner(
             workflow,
             action,
@@ -10208,23 +10267,24 @@ impl Workflows {
             true,
             cancelled,
         )
-        .map(CloudAnswer::allows)
     }
 
-    /// On Windows hosts where `ports.runner` is not confined inside an OS sandbox, asks the
-    /// person on this computer only before running each project check command.
-    pub(crate) fn authorize_windows_check(
+    /// Whenever `ports.runner` is not confined inside an OS sandbox (on any OS: Windows, Linux
+    /// without working user namespaces, or a failed sandbox self-test), asks the person on this
+    /// computer only before running each project check command.
+    pub(crate) fn authorize_unconfined_check(
         &self,
         workflow: Option<&WorkflowRow>,
         argv: &[String],
         cancelled: impl Fn() -> bool,
-    ) -> bool {
-        if !cfg!(windows) || self.cfg.ports.runner.is_confined() {
-            return true;
+    ) -> CheckAuth {
+        if self.cfg.ports.runner.is_confined() {
+            return CheckAuth::Allowed;
         }
         let cmd = argv.join(" ");
-        let msg =
-            format!("This check is not locked to the project copy on Windows. Command: {cmd}");
+        let msg = format!(
+            "This check is not locked to the project copy on this computer. Command: {cmd}"
+        );
         let card = CardSummary {
             shared: &msg,
             local: &msg,
@@ -10233,14 +10293,29 @@ impl Workflows {
             command_local: Some(&cmd),
             command_local_truncated: 0,
         };
-        self.authorize_cloud_action_computer_only(
+        match self.authorize_cloud_action_inner(
             workflow,
             "shell.run.local",
-            "Run this project check on Windows?",
-            card,
+            Some(crate::governance::ALWAYS_HUMAN),
+            "Run this project check without the sandbox lock?",
+            Some(card),
+            true,
+            true,
             cancelled,
-        )
-        .unwrap_or(false)
+        ) {
+            Ok(CloudAnswer::Allowed) => CheckAuth::Allowed,
+            Ok(CloudAnswer::Refused) => CheckAuth::Declined,
+            Ok(CloudAnswer::NotAsked) => CheckAuth::NotAsked,
+            Err(_) => {
+                if self.unless_shutting_down().is_err()
+                    || workflow.is_some_and(|w| self.is_workflow_cancelled(&w.workflow_id))
+                {
+                    CheckAuth::NotAsked
+                } else {
+                    CheckAuth::Declined
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10266,6 +10341,9 @@ impl Workflows {
                 Decision::Human | Decision::Denied => CloudAnswer::Refused,
             })
         };
+        if cancelled() || self.unless_shutting_down().is_err() {
+            return Ok(CloudAnswer::NotAsked);
+        }
         let Some(wf) = workflow else {
             if force_human || computer_only {
                 return Ok(CloudAnswer::Refused);
@@ -10278,26 +10356,47 @@ impl Workflows {
             }
             return self.read(by_the_rules);
         }
-        if cancelled()
-            || !self.read(|c| {
+        if !self.read(|c| {
                 let current = load_workflow(c, &wf.workflow_id)?;
-                Ok(current.status == "running" && current.generation == wf.generation)
+                if current.generation != wf.generation {
+                    return Ok(false);
+                }
+                if current.status == "running" {
+                    return Ok(true);
+                }
+                if current.status == "waiting" {
+                    // A coding/debug child asks through its parent workflow, which sits in
+                    // `waiting` while the child devrun is active.
+                    let active_child: Option<i64> = c
+                        .query_row(
+                            "SELECT 1 FROM dev_runs WHERE work_workflow_id = ?1 AND status = 'active' LIMIT 1",
+                            rusqlite::params![wf.workflow_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    return Ok(active_child.is_some());
+                }
+                Ok(false)
             })?
         {
             return Ok(CloudAnswer::NotAsked);
         }
         // Locally generated per invocation: an approval cannot authorize a second child or step.
+        // Always tag `inline_wait` + `daemon_start_id` (even when `summary` is None) so startup
+        // recovery retires stale cards from earlier daemon starts without touching live ones.
         let stage_id = new_id();
-        let subject = summary.map(|card| {
-            let mut obj = json!({
-                "kind": "action",
-                "id": stage_id,
-                "action_key": action,
-                crate::tasks::LOCAL_SUMMARY: card.local,
-            });
-            if computer_only {
-                obj["computer_only"] = json!(true);
-            }
+        let mut obj = json!({
+            "kind": "action",
+            "id": stage_id,
+            "action_key": action,
+            "inline_wait": true,
+            "daemon_start_id": self.instance_id,
+        });
+        if computer_only {
+            obj["computer_only"] = json!(true);
+        }
+        if let Some(card) = summary {
+            obj[crate::tasks::LOCAL_SUMMARY] = json!(card.local);
             if let Some(cmd) = card.command_shared.filter(|s| !s.is_empty()) {
                 obj["command"] = json!(cmd);
             }
@@ -10310,8 +10409,8 @@ impl Workflows {
             if card.command_local_truncated > 0 {
                 obj[crate::tasks::LOCAL_COMMAND_TRUNCATED] = json!(card.command_local_truncated);
             }
-            obj
-        });
+        }
+        let subject = Some(obj);
         let gate = self.action_gate_inner(
             wf,
             &stage_id,
@@ -10325,32 +10424,54 @@ impl Workflows {
         )?;
         match gate {
             None => Ok(CloudAnswer::Allowed),
-            Some(Step::Waiting { bookmark_id, .. }) => loop {
-                if cancelled() {
-                    return Ok(CloudAnswer::NotAsked);
-                }
-                let bookmark = self.read(|c| get_bookmark(c, &bookmark_id))?;
-                match bookmark {
-                    Some(b) if b.is_open() => {
-                        std::thread::sleep(std::time::Duration::from_millis(50))
-                    }
-                    Some(b) => {
-                        let answer = b.response.as_ref().and_then(|r| r["decision"].as_str());
-                        return Ok(match answer {
-                            // Closed without an answer (the run ended under it).
-                            None => CloudAnswer::NotAsked,
-                            Some("accept")
-                                if self
-                                    .read(|c| Ok(decide(c)?.decision != Decision::Denied))? =>
-                            {
-                                CloudAnswer::Allowed
+            Some(Step::Waiting { bookmark_id, .. }) => {
+                loop {
+                    // Always read the card before checking shutdown or cancel, so an approval
+                    // that arrived right before shutdown is honored instead of thrown away.
+                    let bookmark = self.read(|c| get_bookmark(c, &bookmark_id))?;
+                    match bookmark {
+                        Some(b) if b.is_open() => {
+                            if self.unless_shutting_down().is_err() {
+                                return Ok(CloudAnswer::NotAsked);
                             }
-                            Some(_) => CloudAnswer::Refused,
-                        });
+                            if cancelled() || self.is_workflow_cancelled(&wf.workflow_id) {
+                                // Retire the open card immediately so a cancelled child or run
+                                // never leaves a live approval card on its parent workflow.
+                                let now = self.now();
+                                let _ = self.tx(|tx| {
+                                    crate::tasks::consume_bookmark(
+                                        tx,
+                                        &bookmark_id,
+                                        "superseded",
+                                        &json!({"decision": "superseded"}),
+                                        &now,
+                                    )?;
+                                    crate::tasks::cancel_task_for_bookmark(tx, &bookmark_id, &now)
+                                });
+                                return Ok(CloudAnswer::NotAsked);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        Some(b) => {
+                            let answer = b.response.as_ref().and_then(|r| r["decision"].as_str());
+                            return Ok(match answer {
+                                // Closed without an answer or superseded by cancel/recovery:
+                                // never treat as the person's refusal.
+                                None | Some("superseded") => CloudAnswer::NotAsked,
+                                Some("accept")
+                                    if self.read(|c| {
+                                        Ok(decide(c)?.decision != Decision::Denied)
+                                    })? =>
+                                {
+                                    CloudAnswer::Allowed
+                                }
+                                Some(_) => CloudAnswer::Refused,
+                            });
+                        }
+                        None => return Ok(CloudAnswer::NotAsked),
                     }
-                    None => return Ok(CloudAnswer::NotAsked),
                 }
-            },
+            }
             Some(_) => Ok(CloudAnswer::Refused),
         }
     }
@@ -12928,7 +13049,7 @@ impl Workflows {
                          attempt: u32,
                          checks: Option<String>,
                          open_review: Option<Value>|
-         -> Result<Value> {
+         -> Result<Option<Value>> {
             use crate::inputs::InputKind;
             let (diagnosis, diagnosis_id) = match diagnosis {
                 Some((d, id)) => (Some(d), Some(id)),
@@ -13038,10 +13159,10 @@ impl Workflows {
                 })?;
             // A stop reply: nothing to verify, the person is asked first.
             if let Some(question) = &report.needs_person {
-                return Ok(with_models(
+                return Ok(Some(with_models(
                     json!({"needs_person": question, "provider": report.provider, "provider_instance_id": report.provider_instance_id}),
                     &report.models,
-                ));
+                )));
             }
             if let Some(bad) = report
                 .changed_files
@@ -13088,12 +13209,19 @@ impl Workflows {
             self.ensure_deps_ready_for_exec(&worktree_id)?;
             let outcome = match argv.as_deref() {
                 Some(cmd) => {
-                    if !self.authorize_windows_check(Some(wf), cmd, || false) {
-                        return Err(WorkflowError::coded(
-                            tamma_core::ErrorCode::Conflict,
-                            "IMPLEMENT.CHECK.DECLINED",
-                            "Project check was not approved on this computer.",
-                        ));
+                    match self.authorize_unconfined_check(Some(wf), cmd, || false) {
+                        CheckAuth::Allowed => {}
+                        CheckAuth::NotAsked => {
+                            self.unless_shutting_down()?;
+                            return Ok(None);
+                        }
+                        CheckAuth::Declined => {
+                            return Err(WorkflowError::coded(
+                                tamma_core::ErrorCode::Conflict,
+                                "IMPLEMENT.CHECK.DECLINED",
+                                "Project check was not approved on this computer.",
+                            ));
+                        }
                     }
                     self.cfg
                         .ports
@@ -13113,12 +13241,19 @@ impl Workflows {
                     Some(cmd) => {
                         // Re-check deps immediately before lint in case tests mutated inputs.
                         self.ensure_deps_ready_for_exec(&worktree_id)?;
-                        if !self.authorize_windows_check(Some(wf), cmd, || false) {
-                            return Err(WorkflowError::coded(
-                                tamma_core::ErrorCode::Conflict,
-                                "IMPLEMENT.CHECK.DECLINED",
-                                "Project check was not approved on this computer.",
-                            ));
+                        match self.authorize_unconfined_check(Some(wf), cmd, || false) {
+                            CheckAuth::Allowed => {}
+                            CheckAuth::NotAsked => {
+                                self.unless_shutting_down()?;
+                                return Ok(None);
+                            }
+                            CheckAuth::Declined => {
+                                return Err(WorkflowError::coded(
+                                    tamma_core::ErrorCode::Conflict,
+                                    "IMPLEMENT.CHECK.DECLINED",
+                                    "Project check was not approved on this computer.",
+                                ));
+                            }
                         }
                         Some(
                             self.cfg
@@ -13176,10 +13311,10 @@ impl Workflows {
                 .as_ref()
                 .filter(|r| !r.passed())
                 .map_or(&outcome.output_tail, |r| &r.output_tail);
-            Ok(with_models(
+            Ok(Some(with_models(
                 json!({"failed_check": if lint_failed { "lint" } else { "test" }, "derived": report.derived, "provider": report.provider, "provider_instance_id": report.provider_instance_id, "lint": lint_result, "test": outcome, "changed_files": report.changed_files, "summary": report.summary, "passed": passed, "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": output_tail}),
                 &report.models,
-            ))
+            )))
         };
         // A code task (or a bug whose cause is unknown) is handed to a test-first coding run
         // (or a debug run) when one can run here; the stage waits for it, then seals as below.
@@ -13204,7 +13339,9 @@ impl Workflows {
         } else {
             // 2. Red: failing tests first.
             if remediation.is_none() && state.get("red").is_none() {
-                let red = implement(ImplementPhase::Red, None, 0, None, None)?;
+                let Some(red) = implement(ImplementPhase::Red, None, 0, None, None)? else {
+                    return Ok(Step::Stale);
+                };
                 if let Some(step) = self.implement_asks(wf, stage_id, &mut state, &red)? {
                     return Ok(step);
                 }
@@ -13213,7 +13350,9 @@ impl Workflows {
             }
             // 3. Green.
             if remediation.is_none() && state.get("green").is_none() {
-                let green = implement(ImplementPhase::Green, None, 0, None, None)?;
+                let Some(green) = implement(ImplementPhase::Green, None, 0, None, None)? else {
+                    return Ok(Step::Stale);
+                };
                 if let Some(step) = self.implement_asks(wf, stage_id, &mut state, &green)? {
                     return Ok(step);
                 }
@@ -13232,13 +13371,16 @@ impl Workflows {
                     .as_str()
                     .unwrap_or("review:pending")
                     .to_owned();
-                let fix = implement(
+                let Some(fix) = implement(
                     ImplementPhase::Fix,
                     Some((feedback.clone(), review_id)),
                     0,
                     implement_checks(&state),
                     None,
-                )?;
+                )?
+                else {
+                    return Ok(Step::Stale);
+                };
                 if fix["needs_person"].is_string() {
                     // The review stays pending: the fix round runs again after the answer.
                     state["pending_review"] = feedback;
@@ -13338,13 +13480,16 @@ impl Workflows {
                 let open_review = Some(state["previous_review"].clone())
                     .filter(|r| r["issues"].as_array().is_some_and(|i| !i.is_empty()))
                     .filter(|_| review_round > 0);
-                let fix = implement(
+                let Some(fix) = implement(
                     ImplementPhase::Fix,
                     Some((diagnosis, diagnosis_id.clone())),
                     attempt + 1,
                     implement_checks(&state),
                     open_review,
-                )?;
+                )?
+                else {
+                    return Ok(Step::Stale);
+                };
                 if let Some(step) = self.implement_asks(wf, stage_id, &mut state, &fix)? {
                     return Ok(step);
                 }
@@ -17223,6 +17368,18 @@ pub enum CloudAnswer {
     Refused,
     /// Nobody refused: the run is not the current one or not running, or its question closed
     /// without an answer.
+    NotAsked,
+}
+
+/// Three-way result of [`Workflows::authorize_unconfined_check`], keeping shutdown/cancel
+/// distinct from a person declining the check so interrupted runs resume cleanly on restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckAuth {
+    /// Confined runner, or the person on this computer approved the unconfined check.
+    Allowed,
+    /// The person declined, nobody is present, or policy denied the check.
+    Declined,
+    /// Interrupted by daemon shutdown or workflow/run cancellation before a decline arrived.
     NotAsked,
 }
 

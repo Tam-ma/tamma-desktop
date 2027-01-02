@@ -214,6 +214,27 @@ impl Cmd {
         Ok((child, recorded))
     }
 
+    /// Like [`Self::spawn_retrying_long_lived`], checking `cancelled()` before every spawn
+    /// attempt (including retries on `ExecutableFileBusy`) and returning `Ok(None)` if cancelled
+    /// before starting.
+    pub fn spawn_retrying_long_lived_unless(
+        &mut self,
+        kind: crate::long_lived::LongLived,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Option<(Child, crate::long_lived::Recorded)>> {
+        if cancelled() {
+            return Ok(None);
+        }
+        self.record();
+        let Some(child) =
+            crate::spawn_retry::SpawnRetry::spawn_retrying_unless(&mut self.inner, cancelled)?
+        else {
+            return Ok(None);
+        };
+        let recorded = crate::long_lived::started(kind, child.id(), self.leads_group);
+        Ok(Some((child, recorded)))
+    }
+
     /// Records the act, then [`crate::spawn_retry::SpawnRetry::output_retrying`].
     pub fn output_retrying(&mut self) -> io::Result<Output> {
         self.record();

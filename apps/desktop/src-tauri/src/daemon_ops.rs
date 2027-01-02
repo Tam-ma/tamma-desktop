@@ -4519,7 +4519,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("response".into(), json!(resp));
             put(&mut m, "feedback", fb);
             put(&mut m, "reason", rs);
-            put(&mut m, "wait", *wait);
+            // Desktop answers cards without waiting for the resumed workflow drive to settle, so
+            // a follow-up inline approval card cannot block the UI's `task_respond` call; the UI
+            // tracks run progress from daemon events.
+            m.insert("wait".into(), json!(wait.unwrap_or(false)));
             if let Some(c) = choice {
                 let c = c.trim();
                 let numbered = c.strip_prefix("option_").is_some_and(|n| {
@@ -7649,7 +7652,21 @@ mod tests {
         assert_eq!(p["task_id"], "task-123");
         assert_eq!(p["expected_revision"], 1);
         assert_eq!(p["response"], "accept");
+        assert_eq!(p["wait"], false);
         assert!(p["command_id"].as_str().is_some_and(|s| !s.is_empty()));
+
+        let (_, p_wait) = plan(
+            &op(json!({
+                "op": "task_respond",
+                "task_id": "task-123",
+                "expected_revision": 1,
+                "response": "accept",
+                "wait": true
+            }))
+            .unwrap(),
+        )
+        .expect("task_respond explicit wait=true valid");
+        assert_eq!(p_wait["wait"], true);
 
         // "Try again" answers the no-independent-reviewer question.
         assert!(plan(

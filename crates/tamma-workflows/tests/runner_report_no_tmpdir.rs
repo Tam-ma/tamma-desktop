@@ -39,6 +39,10 @@ impl CommandRunner for ObservingRunner {
             report: None,
         }
     }
+
+    fn is_confined(&self) -> bool {
+        true
+    }
 }
 
 #[test]

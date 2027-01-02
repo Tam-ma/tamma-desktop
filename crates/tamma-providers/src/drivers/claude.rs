@@ -682,6 +682,7 @@ fn claude_inventory(v: &Value) -> crate::driver::SessionInventory {
         skills: names("skills"),
         slash_commands: names("slash_commands"),
         agents: names("agents"),
+        tools_reported: v.get("tools").and_then(Value::as_array).is_some(),
         tools: v.get("tools").and_then(Value::as_array).map_or(0, Vec::len),
         tool_names: names("tools"),
         mcp_tools: mcp_tool_counts(v.get("tools")),

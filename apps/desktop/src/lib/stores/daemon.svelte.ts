@@ -1679,6 +1679,7 @@ export class DaemonStore {
       (subjectKind === "not_done" && subject["accept_as_is"] === true) || existing?.notDoneAcceptAsIs === true;
     const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : sOrNull(subject["document_id"]);
     const isEscalated = taskKind === "escalation" || sOrNull(subject["escalated_from"]) !== null || existing?.escalated === true;
+    const isComputerOnly = subject["computer_only"] === true || existing?.computerOnly === true;
     const revision = Math.max(1, Math.trunc(n(o["revision"], existing?.taskRevision ?? 1)));
     const questions = taskKind === "clarification" ? clarificationQuestions(subject) : [];
     const helpOptions =
@@ -1704,7 +1705,7 @@ export class DaemonStore {
       notDone && Array.isArray(o["options"])
         ? decisionOptions(o["options"])
         : existing?.options.length
-        ? existing.options
+        ? (isComputerOnly ? existing.options.filter((opt) => opt.id !== "escalate") : existing.options)
         : helpOptions
           ? helpOptions
         : taskKind === "reviewer"
@@ -1738,7 +1739,7 @@ export class DaemonStore {
                 : []),
               { id: "request_revision", label: "Request revision", votes: 0, recommended: taskKind === "escalation" },
               { id: "reject", label: "Reject", votes: 0, recommended: false },
-              ...(isEscalated ? [] : [{ id: "escalate", label: "Escalate", votes: 0, recommended: false }]),
+              ...(isEscalated || isComputerOnly ? [] : [{ id: "escalate", label: "Escalate", votes: 0, recommended: false }]),
             ];
     // The inbox always names a waiting test command card's commands (`[]` when none were found);
     // a task without the field (an answer's reply) keeps the ones already loaded.
@@ -1824,6 +1825,7 @@ export class DaemonStore {
       ...(subject["kind"] === "not_done" ? { notDoneOpen: readNotDoneOpenWork(subject) } : {}),
       taskRevision: revision,
       ...(isEscalated ? { escalated: true } : {}),
+      ...(isComputerOnly ? { computerOnly: true } : {}),
       ...(taskKind === "escalation" ? { escalation: readEscalation(rawTitle, subject, o["reason"], existing?.escalation) } : {}),
       ...(sOrNull(o["workflow_id"]) ? { workflowId: s(o["workflow_id"]) } : existing?.workflowId ? { workflowId: existing.workflowId } : {}),
       ...(docId ? { documentId: docId } : existing?.documentId ? { documentId: existing.documentId } : {}),
@@ -2054,6 +2056,9 @@ export class DaemonStore {
     }
     if (!current || current.taskRevision === undefined) {
       return { state: "denied", code: "TASK.NOT_FOUND", reason: i18n.t("decision.notFound") };
+    }
+    if (response === "escalate" && current.computerOnly) {
+      return { state: "denied", code: "TASK.INVALID_OPTION", reason: i18n.t("decision.notRecorded", { state: "denied" }) };
     }
     const note = opts.notes?.trim() ? opts.notes.trim() : undefined;
     try {

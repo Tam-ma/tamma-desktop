@@ -343,6 +343,11 @@ prompt_line = sys.stdin.readline()
 if not prompt_line:
     sys.exit(2)
 
+if "Contract trial:" in prompt_line:
+    print(json.dumps({{"type": "system", "subtype": "init", "session_id": "sess-10i4b-trial", "tools": []}}), flush=True)
+    print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "session_id": "sess-10i4b-trial", "result": "TRIAL_OK"}}), flush=True)
+    sys.exit(0)
+
 if "DRAFT_STEP" in prompt_line:
     for req_id, tool_name, inp in [
         ("req-git-1", "Bash", {{"command": "git diff"}}),

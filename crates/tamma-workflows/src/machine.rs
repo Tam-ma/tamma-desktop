@@ -1426,15 +1426,25 @@ impl Workflows {
     /// Turns the load gate on with `source`. Its limits are those of the check among the flows
     /// the host provided, looked up for each step. `load.read` reads from the same source.
     pub fn set_load_gate(&self, source: Arc<dyn LoadSource>) {
-        *crate::service::lock(&self.load_gate) = Some(Arc::new(LoadGate::new(source)));
+        let gate = Arc::new(LoadGate::new(source));
+        if self
+            .shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            crate::service::lock(&gate.state).closed = true;
+        }
+        *crate::service::lock(&self.load_gate) = Some(gate);
     }
 
     /// Shutting down (the gate is closed): a step whose check could not run is left for the
     /// restart ([`shutting_down`]), never recorded as failed or skipped. `Ok` otherwise.
-    pub(crate) fn unless_shutting_down(&self) -> Result<()> {
-        let closed = crate::service::lock(&self.load_gate)
-            .as_ref()
-            .is_some_and(|gate| crate::service::lock(&gate.state).closed);
+    pub fn unless_shutting_down(&self) -> Result<()> {
+        let closed = self
+            .shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
+            || crate::service::lock(&self.load_gate)
+                .as_ref()
+                .is_some_and(|gate| crate::service::lock(&gate.state).closed);
         if closed {
             Err(shutting_down())
         } else {
@@ -1444,10 +1454,13 @@ impl Workflows {
 
     /// Shutting down: every step queued at the gate leaves the queue now, and none is let in.
     pub fn close_load_gate(&self) {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(gate) = crate::service::lock(&self.load_gate).clone() {
             crate::service::lock(&gate.state).closed = true;
             gate.wake();
         }
+        self.drive_done.notify_all();
     }
 
     /// Makes the gate's waiting steps look again now (a run was cancelled, the clock moved).

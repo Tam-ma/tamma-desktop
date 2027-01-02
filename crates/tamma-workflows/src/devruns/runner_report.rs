@@ -657,6 +657,15 @@ pub fn run_with_report_cancellable(
     timeout: Duration,
     cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> CommandOutcome {
+    if cancelled() {
+        return CommandOutcome {
+            exit_code: None,
+            timed_out: false,
+            output_tail: "cancelled".into(),
+            full_output: None,
+            report: None,
+        };
+    }
     // Check whether this command even uses a temp report folder before touching `TMPDIR`.
     // Commands that fall back to heuristics (e.g. `npm run test` wrapping `node --test`) or read
     // stdout/existing report directories (`cargo test`, `go test`, `mvn`, `gradle`) need no temp
@@ -687,6 +696,9 @@ pub fn run_with_report_cancellable(
     }
     let report = read(&plan, &mut outcome, root, &before);
     if report.is_none() && plan.injected && rejected_a_flag(&plan, &outcome) {
+        if cancelled() {
+            return outcome;
+        }
         tracing::info!(
             runner = plan.runner.as_str(),
             "the test runner rejected its reporter's flags; running the command as given"

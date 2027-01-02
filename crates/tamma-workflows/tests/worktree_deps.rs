@@ -620,6 +620,10 @@ fn devrun_propagates_deps_pending_instead_of_swallowing_into_failed_test() {
                 report: None,
             }
         }
+
+        fn is_confined(&self) -> bool {
+            true
+        }
     }
 
     let (mut h, repo) = common::Harness::new().with_git();

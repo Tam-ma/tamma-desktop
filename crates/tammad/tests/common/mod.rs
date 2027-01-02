@@ -144,8 +144,144 @@ impl Home {
         config
     }
 
+    /// Test-only switch (`TAMMA_TEST_SIMULATE_NO_SANDBOX=1`) that reports the OS sandbox as
+    /// unavailable on Unix (including macOS) so unsandboxed Linux/Windows paths can be exercised
+    /// locally. Never set in production.
+    ///
+    /// Like [`Self::config`], with the real OS sandbox probe enabled on Unix (matching
+    /// production `tammad`, since `default_sandbox_probe()` disables itself in Rust test
+    /// binaries). Put the fixture repo in [`Self::tools`] (beside `state_root`) so
+    /// `worktree_git_read_roots` covers `repo/.git`.
+    pub fn config_with_sandbox(&self) -> DaemonConfig {
+        let config = self.config();
+        if std::env::var(SIMULATE_NO_SANDBOX_ENV).as_deref() == Ok("1") {
+            return config;
+        }
+        #[cfg(unix)]
+        {
+            let probe = option_env!("CARGO_BIN_EXE_tammad")
+                .map(std::path::PathBuf::from)
+                .expect("CARGO_BIN_EXE_tammad must be set in tammad integration tests");
+            config.with_sandbox_probe(Some(probe))
+        }
+        #[cfg(not(unix))]
+        {
+            config
+        }
+    }
+
     pub async fn start(&self) -> RunningDaemon {
         tammad::start(self.config()).await.unwrap()
+    }
+}
+
+/// Drops the background task approving `computer_only` project-check cards (`shell.run.local`)
+/// in fixtures that run on hosts without a working OS sandbox (such as Linux CI runners with
+/// disabled user namespaces). Never enabled when a working sandbox is active (including macOS).
+pub struct UnconfinedCheckApprover {
+    handle: Option<tokio::task::JoinHandle<()>>,
+    approved: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    sandbox_verified: bool,
+}
+
+impl UnconfinedCheckApprover {
+    /// Number of distinct `shell.run.local` `computer_only` cards approved by this fixture helper.
+    pub fn count(&self) -> usize {
+        self.approved.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Asserts zero cards were approved when a working sandbox is active, and at least one
+    /// expected check card when no working sandbox is available.
+    pub fn assert_matches_sandbox_state(&self, context: &str) {
+        let n = self.count();
+        if self.sandbox_verified {
+            assert_eq!(
+                n, 0,
+                "{context}: working sandbox must never approve unconfined check cards"
+            );
+        } else {
+            assert!(
+                n > 0,
+                "{context}: expected unconfined shell.run.local check card(s) without a sandbox"
+            );
+        }
+    }
+}
+
+impl Drop for UnconfinedCheckApprover {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+}
+
+/// Test-only environment variable (`"1"`) that makes `Home::config_with_sandbox` omit the OS
+/// sandbox probe and allows `approve_unconfined_checks_when_no_sandbox` to run on macOS.
+pub const SIMULATE_NO_SANDBOX_ENV: &str = "TAMMA_TEST_SIMULATE_NO_SANDBOX";
+
+pub async fn approve_unconfined_checks_when_no_sandbox(
+    daemon: &RunningDaemon,
+) -> UnconfinedCheckApprover {
+    let approved = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Whenever a working OS sandbox is active (macOS Seatbelt, or Linux with user namespaces),
+    // never spawn an auto-approver so any unexpected `computer_only` card fails the test!
+    if daemon.sandbox_verified() {
+        return UnconfinedCheckApprover {
+            handle: None,
+            approved,
+            sandbox_verified: true,
+        };
+    }
+    let simulated_no_sandbox = std::env::var(SIMULATE_NO_SANDBOX_ENV).as_deref() == Ok("1");
+    #[cfg(target_os = "macos")]
+    if !simulated_no_sandbox {
+        panic!("macOS test fixture expected a verified OS sandbox");
+    }
+    let _ = simulated_no_sandbox;
+    let mut bg = client(daemon).await;
+    let counter = approved.clone();
+    let h = tokio::spawn(async move {
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if let Ok(tasks) = bg.call("task.inbox", json!({"state": "pending"})).await {
+                if let Some(arr) = tasks["tasks"].as_array() {
+                    for task in arr {
+                        // Strictly accept only expected unconfined project checks; never
+                        // silently approve previews, installs, or other computer-only cards.
+                        if task["subject"]["computer_only"] == true
+                            && task["action_key"] == "shell.run.local"
+                        {
+                            let tid = task["task_id"].as_str().unwrap_or_default().to_owned();
+                            if bg
+                                .call(
+                                    "task.respond",
+                                    json!({
+                                        "task_id": tid,
+                                        "expected_revision": task["revision"],
+                                        "command_id": format!("accept-unconfined-check-{tid}"),
+                                        "response": "accept",
+                                        "wait": false,
+                                    }),
+                                )
+                                .await
+                                .is_ok()
+                                && !tid.is_empty()
+                                && seen.insert(tid)
+                            {
+                                counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+    UnconfinedCheckApprover {
+        handle: Some(h),
+        approved,
+        sandbox_verified: false,
     }
 }
 

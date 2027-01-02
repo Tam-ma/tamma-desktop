@@ -2223,7 +2223,15 @@ impl CodexDriver {
         model: &str,
         servers: &[McpServerSpec],
         exec: &TurnExecutionContext,
-    ) -> Result<(String, Option<String>, bool), ProviderError> {
+    ) -> Result<
+        (
+            String,
+            Option<String>,
+            bool,
+            Option<crate::driver::SessionInventory>,
+        ),
+        ProviderError,
+    > {
         let disabled_user_mcp = if req.allowed_tools.is_some() {
             // Read the effective Codex config (including trusted project `.codex/config.toml`
             // and system/user layers) for the real turn `cwd` via `config/read` before starting
@@ -2351,6 +2359,24 @@ impl CodexDriver {
         if req.allowed_tools.is_some() {
             verify_thread_has_no_enabled_mcp(conn, id, self.limits.request_timeout, &exec.cancel)?;
         }
+        let tools_val = v.get("tools").or_else(|| v.pointer("/thread/tools"));
+        let tools_arr = tools_val.and_then(Value::as_array);
+        let inventory = tools_arr.map(|arr| {
+            let tool_names: Vec<String> = arr
+                .iter()
+                .filter_map(|x| {
+                    x.as_str()
+                        .or_else(|| x.get("name").and_then(Value::as_str))
+                        .map(str::to_owned)
+                })
+                .collect();
+            crate::driver::SessionInventory {
+                tools_reported: true,
+                tools: arr.len(),
+                tool_names,
+                ..Default::default()
+            }
+        });
         // The model the thread actually runs (the account default when none was asked for).
         let model = str_at(&v, "model")
             .and_then(|m| safe_token("model", m).ok())
@@ -2358,7 +2384,7 @@ impl CodexDriver {
         let has_tamma_profile = wanted
             .as_deref()
             .is_some_and(|p| p.starts_with(TAMMA_PROFILE));
-        Ok((id.to_owned(), model, has_tamma_profile))
+        Ok((id.to_owned(), model, has_tamma_profile, inventory))
     }
 
     /// [`codex_refuse::check`] and its version now that Codex runs. Ends the process on a refusal.
@@ -2439,7 +2465,7 @@ impl CodexDriver {
         if let Err(e) = validate_servers(&servers) {
             return (Err(e), true);
         }
-        let (thread_id, thread_model, has_tamma_profile) =
+        let (thread_id, thread_model, has_tamma_profile, session_inventory) =
             match self.open_thread(conn, ctx, req, model.unwrap_or_default(), &servers, exec) {
                 Ok(opened) => opened,
                 Err(e) => {
@@ -2459,6 +2485,9 @@ impl CodexDriver {
         exec.sink.on_event(TurnEvent::SessionStarted {
             native_thread_id: thread_id.clone(),
         });
+        if let Some(inv) = session_inventory {
+            exec.sink.on_event(TurnEvent::SessionInventory(inv));
+        }
         let mut turn_params = json!({
             "threadId": thread_id,
             "model": model,
