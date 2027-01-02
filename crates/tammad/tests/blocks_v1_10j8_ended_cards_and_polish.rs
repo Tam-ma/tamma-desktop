@@ -451,7 +451,7 @@ async fn spawn_already_ended_report_server(
                                             "kind": "task",
                                             "title": "Work step",
                                             "role": "developer",
-                                            "prompt": "Write draft",
+                                            "brief": "Write draft",
                                             "options": ["done"],
                                             "routes": { "done": { "end": "done" } }
                                         }
