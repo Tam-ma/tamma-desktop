@@ -56,6 +56,7 @@ pub mod handoff;
 pub(crate) mod held_record;
 pub mod hook_commands;
 pub mod inputs;
+pub mod install_hosts;
 pub mod intake;
 pub mod issue_sources;
 pub mod issues;

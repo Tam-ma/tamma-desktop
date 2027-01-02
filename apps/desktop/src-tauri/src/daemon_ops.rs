@@ -57,6 +57,25 @@ pub struct PtyCursor {
     pub offset: u64,
 }
 
+/// One blocked site chosen on a standalone thread notice for `worktree_deps_retry`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeRetryAllowHost {
+    pub host: String,
+    pub port: u16,
+}
+
+/// One blocked package install site chosen on a `deps_install_blocked` card.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AllowInstallHostInput {
+    pub host: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
 /// One answer to a clarity-check question, sent with `task_respond` accept.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -519,6 +538,11 @@ pub enum DaemonOp {
         #[serde(default)]
         include_status: Option<bool>,
     },
+    WorktreeDepsRetry {
+        worktree_id: String,
+        #[serde(default)]
+        allow_hosts: Option<Vec<WorktreeRetryAllowHost>>,
+    },
     DiffPage {
         #[serde(default)]
         checkpoint_id: Option<String>,
@@ -914,6 +938,27 @@ pub enum DaemonOp {
         project_id: String,
         entry_id: String,
     },
+    /// Approved package install sites (TAM-174): defaults + person-added hosts. Desktop only.
+    GovernanceInstallHostsList {
+        #[serde(default)]
+        project_id: Option<String>,
+    },
+    /// Adds a person-approved package install site (`project` or `computer` scope). Desktop only.
+    GovernanceInstallHostsAdd {
+        host: String,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        allow_private: Option<bool>,
+    },
+    /// Removes a person-approved package install site. Desktop only.
+    GovernanceInstallHostsRemove {
+        entry_id: String,
+    },
     /// Remembered approval decisions (a project's, or every project's). Desktop only.
     GovernanceMemoryList {
         #[serde(default)]
@@ -1293,6 +1338,12 @@ pub enum DaemonOp {
         /// Whether "Work only on this computer" should be remembered for this project.
         #[serde(default)]
         remember_local_only: Option<bool>,
+        /// Blocked-host card (`deps_install_blocked`): sites chosen to allow before retrying.
+        #[serde(default)]
+        allow_install_hosts: Option<Vec<AllowInstallHostInput>>,
+        /// Blocked-host card (`deps_install_blocked`): run this one install without protection.
+        #[serde(default)]
+        run_unconfined: Option<bool>,
     },
     ConnectorAccountList {
         #[serde(default)]
@@ -3129,6 +3180,35 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "include_status", *include_status);
             "worktree.list"
         }
+        DaemonOp::WorktreeDepsRetry {
+            worktree_id,
+            allow_hosts,
+        } => {
+            m.insert("worktree_id".into(), json!(id("worktree_id", worktree_id)?));
+            if let Some(hosts) = allow_hosts {
+                if hosts.len() > 20 {
+                    return Err(bad("allow_hosts may contain at most 20 entries"));
+                }
+                let mut out = Vec::with_capacity(hosts.len());
+                for h in hosts {
+                    let host = h.host.trim();
+                    if host.is_empty()
+                        || host.len() > 260
+                        || host
+                            .bytes()
+                            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                    {
+                        return Err(bad("allow_hosts entry has an invalid host"));
+                    }
+                    if h.port == 0 {
+                        return Err(bad("allow_hosts entry port must be 1..=65535"));
+                    }
+                    out.push(json!({"host": host, "port": h.port}));
+                }
+                m.insert("allow_hosts".into(), Value::Array(out));
+            }
+            "worktree.deps_retry"
+        }
         DaemonOp::DiffPage {
             checkpoint_id,
             worktree_id,
@@ -3885,6 +3965,45 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("entry_id".into(), json!(id("entry_id", entry_id)?));
             "governance.hosts.clear"
         }
+        DaemonOp::GovernanceInstallHostsList { project_id } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            "governance.install_hosts.list"
+        }
+        DaemonOp::GovernanceInstallHostsAdd {
+            host,
+            port,
+            scope,
+            project_id,
+            allow_private,
+        } => {
+            let host = host.trim();
+            if host.is_empty()
+                || host.len() > 260
+                || host
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            {
+                return Err(bad("host must be 1-260 visible characters"));
+            }
+            if port == &Some(0) {
+                return Err(bad("port must be 1-65535"));
+            }
+            if let Some(s) = scope.as_deref() {
+                if !matches!(s, "project" | "computer") {
+                    return Err(bad("scope must be project or computer"));
+                }
+                m.insert("scope".into(), json!(s));
+            }
+            m.insert("host".into(), json!(host));
+            put(&mut m, "port", port.map(|p| json!(p)));
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            put(&mut m, "allow_private", allow_private.map(|b| json!(b)));
+            "governance.install_hosts.add"
+        }
+        DaemonOp::GovernanceInstallHostsRemove { entry_id } => {
+            m.insert("entry_id".into(), json!(id("entry_id", entry_id)?));
+            "governance.install_hosts.remove"
+        }
         DaemonOp::GovernanceMemoryList { project_id } => {
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
             "governance.memory.list"
@@ -4474,6 +4593,8 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             repo_choice,
             repo: chosen_repo,
             remember_local_only,
+            allow_install_hosts,
+            run_unconfined,
         } => {
             if *expected_revision < 1 {
                 return Err(bad("expected_revision must be >= 1"));
@@ -4585,6 +4706,47 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                     return Err(bad("remember_local_only applies only with accept"));
                 }
                 m.insert("remember_local_only".into(), json!(rem));
+            }
+            if let Some(hosts) = allow_install_hosts {
+                if resp != "accept" || hosts.is_empty() || hosts.len() > 20 {
+                    return Err(bad(
+                        "allow_install_hosts must be 1 to 20 entries, only with accept",
+                    ));
+                }
+                let mut out = Vec::with_capacity(hosts.len());
+                for h in hosts {
+                    let host = h.host.trim();
+                    if host.is_empty()
+                        || host.len() > 260
+                        || host
+                            .bytes()
+                            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                    {
+                        return Err(bad("each allowed host must be 1-260 visible characters"));
+                    }
+                    if h.port == Some(0) {
+                        return Err(bad("port must be 1-65535"));
+                    }
+                    let mut entry = Map::new();
+                    entry.insert("host".into(), json!(host));
+                    if let Some(p) = h.port {
+                        entry.insert("port".into(), json!(p));
+                    }
+                    if let Some(s) = h.scope.as_deref() {
+                        if !matches!(s, "project" | "computer") {
+                            return Err(bad("scope must be project or computer"));
+                        }
+                        entry.insert("scope".into(), json!(s));
+                    }
+                    out.push(Value::Object(entry));
+                }
+                m.insert("allow_install_hosts".into(), Value::Array(out));
+            }
+            if let Some(unconfined) = run_unconfined {
+                if resp != "accept" {
+                    return Err(bad("run_unconfined applies only with accept"));
+                }
+                m.insert("run_unconfined".into(), json!(unconfined));
             }
             "task.respond"
         }
@@ -5614,7 +5776,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 18] = [
+const SURFACED_CODE_FAMILIES: [&str; 19] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -5641,6 +5803,8 @@ const SURFACED_CODE_FAMILIES: [&str; 18] = [
     "STATUS_ANSWER.",
     // Settings → Prompts: a prompt too large to send, said in the UI's language.
     "PROMPT.",
+    // Standalone thread dependency install retry refusals, shown in the UI's language.
+    "DEPS.",
 ];
 
 fn surfaced_code(e: &ClientError) -> Option<String> {
@@ -5703,6 +5867,21 @@ fn error_details(code: &str, e: &ClientError) -> Option<Value> {
             .and_then(Value::as_u64)
             .filter(|n| (1..=MAX_REFUSAL_LIMIT).contains(n))?;
         return Some(json!({ "limit": limit }));
+    }
+    if code.starts_with("DEPS.") {
+        let mut out = Map::new();
+        if let Some(saved) = data.get("hosts_saved").and_then(Value::as_bool) {
+            out.insert("hosts_saved".into(), Value::Bool(saved));
+        }
+        if let Some(action_id) = data.get("action_id").and_then(Value::as_str) {
+            if matches!(
+                action_id,
+                "deps.install.locked" | "deps.install.scripts" | "deps.change"
+            ) {
+                out.insert("action_id".into(), Value::String(action_id.to_owned()));
+            }
+        }
+        return (!out.is_empty()).then_some(Value::Object(out));
     }
     if code != "STATUS_ANSWER.INCOMPLETE" {
         return None;
@@ -6264,6 +6443,18 @@ mod tests {
                 "governance.hosts.clear",
             ),
             (
+                json!({"op":"governance_install_hosts_list","project_id":"p1"}),
+                "governance.install_hosts.list",
+            ),
+            (
+                json!({"op":"governance_install_hosts_add","host":"npm.corp.internal","port":8443,"scope":"project","project_id":"p1"}),
+                "governance.install_hosts.add",
+            ),
+            (
+                json!({"op":"governance_install_hosts_remove","entry_id":"ih-1"}),
+                "governance.install_hosts.remove",
+            ),
+            (
                 json!({"op":"governance_design_budget_get","project_id":"p1"}),
                 "governance.design_budget.get",
             ),
@@ -6430,6 +6621,10 @@ mod tests {
             ),
             (json!({"op": "pty_list"}), "pty.list"),
             (json!({"op": "worktree_list"}), "worktree.list"),
+            (
+                json!({"op": "worktree_deps_retry", "worktree_id": "wt-1", "allow_hosts": [{"host": "packages.example", "port": 443}]}),
+                "worktree.deps_retry",
+            ),
             (
                 json!({"op": "diff_page", "checkpoint_id": "cp-1"}),
                 "worktree.diff",
@@ -7773,6 +7968,23 @@ mod tests {
             data: Some(json!({"code": "TEST_COMMAND.LINT_INVALID"})),
         });
         assert_eq!(client_error(refused).code, "TEST_COMMAND.LINT_INVALID");
+
+        let deps_refused = ClientError::Rpc(crate::daemon_client::RpcError {
+            code: -32009,
+            message: "dependency install requires approval".into(),
+            data: Some(json!({
+                "code": "DEPS.APPROVAL_REQUIRED",
+                "hosts_saved": true,
+                "action_id": "deps.install.scripts",
+                "secret_ignored": "never-forwarded",
+            })),
+        });
+        let surfaced = client_error(deps_refused);
+        assert_eq!(surfaced.code, "DEPS.APPROVAL_REQUIRED");
+        assert_eq!(
+            surfaced.details,
+            Some(json!({"hosts_saved": true, "action_id": "deps.install.scripts"}))
+        );
     }
 
     #[test]

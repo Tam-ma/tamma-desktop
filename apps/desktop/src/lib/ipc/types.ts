@@ -753,6 +753,28 @@ export interface LawhDecision {
   testCommandLoadFailed?: boolean;
   /** A clarification task's open questions, each answered in its own field. */
   questions?: { id: string; text: string; impact: string | null }[];
+  /** Blocked package install sites on a `deps_install_blocked` card (desktop-local inbox only). */
+  blockedInstallHosts?: BlockedInstallHostEntry[];
+  /** Default scope (`"project"` | `"computer"`) for allowing blocked install sites on this card. */
+  blockedInstallDefaultScope?: "project" | "computer";
+  /** True when a corporate outbound proxy was detected while direct upstream connects failed. */
+  blockedInstallUpstreamProxy?: boolean;
+}
+
+export type BlockedInstallReason =
+  | "host_not_allowed"
+  | "port_not_allowed"
+  | "plain_http_not_allowed"
+  | "private_address"
+  | "unallowable_address"
+  | "tamma_port";
+
+export interface BlockedInstallHostEntry {
+  host: string;
+  port: number;
+  reason: BlockedInstallReason;
+  canAllow: boolean;
+  requester?: string;
 }
 
 // -- Policy (D6-2) -------------------------------------------------------------

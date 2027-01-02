@@ -191,6 +191,11 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "governance.hosts.grant" => Some("approve a site for secrets"),
         "governance.hosts.revoke" => Some("revoke a site approved for secrets"),
         "governance.hosts.clear" => Some("clear a site from the warn or block list"),
+        // Package install proxy sites (TAM-174): only the person on this computer sees or changes them.
+        "governance.install_hosts.list" => Some("see approved package install sites"),
+        "governance.install_hosts.add" => Some("add an approved package install site"),
+        "governance.install_hosts.remove" => Some("remove an approved package install site"),
+        "worktree.deps_retry" => Some("retry a worktree dependency install"),
         // A project's remembered approval decisions: only the person sees or removes them.
         "governance.memory.list" => Some("see remembered approval decisions"),
         "governance.memory.remove" => Some("remove a remembered approval decision"),
@@ -467,8 +472,9 @@ fn submit_contains_governance_event(raw: Option<&Value>) -> bool {
             // made: a forged one would light up Git features for a folder without Git.
             || ty.starts_with("PROJECT.REGISTRATION.")
             || ty.starts_with("PROJECT.GIT.")
-            // Only the daemon records a site approved for secrets or put on a caller-info list.
+            // Only the daemon records a site approved for secrets, caller-info list, or install proxy.
             || ty.starts_with("NET.HOST.")
+            || ty.starts_with("NET.INSTALL_HOST.")
             || ty.starts_with("NET.CALLER_INFO.")
             // Only the daemon records a remembered approval decision or its removal.
             || ty.starts_with("APPROVAL.MEMORY.")
@@ -2098,6 +2104,10 @@ while True:
             "governance.hosts.grant",
             "governance.hosts.revoke",
             "governance.hosts.clear",
+            "governance.install_hosts.list",
+            "governance.install_hosts.add",
+            "governance.install_hosts.remove",
+            "worktree.deps_retry",
             "governance.memory.list",
             "governance.memory.remove",
         ] {
@@ -2117,6 +2127,10 @@ while True:
             "governance.hosts.grant",
             "governance.hosts.revoke",
             "governance.hosts.clear",
+            "governance.install_hosts.list",
+            "governance.install_hosts.add",
+            "governance.install_hosts.remove",
+            "worktree.deps_retry",
             "governance.memory.list",
             "governance.memory.remove",
         ] {
@@ -2132,6 +2146,8 @@ while True:
         // Nor forge the events through a raw submit.
         for ty in [
             "NET.HOST.GRANTED",
+            "NET.INSTALL_HOST.ADDED",
+            "NET.INSTALL_HOST.REMOVED",
             "NET.CALLER_INFO.CLEARED",
             "APPROVAL.MEMORY.REMEMBERED",
             "APPROVAL.MEMORY.REMOVED",
@@ -2146,6 +2162,10 @@ while True:
             "governance.hosts.grant",
             "governance.hosts.revoke",
             "governance.hosts.clear",
+            "governance.install_hosts.list",
+            "governance.install_hosts.add",
+            "governance.install_hosts.remove",
+            "worktree.deps_retry",
             "governance.memory.list",
             "governance.memory.remove",
         ] {

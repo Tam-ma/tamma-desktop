@@ -375,6 +375,18 @@ export class DemoOps {
         return { enabled: this.localServerOn, reach: "host_loopback" };
       case "sandbox_local_server_get":
         return { enabled: this.localServerOn, reach: "host_loopback" };
+      case "governance_install_hosts_list":
+        return { default_scope: "project", defaults: ["registry.npmjs.org", "pypi.org"], hosts: [] };
+      case "governance_install_hosts_add":
+        return {
+          entry_id: "ih-demo-1",
+          scope: op.scope ?? "project",
+          host: op.host,
+          port: op.port ?? 443,
+          allow_private: op.allow_private === true,
+        };
+      case "governance_install_hosts_remove":
+        return { removed: true };
       case "roles_set":
         for (const r of op.roles) this.rankings = [...this.rankings.filter((x) => x.role !== r.role), r];
         return { revision: 1 };

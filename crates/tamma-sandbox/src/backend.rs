@@ -231,6 +231,12 @@ pub trait Backend: Send + Sync + fmt::Debug {
         false
     }
 
+    /// Whether [`Self::wrap`] supports [`crate::Network::proxy`] for confined dependency installs
+    /// while blocking all direct internet, LAN, and other localhost traffic.
+    fn supports_proxy(&self) -> bool {
+        false
+    }
+
     /// Whether [`Self::wrap`] supports [`crate::Network::outbound_internet`] for
     /// [`crate::Purpose::DependencyInstall`] while keeping filesystem confinement intact.
     fn outbound_internet(&self) -> bool {

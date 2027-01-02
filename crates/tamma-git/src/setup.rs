@@ -18,11 +18,179 @@ use sha2::{Digest, Sha256};
 
 use crate::deps::{
     self, DepsHooks, DepsInstallPlan, DepsInstallRun, DepsMode, DepsOutcome, DepsRecheck,
-    DepsRecord, Ecosystem, MatchEvaluation, NoMatchReason,
+    DepsRecord, Ecosystem, InstallHostsProvider, MatchEvaluation, NoMatchReason,
 };
 use crate::error::Result;
+use crate::install_proxy::{
+    collect_allowed_hosts, BlockedInstallHost, InstallProxy, InstallProxyConfig,
+};
 use crate::registry::WorktreeRecord;
 use crate::Workspace;
+
+/// A running background dependency install paired with its per-install proxy and Linux bwrap
+/// mount-point lease. Terminating via [`Self::terminate_and_release`] guarantees the process tree
+/// is killed and reaped BEFORE stopping/dropping the proxy and releasing the mount lease.
+#[derive(Debug)]
+pub(crate) struct RunningDepsInstall {
+    pub(crate) gen_id: u64,
+    pub(crate) child: Child,
+    pub(crate) proxy: Option<InstallProxy>,
+    _mount_lease: Option<tamma_sandbox::MountLease>,
+}
+
+impl RunningDepsInstall {
+    fn terminate_and_release(mut self) -> (Vec<BlockedInstallHost>, bool) {
+        kill_tree(&mut self.child);
+        let result = if let Some(proxy) = self.proxy.take() {
+            proxy.stop();
+            let blocked = proxy.blocked_hosts();
+            let upstream = proxy.suspected_upstream_proxy();
+            drop(proxy);
+            (blocked, upstream)
+        } else {
+            (Vec::new(), false)
+        };
+        // `_mount_lease` drops when `self` ends here, AFTER `kill_tree` has killed and reaped
+        // `child` and `proxy` has stopped.
+        result
+    }
+}
+
+/// Result of spawning one dependency install process plus its per-install proxy and mount lease.
+#[derive(Debug)]
+struct SpawnedDepsInstall {
+    child: Child,
+    proxy: Option<InstallProxy>,
+    mount_lease: Option<tamma_sandbox::MountLease>,
+}
+
+impl SpawnedDepsInstall {
+    fn into_running(self, gen_id: u64) -> RunningDepsInstall {
+        RunningDepsInstall {
+            gen_id,
+            child: self.child,
+            proxy: self.proxy,
+            _mount_lease: self.mount_lease,
+        }
+    }
+
+    fn terminate_and_release(mut self) -> (Vec<BlockedInstallHost>, bool) {
+        kill_tree(&mut self.child);
+        let result = if let Some(proxy) = self.proxy.take() {
+            proxy.stop();
+            let blocked = proxy.blocked_hosts();
+            let upstream = proxy.suspected_upstream_proxy();
+            drop(proxy);
+            (blocked, upstream)
+        } else {
+            (Vec::new(), false)
+        };
+        // `mount_lease` drops when `self` ends here, AFTER `kill_tree` has killed and reaped
+        // `child` and `proxy` has stopped.
+        result
+    }
+}
+
+/// A reserved, pre-checked dependency install retry produced by
+/// [`Workspace::prepare_deps_retry`].
+///
+/// Holding this ticket keeps the worktree's `starting_deps_installs` reservation active so no
+/// second install can race between host validation/saving and [`Workspace::start_deps_retry`].
+/// Dropping the ticket without starting releases the reservation and wakes waiters.
+pub struct PreparedDepsRetry<'a> {
+    guard: StartingDepsGuard<'a>,
+    record: WorktreeRecord,
+    project_root: PathBuf,
+    plan: DepsInstallPlan,
+}
+
+impl std::fmt::Debug for PreparedDepsRetry<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedDepsRetry")
+            .field("worktree_id", &self.record.worktree_id)
+            .field("project_root", &self.project_root)
+            .field("action_id", &self.plan.action.action_id())
+            .finish()
+    }
+}
+
+impl PreparedDepsRetry<'_> {
+    /// The worktree record snapshotted after acquiring the reservation.
+    pub fn record(&self) -> &WorktreeRecord {
+        &self.record
+    }
+
+    /// The resolved project root for this dependency install.
+    pub fn project_root(&self) -> &Path {
+        &self.project_root
+    }
+}
+
+/// Outcome of [`Workspace::prepare_deps_retry`].
+#[derive(Debug)]
+pub enum DepsRetryPrepare<'a> {
+    /// All pre-flight checks passed and the worktree is reserved; call
+    /// [`Workspace::start_deps_retry`] with the ticket to spawn the install.
+    Ready(Box<PreparedDepsRetry<'a>>),
+    /// The current automation policy does not auto-allow this install action (e.g. dial too low
+    /// or install scripts require human approval). Nothing was started or reserved.
+    PolicyRequired { action_id: String },
+    /// No verified dependency install sandbox is available on this computer. Nothing was started.
+    NoSandbox,
+    /// An install is already starting or running for this worktree.
+    AlreadyRunning,
+    /// Dependencies are already installed for this worktree.
+    AlreadyReady,
+}
+
+/// Outcome of [`Workspace::retry_deps_install`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepsRetryResult {
+    /// A sandboxed background install started.
+    Started(Box<DepsRecord>),
+    /// The current automation policy does not auto-allow this install action (e.g. dial too low
+    /// or install scripts require human approval). Nothing was started.
+    PolicyRequired { action_id: String },
+    /// No verified dependency install sandbox is available on this computer. Nothing was started.
+    NoSandbox,
+    /// An install is already starting or running for this worktree.
+    AlreadyRunning,
+    /// Dependencies are already installed for this worktree.
+    AlreadyReady,
+}
+
+struct StartingDepsGuard<'a> {
+    ws: &'a Workspace,
+    id: String,
+}
+
+impl Drop for StartingDepsGuard<'_> {
+    fn drop(&mut self) {
+        self.ws.starting_deps_installs().remove(&self.id);
+        self.ws.notify_deps_done();
+    }
+}
+
+struct FinalizingDepsGuard {
+    ws: Arc<Workspace>,
+    id: String,
+}
+
+impl Drop for FinalizingDepsGuard {
+    fn drop(&mut self) {
+        {
+            let mut finalizing = self.ws.finalizing_deps_installs();
+            if let Some(count) = finalizing.get_mut(&self.id) {
+                if *count <= 1 {
+                    finalizing.remove(&self.id);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        self.ws.notify_deps_done();
+    }
+}
 
 /// How long a setup command may run before it is stopped and marked failed.
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(600);
@@ -105,29 +273,6 @@ pub fn port_base(worktree_id: &str) -> u16 {
     20_000 + (n as u16) * 10
 }
 
-/// An active dependency install child paired with its sandbox mount-point lease (Linux bwrap).
-/// Terminating via [`Self::terminate_and_release`] guarantees the process tree is killed and
-/// reaped BEFORE the mount lease drops and tries to clean up empty mount-point folders.
-#[derive(Debug)]
-pub(crate) struct RunningDepsInstall {
-    pub(crate) child: Child,
-    _mount_lease: Option<tamma_sandbox::MountLease>,
-}
-
-impl RunningDepsInstall {
-    pub(crate) fn unconfined(child: Child) -> Self {
-        Self {
-            child,
-            _mount_lease: None,
-        }
-    }
-
-    fn terminate_and_release(mut self) {
-        kill_tree(&mut self.child);
-        // `_mount_lease` drops right after `kill_tree` has killed and waited on `child`.
-    }
-}
-
 impl Workspace {
     /// Installs the setup resolver and status notifier. Without them no setup runs.
     pub fn set_setup_hooks(self: &Arc<Self>, resolve: SetupResolver, notify: SetupNotifier) {
@@ -143,6 +288,23 @@ impl Workspace {
     /// implementations with deferred installs and `sandbox_write_confined = false`.
     pub fn set_deps_hooks(&self, hooks: DepsHooks) {
         *self.deps_hooks.lock().unwrap_or_else(|p| p.into_inner()) = hooks;
+    }
+
+    /// Configures the person-only provider for additional package install hosts. Must ONLY read
+    /// person-managed daemon storage (never repository files or environment variables).
+    pub fn set_install_hosts_provider(&self, provider: Option<InstallHostsProvider>) {
+        self.install_hosts_provider
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .0 = provider;
+    }
+
+    fn install_hosts_provider_snapshot(&self) -> Option<InstallHostsProvider> {
+        self.install_hosts_provider
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .0
+            .clone()
     }
 
     /// True when the configured dependency hooks certify that child processes run inside a
@@ -294,8 +456,22 @@ impl Workspace {
 
     fn running_deps_installs(
         &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, (u64, RunningDepsInstall)>> {
+    ) -> std::sync::MutexGuard<'_, HashMap<String, RunningDepsInstall>> {
         self.running_deps_installs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn starting_deps_installs(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.starting_deps_installs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn finalizing_deps_installs(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+        self.finalizing_deps_installs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
     }
@@ -306,9 +482,40 @@ impl Workspace {
             + 1
     }
 
+    /// Wakes any thread waiting in [`Self::wait_for_pending_deps_install`].
+    ///
+    /// Lock-order rule: NEVER call this while holding `starting_deps_installs`,
+    /// `running_deps_installs`, or `finalizing_deps_installs`. `wait_for_pending_deps_install`
+    /// locks `deps_done` first and then inspects those maps; acquiring `deps_done` while holding
+    /// any of them deadlocks.
     fn notify_deps_done(&self) {
-        let (_g, cv) = &*self.deps_done;
+        let (lock, cv) = &*self.deps_done;
+        let _g = lock.lock().unwrap_or_else(|p| p.into_inner());
         cv.notify_all();
+    }
+
+    fn try_reserve_deps_install(&self, worktree_id: &str) -> Option<StartingDepsGuard<'_>> {
+        let mut starting = self.starting_deps_installs();
+        let running = self.running_deps_installs();
+        let finalizing = self.finalizing_deps_installs();
+        if running.contains_key(worktree_id)
+            || finalizing.contains_key(worktree_id)
+            || !starting.insert(worktree_id.to_owned())
+        {
+            return None;
+        }
+        Some(StartingDepsGuard {
+            ws: self,
+            id: worktree_id.to_owned(),
+        })
+    }
+
+    /// True while a dependency install is currently starting, running, or finalizing for
+    /// `worktree_id`.
+    pub fn is_deps_install_running(&self, worktree_id: &str) -> bool {
+        self.running_deps_installs().contains_key(worktree_id)
+            || self.starting_deps_installs().contains(worktree_id)
+            || self.finalizing_deps_installs().contains_key(worktree_id)
     }
     /// A worktree's own scratch folder: the agent's `TMPDIR` (and `TMP`/`TEMP` on Windows)
     /// while it works there. It sits in Tamma's worktree data, outside the checkout so git
@@ -524,6 +731,8 @@ impl Workspace {
             dep_bin_pins: std::collections::BTreeMap::new(),
             pending_reason: Some("awaiting_approval".into()),
             install_gen: None,
+            blocked_hosts: Vec::new(),
+            upstream_proxy_detected: false,
         }
     }
 
@@ -576,13 +785,16 @@ impl Workspace {
             return Ok(record);
         };
         match self.spawn_deps_install(rec, project_root, plan, allow_unconfined) {
-            Ok(install) => {
+            Ok(spawned_install) => {
                 // Serialize `gen_id` allocation, manifest `install_gen` persistence, and
                 // `running_deps_installs` registration under the `running_deps_installs` lock
                 // (lock order: `running_deps_installs` -> `manifest`), so a slower older
                 // registration can NEVER overwrite a newer `install_gen` and strand `"installing"`.
-                let Some(gen_id) =
-                    self.register_deps_install(&rec.worktree_id, install, &mut record)?
+                let Some(gen_id) = self.register_deps_install_with_spawned(
+                    &rec.worktree_id,
+                    spawned_install,
+                    &mut record,
+                )?
                 else {
                     return Ok(record);
                 };
@@ -598,9 +810,9 @@ impl Workspace {
                         let mut running = self.running_deps_installs();
                         if running
                             .get(&rec.worktree_id)
-                            .is_some_and(|(g, _)| *g == gen_id)
+                            .is_some_and(|r| r.gen_id == gen_id)
                         {
-                            let install = running.remove(&rec.worktree_id).map(|(_, c)| c);
+                            let entry = running.remove(&rec.worktree_id);
                             record.outcome = DepsOutcome::Failed;
                             record.pending_reason = None;
                             record.install_gen = None;
@@ -614,13 +826,13 @@ impl Workspace {
                                 }
                                 Ok(())
                             });
-                            install
+                            entry
                         } else {
                             None
                         }
                     };
-                    if let Some(install) = removed {
-                        install.terminate_and_release();
+                    if let Some(entry) = removed {
+                        let _ = entry.terminate_and_release();
                     }
                     self.notify_deps_done();
                 }
@@ -642,12 +854,31 @@ impl Workspace {
 
     /// Atomically allocates the next monotonic `install_gen` (floored above any persisted
     /// `install_gen` on disk so daemon restarts always advance monotonically), persists `record`
-    /// to the manifest, and inserts `(gen_id, install)` into `running_deps_installs` while holding
-    /// `running_deps_installs`. Kills any superseded child after releasing the lock.
+    /// to the manifest, and inserts the running install into `running_deps_installs` while holding
+    /// `running_deps_installs`. Kills any superseded child, stops its proxy, and releases its
+    /// mount lease after releasing the lock.
+    #[cfg(test)]
     fn register_deps_install(
         &self,
         worktree_id: &str,
-        install: RunningDepsInstall,
+        child: Child,
+        record: &mut DepsRecord,
+    ) -> Result<Option<u64>> {
+        self.register_deps_install_with_spawned(
+            worktree_id,
+            SpawnedDepsInstall {
+                child,
+                proxy: None,
+                mount_lease: None,
+            },
+            record,
+        )
+    }
+
+    fn register_deps_install_with_spawned(
+        &self,
+        worktree_id: &str,
+        spawned: SpawnedDepsInstall,
         record: &mut DepsRecord,
     ) -> Result<Option<u64>> {
         let mut running = self.running_deps_installs();
@@ -655,22 +886,22 @@ impl Workspace {
         record.pending_reason = Some("installing".into());
         match allocate_and_persist_deps_install_gen(self, worktree_id, counter_gen, record) {
             Ok(Some(gen_id)) => {
-                let prev = running.insert(worktree_id.to_owned(), (gen_id, install));
+                let prev = running.insert(worktree_id.to_owned(), spawned.into_running(gen_id));
                 drop(running);
-                if let Some((_, prev_install)) = prev {
-                    prev_install.terminate_and_release();
+                if let Some(prev_entry) = prev {
+                    let _ = prev_entry.terminate_and_release();
                 }
                 Ok(Some(gen_id))
             }
             Ok(None) => {
                 drop(running);
-                install.terminate_and_release();
+                let _ = spawned.terminate_and_release();
                 self.notify_deps_done();
                 Ok(None)
             }
             Err(err) => {
                 drop(running);
-                install.terminate_and_release();
+                let _ = spawned.terminate_and_release();
                 self.notify_deps_done();
                 Err(err)
             }
@@ -717,9 +948,11 @@ impl Workspace {
             return Ok(DepsRecheck::Unchanged(prev));
         }
 
-        // Stop any in-flight install for the stale inputs.
-        if let Some((_, install)) = self.running_deps_installs().remove(worktree_id) {
-            install.terminate_and_release();
+        // Stop any in-flight install (child, proxy, then mount lease) for the stale inputs.
+        // Drop the mutex guard BEFORE terminating or notifying!
+        let stale_install = self.running_deps_installs().remove(worktree_id);
+        if let Some(entry) = stale_install {
+            let _ = entry.terminate_and_release();
             self.notify_deps_done();
         }
 
@@ -841,7 +1074,18 @@ impl Workspace {
         worktree_id: &str,
         expected_plan_digest: Option<&str>,
     ) -> Result<DepsInstallRun> {
-        self.run_deps_install_inner(worktree_id, expected_plan_digest, false)
+        self.run_deps_install_inner(worktree_id, expected_plan_digest, false, &|| false)
+    }
+
+    /// Like [`Self::run_deps_install_for_plan`], stopping early if `cancel()` returns `true`
+    /// while waiting for an in-flight install or while the install child is running.
+    pub fn run_deps_install_for_plan_cancellable(
+        &self,
+        worktree_id: &str,
+        expected_plan_digest: Option<&str>,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Result<DepsInstallRun> {
+        self.run_deps_install_inner(worktree_id, expected_plan_digest, false, cancel)
     }
 
     /// Executes the planned dependency install WITHOUT `tamma-sandbox` confinement. Must ONLY be
@@ -852,7 +1096,18 @@ impl Workspace {
         worktree_id: &str,
         expected_plan_digest: Option<&str>,
     ) -> Result<DepsInstallRun> {
-        self.run_deps_install_inner(worktree_id, expected_plan_digest, true)
+        self.run_deps_install_inner(worktree_id, expected_plan_digest, true, &|| false)
+    }
+
+    /// Like [`Self::run_deps_install_for_plan_unconfined`], stopping early if `cancel()` returns
+    /// `true` while waiting for an in-flight install or while the install child is running.
+    pub fn run_deps_install_for_plan_unconfined_cancellable(
+        &self,
+        worktree_id: &str,
+        expected_plan_digest: Option<&str>,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Result<DepsInstallRun> {
+        self.run_deps_install_inner(worktree_id, expected_plan_digest, true, cancel)
     }
 
     fn run_deps_install_inner(
@@ -860,12 +1115,57 @@ impl Workspace {
         worktree_id: &str,
         expected_plan_digest: Option<&str>,
         allow_unconfined: bool,
+        cancel: &(dyn Fn() -> bool + Sync),
     ) -> Result<DepsInstallRun> {
+        // Determine the expected plan digest BEFORE waiting (matching the normal path: explicit
+        // `expected_plan_digest`, else the worktree's stored `plan_digest`) so a waited-on install
+        // with a different digest can never satisfy the Ready shortcut or mask plan drift.
+        let initial_expected = match expected_plan_digest {
+            Some(d) => Some(d.to_owned()),
+            None => self.get(worktree_id)?.deps.and_then(|d| d.plan_digest),
+        };
+
+        // Reserve this worktree using the same in-flight lock checked by `retry_deps_install` so
+        // two installs can never run concurrently in one worktree. If a retry or background
+        // install is already in progress, wait for it instead of failing the step; use the Ready
+        // shortcut ONLY when the finished install's `plan_digest` matches `initial_expected`.
+        let _guard = loop {
+            if cancel() {
+                return Err(crate::GitError::Conflict(
+                    "dependency install wait was cancelled".into(),
+                ));
+            }
+            if let Some(guard) = self.try_reserve_deps_install(worktree_id) {
+                break guard;
+            }
+            let outcome =
+                self.wait_for_pending_deps_install_until(worktree_id, SETUP_TIMEOUT, cancel)?;
+            if cancel() {
+                return Err(crate::GitError::Conflict(
+                    "dependency install wait was cancelled".into(),
+                ));
+            }
+            if outcome == DepsOutcome::Ready {
+                if let Some(deps) = self.get(worktree_id)?.deps {
+                    if initial_expected
+                        .as_deref()
+                        .is_some_and(|exp| deps.plan_digest.as_deref() == Some(exp))
+                    {
+                        return Ok(DepsInstallRun::Completed(deps));
+                    }
+                }
+            }
+            if self.is_deps_install_running(worktree_id) {
+                return Err(crate::GitError::Conflict(
+                    "a dependency install is already running for this worktree".into(),
+                ));
+            }
+        };
+
         let rec = self.get(worktree_id)?;
         let stored_deps = rec.deps.clone();
-        let expected = expected_plan_digest
-            .map(str::to_owned)
-            .or_else(|| stored_deps.as_ref().and_then(|d| d.plan_digest.clone()));
+        let expected =
+            initial_expected.or_else(|| stored_deps.as_ref().and_then(|d| d.plan_digest.clone()));
         let runtime_probe = self.deps_hooks_snapshot().runtime_probe;
         let det = deps::detect_ecosystem(&rec.worktree_path);
         if !det.ecosystem.needs_worktree_deps() || det.lockfile_rel.is_none() {
@@ -935,33 +1235,73 @@ impl Workspace {
             dep_bin_pins: std::collections::BTreeMap::new(),
             pending_reason: None,
             install_gen: None,
+            blocked_hosts: Vec::new(),
+            upstream_proxy_detected: false,
         };
 
         match self.spawn_deps_install(&rec, &project_root, &plan, allow_unconfined) {
-            Ok(mut install) => {
+            Ok(mut spawned) => {
                 let deadline = Instant::now() + SETUP_TIMEOUT;
+                let mut was_cancelled = false;
                 let ok = loop {
-                    match install.child.try_wait() {
+                    if cancel() {
+                        was_cancelled = true;
+                        kill_tree(&mut spawned.child);
+                        break false;
+                    }
+                    match spawned.child.try_wait() {
                         Ok(Some(status)) => break status.success(),
                         Ok(None) if Instant::now() >= deadline => {
-                            kill_tree(&mut install.child);
+                            kill_tree(&mut spawned.child);
                             break false;
                         }
                         Ok(None) => std::thread::sleep(Duration::from_millis(50)),
                         Err(_) => {
-                            kill_tree(&mut install.child);
+                            kill_tree(&mut spawned.child);
                             break false;
                         }
                     }
                 };
-                // Always kill the process group after exit so any background process spawned by an
-                // install script cannot survive after the install finishes, then drop any mount
-                // lease once bwrap has been reaped.
-                install.terminate_and_release();
+                // Always kill and reap the process group first, then immediately stop the
+                // per-install proxy so its one-time credential stops working, then release the
+                // Linux bwrap mount lease last (on normal exit, timeout, error, AND cancel).
+                let (blocked_hosts, upstream_proxy_detected) = spawned.terminate_and_release();
+                if was_cancelled {
+                    return Err(crate::GitError::Conflict(
+                        "dependency install was cancelled".into(),
+                    ));
+                }
                 if ok {
                     record.mode = plan.mode_after_install;
                     record.outcome = DepsOutcome::Ready;
                     record.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
+                    // Preserve any blocked optional-package sites as a quiet local notice.
+                    if !blocked_hosts.is_empty() {
+                        let names: Vec<String> = blocked_hosts
+                            .iter()
+                            .map(|b| format!("{}:{}", b.host, b.port))
+                            .collect();
+                        let _ = append_log(
+                            &self.setup_log_path(worktree_id),
+                            &format!(
+                                "[tamma] note: install succeeded, but blocked {} optional site(s): {}\n",
+                                names.len(),
+                                names.join(", ")
+                            ),
+                            false,
+                        );
+                        record.blocked_hosts = blocked_hosts;
+                    }
+                } else {
+                    record.blocked_hosts = blocked_hosts;
+                    record.upstream_proxy_detected = upstream_proxy_detected;
+                    if upstream_proxy_detected {
+                        let _ = append_log(
+                            &self.setup_log_path(worktree_id),
+                            "[tamma] direct upstream connections failed while an outbound proxy is configured on this computer; Tamma's install proxy does not chain through a company outbound proxy yet\n",
+                            false,
+                        );
+                    }
                 }
             }
             Err(_) => {
@@ -982,6 +1322,145 @@ impl Workspace {
     pub fn run_deps_install(&self, worktree_id: &str) -> Result<DepsRecord> {
         match self.run_deps_install_for_plan(worktree_id, None)? {
             DepsInstallRun::Completed(r) | DepsInstallRun::PlanChanged(r) => Ok(r),
+        }
+    }
+
+    /// Pre-checks and reserves a sandboxed background dependency install retry for `worktree_id`
+    /// without saving any hosts or spawning a child yet.
+    ///
+    /// Acquires the `starting_deps_installs` reservation first, re-reads the worktree record
+    /// under it, and verifies Ready, ecosystem/plan, automation policy (`policy_allows`), install
+    /// sandbox availability, and setup watcher availability. Returns a [`PreparedDepsRetry`]
+    /// ticket whose drop releases the reservation automatically if the caller returns early.
+    pub fn prepare_deps_retry(&self, worktree_id: &str) -> Result<DepsRetryPrepare<'_>> {
+        let _ = self.get(worktree_id)?;
+        let Some(guard) = self.try_reserve_deps_install(worktree_id) else {
+            return Ok(DepsRetryPrepare::AlreadyRunning);
+        };
+
+        // Re-read after reserving so any install that just finished is observed before checks.
+        let rec = self.get(worktree_id)?;
+        let stored_deps = rec.deps.clone();
+        if stored_deps
+            .as_ref()
+            .is_some_and(|d| d.outcome == DepsOutcome::Ready)
+        {
+            return Ok(DepsRetryPrepare::AlreadyReady);
+        }
+
+        let hooks = self.deps_hooks_snapshot();
+        let det = deps::detect_ecosystem(&rec.worktree_path);
+        if !det.ecosystem.needs_worktree_deps() || det.lockfile_rel.is_none() {
+            return Err(crate::GitError::Conflict(
+                "no dependency install is needed for this worktree".into(),
+            ));
+        }
+        let rt = hooks.runtime_probe.current_runtime(det.ecosystem);
+        let target_os = rt.as_ref().map_or(std::env::consts::OS, |r| r.os.as_str());
+        let target_arch = rt
+            .as_ref()
+            .map_or(std::env::consts::ARCH, |r| r.arch.as_str());
+        let project_root = stored_deps
+            .as_ref()
+            .and_then(|d| d.project_root.clone())
+            .unwrap_or_else(|| rec.worktree_path.clone());
+        let mid_run_change = stored_deps.as_ref().and_then(|d| d.action_id.as_deref())
+            == Some(deps::DepsAction::Change.action_id());
+        let Some(plan) = deps::plan_install(
+            &self.git,
+            &rec.worktree_path,
+            Some(&rec.resolved_base_oid),
+            mid_run_change,
+            target_os,
+            target_arch,
+        ) else {
+            return Err(crate::GitError::Conflict(
+                "could not plan dependency install for this worktree".into(),
+            ));
+        };
+        let auto_allowed = hooks
+            .policy_allows
+            .as_ref()
+            .is_some_and(|allows| allows(plan.action.action_id()));
+        if !auto_allowed {
+            return Ok(DepsRetryPrepare::PolicyRequired {
+                action_id: plan.action.action_id().to_owned(),
+            });
+        }
+        if !self.deps_install_sandbox_available() {
+            return Ok(DepsRetryPrepare::NoSandbox);
+        }
+        if self.setup.get().is_none() {
+            return Err(crate::GitError::Conflict(
+                "worktree setup watcher is unavailable".into(),
+            ));
+        }
+        Ok(DepsRetryPrepare::Ready(Box::new(PreparedDepsRetry {
+            guard,
+            record: rec,
+            project_root,
+            plan,
+        })))
+    }
+
+    /// Starts the sandboxed background dependency install for a previously reserved
+    /// [`PreparedDepsRetry`] ticket.
+    ///
+    /// Re-checks live automation policy and install sandbox availability before mutating the
+    /// worktree record: if the dial or sandbox changed between `prepare_deps_retry` and
+    /// `start_deps_retry`, leaves the worktree's existing `DepsRecord` intact (so any blocked-site
+    /// notice stays visible) and returns the matching refusal (`PolicyRequired` / `NoSandbox`).
+    /// Returns an error if spawning or starting the watcher fails.
+    pub fn start_deps_retry(&self, ticket: PreparedDepsRetry<'_>) -> Result<DepsRetryResult> {
+        let _guard = ticket.guard;
+        let hooks = self.deps_hooks_snapshot();
+        let auto_allowed = hooks
+            .policy_allows
+            .as_ref()
+            .is_some_and(|allows| allows(ticket.plan.action.action_id()));
+        if !auto_allowed {
+            return Ok(DepsRetryResult::PolicyRequired {
+                action_id: ticket.plan.action.action_id().to_owned(),
+            });
+        }
+        if !self.deps_install_sandbox_available() {
+            return Ok(DepsRetryResult::NoSandbox);
+        }
+        let record = self.apply_install_plan(
+            &ticket.record,
+            &ticket.project_root,
+            &ticket.plan,
+            hooks.policy_allows.as_deref(),
+        )?;
+        self.emit_deps_event(&ticket.record.worktree_id);
+        if record.outcome != DepsOutcome::Pending
+            || record.pending_reason.as_deref() != Some("installing")
+            || record.install_gen.is_none()
+        {
+            return Err(crate::GitError::Conflict(
+                "dependency install could not start".into(),
+            ));
+        }
+        Ok(DepsRetryResult::Started(Box::new(record)))
+    }
+
+    /// Re-runs the sandboxed background dependency install for a worktree (for example after the
+    /// person adds a blocked package site in a standalone thread).
+    ///
+    /// Applies the exact same live plan, automation-policy (`policy_allows`), and install-sandbox
+    /// checks as initial provisioning — never skipping the dial, script-approval requirements, or
+    /// the sandbox. Refuses when the worktree does not exist, when an install is already running
+    /// or starting for `worktree_id` (so a double-click starts at most one install), or when
+    /// dependencies are already ready.
+    pub fn retry_deps_install(&self, worktree_id: &str) -> Result<DepsRetryResult> {
+        match self.prepare_deps_retry(worktree_id)? {
+            DepsRetryPrepare::Ready(ticket) => self.start_deps_retry(*ticket),
+            DepsRetryPrepare::PolicyRequired { action_id } => {
+                Ok(DepsRetryResult::PolicyRequired { action_id })
+            }
+            DepsRetryPrepare::NoSandbox => Ok(DepsRetryResult::NoSandbox),
+            DepsRetryPrepare::AlreadyRunning => Ok(DepsRetryResult::AlreadyRunning),
+            DepsRetryPrepare::AlreadyReady => Ok(DepsRetryResult::AlreadyReady),
         }
     }
 
@@ -1011,28 +1490,69 @@ impl Workspace {
         Ok(deps)
     }
 
-    /// Waits for an in-flight background dependency install on `worktree_id` up to `timeout`.
+    /// Marks a failed sandboxed dependency install as awaiting computer-only approval for the
+    /// hosts blocked by Tamma's per-install proxy.
+    pub fn mark_deps_awaiting_blocked_host_approval(
+        &self,
+        worktree_id: &str,
+        blocked_hosts: Vec<BlockedInstallHost>,
+        upstream_proxy_detected: bool,
+    ) -> Result<DepsRecord> {
+        let rec = self.get(worktree_id)?;
+        let mut deps = rec.deps.unwrap_or_default();
+        deps.outcome = DepsOutcome::Failed;
+        deps.pending_reason = Some("awaiting_blocked_host_approval".into());
+        deps.install_gen = None;
+        deps.blocked_hosts = blocked_hosts;
+        deps.upstream_proxy_detected = upstream_proxy_detected;
+        self.set_deps_record(worktree_id, deps.clone())?;
+        self.emit_deps_event(worktree_id);
+        Ok(deps)
+    }
+
+    /// Waits for an in-flight dependency install (background or synchronous) on `worktree_id`
+    /// up to `timeout`.
     pub fn wait_for_pending_deps_install(
         &self,
         worktree_id: &str,
         timeout: Duration,
     ) -> Result<DepsOutcome> {
+        self.wait_for_pending_deps_install_until(worktree_id, timeout, &|| false)
+    }
+
+    /// Waits for an in-flight dependency install on `worktree_id` up to `timeout`, waking at
+    /// least every 100 ms to stop early when `cancel()` becomes `true` (e.g. run cancelled or
+    /// daemon shutting down). Never holds `deps_done` while invoking `cancel()`.
+    pub fn wait_for_pending_deps_install_until(
+        &self,
+        worktree_id: &str,
+        timeout: Duration,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Result<DepsOutcome> {
         let deadline = Instant::now() + timeout;
         let (lock, cv) = &*self.deps_done;
-        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        while self.running_deps_installs().contains_key(worktree_id) {
+        loop {
+            if cancel() {
+                break;
+            }
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if !self.is_deps_install_running(worktree_id) {
+                break;
+            }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            let (g, res) = cv
-                .wait_timeout(guard, rem)
+            let slice = rem.min(Duration::from_millis(100));
+            let (g, _) = cv
+                .wait_timeout(guard, slice)
                 .unwrap_or_else(|p| p.into_inner());
             guard = g;
-            if res.timed_out() {
+            let still_running = self.is_deps_install_running(worktree_id);
+            drop(guard);
+            if !still_running {
                 break;
             }
         }
-        drop(guard);
         let rec = self.get(worktree_id)?;
         Ok(rec.deps.map_or(DepsOutcome::None, |d| d.outcome))
     }
@@ -1062,7 +1582,7 @@ impl Workspace {
         project_root: &Path,
         plan: &DepsInstallPlan,
         allow_unconfined: bool,
-    ) -> std::io::Result<RunningDepsInstall> {
+    ) -> std::io::Result<SpawnedDepsInstall> {
         let (program, args) = plan.argv.split_first().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty install argv")
         })?;
@@ -1105,6 +1625,22 @@ impl Workspace {
                     "worktree scratch folder unavailable for sandboxed dependency install",
                 )
             })?;
+            let host_provider = self.install_hosts_provider_snapshot();
+            let allowed_hosts = collect_allowed_hosts(
+                &rec.worktree_id,
+                &rec.workflow_id,
+                project_root,
+                host_provider.as_deref(),
+            );
+            let proxy_cfg = InstallProxyConfig::new(allowed_hosts)
+                .with_log_path(log_path.clone())
+                .with_default_requester(program);
+            let proxy = InstallProxy::start_for_sandbox(&sb, proxy_cfg).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("dependency install proxy failed to start: {e}"),
+                )
+            })?;
             let mut builder = tamma_sandbox::Policy::builder(
                 tamma_sandbox::Purpose::DependencyInstall,
                 tamma_sandbox::RunPaths {
@@ -1114,7 +1650,15 @@ impl Workspace {
                     state_root: sb.state_root().to_path_buf(),
                 },
             )
-            .outbound_internet(true);
+            .proxy_with_auth(
+                proxy.port(),
+                proxy.allowed_host_names(),
+                proxy.auth_credentials().to_owned(),
+            );
+            #[cfg(target_os = "linux")]
+            if let Some(net_id) = proxy.linux_proxy_network() {
+                builder = builder.proxy_network(net_id);
+            }
             if let Some(bin_dir) = resolved.parent() {
                 if bin_dir.is_dir() && bin_dir != sb.home() && bin_dir != Path::new("/") {
                     builder = builder.read_only(bin_dir.to_path_buf());
@@ -1132,9 +1676,12 @@ impl Workspace {
                     format!("dependency install sandbox unavailable: {e}"),
                 )
             })?;
+            // Use an anonymous pipe for stderr instead of passing the hidden `<state_root>` setup
+            // log FD directly: Seatbelt denies `fstat` on FDs backed by hidden state-root files,
+            // which causes Node.js (`npm`/`pnpm`/`yarn`) to abort during startup.
             sc.current_dir(tamma_core::paths::simplified(&rec.worktree_path))
                 .stdin(Stdio::null())
-                .stderr(Stdio::from(log.try_clone()?));
+                .stderr(Stdio::piped());
             for (k, v) in env {
                 sc.env(k, v);
             }
@@ -1144,18 +1691,56 @@ impl Workspace {
                     format!("dependency install sandbox failed to start: {e}"),
                 )
             })?;
-            let (child, mut stdout, _receipt, mount_lease) = verified.into_parts();
+            let (mut child, mut stdout, _receipt, mount_lease) = verified.into_parts();
+            // Drain both stderr and stdout pipes until EOF so the installer never blocks on a
+            // full pipe buffer or hits EPIPE. Note: if a background descendant outlives the
+            // install and keeps a pipe FD open, its drain thread stays alive until that child
+            // exits (same as stdout; `kill_tree` tears down the process group when the install
+            // ends). If cloning the log handle fails, drain into `io::sink()` instead of dropping
+            // the pipe.
+            if let Some(mut stderr) = child.stderr.take() {
+                let err_log = log.try_clone().ok();
+                let spawned = std::thread::Builder::new()
+                    .name("tamma-deps-stderr".into())
+                    .spawn(move || match err_log {
+                        Some(mut dst) => {
+                            let _ = std::io::copy(&mut stderr, &mut dst);
+                        }
+                        None => {
+                            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+                        }
+                    });
+                if spawned.is_err() {
+                    kill_tree(&mut child);
+                    proxy.stop();
+                    drop(proxy);
+                    drop(mount_lease);
+                    return Err(std::io::Error::other(
+                        "could not start stderr drain thread for dependency install",
+                    ));
+                }
+            }
             // Drain the probe's stdout pipe into the setup log so the installer never blocks on
-            // a full pipe buffer.
-            let _ = std::thread::Builder::new()
+            // a full pipe buffer (same background-child lifetime note as stderr above).
+            let stdout_spawned = std::thread::Builder::new()
                 .name("tamma-deps-stdout".into())
                 .spawn(move || {
                     let mut log = log;
                     let _ = std::io::copy(&mut stdout, &mut log);
                 });
-            return Ok(RunningDepsInstall {
+            if stdout_spawned.is_err() {
+                kill_tree(&mut child);
+                proxy.stop();
+                drop(proxy);
+                drop(mount_lease);
+                return Err(std::io::Error::other(
+                    "could not start stdout drain thread for dependency install",
+                ));
+            }
+            return Ok(SpawnedDepsInstall {
                 child,
-                _mount_lease: Some(mount_lease),
+                proxy: Some(proxy),
+                mount_lease: Some(mount_lease),
             });
         }
 
@@ -1178,7 +1763,12 @@ impl Workspace {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         // The package manager may have just been installed or updated.
-        cmd.spawn_retrying().map(RunningDepsInstall::unconfined)
+        let child = cmd.spawn_retrying()?;
+        Ok(SpawnedDepsInstall {
+            child,
+            proxy: None,
+            mount_lease: None,
+        })
     }
 
     /// Records a status and notifies, only while the worktree still exists.
@@ -1203,9 +1793,9 @@ impl Workspace {
         if let Some(mut child) = child {
             kill_tree(&mut child);
         }
-        let deps_child = self.running_deps_installs().remove(worktree_id);
-        if let Some((_, install)) = deps_child {
-            install.terminate_and_release();
+        let deps_entry = self.running_deps_installs().remove(worktree_id);
+        if let Some(entry) = deps_entry {
+            let _ = entry.terminate_and_release();
             self.notify_deps_done();
         }
     }
@@ -1353,6 +1943,16 @@ fn watch(ws: Weak<Workspace>, id: String, timeout: Duration) {
     }
 }
 
+enum WatchDepsStep {
+    Aborted,
+    Done(
+        Outcome,
+        Option<Box<RunningDepsInstall>>,
+        FinalizingDepsGuard,
+    ),
+    Continue,
+}
+
 fn watch_deps_install(
     ws: Weak<Workspace>,
     id: String,
@@ -1362,43 +1962,58 @@ fn watch_deps_install(
     timeout: Duration,
 ) {
     let deadline = Instant::now() + timeout;
-    let (ws, outcome) = loop {
+    let (ws, outcome, blocked_hosts, upstream_proxy_detected, _finalizing_guard) = loop {
         let Some(ws) = ws.upgrade() else { return };
         let step = {
             let mut running = ws.running_deps_installs();
-            let Some((cur_gen, install)) = running.get_mut(&id) else {
-                ws.notify_deps_done();
-                return;
-            };
-            // A newer install or recheck superseded this watcher: exit without touching state.
-            if *cur_gen != gen_id {
-                ws.notify_deps_done();
-                return;
+            match running.get_mut(&id) {
+                // Entry was removed or superseded by a newer install/recheck: exit AFTER
+                // dropping `running_deps_installs` (never call `notify_deps_done` under the lock).
+                None => WatchDepsStep::Aborted,
+                Some(entry) if entry.gen_id != gen_id => WatchDepsStep::Aborted,
+                Some(entry) => {
+                    let step = match entry.child.try_wait() {
+                        Ok(Some(status)) => Some(Outcome::Exited(status)),
+                        Ok(None) if Instant::now() >= deadline => Some(Outcome::TimedOut),
+                        Ok(None) => None,
+                        Err(_) => Some(Outcome::WaitFailed),
+                    };
+                    match step {
+                        Some(outcome) => {
+                            // Hand off seamlessly from `running_deps_installs` into
+                            // `finalizing_deps_installs` (lock order: `running` -> `finalizing`)
+                            // so no waiter can wake up and read a stale `Pending` record before
+                            // `finalize_deps_install_record` persists the outcome.
+                            {
+                                let mut finalizing = ws.finalizing_deps_installs();
+                                *finalizing.entry(id.clone()).or_insert(0) += 1;
+                            }
+                            let guard = FinalizingDepsGuard {
+                                ws: Arc::clone(&ws),
+                                id: id.clone(),
+                            };
+                            WatchDepsStep::Done(outcome, running.remove(&id).map(Box::new), guard)
+                        }
+                        None => WatchDepsStep::Continue,
+                    }
+                }
             }
-            let step = match install.child.try_wait() {
-                Ok(Some(status)) => Some((Outcome::Exited(status), false)),
-                Ok(None) if Instant::now() >= deadline => Some((Outcome::TimedOut, true)),
-                Ok(None) => None,
-                Err(_) => Some((Outcome::WaitFailed, true)),
-            };
-            step.map(|(outcome, kill)| {
-                (
-                    outcome,
-                    kill,
-                    running.remove(&id).map(|(_, install)| install),
-                )
-            })
         };
         match step {
-            Some((outcome, _kill, install)) => {
-                // Always kill the process group after exit so background processes spawned by
-                // install scripts cannot outlive the install, then drop any mount lease.
-                if let Some(install) = install {
-                    install.terminate_and_release();
-                }
-                break (ws, outcome);
+            WatchDepsStep::Aborted => {
+                ws.notify_deps_done();
+                return;
             }
-            None => {
+            WatchDepsStep::Done(outcome, entry, finalizing_guard) => {
+                // Always kill and reap the process group first, then stop the per-install proxy,
+                // then release any Linux bwrap mount lease once bwrap has been reaped.
+                let (blocked, upstream) = match entry {
+                    Some(entry) => entry.terminate_and_release(),
+                    None => (Vec::new(), false),
+                };
+                break (ws, outcome, blocked, upstream, finalizing_guard);
+            }
+            WatchDepsStep::Continue => {
                 drop(ws);
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -1409,6 +2024,28 @@ fn watch_deps_install(
         &format!("\n[tamma] deps install {outcome}\n"),
         false,
     );
+    if outcome.ok() && !blocked_hosts.is_empty() {
+        let names: Vec<String> = blocked_hosts
+            .iter()
+            .map(|b| format!("{}:{}", b.host, b.port))
+            .collect();
+        let _ = append_log(
+            &ws.setup_log_path(&id),
+            &format!(
+                "[tamma] note: install succeeded, but blocked {} optional site(s): {}\n",
+                names.len(),
+                names.join(", ")
+            ),
+            false,
+        );
+    }
+    if !outcome.ok() && upstream_proxy_detected {
+        let _ = append_log(
+            &ws.setup_log_path(&id),
+            "[tamma] direct upstream connections failed while an outbound proxy is configured on this computer; Tamma's install proxy does not chain through a company outbound proxy yet\n",
+            false,
+        );
+    }
     let updated = finalize_deps_install_record(
         &ws,
         &id,
@@ -1416,11 +2053,14 @@ fn watch_deps_install(
         &expected_plan_digest,
         mode_after_install,
         &outcome,
+        blocked_hosts,
+        upstream_proxy_detected,
     );
     if updated {
         ws.emit_deps_event(&id);
     }
-    ws.notify_deps_done();
+    // Dropping `_finalizing_guard` clears `finalizing_deps_installs` and calls `notify_deps_done`.
+    drop(_finalizing_guard);
 }
 
 /// Atomically computes `next_gen = existing.saturating_add(1).max(counter_gen)` inside
@@ -1456,6 +2096,7 @@ fn allocate_and_persist_deps_install_gen(
 /// Atomically transitions a worktree's `DepsRecord` out of `"installing"` ONLY if it still
 /// matches the exact `(gen_id, expected_plan_digest, "installing")` tuple that this watcher
 /// started for. Prevents a stale watcher from marking a newer install of the same plan as `Ready`.
+#[allow(clippy::too_many_arguments)]
 fn finalize_deps_install_record(
     ws: &Workspace,
     id: &str,
@@ -1463,6 +2104,8 @@ fn finalize_deps_install_record(
     expected_plan_digest: &str,
     mode_after_install: DepsMode,
     outcome: &Outcome,
+    blocked_hosts: Vec<BlockedInstallHost>,
+    upstream_proxy_detected: bool,
 ) -> bool {
     let mut updated = false;
     let _ = ws.mutate(|m| {
@@ -1491,6 +2134,9 @@ fn finalize_deps_install_record(
                 deps.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
                 deps.pending_reason = None;
                 deps.install_gen = None;
+                // Keep any blocked optional-package sites as a quiet local notice.
+                deps.blocked_hosts = blocked_hosts.clone();
+                deps.upstream_proxy_detected = false;
             } else {
                 // Inputs drifted during background install: never mark Ready!
                 deps.outcome = DepsOutcome::Pending;
@@ -1501,6 +2147,8 @@ fn finalize_deps_install_record(
             deps.outcome = DepsOutcome::Failed;
             deps.pending_reason = None;
             deps.install_gen = None;
+            deps.blocked_hosts = blocked_hosts.clone();
+            deps.upstream_proxy_detected = upstream_proxy_detected;
         }
         rec.updated_at = tamma_core::now_rfc3339();
         updated = true;
@@ -1648,6 +2296,8 @@ mod tests {
             same_digest,
             DepsMode::Installed,
             &ok_outcome,
+            Vec::new(),
+            false,
         ));
         let after_stale = ws
             .get(&rec.worktree_id)
@@ -1666,6 +2316,8 @@ mod tests {
             same_digest,
             DepsMode::Installed,
             &ok_outcome,
+            Vec::new(),
+            false,
         ));
         let after_current = ws
             .get(&rec.worktree_id)

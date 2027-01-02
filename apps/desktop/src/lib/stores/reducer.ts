@@ -84,6 +84,8 @@ export type Effect =
   | { type: "menu"; action: MenuAction }
   | { type: "route"; route: DeepLinkRoute; requiresConfirmation: boolean }
   | { type: "notice"; level: "info" | "error"; message: string }
+  /** Quiet notice when a sandboxed package install succeeded but blocked optional site(s). */
+  | { type: "install_hosts.optional_blocked"; count: number }
   /** A committed dial change (drives the mid-run policy toast + announcements). */
   | { type: "policy"; change: PolicyChange }
   /** An engine-state transition for the 3-verbosity screen-reader announcer (D6-6). */
@@ -135,6 +137,8 @@ export interface DaemonState {
    * the switch again (it never trusts the event's value: the daemon's answer is the truth).
    */
   jevReasoningRevision: Record<string, number>;
+  /** Bumped on every `WORKTREE.SETUP.RESULT` so open thread notices reload `worktree.list`. */
+  worktreeSetupRevision: number;
   quota: QuotaState;
   autonomy: number;
   decisions: LawhDecision[];
@@ -209,6 +213,7 @@ export function initialDaemonState(): DaemonState {
     repoSearchOff: "",
     repoSearchHeld: {},
     jevReasoningRevision: {},
+    worktreeSetupRevision: 0,
     quota: { provider: "—", account: "—", sessionPct: null, weeklyPct: null, level: "unknown" },
     autonomy: 75,
     decisions: [],

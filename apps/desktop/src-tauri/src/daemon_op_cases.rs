@@ -174,6 +174,7 @@ cases! {
     ActivityReplay "activity_replay" => "activity.replay", r#"{"project_id":"p","run_id":"r"}"#;
     ActivityReplayState "activity_replay_state" => "activity.replay_state", r#"{"project_id":"p","run_id":"r","seq":"1"}"#;
     WorktreeList "worktree_list" => "worktree.list", "{}";
+    WorktreeDepsRetry "worktree_deps_retry" => "worktree.deps_retry", r#"{"worktree_id":"wt-1","allow_hosts":[{"host":"packages.example","port":443}]}"#;
     DiffPage "diff_page" => "worktree.diff", r#"{"checkpoint_id":"cp-1"}"#;
     CheckpointRestore "checkpoint_restore" => "worktree.restore", r#"{"checkpoint_id":"cp-1","expected_generation":3}"#;
     PrRead "pr_read" => "forge.pr.read", r#"{"repo":"acme/app","number":7}"#;
@@ -242,6 +243,9 @@ cases! {
         => r#"{"project_id":"p1","host":"api.vendor.example","port":8443,"source_request_id":"r1","kind":"secret"}"#;
     GovernanceHostsRevoke "governance_hosts_revoke" => "governance.hosts.revoke", r#"{"project_id":"p1","entry_id":"ah-1"}"#;
     GovernanceHostsClear "governance_hosts_clear" => "governance.hosts.clear", r#"{"project_id":"p1","entry_id":"ci-1"}"#;
+    GovernanceInstallHostsList "governance_install_hosts_list" => "governance.install_hosts.list", r#"{"project_id":"p1"}"#;
+    GovernanceInstallHostsAdd "governance_install_hosts_add" => "governance.install_hosts.add", r#"{"host":"npm.corp.internal","port":8443,"scope":"project","project_id":"p1","allow_private":true}"#;
+    GovernanceInstallHostsRemove "governance_install_hosts_remove" => "governance.install_hosts.remove", r#"{"entry_id":"ih-1"}"#;
     GovernanceMemoryList "governance_memory_list" => "governance.memory.list", r#"{"project_id":"p1"}"#;
     GovernanceMemoryRemove "governance_memory_remove" => "governance.memory.remove", r#"{"entry_id":"am-1"}"#;
     GovernanceDesignBudgetGet "governance_design_budget_get" => "governance.design_budget.get", r#"{"project_id":"p1"}"#;

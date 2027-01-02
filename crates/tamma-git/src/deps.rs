@@ -306,6 +306,9 @@ pub struct DepsEventSummary {
     pub action_level: Option<u8>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub script_packages: usize,
+    /// Number of distinct sites blocked by Tamma's per-install proxy (count only — never hostnames).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub blocked_hosts_count: usize,
 }
 
 /// Durable per-worktree dependency state stored in the local worktree registry (`registry.json`).
@@ -356,6 +359,14 @@ pub struct DepsRecord {
     /// `Workspace::mutate` so a stale watcher can never mark a newer install of the same plan Ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_gen: Option<u64>,
+    /// Distinct hosts blocked by Tamma's per-install proxy during the most recent failed install.
+    /// Kept strictly local (`registry.json` and Desktop card); NEVER serialized into events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_hosts: Vec<crate::install_proxy::BlockedInstallHost>,
+    /// True when the most recent failed install had direct upstream connection failures while the
+    /// daemon itself has an outbound proxy configured (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upstream_proxy_detected: bool,
 }
 
 impl DepsRecord {
@@ -399,6 +410,7 @@ impl DepsRecord {
             action_id: self.action_id.clone(),
             action_level: self.action_level,
             script_packages: self.script_packages,
+            blocked_hosts_count: self.blocked_hosts.len(),
         }
     }
 
@@ -4035,6 +4047,7 @@ pub fn execute_share_bounded(
             dep_bin_pins,
             pending_reason: None,
             install_gen: None,
+            ..DepsRecord::default()
         });
     }
 
@@ -4117,6 +4130,7 @@ pub fn execute_share_bounded(
             dep_bin_pins,
             pending_reason: None,
             install_gen: None,
+            ..DepsRecord::default()
         });
     }
 
@@ -4162,6 +4176,7 @@ pub fn execute_share_bounded(
         dep_bin_pins,
         pending_reason: None,
         install_gen: None,
+        ..DepsRecord::default()
     })
 }
 
@@ -5572,6 +5587,11 @@ pub fn build_install_env(
 
 /// Callback checking whether `action_id` is automatically allowed under the active policy.
 pub type DepsPolicyAllows = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Callback returning person-added package install hosts for `(worktree_id, workflow_id, project_root)`.
+/// Must ONLY read person-managed daemon storage (never repository files or environment variables).
+pub type InstallHostsProvider =
+    Arc<dyn Fn(&str, &str, &Path) -> Vec<crate::install_proxy::AllowedInstallHost> + Send + Sync>;
 
 /// Configuration hooks for dependency provisioning on a [`crate::Workspace`].
 #[derive(Clone)]

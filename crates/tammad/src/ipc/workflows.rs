@@ -115,6 +115,10 @@ pub(super) fn call(
         "governance.hosts.grant" => wf.governance_hosts_grant(raw, principal),
         "governance.hosts.revoke" => wf.governance_hosts_revoke(raw, principal),
         "governance.hosts.clear" => wf.governance_hosts_clear(raw, principal),
+        // Package install proxy sites (TAM-174): Desktop only, never an agent, CLI, or remote device.
+        "governance.install_hosts.list" => wf.governance_install_hosts_list(raw),
+        "governance.install_hosts.add" => wf.governance_install_hosts_add(raw, principal),
+        "governance.install_hosts.remove" => wf.governance_install_hosts_remove(raw, principal),
         "governance.memory.list" => wf.governance_memory_list(raw),
         "governance.memory.remove" => wf.governance_memory_remove(raw, principal),
         // The optional Juice budget (per project, per calendar month): anyone reads used and

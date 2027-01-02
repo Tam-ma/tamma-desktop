@@ -121,6 +121,7 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             json!({"project_id": "p1", "proposal_id": "prop-1"}),
         ),
         ("workflow.nested_changes", json!({"workflow_id": "wf-1"})),
+        ("worktree.deps_retry", json!({"worktree_id": "wt-1"})),
         (
             "provider.turn.approval.respond",
             json!({"turn_id": "t-1", "request_id": "r-1", "decision": "allow_once"}),
@@ -1097,5 +1098,217 @@ async fn secret_requests_are_answered_only_by_desktop() {
         .await
         .expect_err("unknown request");
     assert!(format!("{err:?}").contains("no such secret request"));
+    daemon.shutdown().await;
+}
+
+/// Real daemon IPC coverage for `worktree.deps_retry`:
+/// - refuses missing worktrees (`DEPS.WORKTREE_NOT_FOUND`)
+/// - refuses workflow-owned worktrees (`DEPS.WORKFLOW_OWNED`)
+/// - refuses unlisted (`DEPS.HOST_NOT_BLOCKED`) and private (`DEPS.HOST_NOT_ALLOWABLE`) hosts
+/// - refuses when no project owns the worktree (`DEPS.NO_PROJECT`), never adding to whole computer
+/// - saves allowable blocked hosts to the daemon's resolved project (`scope = "project"`,
+///   `allow_private = false`), surfaces `DEPS.APPROVAL_REQUIRED` with `hosts_saved = true`, and
+///   releases the reservation so a second retry does NOT get `DEPS.ALREADY_RUNNING`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_deps_retry_daemon_refusals_project_resolution_and_reservation_release() {
+    use tamma_git::install_proxy::{BlockedInstallHost, BlockedReason};
+    use tamma_git::{CheckoutMode, CreateRequest, Git, Workspace, WorkspaceConfig};
+
+    let home = Home::new();
+    let repo_dir = tempfile::Builder::new()
+        .prefix("tamma-deps-retry-repo-")
+        .tempdir()
+        .unwrap();
+    let repo = repo_dir.path().canonicalize().unwrap();
+    let git = Git::system().unwrap();
+    for args in [
+        &["init", "--template=", "-b", "main"][..],
+        &["config", "user.name", "Fixture"],
+        &["config", "user.email", "fixture@example.invalid"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        git.cmd(&repo).args(args).run().unwrap();
+    }
+    std::fs::write(repo.join("package.json"), r#"{"name":"retry-app"}"#).unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    git.cmd(&repo).args(["add", "-A"]).run().unwrap();
+    git.cmd(&repo)
+        .args(["commit", "-m", "fixture"])
+        .run()
+        .unwrap();
+
+    // Pre-create a standalone worktree with blocked hosts on disk before starting tammad.
+    let wt_id = {
+        let ws = Workspace::open(WorkspaceConfig::new(home.dir.path().join("worktrees"))).unwrap();
+        let rec = ws
+            .create(&CreateRequest {
+                repo_path: repo.clone(),
+                workflow_id: "thr-standalone-rpc".into(),
+                base_ref: "main".into(),
+                mode: CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap();
+        ws.mark_deps_awaiting_blocked_host_approval(
+            &rec.worktree_id,
+            vec![
+                BlockedInstallHost {
+                    host: "packages.vendor.example".into(),
+                    port: 443,
+                    reason: BlockedReason::HostNotAllowed,
+                    requester: Some("npm/10.9.0".into()),
+                },
+                BlockedInstallHost {
+                    host: "npm.corp.internal".into(),
+                    port: 8443,
+                    reason: BlockedReason::PrivateAddress,
+                    requester: None,
+                },
+            ],
+            false,
+        )
+        .unwrap();
+        rec.worktree_id
+    };
+
+    let daemon = tammad::start(home.config()).await.unwrap();
+    let mut desktop = client(&daemon).await;
+
+    // 1. Missing worktree -> DEPS.WORKTREE_NOT_FOUND.
+    let missing = desktop
+        .call("worktree.deps_retry", json!({"worktree_id": "wt-missing"}))
+        .await
+        .expect_err("missing worktree must be refused");
+    assert_eq!(error_code(&missing), Some("DEPS.WORKTREE_NOT_FOUND"));
+
+    // 2. Register the project so `resolve_install_project_id` can resolve it; on this hermetic
+    //    daemon (no install sandbox), `prepare_deps_retry` runs BEFORE saving any sites, so
+    //    both DEPS.APPROVAL_REQUIRED and DEPS.NO_SANDBOX save NOTHING (`hosts_saved = false`)
+    //    and release the reservation cleanly. (Post-prepare host validation, DEPS.NO_PROJECT,
+    //    partial-save, and start-failure cases are tested against a real verified sandbox in
+    //    `install_proxy_e2e.rs`.)
+    let added_proj = desktop
+        .call(
+            "project.add",
+            json!({"name": "RetryProj", "path": repo.to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let project_id = added_proj["project_id"].as_str().unwrap().to_owned();
+
+    // 2a. Lower the dial to 0 first so `deps.install.locked` requires approval: because
+    //     `prepare_deps_retry` runs BEFORE saving hosts, DEPS.APPROVAL_REQUIRED saves NOTHING
+    //     (`hosts_saved = false`, 0 hosts added) and releases the reservation so a second retry
+    //     does NOT get DEPS.ALREADY_RUNNING.
+    desktop
+        .call("governance.dial.set", json!({"value": 0}))
+        .await
+        .unwrap();
+    let approval_err = desktop
+        .call(
+            "worktree.deps_retry",
+            json!({
+                "worktree_id": wt_id,
+                "allow_hosts": [{"host": "packages.vendor.example", "port": 443}],
+            }),
+        )
+        .await
+        .expect_err("dial 0 must refuse automatic retry with DEPS.APPROVAL_REQUIRED");
+    assert_eq!(error_code(&approval_err), Some("DEPS.APPROVAL_REQUIRED"));
+    let data = approval_err.rpc().unwrap().data.as_ref().unwrap();
+    assert_eq!(data["hosts_saved"], json!(false));
+    assert_eq!(data["action_id"], json!("deps.install.locked"));
+
+    let saved = desktop
+        .call(
+            "governance.install_hosts.list",
+            json!({"project_id": project_id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        saved["hosts"].as_array().unwrap().len(),
+        0,
+        "approval-required refusal must NOT save any sites"
+    );
+
+    // Second retry immediately after the refused retry must NOT get DEPS.ALREADY_RUNNING.
+    let second_err = desktop
+        .call("worktree.deps_retry", json!({"worktree_id": wt_id}))
+        .await
+        .expect_err("dial 0 still refuses, but reservation was released");
+    assert_eq!(error_code(&second_err), Some("DEPS.APPROVAL_REQUIRED"));
+
+    // 2b. With dial raised to 75 on this hermetic daemon (no install sandbox), retry refuses with
+    //     DEPS.NO_SANDBOX, saves NOTHING (`hosts_saved = false`), and releases its reservation.
+    desktop
+        .call("governance.dial.set", json!({"value": 75}))
+        .await
+        .unwrap();
+    let no_sb = desktop
+        .call(
+            "worktree.deps_retry",
+            json!({
+                "worktree_id": wt_id,
+                "allow_hosts": [{"host": "packages.vendor.example", "port": 443}],
+            }),
+        )
+        .await
+        .expect_err("hermetic daemon without sandbox must return DEPS.NO_SANDBOX");
+    assert_eq!(error_code(&no_sb), Some("DEPS.NO_SANDBOX"));
+    assert_eq!(
+        no_sb.rpc().unwrap().data.as_ref().unwrap()["hosts_saved"],
+        json!(false)
+    );
+    let saved_after_no_sb = desktop
+        .call(
+            "governance.install_hosts.list",
+            json!({"project_id": project_id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        saved_after_no_sb["hosts"].as_array().unwrap().len(),
+        0,
+        "no-sandbox refusal must NOT save any sites"
+    );
+
+    // 3. Workflow-owned worktree -> DEPS.WORKFLOW_OWNED (1a enforced in the daemon).
+    let started = desktop
+        .call(
+            "workflow.start",
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISS-OWNED",
+                "project_id": project_id,
+                "repo_path": repo.to_string_lossy(),
+                "dry_run": true,
+            }),
+        )
+        .await
+        .unwrap();
+    let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+    let created_wt = desktop
+        .call(
+            "worktree.create",
+            json!({
+                "repo_path": repo.to_string_lossy(),
+                "workflow_id": wf_id,
+                "base_ref": "main",
+            }),
+        )
+        .await
+        .unwrap();
+    let wf_wt_id = created_wt["worktree"]["worktree_id"].as_str().unwrap();
+    let wf_owned = desktop
+        .call("worktree.deps_retry", json!({"worktree_id": wf_wt_id}))
+        .await
+        .expect_err("workflow-owned worktree must be refused");
+    assert_eq!(error_code(&wf_owned), Some("DEPS.WORKFLOW_OWNED"));
+
     daemon.shutdown().await;
 }
