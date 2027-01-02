@@ -940,3 +940,93 @@ fn unconfined_deps_install_requires_computer_only_approval_even_at_dial_100() {
         "worktree must stay after decline"
     );
 }
+
+/// Regression test (Item 4): a workflow waiting on an in-flight dependency install stops promptly
+/// when the app/daemon is shutting down (`close_load_gate` -> `DAEMON_STOPPING`) or when the
+/// workflow is cancelled (`DepsGate::Declined`), instead of blocking for `SETUP_TIMEOUT`.
+#[test]
+fn deps_install_wait_stops_promptly_on_shutdown_and_cancel() {
+    let (h, repo) = common::Harness::new().with_git();
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(repo.join("package.json"), r#"{"name":"cancel-wait"}"#).unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "lockfile"]);
+
+    let ws = h.workspace.clone().unwrap();
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-cancel-wait".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+
+    let wf_svc = std::sync::Arc::new(h.open());
+    wf_svc.set_load_gate(std::sync::Arc::new(common::CalmMachine));
+    let started = wf_svc
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISS-CANCEL-WAIT",
+                "project_id": "proj-1",
+                "repo_path": repo.to_string_lossy(),
+                "dry_run": false,
+            }),
+            "local-uid:1000",
+        )
+        .unwrap();
+    let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+    let wf_row = WorkflowRow {
+        workflow_id: wf_id.clone(),
+        definition_id: "adl.plan".into(),
+        definition_version: 1,
+        issue_id: "ISS-CANCEL-WAIT".into(),
+        project_id: "proj-1".into(),
+        correlation_id: "corr-cancel-wait".into(),
+        status: "running".into(),
+        generation: 0,
+        stage_index: 0,
+        dry_run: false,
+        params: json!({"repo_path": repo}),
+        graph: Vec::new(),
+        accepted: Default::default(),
+        outputs: Default::default(),
+        escalation: None,
+        occurrence_id: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // 1. Cancelled workflow returns `DepsGate::Declined` promptly without opening a card or waiting.
+    wf_svc
+        .workflow_cancel(
+            json!({ "workflow_id": wf_id, "reason": "test cancel" }),
+            "local-uid:1000",
+        )
+        .unwrap();
+    let wt_id = rec.worktree_id.clone();
+    let cancelled_gate = wf_svc
+        .before_step_deps_check(&wf_row, &wt_id, StepClass::TestOrRun)
+        .unwrap();
+    assert_eq!(cancelled_gate, DepsGate::Declined);
+
+    // 2. Closing the load gate (daemon shutdown) surfaces `DAEMON_STOPPING` promptly so the
+    //    engine leaves the run untouched to resume after restart.
+    wf_svc.close_load_gate();
+    let started_at = std::time::Instant::now();
+    let err = wf_svc
+        .before_step_deps_check(&wf_row, &wt_id, StepClass::TestOrRun)
+        .expect_err("closing load gate must surface DAEMON_STOPPING");
+    assert_eq!(
+        err.stable_code(),
+        Some(tamma_workflows::ports::DAEMON_STOPPING)
+    );
+    assert!(started_at.elapsed() < std::time::Duration::from_secs(2));
+}

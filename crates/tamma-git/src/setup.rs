@@ -42,10 +42,65 @@ struct SpawnedDepsInstall {
     proxy: Option<InstallProxy>,
 }
 
+type PolicyAllowsFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// A reserved, pre-checked dependency install retry produced by
+/// [`Workspace::prepare_deps_retry`].
+///
+/// Holding this ticket keeps the worktree's `starting_deps_installs` reservation active so no
+/// second install can race between host validation/saving and [`Workspace::start_deps_retry`].
+/// Dropping the ticket without starting releases the reservation and wakes waiters.
+pub struct PreparedDepsRetry<'a> {
+    guard: StartingDepsGuard<'a>,
+    record: WorktreeRecord,
+    project_root: PathBuf,
+    plan: DepsInstallPlan,
+    policy_allows: Option<PolicyAllowsFn>,
+}
+
+impl std::fmt::Debug for PreparedDepsRetry<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedDepsRetry")
+            .field("worktree_id", &self.record.worktree_id)
+            .field("project_root", &self.project_root)
+            .field("action_id", &self.plan.action.action_id())
+            .finish()
+    }
+}
+
+impl PreparedDepsRetry<'_> {
+    /// The worktree record snapshotted after acquiring the reservation.
+    pub fn record(&self) -> &WorktreeRecord {
+        &self.record
+    }
+
+    /// The resolved project root for this dependency install.
+    pub fn project_root(&self) -> &Path {
+        &self.project_root
+    }
+}
+
+/// Outcome of [`Workspace::prepare_deps_retry`].
+#[derive(Debug)]
+pub enum DepsRetryPrepare<'a> {
+    /// All pre-flight checks passed and the worktree is reserved; call
+    /// [`Workspace::start_deps_retry`] with the ticket to spawn the install.
+    Ready(Box<PreparedDepsRetry<'a>>),
+    /// The current automation policy does not auto-allow this install action (e.g. dial too low
+    /// or install scripts require human approval). Nothing was started or reserved.
+    PolicyRequired { action_id: String },
+    /// No verified dependency install sandbox is available on this computer. Nothing was started.
+    NoSandbox,
+    /// An install is already starting or running for this worktree.
+    AlreadyRunning,
+    /// Dependencies are already installed for this worktree.
+    AlreadyReady,
+}
+
 /// Outcome of [`Workspace::retry_deps_install`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DepsRetryResult {
-    /// A sandboxed background install started (or recorded an immediate spawn failure).
+    /// A sandboxed background install started.
     Started(Box<DepsRecord>),
     /// The current automation policy does not auto-allow this install action (e.g. dial too low
     /// or install scripts require human approval). Nothing was started.
@@ -354,6 +409,11 @@ impl Workspace {
             + 1
     }
 
+    /// Wakes any thread waiting in [`Self::wait_for_pending_deps_install`].
+    ///
+    /// Lock-order rule: NEVER call this while holding `running_deps_installs` or
+    /// `starting_deps_installs`. `wait_for_pending_deps_install` locks `deps_done` first and then
+    /// inspects both maps; acquiring `deps_done` while holding either map deadlocks.
     fn notify_deps_done(&self) {
         let (lock, cv) = &*self.deps_done;
         let _g = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -939,7 +999,18 @@ impl Workspace {
         worktree_id: &str,
         expected_plan_digest: Option<&str>,
     ) -> Result<DepsInstallRun> {
-        self.run_deps_install_inner(worktree_id, expected_plan_digest, false)
+        self.run_deps_install_inner(worktree_id, expected_plan_digest, false, &|| false)
+    }
+
+    /// Like [`Self::run_deps_install_for_plan`], stopping early if `cancel()` returns `true`
+    /// while waiting for an in-flight install or while the install child is running.
+    pub fn run_deps_install_for_plan_cancellable(
+        &self,
+        worktree_id: &str,
+        expected_plan_digest: Option<&str>,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Result<DepsInstallRun> {
+        self.run_deps_install_inner(worktree_id, expected_plan_digest, false, cancel)
     }
 
     /// Executes the planned dependency install WITHOUT `tamma-sandbox` confinement. Must ONLY be
@@ -950,7 +1021,18 @@ impl Workspace {
         worktree_id: &str,
         expected_plan_digest: Option<&str>,
     ) -> Result<DepsInstallRun> {
-        self.run_deps_install_inner(worktree_id, expected_plan_digest, true)
+        self.run_deps_install_inner(worktree_id, expected_plan_digest, true, &|| false)
+    }
+
+    /// Like [`Self::run_deps_install_for_plan_unconfined`], stopping early if `cancel()` returns
+    /// `true` while waiting for an in-flight install or while the install child is running.
+    pub fn run_deps_install_for_plan_unconfined_cancellable(
+        &self,
+        worktree_id: &str,
+        expected_plan_digest: Option<&str>,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Result<DepsInstallRun> {
+        self.run_deps_install_inner(worktree_id, expected_plan_digest, true, cancel)
     }
 
     fn run_deps_install_inner(
@@ -958,19 +1040,44 @@ impl Workspace {
         worktree_id: &str,
         expected_plan_digest: Option<&str>,
         allow_unconfined: bool,
+        cancel: &(dyn Fn() -> bool + Sync),
     ) -> Result<DepsInstallRun> {
+        // Determine the expected plan digest BEFORE waiting (matching the normal path: explicit
+        // `expected_plan_digest`, else the worktree's stored `plan_digest`) so a waited-on install
+        // with a different digest can never satisfy the Ready shortcut or mask plan drift.
+        let initial_expected = match expected_plan_digest {
+            Some(d) => Some(d.to_owned()),
+            None => self.get(worktree_id)?.deps.and_then(|d| d.plan_digest),
+        };
+
         // Reserve this worktree using the same in-flight lock checked by `retry_deps_install` so
         // two installs can never run concurrently in one worktree. If a retry or background
-        // install is already in progress, wait for it instead of failing the step; if it finished
-        // Ready, return its completed record directly.
+        // install is already in progress, wait for it instead of failing the step; use the Ready
+        // shortcut ONLY when the finished install's `plan_digest` matches `initial_expected`.
         let _guard = loop {
+            if cancel() {
+                return Err(crate::GitError::Conflict(
+                    "dependency install wait was cancelled".into(),
+                ));
+            }
             if let Some(guard) = self.try_reserve_deps_install(worktree_id) {
                 break guard;
             }
-            let outcome = self.wait_for_pending_deps_install(worktree_id, SETUP_TIMEOUT)?;
+            let outcome =
+                self.wait_for_pending_deps_install_until(worktree_id, SETUP_TIMEOUT, cancel)?;
+            if cancel() {
+                return Err(crate::GitError::Conflict(
+                    "dependency install wait was cancelled".into(),
+                ));
+            }
             if outcome == DepsOutcome::Ready {
                 if let Some(deps) = self.get(worktree_id)?.deps {
-                    return Ok(DepsInstallRun::Completed(deps));
+                    if initial_expected
+                        .as_deref()
+                        .is_some_and(|exp| deps.plan_digest.as_deref() == Some(exp))
+                    {
+                        return Ok(DepsInstallRun::Completed(deps));
+                    }
                 }
             }
             if self.is_deps_install_running(worktree_id) {
@@ -982,9 +1089,8 @@ impl Workspace {
 
         let rec = self.get(worktree_id)?;
         let stored_deps = rec.deps.clone();
-        let expected = expected_plan_digest
-            .map(str::to_owned)
-            .or_else(|| stored_deps.as_ref().and_then(|d| d.plan_digest.clone()));
+        let expected =
+            initial_expected.or_else(|| stored_deps.as_ref().and_then(|d| d.plan_digest.clone()));
         let runtime_probe = self.deps_hooks_snapshot().runtime_probe;
         let det = deps::detect_ecosystem(&rec.worktree_path);
         if !det.ecosystem.needs_worktree_deps() || det.lockfile_rel.is_none() {
@@ -1061,7 +1167,13 @@ impl Workspace {
         match self.spawn_deps_install(&rec, &project_root, &plan, allow_unconfined) {
             Ok(SpawnedDepsInstall { mut child, proxy }) => {
                 let deadline = Instant::now() + SETUP_TIMEOUT;
+                let mut was_cancelled = false;
                 let ok = loop {
+                    if cancel() {
+                        was_cancelled = true;
+                        kill_tree(&mut child);
+                        break false;
+                    }
                     match child.try_wait() {
                         Ok(Some(status)) => break status.success(),
                         Ok(None) if Instant::now() >= deadline => {
@@ -1088,6 +1200,11 @@ impl Workspace {
                 } else {
                     (Vec::new(), false)
                 };
+                if was_cancelled {
+                    return Err(crate::GitError::Conflict(
+                        "dependency install was cancelled".into(),
+                    ));
+                }
                 if ok {
                     record.mode = plan.mode_after_install;
                     record.outcome = DepsOutcome::Ready;
@@ -1142,26 +1259,27 @@ impl Workspace {
         }
     }
 
-    /// Re-runs the sandboxed background dependency install for a worktree (for example after the
-    /// person adds a blocked package site in a standalone thread).
+    /// Pre-checks and reserves a sandboxed background dependency install retry for `worktree_id`
+    /// without saving any hosts or spawning a child yet.
     ///
-    /// Applies the exact same live plan, automation-policy (`policy_allows`), and install-sandbox
-    /// checks as initial provisioning — never skipping the dial, script-approval requirements, or
-    /// the sandbox. Refuses when the worktree does not exist, when an install is already running
-    /// or starting for `worktree_id` (so a double-click starts at most one install), or when
-    /// dependencies are already ready.
-    pub fn retry_deps_install(&self, worktree_id: &str) -> Result<DepsRetryResult> {
-        let rec = self.get(worktree_id)?;
-        let Some(_guard) = self.try_reserve_deps_install(worktree_id) else {
-            return Ok(DepsRetryResult::AlreadyRunning);
+    /// Acquires the `starting_deps_installs` reservation first, re-reads the worktree record
+    /// under it, and verifies Ready, ecosystem/plan, automation policy (`policy_allows`), install
+    /// sandbox availability, and setup watcher availability. Returns a [`PreparedDepsRetry`]
+    /// ticket whose drop releases the reservation automatically if the caller returns early.
+    pub fn prepare_deps_retry(&self, worktree_id: &str) -> Result<DepsRetryPrepare<'_>> {
+        let _ = self.get(worktree_id)?;
+        let Some(guard) = self.try_reserve_deps_install(worktree_id) else {
+            return Ok(DepsRetryPrepare::AlreadyRunning);
         };
 
+        // Re-read after reserving so any install that just finished is observed before checks.
+        let rec = self.get(worktree_id)?;
         let stored_deps = rec.deps.clone();
         if stored_deps
             .as_ref()
             .is_some_and(|d| d.outcome == DepsOutcome::Ready)
         {
-            return Ok(DepsRetryResult::AlreadyReady);
+            return Ok(DepsRetryPrepare::AlreadyReady);
         }
 
         let hooks = self.deps_hooks_snapshot();
@@ -1199,22 +1317,69 @@ impl Workspace {
             .as_ref()
             .is_some_and(|allows| allows(plan.action.action_id()));
         if !auto_allowed {
-            return Ok(DepsRetryResult::PolicyRequired {
+            return Ok(DepsRetryPrepare::PolicyRequired {
                 action_id: plan.action.action_id().to_owned(),
             });
         }
         if !self.deps_install_sandbox_available() {
-            return Ok(DepsRetryResult::NoSandbox);
+            return Ok(DepsRetryPrepare::NoSandbox);
         }
         if self.setup.get().is_none() {
             return Err(crate::GitError::Conflict(
                 "worktree setup watcher is unavailable".into(),
             ));
         }
-        let record =
-            self.apply_install_plan(&rec, &project_root, &plan, hooks.policy_allows.as_deref())?;
-        self.emit_deps_event(worktree_id);
-        Ok(DepsRetryResult::Started(Box::new(record)))
+        Ok(DepsRetryPrepare::Ready(Box::new(PreparedDepsRetry {
+            guard,
+            record: rec,
+            project_root,
+            plan,
+            policy_allows: hooks.policy_allows,
+        })))
+    }
+
+    /// Starts the sandboxed background dependency install for a previously reserved
+    /// [`PreparedDepsRetry`] ticket, returning an error if spawning or starting the watcher fails.
+    pub fn start_deps_retry(&self, ticket: PreparedDepsRetry<'_>) -> Result<DepsRecord> {
+        let _guard = ticket.guard;
+        let record = self.apply_install_plan(
+            &ticket.record,
+            &ticket.project_root,
+            &ticket.plan,
+            ticket.policy_allows.as_deref(),
+        )?;
+        self.emit_deps_event(&ticket.record.worktree_id);
+        if record.outcome != DepsOutcome::Pending
+            || record.pending_reason.as_deref() != Some("installing")
+            || record.install_gen.is_none()
+        {
+            return Err(crate::GitError::Conflict(
+                "dependency install could not start".into(),
+            ));
+        }
+        Ok(record)
+    }
+
+    /// Re-runs the sandboxed background dependency install for a worktree (for example after the
+    /// person adds a blocked package site in a standalone thread).
+    ///
+    /// Applies the exact same live plan, automation-policy (`policy_allows`), and install-sandbox
+    /// checks as initial provisioning — never skipping the dial, script-approval requirements, or
+    /// the sandbox. Refuses when the worktree does not exist, when an install is already running
+    /// or starting for `worktree_id` (so a double-click starts at most one install), or when
+    /// dependencies are already ready.
+    pub fn retry_deps_install(&self, worktree_id: &str) -> Result<DepsRetryResult> {
+        match self.prepare_deps_retry(worktree_id)? {
+            DepsRetryPrepare::Ready(ticket) => Ok(DepsRetryResult::Started(Box::new(
+                self.start_deps_retry(*ticket)?,
+            ))),
+            DepsRetryPrepare::PolicyRequired { action_id } => {
+                Ok(DepsRetryResult::PolicyRequired { action_id })
+            }
+            DepsRetryPrepare::NoSandbox => Ok(DepsRetryResult::NoSandbox),
+            DepsRetryPrepare::AlreadyRunning => Ok(DepsRetryResult::AlreadyRunning),
+            DepsRetryPrepare::AlreadyReady => Ok(DepsRetryResult::AlreadyReady),
+        }
     }
 
     /// Marks a pending dependency install as skipped (e.g., declined by the user).
@@ -1270,22 +1435,42 @@ impl Workspace {
         worktree_id: &str,
         timeout: Duration,
     ) -> Result<DepsOutcome> {
+        self.wait_for_pending_deps_install_until(worktree_id, timeout, &|| false)
+    }
+
+    /// Waits for an in-flight dependency install on `worktree_id` up to `timeout`, waking at
+    /// least every 100 ms to stop early when `cancel()` becomes `true` (e.g. run cancelled or
+    /// daemon shutting down). Never holds `deps_done` while invoking `cancel()`.
+    pub fn wait_for_pending_deps_install_until(
+        &self,
+        worktree_id: &str,
+        timeout: Duration,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Result<DepsOutcome> {
         let deadline = Instant::now() + timeout;
         let (lock, cv) = &*self.deps_done;
-        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        while self.is_deps_install_running(worktree_id) {
+        loop {
+            if cancel() {
+                break;
+            }
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if !self.is_deps_install_running(worktree_id) {
+                break;
+            }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            let (g, res) = cv
-                .wait_timeout(guard, rem)
+            let slice = rem.min(Duration::from_millis(100));
+            let (g, _) = cv
+                .wait_timeout(guard, slice)
                 .unwrap_or_else(|p| p.into_inner());
             guard = g;
-            if res.timed_out() {
+            let still_running = self.is_deps_install_running(worktree_id);
+            drop(guard);
+            if !still_running {
                 break;
             }
         }
-        drop(guard);
         let rec = self.get(worktree_id)?;
         Ok(rec.deps.map_or(DepsOutcome::None, |d| d.outcome))
     }
@@ -1668,6 +1853,12 @@ fn watch(ws: Weak<Workspace>, id: String, timeout: Duration) {
     }
 }
 
+enum WatchDepsStep {
+    Aborted,
+    Done(Outcome, Option<RunningDepsInstall>),
+    Continue,
+}
+
 fn watch_deps_install(
     ws: Weak<Workspace>,
     id: String,
@@ -1681,25 +1872,31 @@ fn watch_deps_install(
         let Some(ws) = ws.upgrade() else { return };
         let step = {
             let mut running = ws.running_deps_installs();
-            let Some(entry) = running.get_mut(&id) else {
-                ws.notify_deps_done();
-                return;
-            };
-            // A newer install or recheck superseded this watcher: exit without touching state.
-            if entry.gen_id != gen_id {
+            match running.get_mut(&id) {
+                // Entry was removed or superseded by a newer install/recheck: exit AFTER
+                // dropping `running_deps_installs` (never call `notify_deps_done` under the lock).
+                None => WatchDepsStep::Aborted,
+                Some(entry) if entry.gen_id != gen_id => WatchDepsStep::Aborted,
+                Some(entry) => {
+                    let step = match entry.child.try_wait() {
+                        Ok(Some(status)) => Some(Outcome::Exited(status)),
+                        Ok(None) if Instant::now() >= deadline => Some(Outcome::TimedOut),
+                        Ok(None) => None,
+                        Err(_) => Some(Outcome::WaitFailed),
+                    };
+                    match step {
+                        Some(outcome) => WatchDepsStep::Done(outcome, running.remove(&id)),
+                        None => WatchDepsStep::Continue,
+                    }
+                }
+            }
+        };
+        match step {
+            WatchDepsStep::Aborted => {
                 ws.notify_deps_done();
                 return;
             }
-            let step = match entry.child.try_wait() {
-                Ok(Some(status)) => Some((Outcome::Exited(status), false)),
-                Ok(None) if Instant::now() >= deadline => Some((Outcome::TimedOut, true)),
-                Ok(None) => None,
-                Err(_) => Some((Outcome::WaitFailed, true)),
-            };
-            step.map(|(outcome, kill)| (outcome, kill, running.remove(&id)))
-        };
-        match step {
-            Some((outcome, _kill, entry)) => {
+            WatchDepsStep::Done(outcome, entry) => {
                 // Always kill the process group after exit so background processes spawned by
                 // install scripts cannot outlive the install, then stop the per-install proxy.
                 let (blocked, upstream) = if let Some(mut entry) = entry {
@@ -1718,7 +1915,7 @@ fn watch_deps_install(
                 };
                 break (ws, outcome, blocked, upstream);
             }
-            None => {
+            WatchDepsStep::Continue => {
                 drop(ws);
                 std::thread::sleep(Duration::from_millis(200));
             }

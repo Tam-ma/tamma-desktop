@@ -243,11 +243,26 @@ impl Workflows {
             DepsOutcome::Pending => {}
         }
 
-        // If an auto-allowed background install is already running, wait for it to finish.
+        self.unless_shutting_down()?;
+        let cancelled = self.workflow_cancel_poll(&wf.workflow_id);
+        if cancelled() {
+            return Ok(DepsGate::Declined);
+        }
+
+        // If an auto-allowed background install is already running, wait for it to finish
+        // (stopping promptly if the run is cancelled or the daemon is shutting down).
         if deps.pending_reason.as_deref() == Some("installing") {
             let outcome = ws
-                .wait_for_pending_deps_install(worktree_id, tamma_git::setup::SETUP_TIMEOUT)
+                .wait_for_pending_deps_install_until(
+                    worktree_id,
+                    tamma_git::setup::SETUP_TIMEOUT,
+                    &cancelled,
+                )
                 .map_err(git_err)?;
+            self.unless_shutting_down()?;
+            if cancelled() {
+                return Ok(DepsGate::Declined);
+            }
             return match outcome {
                 DepsOutcome::Ready
                 | DepsOutcome::NotNeeded
@@ -330,10 +345,16 @@ impl Workflows {
             let resolved = self.decide_action(&action_id)?;
             match resolved.decision {
                 Decision::Automated => {
-                    match ws
-                        .run_deps_install_for_plan(worktree_id, Some(&plan_digest))
-                        .map_err(git_err)?
-                    {
+                    let run_res = ws.run_deps_install_for_plan_cancellable(
+                        worktree_id,
+                        Some(&plan_digest),
+                        &cancelled,
+                    );
+                    self.unless_shutting_down()?;
+                    if cancelled() {
+                        return Ok(DepsGate::Declined);
+                    }
+                    match run_res.map_err(git_err)? {
                         DepsInstallRun::Completed(done) => {
                             if done.outcome == DepsOutcome::Failed {
                                 if !done.blocked_hosts.is_empty() {
@@ -439,10 +460,16 @@ impl Workflows {
 
             match gate_state {
                 (Some(decision), _, _) if decision == "accept" => {
-                    match ws
-                        .run_deps_install_for_plan(worktree_id, Some(&plan_digest))
-                        .map_err(git_err)?
-                    {
+                    let run_res = ws.run_deps_install_for_plan_cancellable(
+                        worktree_id,
+                        Some(&plan_digest),
+                        &cancelled,
+                    );
+                    self.unless_shutting_down()?;
+                    if cancelled() {
+                        return Ok(DepsGate::Declined);
+                    }
+                    match run_res.map_err(git_err)? {
                         DepsInstallRun::Completed(done) => {
                             if done.outcome == DepsOutcome::Failed {
                                 if !done.blocked_hosts.is_empty() {
@@ -670,10 +697,17 @@ impl Workflows {
                     );
                 }
                 // Person allowed one or more blocked host(s): retry ONCE inside the sandbox.
-                match ws
-                    .run_deps_install_for_plan(worktree_id, Some(plan_digest))
-                    .map_err(git_err)?
-                {
+                let cancelled = self.workflow_cancel_poll(&wf.workflow_id);
+                let run_res = ws.run_deps_install_for_plan_cancellable(
+                    worktree_id,
+                    Some(plan_digest),
+                    &cancelled,
+                );
+                self.unless_shutting_down()?;
+                if cancelled() {
+                    return Ok(DepsGate::Declined);
+                }
+                match run_res.map_err(git_err)? {
                     DepsInstallRun::Completed(done) => {
                         if done.outcome == DepsOutcome::Failed {
                             if !done.blocked_hosts.is_empty() {
@@ -860,10 +894,17 @@ impl Workflows {
 
         match gate_state {
             (Some(decision), _, _) if decision == "accept" => {
-                match ws
-                    .run_deps_install_for_plan_unconfined(worktree_id, Some(plan_digest))
-                    .map_err(git_err)?
-                {
+                let cancelled = self.workflow_cancel_poll(&wf.workflow_id);
+                let run_res = ws.run_deps_install_for_plan_unconfined_cancellable(
+                    worktree_id,
+                    Some(plan_digest),
+                    &cancelled,
+                );
+                self.unless_shutting_down()?;
+                if cancelled() {
+                    return Ok(DepsGate::Declined);
+                }
+                match run_res.map_err(git_err)? {
                     DepsInstallRun::Completed(done) => Ok(gate_after_install(done.outcome)),
                     DepsInstallRun::PlanChanged(_) => Ok(DepsGate::Failed(
                         "Worktree dependency inputs changed before unconfined install; aborting."

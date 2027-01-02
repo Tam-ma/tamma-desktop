@@ -94,11 +94,22 @@
       case "DEPS.HOST_NOT_ALLOWABLE":
         base = i18n.t("installHosts.threadBlocked.error.notAllowable");
         break;
+      case "DEPS.HOST_SAVE_FAILED":
+        base = i18n.t("installHosts.threadBlocked.error.saveFailed");
+        break;
+      case "DEPS.START_FAILED":
+        base = i18n.t("installHosts.threadBlocked.error.startFailed");
+        break;
       default:
         base = i18n.t("installHosts.threadBlocked.error.generic");
         break;
     }
-    return hostsSaved ? `${base} ${i18n.t("installHosts.threadBlocked.error.hostsSaved")}` : base;
+    if (!hostsSaved) return base;
+    const savedNote =
+      t.code === "DEPS.HOST_SAVE_FAILED"
+        ? i18n.t("installHosts.threadBlocked.error.hostsPartiallySaved")
+        : i18n.t("installHosts.threadBlocked.error.hostsSaved");
+    return `${base} ${savedNote}`;
   }
 
   async function refresh(): Promise<void> {

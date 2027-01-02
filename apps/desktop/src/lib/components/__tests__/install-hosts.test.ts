@@ -493,35 +493,64 @@ describe("standalone thread blocked install notice", () => {
     await waitFor(() => expect(screen.queryByTestId("thread-blocked-install-notice")).toBeNull());
   });
 
-  it("shows plain EN and AR approval-required refusal with hosts-saved note", async () => {
+  it("shows plain EN and AR refusals: approval saves nothing and keeps ticks; partial save and start failure report saved sites", async () => {
     daemon.connection = { ...daemon.connection, phase: "connected" };
+    let nextErr = new TransportError("DEPS.APPROVAL_REQUIRED", "approval required", {
+      hosts_saved: false,
+      action_id: "deps.install.scripts",
+    });
     vi.spyOn(daemon, "request").mockImplementation(async (_cmd, payload) => {
       const op = (payload as { op: Record<string, unknown> }).op;
       if (op["op"] === "worktree_list") return { worktrees: [worktreeFixture()] };
-      if (op["op"] === "worktree_deps_retry") {
-        throw new TransportError("DEPS.APPROVAL_REQUIRED", "approval required", {
-          hosts_saved: true,
-          action_id: "deps.install.scripts",
-        });
-      }
+      if (op["op"] === "worktree_deps_retry") throw nextErr;
       return {};
     });
 
     render(ThreadBlockedInstallNotice, { props: { threadId: "thr-1", projectId: "proj-1" } });
     await waitFor(() => expect(screen.getByTestId("thread-blocked-install-notice")).toBeTruthy());
-    await userEvent.click(screen.getByTestId("thread-blocked-host-toggle"));
+    const toggle = screen.getByTestId("thread-blocked-host-toggle") as HTMLInputElement;
+    await userEvent.click(toggle);
+    expect(toggle.checked).toBe(true);
+
+    // 1. Approval required: nothing saved, message says no sites were saved, ticks stay checked.
     await userEvent.click(screen.getByTestId("thread-blocked-allow-retry"));
     await waitFor(() => expect(screen.getByTestId("thread-blocked-error")).toBeTruthy());
-    const enErr = screen.getByTestId("thread-blocked-error").textContent ?? "";
-    expect(enErr).toContain("package scripts");
-    expect(enErr).toContain("Your chosen sites were saved, but the install did not start.");
+    const approvalEn = screen.getByTestId("thread-blocked-error").textContent ?? "";
+    expect(approvalEn).toContain("package scripts");
+    expect(approvalEn).toContain("No sites were saved.");
+    expect(approvalEn).not.toContain("Your chosen sites were saved");
+    expect(toggle.checked).toBe(true);
 
-    // Arabic copy renders cleanly when refused in Arabic locale.
+    // 2. Partial save failure: reports some chosen sites were saved and keeps ticks.
+    nextErr = new TransportError("DEPS.HOST_SAVE_FAILED", "save failed", { hosts_saved: true });
+    await userEvent.click(screen.getByTestId("thread-blocked-allow-retry"));
+    await waitFor(() =>
+      expect(screen.getByTestId("thread-blocked-error").textContent).toContain(
+        "Some of your chosen sites were saved before the error",
+      ),
+    );
+    expect(toggle.checked).toBe(true);
+
+    // 3. Start failure after save: reports chosen sites were saved (EN and AR).
+    nextErr = new TransportError("DEPS.START_FAILED", "start failed", { hosts_saved: true });
+    await userEvent.click(screen.getByTestId("thread-blocked-allow-retry"));
+    await waitFor(() =>
+      expect(screen.getByTestId("thread-blocked-error").textContent).toContain(
+        "Your chosen sites were saved, but the install did not start.",
+      ),
+    );
+
+    // Arabic copy renders cleanly for both partial save and start failure.
     i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");
     await userEvent.click(screen.getByTestId("thread-blocked-allow-retry"));
     await waitFor(() =>
       expect(screen.getByTestId("thread-blocked-error").textContent).toContain("تم حفظ المواقع"),
+    );
+    nextErr = new TransportError("DEPS.HOST_SAVE_FAILED", "save failed", { hosts_saved: true });
+    await userEvent.click(screen.getByTestId("thread-blocked-allow-retry"));
+    await waitFor(() =>
+      expect(screen.getByTestId("thread-blocked-error").textContent).toContain("تم حفظ بعض المواقع"),
     );
   });
 

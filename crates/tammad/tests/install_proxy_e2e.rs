@@ -17,6 +17,8 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
@@ -701,6 +703,274 @@ fn run_standalone_retry_e2e(root: &Path, git: &Git, state: &Path, sb_arc: Arc<Sa
     );
 
     let _ = reg_handle.join();
+}
+
+/// Real daemon + real OS sandbox coverage for `worktree.deps_retry` post-prepare failures (Item 3):
+/// 1. Partial save: first site saves, second site is rejected by `governance_install_hosts_add`
+///    (Tamma service host `api.tamma.dev`), returning `DEPS.HOST_SAVE_FAILED` with
+///    `hosts_saved = true`, releasing the reservation, and keeping the first site saved.
+/// 2. Real start failure: `prepare_deps_retry` passes and saves the chosen site, then
+///    `start_deps_retry` fails to spawn because the worktree's scratch path is blocked by a
+///    regular file, returning `DEPS.START_FAILED` with `hosts_saved = true` and keeping the site.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_deps_retry_reports_hosts_saved_on_partial_save_and_start_failure() {
+    use tamma_git::install_proxy::BlockedInstallHost;
+
+    let home = common::Home::new();
+    let probe_bin = PathBuf::from(env!("CARGO_BIN_EXE_tammad"));
+    let sandbox_home = home.root.path().join("home");
+    std::fs::create_dir_all(&sandbox_home).unwrap();
+    let cfg = home
+        .config()
+        .with_sandbox_probe(Some(probe_bin))
+        .with_sandbox_home(Some(sandbox_home));
+
+    let repo_dir = tempfile::Builder::new()
+        .prefix("tamma-deps-save-fail-")
+        .tempdir()
+        .unwrap();
+    let repo = repo_dir.path().canonicalize().unwrap();
+    let git = Git::system().unwrap();
+    for args in [
+        &["init", "--template=", "-b", "main"][..],
+        &["config", "user.name", "Fixture"],
+        &["config", "user.email", "fixture@example.invalid"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        git.cmd(&repo).args(args).run().unwrap();
+    }
+    std::fs::write(repo.join("package.json"), r#"{"name":"partial-save"}"#).unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    git.cmd(&repo).args(["add", "-A"]).run().unwrap();
+    git.cmd(&repo)
+        .args(["commit", "-m", "fixture"])
+        .run()
+        .unwrap();
+
+    // Pre-create a standalone worktree with blocked sites on disk before starting tammad.
+    let wt_id = {
+        let ws = Workspace::open(WorkspaceConfig::new(home.dir.path().join("worktrees"))).unwrap();
+        let rec = ws
+            .create(&CreateRequest {
+                repo_path: repo.clone(),
+                workflow_id: "thr-partial-save".into(),
+                base_ref: "main".into(),
+                mode: CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap();
+        ws.mark_deps_awaiting_blocked_host_approval(
+            &rec.worktree_id,
+            vec![
+                BlockedInstallHost {
+                    host: "first.vendor.example".into(),
+                    port: 443,
+                    reason: BlockedReason::HostNotAllowed,
+                    requester: Some("npm/10.9.0".into()),
+                },
+                BlockedInstallHost {
+                    host: "api.tamma.dev".into(),
+                    port: 443,
+                    reason: BlockedReason::HostNotAllowed,
+                    requester: None,
+                },
+                BlockedInstallHost {
+                    host: "second.vendor.example".into(),
+                    port: 443,
+                    reason: BlockedReason::HostNotAllowed,
+                    requester: None,
+                },
+                BlockedInstallHost {
+                    host: "npm.corp.internal".into(),
+                    port: 8443,
+                    reason: BlockedReason::PrivateAddress,
+                    requester: None,
+                },
+            ],
+            false,
+        )
+        .unwrap();
+        rec.worktree_id
+    };
+
+    let daemon = tammad::start(cfg).await.unwrap();
+    if !daemon.sandbox_verified() {
+        daemon.shutdown().await;
+        #[cfg(target_os = "linux")]
+        if linux_full_required() {
+            panic!("TAMMA_SANDBOX_REQUIRE=full is set, but tammad failed sandbox verification");
+        }
+        eprintln!("skipping partial-save/start-failure e2e: sandbox unavailable on this host");
+        return;
+    }
+
+    let mut desktop = common::client(&daemon).await;
+
+    // 0a. Unlisted site sent directly to daemon -> DEPS.HOST_NOT_BLOCKED (nothing saved, reservation released).
+    let unlisted = desktop
+        .call(
+            "worktree.deps_retry",
+            json!({
+                "worktree_id": wt_id,
+                "allow_hosts": [{"host": "attacker.example", "port": 443}],
+            }),
+        )
+        .await
+        .expect_err("unlisted site must be refused");
+    assert_eq!(
+        unlisted.rpc().unwrap().data.as_ref().unwrap()["code"],
+        json!("DEPS.HOST_NOT_BLOCKED")
+    );
+    assert_eq!(
+        unlisted.rpc().unwrap().data.as_ref().unwrap()["hosts_saved"],
+        json!(false)
+    );
+
+    // 0b. Private-address site sent directly to daemon -> DEPS.HOST_NOT_ALLOWABLE (nothing saved).
+    let priv_err = desktop
+        .call(
+            "worktree.deps_retry",
+            json!({
+                "worktree_id": wt_id,
+                "allow_hosts": [{"host": "npm.corp.internal", "port": 8443}],
+            }),
+        )
+        .await
+        .expect_err("private address must be refused");
+    assert_eq!(
+        priv_err.rpc().unwrap().data.as_ref().unwrap()["code"],
+        json!("DEPS.HOST_NOT_ALLOWABLE")
+    );
+    assert_eq!(
+        priv_err.rpc().unwrap().data.as_ref().unwrap()["hosts_saved"],
+        json!(false)
+    );
+
+    // 0c. Allowable site when NO project owns the worktree -> DEPS.NO_PROJECT, never computer scope.
+    let no_proj = desktop
+        .call(
+            "worktree.deps_retry",
+            json!({
+                "worktree_id": wt_id,
+                "allow_hosts": [{"host": "first.vendor.example", "port": 443}],
+            }),
+        )
+        .await
+        .expect_err("unowned worktree must refuse instead of falling back to computer scope");
+    assert_eq!(
+        no_proj.rpc().unwrap().data.as_ref().unwrap()["code"],
+        json!("DEPS.NO_PROJECT")
+    );
+    assert_eq!(
+        no_proj.rpc().unwrap().data.as_ref().unwrap()["hosts_saved"],
+        json!(false)
+    );
+    let listed_empty = desktop
+        .call("governance.install_hosts.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed_empty["hosts"].as_array().unwrap().len(), 0);
+
+    let added_proj = desktop
+        .call(
+            "project.add",
+            json!({"name": "PartialSaveProj", "path": repo.to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let project_id = added_proj["project_id"].as_str().unwrap().to_owned();
+
+    // 1. Partial save: `first.vendor.example:443` saves, then `api.tamma.dev:443` fails inside
+    //    `governance_install_hosts_add` (Tamma service host), returning DEPS.HOST_SAVE_FAILED
+    //    with `hosts_saved = true` and releasing the reservation.
+    let partial_err = desktop
+        .call(
+            "worktree.deps_retry",
+            json!({
+                "worktree_id": wt_id,
+                "allow_hosts": [
+                    {"host": "first.vendor.example", "port": 443},
+                    {"host": "api.tamma.dev", "port": 443},
+                ],
+            }),
+        )
+        .await
+        .expect_err("second host (tamma.dev) must fail save after first host saved");
+    let partial_data = partial_err.rpc().unwrap().data.as_ref().unwrap();
+    assert_eq!(partial_data["code"], json!("DEPS.HOST_SAVE_FAILED"));
+    assert_eq!(partial_data["hosts_saved"], json!(true));
+
+    let listed_after_partial = desktop
+        .call(
+            "governance.install_hosts.list",
+            json!({"project_id": project_id}),
+        )
+        .await
+        .unwrap();
+    let partial_hosts = listed_after_partial["hosts"].as_array().unwrap();
+    assert_eq!(partial_hosts.len(), 1);
+    assert_eq!(partial_hosts[0]["host"], "first.vendor.example");
+
+    // 2. Real start failure: place a regular file at `worktrees/scratch/<wt_id>` so
+    //    `prepare_deps_retry` succeeds, `second.vendor.example:443` is saved, and then
+    //    `start_deps_retry` fails cleanly when creating the private scratch folder.
+    let scratch_parent = home.dir.path().join("worktrees").join("scratch");
+    std::fs::create_dir_all(&scratch_parent).unwrap();
+    std::fs::set_permissions(&scratch_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let blocker_file = scratch_parent.join(&wt_id);
+    if blocker_file.is_dir() {
+        std::fs::remove_dir_all(&blocker_file).unwrap();
+    }
+    std::fs::write(&blocker_file, b"block scratch dir creation").unwrap();
+
+    let start_err = desktop
+        .call(
+            "worktree.deps_retry",
+            json!({
+                "worktree_id": wt_id,
+                "allow_hosts": [{"host": "second.vendor.example", "port": 443}],
+            }),
+        )
+        .await
+        .expect_err("blocked scratch dir must cause a real start failure");
+    let start_data = start_err.rpc().unwrap().data.as_ref().unwrap();
+    assert_eq!(start_data["code"], json!("DEPS.START_FAILED"));
+    assert_eq!(start_data["hosts_saved"], json!(true));
+
+    let listed_after_start_fail = desktop
+        .call(
+            "governance.install_hosts.list",
+            json!({"project_id": project_id}),
+        )
+        .await
+        .unwrap();
+    let hosts_after: Vec<&str> = listed_after_start_fail["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["host"].as_str())
+        .collect();
+    assert!(
+        hosts_after.contains(&"second.vendor.example"),
+        "site saved before start failure must remain saved: {hosts_after:?}"
+    );
+
+    // Reservation must be released after start failure (a follow-up retry hits DEPS.START_FAILED
+    // again, never DEPS.ALREADY_RUNNING).
+    let retry_again = desktop
+        .call("worktree.deps_retry", json!({"worktree_id": wt_id}))
+        .await
+        .expect_err("still fails to start while scratch file blocks it");
+    assert_eq!(
+        retry_again.rpc().unwrap().data.as_ref().unwrap()["code"],
+        json!("DEPS.START_FAILED")
+    );
+
+    daemon.shutdown().await;
 }
 
 /// Live network check (run explicitly with `--ignored --nocapture`):

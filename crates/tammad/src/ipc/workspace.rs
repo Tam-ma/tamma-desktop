@@ -15,8 +15,8 @@ use tamma_core::{ErrorCode, EventType, NewEvent};
 use tamma_git::diff::{DiffCursor, Layout};
 use tamma_git::install_proxy::{normalize_host, BlockedReason};
 use tamma_git::{
-    CheckoutMode, CreateRequest, DepsOutcome, DepsRetryResult, DiffRequest, GitError,
-    IntegrationMode, RepoIdentity, RestoreRequest, TurnCheckpoint, Workspace, WorktreeRecord,
+    CheckoutMode, CreateRequest, DepsRetryPrepare, DiffRequest, GitError, IntegrationMode,
+    RepoIdentity, RestoreRequest, TurnCheckpoint, Workspace, WorktreeRecord,
 };
 use tamma_store::{AppendRequest, Store};
 use tamma_workflows::orch_tools::PersonRemoval;
@@ -521,32 +521,63 @@ async fn deps_retry(
             ));
         }
 
-        // Refuse before saving hosts when an install is already running or already ready.
-        if ws.is_deps_install_running(&id) {
-            return Err(deps_retry_err(
-                ErrorCode::Conflict,
-                "DEPS.ALREADY_RUNNING",
-                "A dependency install is already running for this worktree.",
-                false,
-                None,
-            ));
-        }
-        if rec
-            .deps
-            .as_ref()
-            .is_some_and(|d| d.outcome == DepsOutcome::Ready)
-        {
-            return Err(deps_retry_err(
-                ErrorCode::Conflict,
-                "DEPS.ALREADY_READY",
-                "Dependencies are already installed for this worktree.",
-                false,
-                None,
-            ));
-        }
+        // 1b. Pre-check and reserve BEFORE saving any sites: Ready, plan, policy, sandbox, and
+        // watcher checks all happen up front so knowable refusals never mutate the host allowlist.
+        let ticket = match ws.prepare_deps_retry(&id) {
+            Ok(DepsRetryPrepare::Ready(ticket)) => ticket,
+            Ok(DepsRetryPrepare::AlreadyRunning) => {
+                return Err(deps_retry_err(
+                    ErrorCode::Conflict,
+                    "DEPS.ALREADY_RUNNING",
+                    "A dependency install is already running for this worktree.",
+                    false,
+                    None,
+                ));
+            }
+            Ok(DepsRetryPrepare::AlreadyReady) => {
+                return Err(deps_retry_err(
+                    ErrorCode::Conflict,
+                    "DEPS.ALREADY_READY",
+                    "Dependencies are already installed for this worktree.",
+                    false,
+                    None,
+                ));
+            }
+            Ok(DepsRetryPrepare::PolicyRequired { action_id }) => {
+                return Err(deps_retry_err(
+                    ErrorCode::Conflict,
+                    "DEPS.APPROVAL_REQUIRED",
+                    format!(
+                        "dependency install ({action_id}) requires approval under the current automation level"
+                    ),
+                    false,
+                    Some(&action_id),
+                ));
+            }
+            Ok(DepsRetryPrepare::NoSandbox) => {
+                return Err(deps_retry_err(
+                    ErrorCode::Conflict,
+                    "DEPS.NO_SANDBOX",
+                    "No working dependency install sandbox is available on this computer.",
+                    false,
+                    None,
+                ));
+            }
+            Err(GitError::NotFound(_)) => {
+                return Err(deps_retry_err(
+                    ErrorCode::NotFound,
+                    "DEPS.WORKTREE_NOT_FOUND",
+                    "This worktree no longer exists.",
+                    false,
+                    None,
+                ));
+            }
+            Err(e) => return Err(git_error(e)),
+        };
 
-        // 2. Validate and save any chosen blocked hosts using the daemon's own resolved project
-        // (never falling back to whole-computer scope).
+        // 2. While holding the reserved ticket, validate the ticked sites against the worktree's
+        // current blocked list and save them to the daemon's own resolved project (never falling
+        // back to whole-computer scope).
         let mut hosts_saved = false;
         if !allow_hosts.is_empty() {
             let wf = workflows.as_ref().ok_or_else(|| {
@@ -555,6 +586,7 @@ async fn deps_retry(
                     "Governance store is unavailable to save approved package sites.",
                 )
             })?;
+            let rec = ticket.record();
             let blocked = rec
                 .deps
                 .as_ref()
@@ -611,17 +643,12 @@ async fn deps_retry(
                     validated.push((norm, req_host.port));
                 }
             }
-            let project_root = rec
-                .deps
-                .as_ref()
-                .and_then(|d| d.project_root.as_deref())
-                .unwrap_or(&rec.worktree_path);
             let Some(project_id) = crate::daemon::resolve_install_project_id(
                 wf,
                 threads.as_deref(),
                 &rec.worktree_id,
                 &rec.workflow_id,
-                project_root,
+                ticket.project_root(),
             ) else {
                 return Err(deps_retry_err(
                     ErrorCode::Conflict,
@@ -632,7 +659,7 @@ async fn deps_retry(
                 ));
             };
             for (host, port) in &validated {
-                wf.governance_install_hosts_add(
+                if let Err(e) = wf.governance_install_hosts_add(
                     json!({
                         "host": host,
                         "port": port,
@@ -640,44 +667,23 @@ async fn deps_retry(
                         "allow_private": false,
                     }),
                     &principal,
-                )
-                .map_err(|e| RpcError::new(e.code, e.message))?;
+                ) {
+                    return Err(deps_retry_err(
+                        e.code,
+                        "DEPS.HOST_SAVE_FAILED",
+                        e.message,
+                        hosts_saved,
+                        None,
+                    ));
+                }
                 hosts_saved = true;
             }
         }
 
-        match ws.retry_deps_install(&id) {
-            Ok(DepsRetryResult::Started(deps)) => Ok(json!({"deps": deps})),
-            Ok(DepsRetryResult::PolicyRequired { action_id }) => Err(deps_retry_err(
-                ErrorCode::Conflict,
-                "DEPS.APPROVAL_REQUIRED",
-                format!(
-                    "dependency install ({action_id}) requires approval under the current automation level"
-                ),
-                hosts_saved,
-                Some(&action_id),
-            )),
-            Ok(DepsRetryResult::NoSandbox) => Err(deps_retry_err(
-                ErrorCode::Conflict,
-                "DEPS.NO_SANDBOX",
-                "No working dependency install sandbox is available on this computer.",
-                hosts_saved,
-                None,
-            )),
-            Ok(DepsRetryResult::AlreadyRunning) => Err(deps_retry_err(
-                ErrorCode::Conflict,
-                "DEPS.ALREADY_RUNNING",
-                "A dependency install is already running for this worktree.",
-                hosts_saved,
-                None,
-            )),
-            Ok(DepsRetryResult::AlreadyReady) => Err(deps_retry_err(
-                ErrorCode::Conflict,
-                "DEPS.ALREADY_READY",
-                "Dependencies are already installed for this worktree.",
-                hosts_saved,
-                None,
-            )),
+        // 3. Start the reserved install. Only a real start failure can follow a save, and it
+        // always reports `hosts_saved`.
+        match ws.start_deps_retry(*ticket) {
+            Ok(deps) => Ok(json!({"deps": deps})),
             Err(GitError::NotFound(_)) => Err(deps_retry_err(
                 ErrorCode::NotFound,
                 "DEPS.WORKTREE_NOT_FOUND",
@@ -685,7 +691,21 @@ async fn deps_retry(
                 hosts_saved,
                 None,
             )),
-            Err(e) => Err(git_error(e)),
+            Err(e) => {
+                let message = if e.is_client_facing() {
+                    e.to_string()
+                } else {
+                    tracing::error!(error = %e, "workspace deps retry start failure");
+                    "dependency install could not start".to_owned()
+                };
+                Err(deps_retry_err(
+                    e.code(),
+                    "DEPS.START_FAILED",
+                    message,
+                    hosts_saved,
+                    None,
+                ))
+            }
         }
     })
     .await

@@ -71,7 +71,10 @@ pub use registry::{CheckoutMode, DirPin, Ownership, WorktreeRecord};
 pub use repo_lock::{RepoIdentity, RepoLocks};
 pub use restore::{RestoreOutcome, RestoreRequest};
 pub use runner::{Git, ResolvedRef};
-pub use setup::{port_base, DepsRetryResult, SetupNotifier, SetupPlan, SetupResolver, SetupStatus};
+pub use setup::{
+    port_base, DepsRetryPrepare, DepsRetryResult, PreparedDepsRetry, SetupNotifier, SetupPlan,
+    SetupResolver, SetupStatus,
+};
 pub use sync::{BaseUnread, BranchSyncOutcome, LandsOn};
 pub use unsaved::{Unsaved, MAX_NAMED};
 pub use worktrees::{

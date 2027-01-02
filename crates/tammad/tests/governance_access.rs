@@ -1185,58 +1185,12 @@ async fn worktree_deps_retry_daemon_refusals_project_resolution_and_reservation_
         .expect_err("missing worktree must be refused");
     assert_eq!(error_code(&missing), Some("DEPS.WORKTREE_NOT_FOUND"));
 
-    // 2. Unlisted site -> DEPS.HOST_NOT_BLOCKED (nothing saved).
-    let unlisted = desktop
-        .call(
-            "worktree.deps_retry",
-            json!({
-                "worktree_id": wt_id,
-                "allow_hosts": [{"host": "attacker.example", "port": 443}],
-            }),
-        )
-        .await
-        .expect_err("unlisted site must be refused");
-    assert_eq!(error_code(&unlisted), Some("DEPS.HOST_NOT_BLOCKED"));
-
-    // 3. Private-address site sent directly to daemon -> DEPS.HOST_NOT_ALLOWABLE (nothing saved).
-    let private_err = desktop
-        .call(
-            "worktree.deps_retry",
-            json!({
-                "worktree_id": wt_id,
-                "allow_hosts": [{"host": "npm.corp.internal", "port": 8443}],
-            }),
-        )
-        .await
-        .expect_err("private address must be refused by worktree.deps_retry");
-    assert_eq!(error_code(&private_err), Some("DEPS.HOST_NOT_ALLOWABLE"));
-
-    // 4. Allowable site when NO project owns the worktree -> DEPS.NO_PROJECT, never computer scope.
-    let no_proj = desktop
-        .call(
-            "worktree.deps_retry",
-            json!({
-                "worktree_id": wt_id,
-                "allow_hosts": [{"host": "packages.vendor.example", "port": 443}],
-            }),
-        )
-        .await
-        .expect_err("unowned worktree must refuse instead of falling back to computer scope");
-    assert_eq!(error_code(&no_proj), Some("DEPS.NO_PROJECT"));
-    let listed = desktop
-        .call("governance.install_hosts.list", json!({}))
-        .await
-        .unwrap();
-    assert_eq!(
-        listed["hosts"].as_array().unwrap().len(),
-        0,
-        "failed calls must not add any host to whole-computer or project lists"
-    );
-
-    // 5. Register the project so `resolve_install_project_id` resolves it, then call with the
-    //    allowable site while dial is 0: saves host to THAT project, returns DEPS.APPROVAL_REQUIRED
-    //    with `hosts_saved = true`, and releases reservation so a second retry gets the same error
-    //    (never DEPS.ALREADY_RUNNING).
+    // 2. Register the project so `resolve_install_project_id` can resolve it; on this hermetic
+    //    daemon (no install sandbox), `prepare_deps_retry` runs BEFORE saving any sites, so
+    //    both DEPS.APPROVAL_REQUIRED and DEPS.NO_SANDBOX save NOTHING (`hosts_saved = false`)
+    //    and release the reservation cleanly. (Post-prepare host validation, DEPS.NO_PROJECT,
+    //    partial-save, and start-failure cases are tested against a real verified sandbox in
+    //    `install_proxy_e2e.rs`.)
     let added_proj = desktop
         .call(
             "project.add",
@@ -1246,9 +1200,10 @@ async fn worktree_deps_retry_daemon_refusals_project_resolution_and_reservation_
         .unwrap();
     let project_id = added_proj["project_id"].as_str().unwrap().to_owned();
 
-    // 5a. Lower the dial to 0 first so `deps.install.locked` requires approval: saves host to
-    //     THAT project, returns DEPS.APPROVAL_REQUIRED with `hosts_saved = true` and `action_id`,
-    //     and releases the reservation so a second retry does NOT get DEPS.ALREADY_RUNNING.
+    // 2a. Lower the dial to 0 first so `deps.install.locked` requires approval: because
+    //     `prepare_deps_retry` runs BEFORE saving hosts, DEPS.APPROVAL_REQUIRED saves NOTHING
+    //     (`hosts_saved = false`, 0 hosts added) and releases the reservation so a second retry
+    //     does NOT get DEPS.ALREADY_RUNNING.
     desktop
         .call("governance.dial.set", json!({"value": 0}))
         .await
@@ -1265,7 +1220,7 @@ async fn worktree_deps_retry_daemon_refusals_project_resolution_and_reservation_
         .expect_err("dial 0 must refuse automatic retry with DEPS.APPROVAL_REQUIRED");
     assert_eq!(error_code(&approval_err), Some("DEPS.APPROVAL_REQUIRED"));
     let data = approval_err.rpc().unwrap().data.as_ref().unwrap();
-    assert_eq!(data["hosts_saved"], json!(true));
+    assert_eq!(data["hosts_saved"], json!(false));
     assert_eq!(data["action_id"], json!("deps.install.locked"));
 
     let saved = desktop
@@ -1275,13 +1230,11 @@ async fn worktree_deps_retry_daemon_refusals_project_resolution_and_reservation_
         )
         .await
         .unwrap();
-    let hosts = saved["hosts"].as_array().unwrap();
-    assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0]["host"], "packages.vendor.example");
-    assert_eq!(hosts[0]["port"], 443);
-    assert_eq!(hosts[0]["scope"], "project");
-    assert_eq!(hosts[0]["project_id"], project_id);
-    assert_eq!(hosts[0]["allow_private"], false);
+    assert_eq!(
+        saved["hosts"].as_array().unwrap().len(),
+        0,
+        "approval-required refusal must NOT save any sites"
+    );
 
     // Second retry immediately after the refused retry must NOT get DEPS.ALREADY_RUNNING.
     let second_err = desktop
@@ -1290,19 +1243,41 @@ async fn worktree_deps_retry_daemon_refusals_project_resolution_and_reservation_
         .expect_err("dial 0 still refuses, but reservation was released");
     assert_eq!(error_code(&second_err), Some("DEPS.APPROVAL_REQUIRED"));
 
-    // 5b. With dial raised to 75 on this hermetic daemon (no install sandbox), retry refuses with
-    //     DEPS.NO_SANDBOX and still releases its reservation.
+    // 2b. With dial raised to 75 on this hermetic daemon (no install sandbox), retry refuses with
+    //     DEPS.NO_SANDBOX, saves NOTHING (`hosts_saved = false`), and releases its reservation.
     desktop
         .call("governance.dial.set", json!({"value": 75}))
         .await
         .unwrap();
     let no_sb = desktop
-        .call("worktree.deps_retry", json!({"worktree_id": wt_id}))
+        .call(
+            "worktree.deps_retry",
+            json!({
+                "worktree_id": wt_id,
+                "allow_hosts": [{"host": "packages.vendor.example", "port": 443}],
+            }),
+        )
         .await
         .expect_err("hermetic daemon without sandbox must return DEPS.NO_SANDBOX");
     assert_eq!(error_code(&no_sb), Some("DEPS.NO_SANDBOX"));
+    assert_eq!(
+        no_sb.rpc().unwrap().data.as_ref().unwrap()["hosts_saved"],
+        json!(false)
+    );
+    let saved_after_no_sb = desktop
+        .call(
+            "governance.install_hosts.list",
+            json!({"project_id": project_id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        saved_after_no_sb["hosts"].as_array().unwrap().len(),
+        0,
+        "no-sandbox refusal must NOT save any sites"
+    );
 
-    // 6. Workflow-owned worktree -> DEPS.WORKFLOW_OWNED (1a enforced in the daemon).
+    // 3. Workflow-owned worktree -> DEPS.WORKFLOW_OWNED (1a enforced in the daemon).
     let started = desktop
         .call(
             "workflow.start",
