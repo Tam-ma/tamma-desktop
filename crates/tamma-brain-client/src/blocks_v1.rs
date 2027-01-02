@@ -1422,6 +1422,7 @@ fn is_known_refusal_pair(status: u16, code: &str) -> bool {
     matches!(
         (status, code),
         (400, "unknown_field" | "invalid_state" | "invalid_result")
+            | (404, "no_block_version")
             | (
                 409,
                 "other_computer"

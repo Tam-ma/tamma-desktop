@@ -622,13 +622,38 @@ async fn x12_every_refusal_code_and_http_wait_status_has_proper_card_and_buttons
     // 1. Every CONTRACT 628-642 refusal code on `/where` opens a `run_refused` card with its
     //    exact sentence and proper buttons (`other_computer` never offers `try_again`, and
     //    `unknown_run` allows ending locally).
-    for (code, expected_substr, allows_local_end) in [
-        ("unknown_run", "does not recognize this run", true),
-        ("other_computer", "belongs to another computer", false),
-        ("no_block_version", "does not have this version", false),
-        ("withdrawn", "has been withdrawn", false),
-        ("other_form_version", "another form version", false),
-        ("not_built_yet", "does not support yet", false),
+    for (http_status, code, expected_substr, allows_local_end) in [
+        (
+            "404 Not Found",
+            "unknown_run",
+            "does not recognize this run",
+            true,
+        ),
+        (
+            "409 Conflict",
+            "other_computer",
+            "belongs to another computer",
+            false,
+        ),
+        (
+            "404 Not Found",
+            "no_block_version",
+            "does not have this version",
+            false,
+        ),
+        ("409 Conflict", "withdrawn", "has been withdrawn", false),
+        (
+            "409 Conflict",
+            "other_form_version",
+            "another form version",
+            false,
+        ),
+        (
+            "409 Conflict",
+            "not_built_yet",
+            "does not support yet",
+            false,
+        ),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let wf = open_wf(tmp.path());
@@ -636,7 +661,7 @@ async fn x12_every_refusal_code_and_http_wait_status_has_proper_card_and_buttons
         let blk = simple_task_block(&run_id);
         seed_run(&wf, &blk);
         let base_url =
-            spawn_http_server("409 Conflict", "", json!({ "code": code }).to_string()).await;
+            spawn_http_server(http_status, "", json!({ "code": code }).to_string()).await;
         let run_loop = BlocksV1RunLoop::with_piece(wf.clone(), make_client(&base_url), 1);
         let mut port = DaemonDriverPort::new(
             wf.blocks_v1_db_path(),

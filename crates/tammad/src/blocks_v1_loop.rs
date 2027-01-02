@@ -1504,6 +1504,20 @@ impl BlocksV1RunLoop {
                         reason,
                     });
                 }
+                CheckedServerOutcome::Call(RunsCallOutcome::UnknownRun) => {
+                    let cid = self
+                        .wf
+                        .blocks_v1_record_refusal_card_for_code(
+                            run_id,
+                            &persisted_exp.computer,
+                            &persisted_exp.flow,
+                            &persisted_exp.version,
+                            "unknown_run",
+                            persisted_exp.current_block_json.clone(),
+                        )
+                        .map_err(|e| e.message)?;
+                    return Ok(LoopTickOutcome::WaitingForCard { card_id: Some(cid) });
+                }
                 CheckedServerOutcome::Call(RunsCallOutcome::Refused { code, .. }) => {
                     let cid = self
                         .wf
@@ -1772,6 +1786,20 @@ impl BlocksV1RunLoop {
                             card_id: cid,
                             reason,
                         });
+                    }
+                    CheckedServerOutcome::Call(RunsCallOutcome::UnknownRun) => {
+                        let cid = self
+                            .wf
+                            .blocks_v1_record_refusal_card_for_code(
+                                run_id,
+                                &persisted_exp.computer,
+                                &persisted_exp.flow,
+                                &persisted_exp.version,
+                                "unknown_run",
+                                persisted_exp.current_block_json.clone(),
+                            )
+                            .map_err(|e| e.message)?;
+                        return Ok(LoopTickOutcome::WaitingForCard { card_id: Some(cid) });
                     }
                     CheckedServerOutcome::Call(RunsCallOutcome::Refused { code, .. }) => {
                         self.wf
