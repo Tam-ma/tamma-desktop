@@ -14,6 +14,7 @@ import type { Effect } from "./stores/reducer";
 import type { UiStore } from "./stores/ui.svelte";
 import { applyWorkflowRoute, openInTerminal } from "./shell/actions";
 import { announcer } from "./a11y/announcer.svelte";
+import { i18n } from "./i18n/i18n.svelte";
 import { affectedWorkflows } from "./policy/dial";
 import { rolesPrompt } from "./stores/rolesPrompt.svelte";
 import { requirements } from "./requirements/requirements.svelte";
@@ -40,6 +41,26 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
       ui.notice = { level: effect.level, message: effect.message };
       if (effect.level === "error") announcer.announce("error", { message: effect.message });
       return;
+    case "install_hosts.optional_blocked": {
+      const count = effect.count;
+      const key =
+        count <= 1
+          ? "installHosts.optionalBlockedOne"
+          : count === 2
+            ? "installHosts.optionalBlockedTwo"
+            : count <= 10
+              ? "installHosts.optionalBlockedFew"
+              : "installHosts.optionalBlockedMany";
+      ui.notice = {
+        level: "info",
+        message: i18n.t(key, { count }),
+        action: {
+          label: i18n.t("installHosts.openSettings"),
+          run: () => ui.showSettings("automation", "net-hosts"),
+        },
+      };
+      return;
+    }
     case "announce":
       announcer.announce(effect.family, effect.params);
       return;

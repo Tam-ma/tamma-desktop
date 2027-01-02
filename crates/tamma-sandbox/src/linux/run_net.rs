@@ -27,9 +27,13 @@
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -43,8 +47,13 @@ const HOLDER_START_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The probe mode a turn's network holder runs in.
 pub const HOLD: &str = "net-hold";
+/// The probe mode that holds a private network namespace and bridges `127.0.0.1:<port>` inside it
+/// to a host-side Unix socket (for sandboxed dependency installs).
+pub const PROXY: &str = "net-proxy";
 /// The probe mode that joins a turn's network, then runs the rest of its arguments.
 pub const JOIN: &str = "net-join";
+/// Maximum simultaneous TCP connections relayed by `net-proxy`.
+const MAX_BRIDGE_CONNS: usize = 128;
 
 /// Which turn network a command joins: the holder's pid and the inode numbers of its user and
 /// network namespaces, so a pid reused by another process is never joined.
@@ -103,6 +112,81 @@ impl RunNetwork {
         }
     }
 
+    /// Starts a private network namespace holder running the TCP-to-Unix proxy bridge to
+    /// `unix_sock`, returning the [`RunNetwork`] handle and the loopback port listening inside
+    /// the private namespace.
+    pub(crate) fn start_proxy_bridge(
+        probe: &Path,
+        unix_sock: &Path,
+    ) -> Result<(Self, u16), Unavailable> {
+        if !unix_sock.is_absolute() {
+            return Err(Unavailable::PolicyInvalid);
+        }
+        let meta = std::fs::symlink_metadata(unix_sock).map_err(|_| Unavailable::PolicyInvalid)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            return Err(Unavailable::PolicyInvalid);
+        }
+        let bwrap = super::trusted_bwrap(Path::new(super::BWRAP_PATH))?;
+        let mut cmd = Cmd::new(bwrap);
+        cmd.act_as("shell.run.sandboxed");
+        cmd.args(["--unshare-user", "--unshare-net", "--new-session"])
+            .args(["--ro-bind", "/", "/"])
+            .arg("--bind")
+            .arg(unix_sock)
+            .arg(unix_sock)
+            .arg("--")
+            .arg(probe)
+            .args([MARKER, VERSION, PROXY])
+            .arg(unix_sock)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut holder = cmd.spawn().map_err(|_| Unavailable::SpawnFailed)?;
+        match Self::identify_with_port(&mut holder, HOLDER_START_TIMEOUT) {
+            Some((id, port)) => Ok((Self { id, holder }, port)),
+            None => {
+                let _ = holder.kill();
+                let _ = holder.wait();
+                Err(Unavailable::SpawnFailed)
+            }
+        }
+    }
+
+    /// Reads `<pid> <port>` from a `net-proxy` holder and validates its pid and namespaces.
+    fn identify_with_port(
+        holder: &mut std::process::Child,
+        timeout: Duration,
+    ) -> Option<(RunNetworkId, u16)> {
+        let stdout = holder.stdout.take()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let read = BufReader::new(stdout.take(64)).read_line(&mut line);
+            let _ = tx.send(read.map(|_| line));
+        });
+        let line = rx.recv_timeout(timeout).ok()?.ok()?;
+        let mut parts = line.split_whitespace();
+        let pid: u32 = parts.next()?.parse().ok()?;
+        let port: u16 = parts.next()?.parse().ok()?;
+        if port == 0 || parts.next().is_some() {
+            return None;
+        }
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let parent = status
+            .lines()
+            .find_map(|l| l.strip_prefix("PPid:"))
+            .and_then(|p| p.trim().parse::<u32>().ok())?;
+        let ino = |path: String| std::fs::metadata(path).ok().map(|m| m.ino());
+        let id = RunNetworkId {
+            pid,
+            user_ns: ino(format!("/proc/{pid}/ns/user"))?,
+            net_ns: ino(format!("/proc/{pid}/ns/net"))?,
+        };
+        let own_net = ino("/proc/self/ns/net".to_owned())?;
+        (parent == holder.id() && id.net_ns != own_net).then_some((id, port))
+    }
+
     /// The holder's pid (its first line, within `timeout`) and namespaces, checked: its parent
     /// is the bwrap just started, and its network is not this process's. A holder that stays
     /// silent is given up on, so a turn never waits on it.
@@ -157,6 +241,79 @@ pub(crate) fn hold_main() -> i32 {
     drop(out);
     let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
     0
+}
+
+/// The probe's `net-proxy` mode: `<unix_sock>`. Binds `127.0.0.1:0` inside its private network
+/// namespace, prints `<pid> <port>`, and relays each accepted TCP stream to `<unix_sock>` until
+/// stdin closes (when [`RunNetwork`] drops).
+pub(crate) fn proxy_bridge_main(args: &[OsString]) -> i32 {
+    use std::io::Write as _;
+    let [sock_arg] = args else {
+        return EXIT_USAGE;
+    };
+    let sock_path = PathBuf::from(sock_arg);
+    if !sock_path.is_absolute() {
+        return EXIT_USAGE;
+    }
+    let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) else {
+        return EXIT_EXEC_FAILED;
+    };
+    let Ok(addr) = listener.local_addr() else {
+        return EXIT_EXEC_FAILED;
+    };
+    let mut out = std::io::stdout().lock();
+    if writeln!(out, "{} {}", std::process::id(), addr.port()).is_err() || out.flush().is_err() {
+        return EXIT_USAGE;
+    }
+    drop(out);
+
+    // Exit cleanly as soon as the daemon drops `RunNetwork` (closing stdin).
+    std::thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        std::process::exit(0);
+    });
+
+    let active = Arc::new(AtomicUsize::new(0));
+    for incoming in listener.incoming() {
+        let Ok(tcp) = incoming else {
+            break;
+        };
+        if active.fetch_add(1, Ordering::AcqRel) >= MAX_BRIDGE_CONNS {
+            active.fetch_sub(1, Ordering::AcqRel);
+            drop(tcp);
+            continue;
+        }
+        let sock = sock_path.clone();
+        let active_for_thread = Arc::clone(&active);
+        if std::thread::Builder::new()
+            .name("tamma-net-proxy".into())
+            .spawn(move || {
+                relay_tcp_to_unix(tcp, &sock);
+                active_for_thread.fetch_sub(1, Ordering::AcqRel);
+            })
+            .is_err()
+        {
+            active.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    0
+}
+
+fn relay_tcp_to_unix(mut tcp: TcpStream, sock_path: &Path) {
+    let _ = tcp.set_nodelay(true);
+    let Ok(mut unix) = UnixStream::connect(sock_path) else {
+        return;
+    };
+    let (Ok(mut tcp_r), Ok(mut unix_w)) = (tcp.try_clone(), unix.try_clone()) else {
+        return;
+    };
+    let t = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut tcp_r, &mut unix_w);
+        let _ = unix_w.shutdown(Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut unix, &mut tcp);
+    let _ = tcp.shutdown(Shutdown::Write);
+    let _ = t.join();
 }
 
 /// The probe's `net-join` mode: `<pid> <user ns> <net ns> -- <program> <args>...`. Joins the

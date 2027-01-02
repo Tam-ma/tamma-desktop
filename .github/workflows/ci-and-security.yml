@@ -645,6 +645,7 @@ jobs:
           # setns) and the agent's commands through the real launcher must work as they come.
           echo "apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
           TAMMA_SANDBOX_REQUIRE=full,reduced cargo test -p tamma-sandbox --test linux
+          TAMMA_SANDBOX_REQUIRE=full,reduced cargo test -p tamma-sandbox --test deps_install_confinement
           TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test agent_shell_commands
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           TAMMA_SANDBOX_REQUIRE=full,reduced cargo test -p tamma-sandbox --test linux
@@ -655,6 +656,8 @@ jobs:
           # TAM-110: the project checks Tamma runs itself, confined as the agent's commands.
           cargo build -p tammad --bin tammad
           TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tammad --lib -- brain_exec::tests::sec816_gap
+          # TAM-174: sandboxed dependency install proxy confinement (bwrap net-proxy bridge).
+          TAMMA_SANDBOX_REQUIRE=full cargo test -p tammad --test install_proxy_e2e
 
   # The required check for the Linux workspace: skipped exactly when the jobs above are, and
   # otherwise it fails unless every one of them succeeded.

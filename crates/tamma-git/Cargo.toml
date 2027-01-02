@@ -9,7 +9,10 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
+getrandom.workspace = true
 regex.workspace = true
+subtle.workspace = true
 tamma-core.workspace = true
 tamma-sandbox.workspace = true
 tamma-secrets.workspace = true
@@ -26,7 +29,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["fs", "dir"] }
+nix = { workspace = true, features = ["fs", "dir", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 junction = "2.1.0"

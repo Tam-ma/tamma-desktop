@@ -33,6 +33,7 @@ pub mod error;
 pub mod hook_setup;
 pub mod hygiene;
 pub mod init;
+pub mod install_proxy;
 pub mod nested;
 pub mod observe;
 pub mod program_answers;
@@ -58,18 +59,22 @@ pub use attribution::{Attribution, AttributionStatus};
 pub use checkpoint::{IncomingBoundary, IntegrationMode, Snapshot, TurnCheckpoint};
 pub use deps::{
     CowSupport, DepsAction, DepsEventSummary, DepsHooks, DepsInstallPlan, DepsInstallRun, DepsMode,
-    DepsOutcome, DepsRecheck, DepsRecord, DetectedProject, Ecosystem, MatchEvaluation,
-    NoMatchReason, RuntimeIdentity, RuntimeProbe, ShareBackend, SharePlan, SystemRuntimeProbe,
-    SystemShareBackend,
+    DepsOutcome, DepsRecheck, DepsRecord, DetectedProject, Ecosystem, InstallHostsProvider,
+    MatchEvaluation, NoMatchReason, RuntimeIdentity, RuntimeProbe, ShareBackend, SharePlan,
+    SystemRuntimeProbe, SystemShareBackend,
 };
 pub use diff::{DiffCursor, DiffPage, DiffRequest, FileDiff, Hunk, RowKind};
 pub use error::{GitError, RestoreRefusal, Result};
+pub use install_proxy::{AllowedInstallHost, BlockedInstallHost, BlockedReason, InstallProxy};
 pub use reconcile::ReconcileReport;
 pub use registry::{CheckoutMode, DirPin, Ownership, WorktreeRecord};
 pub use repo_lock::{RepoIdentity, RepoLocks};
 pub use restore::{RestoreOutcome, RestoreRequest};
 pub use runner::{Git, ResolvedRef};
-pub use setup::{port_base, SetupNotifier, SetupPlan, SetupResolver, SetupStatus};
+pub use setup::{
+    port_base, DepsRetryPrepare, DepsRetryResult, PreparedDepsRetry, SetupNotifier, SetupPlan,
+    SetupResolver, SetupStatus,
+};
 pub use sync::{BaseUnread, BranchSyncOutcome, LandsOn};
 pub use unsaved::{Unsaved, MAX_NAMED};
 pub use worktrees::{
@@ -153,6 +158,18 @@ impl WorkspaceConfig {
     }
 }
 
+struct InstallHostsSlot(Option<deps::InstallHostsProvider>);
+
+impl std::fmt::Debug for InstallHostsSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Some(<install_hosts_provider>)"
+        } else {
+            "None"
+        })
+    }
+}
+
 /// The daemon's Git workspace service.
 #[derive(Debug)]
 pub struct Workspace {
@@ -171,8 +188,10 @@ pub struct Workspace {
     setup: OnceLock<setup::SetupHooks>,
     running_setups: Mutex<std::collections::HashMap<String, std::process::Child>>,
     deps_hooks: Mutex<deps::DepsHooks>,
-    running_deps_installs:
-        Mutex<std::collections::HashMap<String, (u64, setup::RunningDepsInstall)>>,
+    install_hosts_provider: Mutex<InstallHostsSlot>,
+    running_deps_installs: Mutex<std::collections::HashMap<String, setup::RunningDepsInstall>>,
+    starting_deps_installs: Mutex<std::collections::HashSet<String>>,
+    finalizing_deps_installs: Mutex<std::collections::HashMap<String, usize>>,
     deps_install_gen: std::sync::atomic::AtomicU64,
     deps_done: std::sync::Arc<(Mutex<()>, std::sync::Condvar)>,
 }
@@ -215,7 +234,10 @@ impl Workspace {
             setup: OnceLock::new(),
             running_setups: Mutex::default(),
             deps_hooks: Mutex::new(deps::DepsHooks::default()),
+            install_hosts_provider: Mutex::new(InstallHostsSlot(None)),
             running_deps_installs: Mutex::default(),
+            starting_deps_installs: Mutex::default(),
+            finalizing_deps_installs: Mutex::default(),
             deps_install_gen: std::sync::atomic::AtomicU64::new(initial_deps_gen),
             deps_done: std::sync::Arc::new((Mutex::new(()), std::sync::Condvar::new())),
         })

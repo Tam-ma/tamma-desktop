@@ -17,6 +17,7 @@
   import { guidanceFor } from "../../brain/tamma-ai";
   import { dockStatusLabel, isLeadAllDone, plainDockErrorReason } from "../../workflows/completion";
   import VirtualStream from "../primitives/VirtualStream.svelte";
+  import ThreadBlockedInstallNotice from "./ThreadBlockedInstallNotice.svelte";
 
   let { sub }: { sub: SubThread } = $props();
   let text = $state("");
@@ -201,6 +202,9 @@
       {/if}
     </span>
   </div>
+  {#if !sub.workflowId}
+    <ThreadBlockedInstallNotice threadId={sub.id} projectId={sub.projectId} />
+  {/if}
   {#if sub.failure}
     {@const needsUpdate = guidanceFor(sub.failure.code) === "updateRequired"}
     <div class="px-4 py-2 text-xs" role="alert">

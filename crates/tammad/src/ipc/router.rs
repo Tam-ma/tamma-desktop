@@ -1010,7 +1010,7 @@ async fn dispatch(
         return super::secrets::dispatch(state, peer, method, raw).await;
     }
     if method.starts_with("worktree.") {
-        return super::workspace::dispatch(state, method, raw).await;
+        return super::workspace::dispatch(state, peer.principal.as_str(), method, raw).await;
     }
     if method.starts_with("pty.") {
         return super::terminal::dispatch(state, peer, conn_id, method, raw).await;

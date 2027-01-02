@@ -232,11 +232,15 @@ pub fn main_with(args: &[OsString]) -> i32 {
     {
         return crate::windows::launcher::main_with(&args[3..]);
     }
-    // Linux: a turn network's holder, and the unconfined step that joins it before bwrap.
+    // Linux: a turn network's holder, its proxy bridge, and the unconfined step that joins it
+    // before bwrap.
     #[cfg(target_os = "linux")]
     if args.len() > 2 && args[0] == MARKER && args[1] == VERSION {
         if args[2] == crate::linux::run_net::HOLD && args.len() == 3 {
             return crate::linux::run_net::hold_main();
+        }
+        if args[2] == crate::linux::run_net::PROXY {
+            return crate::linux::run_net::proxy_bridge_main(&args[3..]);
         }
         if args[2] == crate::linux::run_net::JOIN {
             return crate::linux::run_net::join_main(&args[3..]);

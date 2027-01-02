@@ -81,6 +81,10 @@ impl Backend for Seatbelt {
         true
     }
 
+    fn supports_proxy(&self) -> bool {
+        true
+    }
+
     fn outbound_internet(&self) -> bool {
         true
     }

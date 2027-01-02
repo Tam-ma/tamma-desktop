@@ -55,7 +55,7 @@ import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisi
 import { providerLabel } from "../usage/model";
 import { accountLabel, catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
 import type { DraftAttachment } from "../chat/pasted-attachments";
-import type { MessageAttachment } from "../ipc/types";
+import type { BlockedInstallReason, MessageAttachment } from "../ipc/types";
 import {
   AUTONOMY_MAX,
   AUTONOMY_MIN,
@@ -1756,6 +1756,44 @@ export class DaemonStore {
             projectId: s(subject["project_id"], s(o["project_id"])),
           }
         : existing?.repoConfirm;
+    const blockedInstallHosts =
+      subject["kind"] === "deps_install_blocked" && Array.isArray(subject["local_blocked_hosts"])
+        ? (subject["local_blocked_hosts"] as unknown[]).flatMap((item) => {
+            if (!item || typeof item !== "object") return [];
+            const r = item as Record<string, unknown>;
+            if (typeof r["host"] !== "string" || typeof r["port"] !== "number") return [];
+            const reasonRaw = typeof r["reason"] === "string" ? r["reason"] : "host_not_allowed";
+            const reason: BlockedInstallReason =
+              reasonRaw === "port_not_allowed" ||
+              reasonRaw === "plain_http_not_allowed" ||
+              reasonRaw === "private_address" ||
+              reasonRaw === "unallowable_address" ||
+              reasonRaw === "tamma_port"
+                ? reasonRaw
+                : "host_not_allowed";
+            return [
+              {
+                host: r["host"],
+                port: Math.trunc(r["port"]),
+                reason,
+                canAllow: r["can_allow"] === true,
+                ...(typeof r["requester"] === "string" && r["requester"].length > 0
+                  ? { requester: r["requester"] }
+                  : {}),
+              },
+            ];
+          })
+        : undefined;
+    const blockedInstallDefaultScope =
+      subject["kind"] === "deps_install_blocked"
+        ? subject["local_default_host_scope"] === "computer"
+          ? ("computer" as const)
+          : ("project" as const)
+        : existing?.blockedInstallDefaultScope;
+    const blockedInstallUpstreamProxy =
+      subject["kind"] === "deps_install_blocked"
+        ? subject["local_upstream_proxy_detected"] === true
+        : existing?.blockedInstallUpstreamProxy;
     const createdAt = Date.parse(s(o["created_at"]));
     const rawTitle = sOrNull(o["title"]) ?? existing?.title ?? id;
     const commitPush = subject["kind"] === "git-commit-push";
@@ -1854,6 +1892,13 @@ export class DaemonStore {
       ...(hookCommands ? { hookCommands } : existing?.hookCommands ? { hookCommands: existing.hookCommands } : {}),
       ...(hookOpaque !== undefined ? { hookOpaque } : existing?.hookOpaque !== undefined ? { hookOpaque: existing.hookOpaque } : {}),
       ...(hookLevel !== undefined ? { hookLevel } : existing?.hookLevel !== undefined ? { hookLevel: existing.hookLevel } : {}),
+      ...(blockedInstallHosts
+        ? { blockedInstallHosts }
+        : existing?.blockedInstallHosts
+          ? { blockedInstallHosts: existing.blockedInstallHosts }
+          : {}),
+      ...(blockedInstallDefaultScope ? { blockedInstallDefaultScope } : {}),
+      ...(blockedInstallUpstreamProxy ? { blockedInstallUpstreamProxy } : {}),
     };
   }
 
@@ -2032,6 +2077,8 @@ export class DaemonStore {
       repoChoice?: "confirm" | "other" | "local_only";
       repo?: string;
       rememberLocalOnly?: boolean;
+      allowInstallHosts?: { host: string; port?: number; scope?: "project" | "computer" }[];
+      runUnconfined?: boolean;
     },
   ): Promise<DecisionAnswerResult> {
     // An agent's question offers its own options (`option_<n>`): answered as accept + choice.
@@ -2075,6 +2122,8 @@ export class DaemonStore {
           ...(opts.repoChoice ? { repo_choice: opts.repoChoice } : {}),
           ...(opts.repo ? { repo: opts.repo.trim() } : {}),
           ...(opts.rememberLocalOnly !== undefined ? { remember_local_only: opts.rememberLocalOnly } : {}),
+          ...(response === "accept" && opts.allowInstallHosts?.length ? { allow_install_hosts: opts.allowInstallHosts } : {}),
+          ...(response === "accept" && opts.runUnconfined ? { run_unconfined: true } : {}),
           ...(opts.idempotencyKey ? { command_id: opts.idempotencyKey } : {}),
           ...(optionId === "escalate" ? (note ? { reason: note } : {}) : note ? { feedback: note } : {}),
         },
@@ -2133,6 +2182,8 @@ export class DaemonStore {
       repoChoice?: "confirm" | "other" | "local_only";
       repo?: string;
       rememberLocalOnly?: boolean;
+      allowInstallHosts?: { host: string; port?: number; scope?: "project" | "computer" }[];
+      runUnconfined?: boolean;
     } = {},
   ): Promise<DecisionAnswerResult> {
     let current = this.state.decisions.find((d) => d.id === decisionId);

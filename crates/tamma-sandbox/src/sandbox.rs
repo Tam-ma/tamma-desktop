@@ -184,16 +184,30 @@ impl Sandbox {
         crate::linux::RunNetwork::start(&self.probe)
     }
 
-    /// Whether this sandbox supports confined dependency installs (`Purpose::DependencyInstall`
-    /// with `outbound_internet: true`).
-    pub fn supports_deps_install(&self) -> bool {
-        self.backend.outbound_internet()
+    /// Starts a private network namespace with a loopback TCP-to-Unix proxy bridge to `unix_sock`
+    /// for a sandboxed dependency install (Linux bwrap full). Lasts until the returned
+    /// [`crate::linux::RunNetwork`] is dropped.
+    #[cfg(target_os = "linux")]
+    pub fn start_proxy_network(
+        &self,
+        unix_sock: &Path,
+    ) -> Result<(crate::linux::RunNetwork, u16), Unavailable> {
+        if !self.backend.supports_proxy() {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        crate::linux::RunNetwork::start_proxy_bridge(&self.probe, unix_sock)
     }
 
-    /// Whether confined dependency installs keep localhost/loopback blocked on this backend
-    /// (true on macOS Seatbelt; false on Linux bwrap where host netns is shared).
+    /// Whether this sandbox supports confined dependency installs (`Purpose::DependencyInstall`
+    /// routed exclusively through Tamma's local host-filtering proxy).
+    pub fn supports_deps_install(&self) -> bool {
+        self.backend.supports_proxy()
+    }
+
+    /// Whether confined dependency installs keep host localhost/loopback blocked on this backend
+    /// (true on both macOS Seatbelt and Linux bwrap full when routed through the install proxy).
     pub fn deps_install_blocks_loopback(&self) -> bool {
-        self.backend.outbound_internet_blocks_loopback()
+        self.backend.supports_proxy()
     }
 
     /// Tamma's canonical state root configured for this sandbox.
@@ -242,6 +256,9 @@ impl Sandbox {
         if policy.is_read_only_run_root() && !self.backend.read_only_run_root() {
             return Err(Unavailable::PolicyNotExpressible);
         }
+        if policy.network().proxy.is_some() && !self.backend.supports_proxy() {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
         if policy.network().outbound_internet
             && (policy.purpose() != Purpose::DependencyInstall || !self.backend.outbound_internet())
         {
@@ -277,15 +294,25 @@ impl Sandbox {
             return Err(Unavailable::StateDir);
         }
         // The verifier's own listener: reachable from here, must be unreachable from inside.
-        let sentinel =
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| Unavailable::SpawnFailed)?;
-        let sentinel_port = sentinel
-            .local_addr()
-            .map_err(|_| Unavailable::SpawnFailed)?
-            .port();
-        if policy.network().allowed_ports().contains(&sentinel_port) {
-            return Err(Unavailable::SpawnFailed);
-        }
+        // Retry briefly if the ephemeral port happens to equal an allowed port (e.g. a Linux
+        // private-netns proxy bridge port).
+        let allowed = policy.network().allowed_ports();
+        let (sentinel, sentinel_port) = {
+            let mut found = None;
+            for _ in 0..8 {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .map_err(|_| Unavailable::SpawnFailed)?;
+                let port = listener
+                    .local_addr()
+                    .map_err(|_| Unavailable::SpawnFailed)?
+                    .port();
+                if !allowed.contains(&port) {
+                    found = Some((listener, port));
+                    break;
+                }
+            }
+            found.ok_or(Unavailable::SpawnFailed)?
+        };
         // The act names the program the sandbox runs, not the runner around it.
         let runs = match &mode {
             Mode::Run(cmd) => cmd.split_first().map(|(program, rest)| {

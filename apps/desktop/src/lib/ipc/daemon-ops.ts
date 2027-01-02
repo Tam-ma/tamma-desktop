@@ -8,6 +8,13 @@ export type AccountHome = "system" | "isolated" | { custom: string };
  * tammad JSON-RPC method; there is no generic passthrough.
  */
 
+/** One blocked package install host chosen by the person on a `deps_install_blocked` card. */
+export interface AllowInstallHostWire {
+  host: string;
+  port?: number;
+  scope?: "project" | "computer";
+}
+
 export interface DiffCursorWire {
   file: number;
   hunk: number;
@@ -47,6 +54,11 @@ export type DaemonOp =
   | { op: "governance_hosts_grant"; project_id: string; host: string; kind?: "secret" | "lan"; port?: number; source_request_id?: string }
   | { op: "governance_hosts_revoke"; project_id: string; entry_id: string }
   | { op: "governance_hosts_clear"; project_id: string; entry_id: string }
+  // Approved package install sites (TAM-174): defaults + person-added hosts (project or computer).
+  // Only the person changes them; tammad refuses agents, the CLI, and paired phones.
+  | { op: "governance_install_hosts_list"; project_id?: string }
+  | { op: "governance_install_hosts_add"; host: string; port?: number; scope?: "project" | "computer"; project_id?: string; allow_private?: boolean }
+  | { op: "governance_install_hosts_remove"; entry_id: string }
   // Remembered approval decisions, per project (omit project_id for every project), and
   // removing one so Tamma asks again for that shape. Desktop only.
   | { op: "governance_memory_list"; project_id?: string }
@@ -161,6 +173,7 @@ export type DaemonOp =
   | { op: "activity_replay_state"; project_id: string; run_id: string; seq: string }
   // D5-4
   | { op: "worktree_list"; repo_path?: string; include_status?: boolean }
+  | { op: "worktree_deps_retry"; worktree_id: string; allow_hosts?: { host: string; port: number }[] }
   | { op: "diff_page"; checkpoint_id?: string; worktree_id?: string; turn_id?: string; cursor?: DiffCursorWire; max_rows?: number }
   | { op: "checkpoint_restore"; checkpoint_id: string; expected_generation: number }
   | { op: "pr_read"; repo: string; number: number; account_id?: string }
@@ -306,7 +319,7 @@ export type DaemonOp =
   | { op: "document_list"; issue_id?: string; workflow_id?: string; document_type?: string; limit?: number }
   | { op: "document_lineage"; document_id?: string; issue_id?: string }
   | { op: "task_inbox"; state?: "pending" | "resolved" | "cancelled" | "all"; workflow_id?: string; limit?: number }
-  | { op: "task_respond"; task_id: string; expected_revision: number; command_id?: string; response: "accept" | "request_revision" | "reject" | "escalate" | "retry"; feedback?: string; reason?: string; wait?: boolean; choice?: string; answers?: { questionId: string; answer: string }[]; lint_command?: string; repo_choice?: "confirm" | "other" | "local_only"; repo?: string; remember_local_only?: boolean }
+  | { op: "task_respond"; task_id: string; expected_revision: number; command_id?: string; response: "accept" | "request_revision" | "reject" | "escalate" | "retry"; feedback?: string; reason?: string; wait?: boolean; choice?: string; answers?: { questionId: string; answer: string }[]; lint_command?: string; repo_choice?: "confirm" | "other" | "local_only"; repo?: string; remember_local_only?: boolean; allow_install_hosts?: AllowInstallHostWire[]; run_unconfined?: boolean }
   // D8-6 connectors, branch stacks and document publishing
   | { op: "connector_account_list"; kind?: string }
   | {

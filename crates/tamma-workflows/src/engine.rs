@@ -13198,6 +13198,9 @@ impl Workflows {
                         "Worktree dependency install was declined before running tests.",
                     ));
                 }
+                crate::deps::DepsGate::Cancelled => {
+                    return Ok(Some(json!({"cancelled_by_person": true})));
+                }
                 crate::deps::DepsGate::Failed(msg) => {
                     return Err(WorkflowError::coded(
                         tamma_core::ErrorCode::Conflict,
@@ -13381,6 +13384,11 @@ impl Workflows {
                 else {
                     return Ok(Step::Stale);
                 };
+                if fix["cancelled_by_person"] == true {
+                    return Ok(Step::Rejected {
+                        reason: "cancelled by person".into(),
+                    });
+                }
                 if fix["needs_person"].is_string() {
                     // The review stays pending: the fix round runs again after the answer.
                     state["pending_review"] = feedback;
@@ -14104,6 +14112,11 @@ impl Workflows {
         state: &mut Value,
         out: &Value,
     ) -> Result<Option<Step>> {
+        if out["cancelled_by_person"] == true {
+            return Ok(Some(Step::Rejected {
+                reason: "cancelled by person".into(),
+            }));
+        }
         let Some(question) = out["needs_person"].as_str() else {
             return Ok(None);
         };

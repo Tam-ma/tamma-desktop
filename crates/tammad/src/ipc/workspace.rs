@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tamma_core::{ErrorCode, EventType, NewEvent};
 use tamma_git::diff::{DiffCursor, Layout};
+use tamma_git::install_proxy::{normalize_host, BlockedReason};
 use tamma_git::{
-    CheckoutMode, CreateRequest, DiffRequest, GitError, IntegrationMode, RepoIdentity,
-    RestoreRequest, TurnCheckpoint, Workspace, WorktreeRecord,
+    CheckoutMode, CreateRequest, DepsRetryPrepare, DepsRetryResult, DiffRequest, GitError,
+    IntegrationMode, RepoIdentity, RestoreRequest, TurnCheckpoint, Workspace, WorktreeRecord,
 };
 use tamma_store::{AppendRequest, Store};
 use tamma_workflows::orch_tools::PersonRemoval;
@@ -176,6 +177,21 @@ struct RemoveParams {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AllowHostParam {
+    host: String,
+    port: u16,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DepsRetryParams {
+    worktree_id: String,
+    #[serde(default)]
+    allow_hosts: Vec<AllowHostParam>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Phase {
     Begin,
@@ -234,12 +250,14 @@ struct RestoreParams {
 
 pub(crate) async fn dispatch(
     state: &Arc<ServerState>,
+    principal: &str,
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
     match method {
         "worktree.create" => create(state, params(raw)?).await,
         "worktree.list" => list(state, params(raw)?).await,
+        "worktree.deps_retry" => deps_retry(state, principal, params(raw)?).await,
         "worktree.remove" => remove(state, params(raw)?).await,
         "worktree.reconcile" => {
             let result = on_workspace(state, |ws| ws.reconcile()).await;
@@ -312,6 +330,77 @@ struct WorktreeListItem {
     pr_url: Option<String>,
 }
 
+struct ResolvedWorktreeLinks {
+    thread_id: Option<String>,
+    run_id: Option<String>,
+    project_id: Option<String>,
+    pr_number: Option<u64>,
+    pr_url: Option<String>,
+}
+
+fn worktree_links(
+    record: &WorktreeRecord,
+    threads: Option<&Arc<tamma_threads::Threads>>,
+    workflows: Option<&Arc<tamma_workflows::Workflows>>,
+) -> ResolvedWorktreeLinks {
+    let thread_link = threads.and_then(|t| {
+        t.worktree_link(&record.worktree_id, &record.workflow_id)
+            .ok()
+            .flatten()
+    });
+    let mut workflow_link =
+        workflows.and_then(|w| w.worktree_link(&record.workflow_id).ok().flatten());
+    if workflow_link.is_none() {
+        if let Some(root_wf) = thread_link
+            .as_ref()
+            .and_then(|t| t.root_workflow_id.as_deref())
+        {
+            workflow_link = workflows.and_then(|w| w.worktree_link(root_wf).ok().flatten());
+        }
+    }
+    let thread_id = thread_link.as_ref().map(|t| t.thread_id.clone());
+    let run_id = workflow_link
+        .as_ref()
+        .map(|w| w.run_id.clone())
+        .or_else(|| {
+            thread_link
+                .as_ref()
+                .and_then(|t| t.root_workflow_id.clone())
+        });
+    let project_id = thread_link
+        .as_ref()
+        .and_then(|t| t.project_id.clone())
+        .or_else(|| workflow_link.as_ref().and_then(|w| w.project_id.clone()));
+    let (pr_number, pr_url) = workflow_link
+        .as_ref()
+        .map(|w| (w.pr_number, w.pr_url.clone()))
+        .unwrap_or((None, None));
+    ResolvedWorktreeLinks {
+        thread_id,
+        run_id,
+        project_id,
+        pr_number,
+        pr_url,
+    }
+}
+
+fn deps_retry_err(
+    code: ErrorCode,
+    stable_code: &str,
+    message: impl Into<String>,
+    hosts_saved: bool,
+    action_id: Option<&str>,
+) -> RpcError {
+    let mut data = json!({
+        "code": stable_code,
+        "hosts_saved": hosts_saved,
+    });
+    if let Some(action) = action_id {
+        data["action_id"] = json!(action);
+    }
+    RpcError::new(code, message).with_data(data)
+}
+
 async fn list(state: &Arc<ServerState>, p: ListParams) -> Result<Value, RpcError> {
     let threads = state.threads.clone();
     let workflows = state.workflows.clone();
@@ -338,44 +427,15 @@ async fn list(state: &Arc<ServerState>, p: ListParams) -> Result<Value, RpcError
             } else {
                 tamma_git::WorktreeStatus::default()
             };
-            let thread_link = threads.as_ref().and_then(|t| {
-                t.worktree_link(&record.worktree_id, &record.workflow_id)
-                    .ok()
-                    .flatten()
-            });
-            let mut workflow_link = workflows
-                .as_ref()
-                .and_then(|w| w.worktree_link(&record.workflow_id).ok().flatten());
-            if workflow_link.is_none() {
-                if let Some(root_wf) = thread_link
-                    .as_ref()
-                    .and_then(|t| t.root_workflow_id.as_deref())
-                {
-                    workflow_link = workflows
-                        .as_ref()
-                        .and_then(|w| w.worktree_link(root_wf).ok().flatten());
-                }
-            }
+            let links = worktree_links(&record, threads.as_ref(), workflows.as_ref());
 
-            let thread_id = thread_link.as_ref().map(|t| t.thread_id.clone());
-            let run_id = workflow_link
-                .as_ref()
-                .map(|w| w.run_id.clone())
-                .or_else(|| {
-                    thread_link
-                        .as_ref()
-                        .and_then(|t| t.root_workflow_id.clone())
-                });
-            let project_id = thread_link
-                .as_ref()
-                .and_then(|t| t.project_id.clone())
-                .or_else(|| workflow_link.as_ref().and_then(|w| w.project_id.clone()))
+            let thread_id = links.thread_id;
+            let run_id = links.run_id;
+            let project_id = links
+                .project_id
                 .or_else(|| repo_to_project.get(&record.repo_id).cloned());
 
-            let (mut pr_number, mut pr_url) = workflow_link
-                .as_ref()
-                .map(|w| (w.pr_number, w.pr_url.clone()))
-                .unwrap_or((None, None));
+            let (mut pr_number, mut pr_url) = (links.pr_number, links.pr_url);
             if pr_number.is_none() && pr_url.is_none() {
                 if let (Some(c), Some(branch)) = (&connectors, record.branch.as_deref()) {
                     if let Ok(Some(pr)) = c.cached_pr_for_branch(branch) {
@@ -403,6 +463,283 @@ async fn list(state: &Arc<ServerState>, p: ListParams) -> Result<Value, RpcError
     })
     .await?;
     Ok(json!({"worktrees": items}))
+}
+
+async fn deps_retry(
+    state: &Arc<ServerState>,
+    principal: &str,
+    p: DepsRetryParams,
+) -> Result<Value, RpcError> {
+    if p.allow_hosts.len() > 20 {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "allow_hosts may contain at most 20 entries",
+        ));
+    }
+    let id = p.worktree_id;
+    let allow_hosts = p.allow_hosts;
+    let threads = state.threads.clone();
+    let workflows = state.workflows.clone();
+    let principal = principal.to_owned();
+    let ws = state.workspace.clone().ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::Internal,
+            "Git workspaces are unavailable: system git was not found at daemon start",
+        )
+    })?;
+
+    tokio::task::spawn_blocking(move || {
+        let rec = match ws.get(&id) {
+            Ok(rec) => rec,
+            Err(GitError::NotFound(_)) => {
+                return Err(deps_retry_err(
+                    ErrorCode::NotFound,
+                    "DEPS.WORKTREE_NOT_FOUND",
+                    "This worktree no longer exists.",
+                    false,
+                    None,
+                ));
+            }
+            Err(e) => return Err(git_error(e)),
+        };
+
+        // 1a. Standalone thread worktrees only: refuse worktrees owned by a workflow or run,
+        // using the exact same link lookup `worktree.list` uses.
+        let links = worktree_links(&rec, threads.as_ref(), workflows.as_ref());
+        let owned_by_workflow = links.run_id.is_some()
+            || (!rec.workflow_id.is_empty()
+                && workflows
+                    .as_ref()
+                    .is_some_and(|w| w.workflow_project_id(&rec.workflow_id).is_ok()));
+        if owned_by_workflow {
+            return Err(deps_retry_err(
+                ErrorCode::Conflict,
+                "DEPS.WORKFLOW_OWNED",
+                "This worktree belongs to a run. Use the run's approval card to retry the install.",
+                false,
+                None,
+            ));
+        }
+
+        // 1b. Pre-check and reserve BEFORE saving any sites: Ready, plan, policy, sandbox, and
+        // watcher checks all happen up front so knowable refusals never mutate the host allowlist.
+        let ticket = match ws.prepare_deps_retry(&id) {
+            Ok(DepsRetryPrepare::Ready(ticket)) => ticket,
+            Ok(DepsRetryPrepare::AlreadyRunning) => {
+                return Err(deps_retry_err(
+                    ErrorCode::Conflict,
+                    "DEPS.ALREADY_RUNNING",
+                    "A dependency install is already running for this worktree.",
+                    false,
+                    None,
+                ));
+            }
+            Ok(DepsRetryPrepare::AlreadyReady) => {
+                return Err(deps_retry_err(
+                    ErrorCode::Conflict,
+                    "DEPS.ALREADY_READY",
+                    "Dependencies are already installed for this worktree.",
+                    false,
+                    None,
+                ));
+            }
+            Ok(DepsRetryPrepare::PolicyRequired { action_id }) => {
+                return Err(deps_retry_err(
+                    ErrorCode::Conflict,
+                    "DEPS.APPROVAL_REQUIRED",
+                    format!(
+                        "dependency install ({action_id}) requires approval under the current automation level"
+                    ),
+                    false,
+                    Some(&action_id),
+                ));
+            }
+            Ok(DepsRetryPrepare::NoSandbox) => {
+                return Err(deps_retry_err(
+                    ErrorCode::Conflict,
+                    "DEPS.NO_SANDBOX",
+                    "No working dependency install sandbox is available on this computer.",
+                    false,
+                    None,
+                ));
+            }
+            Err(GitError::NotFound(_)) => {
+                return Err(deps_retry_err(
+                    ErrorCode::NotFound,
+                    "DEPS.WORKTREE_NOT_FOUND",
+                    "This worktree no longer exists.",
+                    false,
+                    None,
+                ));
+            }
+            Err(e) => return Err(git_error(e)),
+        };
+
+        // 2. While holding the reserved ticket, validate the ticked sites against the worktree's
+        // current blocked list and save them to the daemon's own resolved project (never falling
+        // back to whole-computer scope).
+        let mut hosts_saved = false;
+        if !allow_hosts.is_empty() {
+            let wf = workflows.as_ref().ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::Internal,
+                    "Governance store is unavailable to save approved package sites.",
+                )
+            })?;
+            let rec = ticket.record();
+            let blocked = rec
+                .deps
+                .as_ref()
+                .map(|d| d.blocked_hosts.as_slice())
+                .unwrap_or(&[]);
+            let mut validated: Vec<(String, u16)> = Vec::with_capacity(allow_hosts.len());
+            for req_host in &allow_hosts {
+                if req_host.port == 0 {
+                    return Err(deps_retry_err(
+                        ErrorCode::InvalidParams,
+                        "DEPS.HOST_NOT_BLOCKED",
+                        "Port must be between 1 and 65535.",
+                        false,
+                        None,
+                    ));
+                }
+                let Some(norm) = normalize_host(&req_host.host) else {
+                    return Err(deps_retry_err(
+                        ErrorCode::InvalidParams,
+                        "DEPS.HOST_NOT_BLOCKED",
+                        "Enter a valid site host name.",
+                        false,
+                        None,
+                    ));
+                };
+                let Some(entry) = blocked
+                    .iter()
+                    .find(|b| b.host == norm && b.port == req_host.port)
+                else {
+                    return Err(deps_retry_err(
+                        ErrorCode::InvalidParams,
+                        "DEPS.HOST_NOT_BLOCKED",
+                        "Only sites blocked by this worktree's install can be allowed here.",
+                        false,
+                        None,
+                    ));
+                };
+                let allowable = matches!(
+                    entry.reason,
+                    BlockedReason::HostNotAllowed
+                        | BlockedReason::PortNotAllowed
+                        | BlockedReason::PlainHttpNotAllowed
+                );
+                if !allowable {
+                    return Err(deps_retry_err(
+                        ErrorCode::Conflict,
+                        "DEPS.HOST_NOT_ALLOWABLE",
+                        "Internal, private, local, or Tamma-port addresses cannot be allowed here.",
+                        false,
+                        None,
+                    ));
+                }
+                if !validated.iter().any(|(h, p)| h == &norm && *p == req_host.port) {
+                    validated.push((norm, req_host.port));
+                }
+            }
+            let Some(project_id) = crate::daemon::resolve_install_project_id(
+                wf,
+                threads.as_deref(),
+                &rec.worktree_id,
+                &rec.workflow_id,
+                ticket.project_root(),
+            ) else {
+                return Err(deps_retry_err(
+                    ErrorCode::Conflict,
+                    "DEPS.NO_PROJECT",
+                    "Tamma could not determine which project owns this worktree, so no sites were allowed or retried.",
+                    false,
+                    None,
+                ));
+            };
+            for (host, port) in &validated {
+                if let Err(e) = wf.governance_install_hosts_add(
+                    json!({
+                        "host": host,
+                        "port": port,
+                        "project_id": project_id,
+                        "allow_private": false,
+                    }),
+                    &principal,
+                ) {
+                    return Err(deps_retry_err(
+                        e.code,
+                        "DEPS.HOST_SAVE_FAILED",
+                        e.message,
+                        hosts_saved,
+                        None,
+                    ));
+                }
+                hosts_saved = true;
+            }
+        }
+
+        // 3. Start the reserved install. If the dial or sandbox changed between prepare and
+        // start, or if spawning fails, report the exact refusal with `hosts_saved`.
+        match ws.start_deps_retry(*ticket) {
+            Ok(DepsRetryResult::Started(deps)) => Ok(json!({"deps": deps})),
+            Ok(DepsRetryResult::PolicyRequired { action_id }) => Err(deps_retry_err(
+                ErrorCode::Conflict,
+                "DEPS.APPROVAL_REQUIRED",
+                format!(
+                    "dependency install ({action_id}) requires approval under the current automation level"
+                ),
+                hosts_saved,
+                Some(&action_id),
+            )),
+            Ok(DepsRetryResult::NoSandbox) => Err(deps_retry_err(
+                ErrorCode::Conflict,
+                "DEPS.NO_SANDBOX",
+                "No working dependency install sandbox is available on this computer.",
+                hosts_saved,
+                None,
+            )),
+            Ok(DepsRetryResult::AlreadyRunning) => Err(deps_retry_err(
+                ErrorCode::Conflict,
+                "DEPS.ALREADY_RUNNING",
+                "A dependency install is already running for this worktree.",
+                hosts_saved,
+                None,
+            )),
+            Ok(DepsRetryResult::AlreadyReady) => Err(deps_retry_err(
+                ErrorCode::Conflict,
+                "DEPS.ALREADY_READY",
+                "Dependencies are already installed for this worktree.",
+                hosts_saved,
+                None,
+            )),
+            Err(GitError::NotFound(_)) => Err(deps_retry_err(
+                ErrorCode::NotFound,
+                "DEPS.WORKTREE_NOT_FOUND",
+                "This worktree no longer exists.",
+                hosts_saved,
+                None,
+            )),
+            Err(e) => {
+                let message = if e.is_client_facing() {
+                    e.to_string()
+                } else {
+                    tracing::error!(error = %e, "workspace deps retry start failure");
+                    "dependency install could not start".to_owned()
+                };
+                Err(deps_retry_err(
+                    e.code(),
+                    "DEPS.START_FAILED",
+                    message,
+                    hosts_saved,
+                    None,
+                ))
+            }
+        }
+    })
+    .await
+    .map_err(|_| RpcError::new(ErrorCode::Internal, "workspace task failed"))?
 }
 
 async fn create(state: &Arc<ServerState>, p: CreateParams) -> Result<Value, RpcError> {

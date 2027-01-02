@@ -814,6 +814,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         server_state.workflows.clone(),
     )
     .await;
+    tamma_git::install_proxy::cleanup_stale_proxy_dirs(config.state_root.path());
     if let (Some(ws), Some(threads)) = (&server_state.workspace, &server_state.threads) {
         install_worktree_setup(
             ws,
@@ -1352,7 +1353,51 @@ fn setup_payload(
     if deps.script_packages > 0 {
         payload["script_packages"] = serde_json::json!(deps.script_packages);
     }
+    if deps.blocked_hosts_count > 0 {
+        payload["blocked_hosts_count"] = serde_json::json!(deps.blocked_hosts_count);
+    }
     payload
+}
+
+/// Resolves the project id for a worktree dependency install using the run's own `workflow_id`
+/// first, then the thread linked to `worktree_id`/`workflow_id`, and only as a last resort the
+/// most specific (longest-matching canonical) registered project folder.
+pub(crate) fn resolve_install_project_id(
+    wf: &tamma_workflows::Workflows,
+    threads: Option<&tamma_threads::Threads>,
+    worktree_id: &str,
+    workflow_id: &str,
+    project_root: &std::path::Path,
+) -> Option<String> {
+    if !workflow_id.is_empty() {
+        if let Ok(pid) = wf.workflow_project_id(workflow_id) {
+            if !pid.trim().is_empty() {
+                return Some(pid);
+            }
+        }
+    }
+    if let Some(t) = threads {
+        if let Ok(Some(link)) = t.worktree_link(worktree_id, workflow_id) {
+            if let Some(pid) = link.project_id.filter(|s| !s.trim().is_empty()) {
+                return Some(pid);
+            }
+        }
+        let canonical_root = tamma_core::paths::canonicalize(project_root)
+            .unwrap_or_else(|_| project_root.to_path_buf());
+        if let Ok(folders) = t.project_folders() {
+            return folders
+                .into_iter()
+                .filter_map(|(id, _name, folder)| {
+                    let p = PathBuf::from(&folder);
+                    let canon = tamma_core::paths::canonicalize(&p).unwrap_or(p);
+                    (canonical_root == canon || canonical_root.starts_with(&canon))
+                        .then_some((id, canon.components().count()))
+                })
+                .max_by_key(|(_, depth)| *depth)
+                .map(|(id, _)| id);
+        }
+    }
+    None
 }
 
 /// Runs dependency provisioning and each project's `project.setup` once in every new managed
@@ -1380,6 +1425,26 @@ fn install_worktree_setup(
         install_sandbox: sandbox.map(|s| Arc::new(s.raw_sandbox())),
         ..tamma_git::DepsHooks::default()
     });
+    if let Some(wf) = workflows {
+        let wf = Arc::downgrade(wf);
+        let threads_for_hosts = Arc::downgrade(threads);
+        ws.set_install_hosts_provider(Some(Arc::new(
+            move |worktree_id: &str, workflow_id: &str, project_root: &std::path::Path| {
+                let Some(wf) = wf.upgrade() else {
+                    return Vec::new();
+                };
+                let threads_ref = threads_for_hosts.upgrade();
+                let project_id = resolve_install_project_id(
+                    &wf,
+                    threads_ref.as_deref(),
+                    worktree_id,
+                    workflow_id,
+                    project_root,
+                );
+                wf.install_hosts_for_project(project_id.as_deref())
+            },
+        )));
+    }
     let threads = Arc::downgrade(threads);
     let store = store.clone();
     ws.set_setup_hooks(
