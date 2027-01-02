@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 571 | 454 |
-| network | 130 | 117 |
-| durable_state | 989 | 507 |
-| **all** | **1693** | **1078** |
+| fs_write | 581 | 464 |
+| network | 135 | 122 |
+| durable_state | 993 | 508 |
+| **all** | **1712** | **1094** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -127,6 +127,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
+| `linux/run_net.rs` | `proxy_bridge_main`: 1 network; `relay_tcp_to_unix`: 1 network | none |
 | `probe.rs` | `can_connect`: 1 network; `can_create`: 2 fs_write | none |
 | `probe_reports.rs` | `connection_check_recognizes_its_own_local_sentinel`: 1 network; `filesystem_and_execution_checks_report_ordinary_os_results`: 1 fs_write | none |
 | `sandbox.rs` | `ensure_canary`: 2 fs_write; `prepare`: 1 network; `private_dir`: 2 fs_write; `start_with`: 1 fs_write | none |
@@ -143,6 +144,7 @@ acts **Tamma itself** performs outside a turn.
 | `deps.rs` | `copy_tree_isolated_inner`: 5 fs_write; `create_contained_path_no_follow`: 1 fs_write; `create_link`: 3 fs_write; `remove_dir_tree_no_follow`: 4 fs_write; `remove_worktree_dep_entry_non_unix`: 3 fs_write | none |
 | `hygiene.rs` | `apply`: 3 fs_write | none |
 | `init.rs` | `take`: 1 fs_write; `undo`: 1 fs_write | none |
+| `install_proxy.rs` | `append_log_best_effort`: 2 fs_write; `cleanup_stale_proxy_dirs`: 2 fs_write; `drop`: 1 fs_write; `resolve_and_connect`: 1 network; `start_linux_unix_bridge`: 5 fs_write, 1 network; `start_loopback`: 1 network | none |
 | `lib.rs` | `empty_hooks_dir`: 1 fs_write; `open_with`: 2 fs_write; `secure_dir`: 1 fs_write | none |
 | `program_answers.rs` | `write`: 4 fs_write | none |
 | `registry.rs` | `save`: 3 fs_write | none |
@@ -190,7 +192,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `db.rs` | `backup_once`: 1 durable_state; `held_flow_starts`: 1 durable_state; `migrate_1`: 1 durable_state; `migrate_10`: 1 durable_state; `migrate_11`: 1 durable_state; `migrate_12`: 1 durable_state; `migrate_13`: 1 durable_state; `migrate_14`: 1 durable_state; `migrate_15`: 1 durable_state; `migrate_16`: 1 durable_state; `migrate_17`: 1 durable_state; `migrate_18`: 1 durable_state; `migrate_19`: 1 durable_state; `migrate_2`: 2 durable_state; `migrate_20`: 1 durable_state; `migrate_21`: 1 durable_state; `migrate_22`: 1 durable_state; `migrate_23`: 1 durable_state; `migrate_3`: 1 durable_state; `migrate_4`: 1 durable_state; `migrate_5`: 1 durable_state; `migrate_6`: 1 durable_state; `migrate_7`: 1 durable_state; `migrate_8`: 1 durable_state; `migrate_9`: 1 durable_state; `open`: 1 durable_state; `open_readonly`: 1 durable_state; `person_refusal_tables`: 1 durable_state; `run_dial_floors_table`: 1 durable_state; `set_version`: 1 durable_state; `split_orc_state`: 4 durable_state | none [ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
+| `db.rs` | `backup_once`: 1 durable_state; `held_flow_starts`: 1 durable_state; `migrate_1`: 1 durable_state; `migrate_10`: 1 durable_state; `migrate_11`: 1 durable_state; `migrate_12`: 1 durable_state; `migrate_13`: 1 durable_state; `migrate_14`: 1 durable_state; `migrate_15`: 1 durable_state; `migrate_16`: 1 durable_state; `migrate_17`: 1 durable_state; `migrate_18`: 1 durable_state; `migrate_19`: 1 durable_state; `migrate_2`: 2 durable_state; `migrate_20`: 1 durable_state; `migrate_21`: 1 durable_state; `migrate_22`: 1 durable_state; `migrate_23`: 1 durable_state; `migrate_26`: 1 durable_state; `migrate_3`: 1 durable_state; `migrate_4`: 1 durable_state; `migrate_5`: 1 durable_state; `migrate_6`: 1 durable_state; `migrate_7`: 1 durable_state; `migrate_8`: 1 durable_state; `migrate_9`: 1 durable_state; `open`: 1 durable_state; `open_readonly`: 1 durable_state; `person_refusal_tables`: 1 durable_state; `run_dial_floors_table`: 1 durable_state; `set_version`: 1 durable_state; `split_orc_state`: 4 durable_state | none [ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
 
 ## Dev runs: build, test and serve processes, reports
 
@@ -243,6 +245,7 @@ acts **Tamma itself** performs outside a turn.
 | `git_commit_push.rs` | `cp_report`: 1 durable_state; `cp_update`: 1 durable_state; `git_commit_push_start`: 3 durable_state | (event via helper) [REPO.COMMIT_PUSH.HOOKS_CHECKED, REPO.COMMIT_PUSH.RECORDED] |
 | `handoff.rs` | `project_clone_tool`: 1 fs_write; `project_create_tool`: 1 fs_write; `thread_launch_tool`: 1 durable_state; `thread_send_tool`: 1 durable_state | ORC.HANDOFF.OPENED, ORC.HANDOFF.REPORTED, ORC.PROJECT.CLONED, ORC.PROJECT.CREATED |
 | `inputs.rs` | `forget`: 1 durable_state; `keep`: 1 durable_state | none [WORKFLOW.INPUT.INVALID_READS_STAGES, WORKFLOW.INPUT.MISSING, WORKFLOW.INPUTS.RECORDED, WORKFLOW.LOCKED_OUTPUT.CHANGED, WORKFLOW.LOCKED_OUTPUT.MISSING, WORKFLOW.STAGE_OUTPUT.MISSING, …] |
+| `install_hosts.rs` | `add_install_host_tx`: 2 durable_state; `governance_install_hosts_remove`: 1 durable_state | NET.INSTALL_HOST.ADDED, NET.INSTALL_HOST.REMOVED |
 | `intake.rs` | `enqueue_in`: 1 durable_state; `follow_resumed_run`: 1 durable_state; `intake_apply_completion_checks`: 1 durable_state; `intake_claim_close`: 1 durable_state; `intake_claim_queued`: 1 durable_state; `intake_close_settled`: 1 durable_state; `intake_completion_checked`: 1 durable_state; `intake_mark_closed`: 1 durable_state; `intake_recover_stale_starts`: 1 durable_state; `intake_run`: 7 durable_state; `intake_settle_stale_closes`: 1 durable_state; `intake_start_queued`: 2 durable_state; `intake_tick`: 1 durable_state; `intake_trigger`: 2 durable_state | (event via helper), ORC.INTAKE.UPDATED, ORC.INTAKE.VERDICT [ORC.MESSAGE.APPENDED] |
 | `issue_sources.rs` | `alert_triage_mark`: 1 durable_state | none |
 | `lifecycle.rs` | `call_agent`: 1 durable_state; `op_annotate`: 1 durable_state; `op_complete`: 1 durable_state; `op_dispatch`: 1 durable_state; `run_stage`: 1 durable_state; `save_run`: 1 durable_state; `settle_chat`: 1 durable_state | (event via helper), LIFECYCLE.PROVIDER.FAILED, SUBTHREAD.STATUS.CHANGED, WORKFLOW.LIFECYCLE.STEP_RERUN, WORKFLOW.STAGE.FAILED [DOCUMENT.ACCEPT.RECORDED, DOCUMENT.ACCEPT.REJECTED, DOCUMENT.LIFECYCLE.ESCALATED, DOCUMENT.PRODUCE.RECORDED, DOCUMENT.REVIEW.APPROVED, DOCUMENT.REVIEW.RECORDED, …] |

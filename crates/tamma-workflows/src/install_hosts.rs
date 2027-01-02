@@ -90,6 +90,7 @@ fn is_loopback_host(host: &str) -> bool {
 
 /// Inserts (or deduplicates) one person-approved package install host inside an open SQLite
 /// transaction, emitting a privacy-safe `NET.INSTALL_HOST.ADDED` event (no hostnames in events).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn add_install_host_tx(
     tx: &Connection,
     scope: InstallHostScope,

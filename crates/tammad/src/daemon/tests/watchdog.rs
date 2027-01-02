@@ -443,7 +443,10 @@ async fn resolve_install_project_id_uses_workflow_project_not_parent_folder() {
 
     // Create nested plain folders in a neutral temp root so `project.add` accepts both.
     let neutral = tamma_core::tool_path::neutral_temp_root().unwrap();
-    let nested_tmp = tempfile::tempdir_in(neutral).unwrap();
+    let nested_tmp = tempfile::Builder::new()
+        .prefix("tamma-nested-")
+        .tempdir_in(neutral)
+        .unwrap();
     let parent_dir = nested_tmp.path().join("workspace-parent");
     let child_dir = parent_dir.join("service-child");
     std::fs::create_dir_all(&child_dir).unwrap();
