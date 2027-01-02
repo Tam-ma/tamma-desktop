@@ -304,7 +304,8 @@ pub fn check_and_record_ai_start(
 
 /// Internal entry point used by [`super::runner::BlockRunner`] so test-only fault injection
 /// (`RunnerFaults::skip_late_no_hold`) can verify that removing the late-no hold turns playback
-/// tests red. Production callers always pass `skip_late_no_hold = false`.
+/// tests red. Production callers always use [`check_and_record_ai_start`].
+#[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) fn check_and_record_ai_start_with_faults(
     conn: &mut Connection,
     input: &PreStartInput,
@@ -439,13 +440,27 @@ fn check_and_record_ai_start_inner(
                 true,
             ));
         };
-        if !prog.version_tried || !prog.enforces_tools || prog.has_unseen_egress {
+        if !prog.enforces_tools || prog.has_unseen_egress {
             return Ok(block(
                 format!(
                     "{} {} cannot be kept to this step's tools or has an unseen way out of the computer",
                     prog.program, prog.version
                 ),
                 vec![StartCardButton::ChooseAnotherAi, StartCardButton::EndTheRun],
+                true,
+            ));
+        }
+        if !prog.version_tried {
+            return Ok(block(
+                format!(
+                    "{} {} has not been proven yet for this step's tools",
+                    prog.program, prog.version
+                ),
+                vec![
+                    StartCardButton::TryAgain,
+                    StartCardButton::ChooseAnotherAi,
+                    StartCardButton::EndTheRun,
+                ],
                 true,
             ));
         }
@@ -600,20 +615,29 @@ pub fn mark_ai_start_finished(conn: &Connection, start_id: &str, now: &str) -> R
     Ok(())
 }
 
+/// Sentinel `(process_pid, process_start_time)` written for a direct HTTP API turn that has no
+/// local child OS process ("no process: gone after a restart", W10).
+pub const NO_PROCESS_PID: u32 = 0;
+pub const NO_PROCESS_START_TIME: u64 = 0;
+
 /// Persists the OS process ID and start time for an active `blocks_v1_ai_starts` row so a
-/// restart can verify whether the exact earlier process is still running or gone (U4).
+/// restart can verify whether the exact earlier process is still running or gone (U4, W10).
+/// Returns an error if no matching `start_id` row was updated.
 pub fn record_ai_start_process(
     conn: &Connection,
     start_id: &str,
     pid: u32,
     start_time: u64,
 ) -> Result<()> {
-    conn.execute(
+    let updated = conn.execute(
         "UPDATE blocks_v1_ai_starts
          SET process_pid = ?2, process_start_time = ?3
          WHERE start_id = ?1",
         params![start_id, i64::from(pid), start_time as i64],
     )?;
+    if updated == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows.into());
+    }
     Ok(())
 }
 
@@ -676,6 +700,10 @@ pub fn check_unfinished_ai_starts_gone(
         let (Some(pid), Some(start_time)) = (row.process_pid, row.process_start_time) else {
             return Ok(false);
         };
+        // W10: direct HTTP API turns record `(0, 0)` ("no process: gone after a restart").
+        if pid == NO_PROCESS_PID && start_time == NO_PROCESS_START_TIME {
+            continue;
+        }
         if !control.seen(pid).gone_for(start_time) || control.group_alive(pid) == Some(true) {
             return Ok(false);
         }
