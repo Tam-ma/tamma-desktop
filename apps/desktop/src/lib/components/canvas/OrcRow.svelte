@@ -439,6 +439,11 @@
           void handleBlocksV1OpenCheckText(item.runId, entry);
         }
       }}
+      onDismiss={() => {
+        if (item.kind === "blocks_v1_end_report") {
+          void blocksV1Cards.markReportSeen(item.runId);
+        }
+      }}
     />
     {#if openedCheckText}
       <p class="mt-2 text-xs text-muted" data-testid="orc-row-blocks-v1-check-text">{openedCheckText}</p>

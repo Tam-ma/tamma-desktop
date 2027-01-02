@@ -359,6 +359,35 @@ pub fn has_failed_program_trial(
     Ok(count > 0)
 }
 
+/// Formats an AI program and version cleanly for person-facing cards (no raw driver IDs or
+/// duplicated CLI prefixes/suffixes).
+pub fn display_program_name(program: &str, version: &str) -> String {
+    let ver = version.trim();
+    let (label, clean_ver) = match program {
+        "claudeAgent" => {
+            let stripped = ver
+                .strip_suffix("(Claude Code)")
+                .map(str::trim)
+                .unwrap_or(ver);
+            ("Claude Code", stripped)
+        }
+        "codex" => {
+            let stripped = ver.strip_prefix("codex-cli").map(str::trim).unwrap_or(ver);
+            ("Codex", stripped)
+        }
+        "cursor" => ("Cursor", ver),
+        "gemini" => ("Gemini", ver),
+        "opencode" => ("OpenCode", ver),
+        "pi" => ("Pi", ver),
+        other => (other, ver),
+    };
+    if clean_ver.is_empty() || clean_ver == "unknown" {
+        label.to_owned()
+    } else {
+        format!("{label} {clean_ver}")
+    }
+}
+
 /// Runs the mandatory pre-start look for BOTH step AIs and the Orchestrator under the per-run lock
 /// inside an immediate SQLite transaction.
 ///
@@ -512,11 +541,11 @@ fn check_and_record_ai_start_inner(
                 true,
             ));
         };
+        let prog_display = display_program_name(&prog.program, &prog.version);
         if !prog.enforces_tools || prog.has_unseen_egress {
             return Ok(block(
                 format!(
-                    "{} {} cannot be kept to this step's tools or has an unseen way out of the computer",
-                    prog.program, prog.version
+                    "{prog_display} cannot be kept to this step's tools or has an unseen way out of the computer"
                 ),
                 vec![StartCardButton::ChooseAnotherAi, StartCardButton::EndTheRun],
                 true,
@@ -525,15 +554,23 @@ fn check_and_record_ai_start_inner(
         if !prog.version_tried {
             let trial_failed =
                 has_failed_program_trial(&tx, &prog.program, &prog.version).unwrap_or(false);
-            let reason = if trial_failed {
-                format!(
-                    "{} {} failed the short contract trial for this step's tools",
-                    prog.program, prog.version
+            let (reason, buttons) = if trial_failed {
+                (
+                    format!(
+                        "Tamma can't check {prog_display} for these flows. Choose another AI program to continue."
+                    ),
+                    vec![StartCardButton::ChooseAnotherAi, StartCardButton::EndTheRun],
                 )
             } else {
-                format!(
-                    "{} {} has not been proven yet for this step's tools",
-                    prog.program, prog.version
+                (
+                    format!(
+                        "{prog_display} has not been proven yet for this step's tools"
+                    ),
+                    vec![
+                        StartCardButton::TryAgain,
+                        StartCardButton::ChooseAnotherAi,
+                        StartCardButton::EndTheRun,
+                    ],
                 )
             };
             if input.is_orchestrator {
@@ -541,11 +578,7 @@ fn check_and_record_ai_start_inner(
             }
             return Ok(PreStartDecision::ShowStartCard(StartCard {
                 reason,
-                buttons: vec![
-                    StartCardButton::TryAgain,
-                    StartCardButton::ChooseAnotherAi,
-                    StartCardButton::EndTheRun,
-                ],
+                buttons,
                 cannot_be_allowed: true,
                 project_id: (!input.project_id.trim().is_empty())
                     .then(|| input.project_id.trim().to_owned()),
@@ -558,8 +591,7 @@ fn check_and_record_ai_start_inner(
         if !input.step_allows_web && !prog.disables_builtin_web_tools {
             return Ok(block(
                 format!(
-                    "{} {} cannot switch off its built-in web tools for a non-web step",
-                    prog.program, prog.version
+                    "{prog_display} cannot switch off its built-in web tools for a non-web step"
                 ),
                 vec![StartCardButton::ChooseAnotherAi, StartCardButton::EndTheRun],
                 true,
@@ -593,13 +625,11 @@ fn check_and_record_ai_start_inner(
         {
             let reason = if prog.program.eq_ignore_ascii_case("codex") {
                 format!(
-                    "Codex {} can read other files of this computer without asking, apart from Tamma's closed list, and can read issues and pull requests without Tamma seeing each read",
-                    prog.version
+                    "{prog_display} can read other files of this computer without asking, apart from Tamma's closed list, and can read issues and pull requests without Tamma seeing each read"
                 )
             } else {
                 format!(
-                    "{} {} can read project files, issues, and pull requests without Tamma seeing each read",
-                    prog.program, prog.version
+                    "{prog_display} can read project files, issues, and pull requests without Tamma seeing each read"
                 )
             };
             if input.is_orchestrator {

@@ -323,6 +323,23 @@ pub enum DaemonOp {
     WorkflowCancel {
         workflow_id: String,
     },
+    /// Reads `blocks.v1` readiness and piece support (`blocks_v1.status`).
+    BlocksV1Status {},
+    /// Starts a `blocks.v1` run (`blocks_v1.start`).
+    BlocksV1Start {
+        flow: String,
+        work_key: String,
+        #[serde(default)]
+        computer: Option<String>,
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        inputs: Option<Value>,
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        run_folder: Option<String>,
+    },
     /// Records a person's button click on a daemon-owned `blocks.v1` card (`blocks_v1.answer`).
     /// The window sends ONLY `card_id`, `button_id`, `tick_checked`, and `words`; the daemon owns
     /// every security-sensitive fact (open card, live work, button meaning, private values).
@@ -333,6 +350,11 @@ pub enum DaemonOp {
         tick_checked: bool,
         #[serde(default)]
         words: Option<String>,
+    },
+    /// Sends a message to an open `blocks.v1` run (`blocks_v1.message`).
+    BlocksV1Message {
+        run_id: String,
+        text: String,
     },
     /// Stops a `blocks.v1` run (`blocks_v1.stop`).
     BlocksV1Stop {
@@ -355,6 +377,14 @@ pub enum DaemonOp {
     },
     /// Lists `blocks.v1` runs and open cards belonging to the signed-in account (`blocks_v1.list`).
     BlocksV1List {},
+    /// Reads the local end-report payload for `run_id` (`blocks_v1.report`).
+    BlocksV1Report {
+        run_id: String,
+    },
+    /// Marks the end report for `run_id` as seen by the person (`blocks_v1.report_seen`).
+    BlocksV1ReportSeen {
+        run_id: String,
+    },
     /// Reads the explicit project-level setting for letting the same model check in a fresh start
     /// (`blocks_v1.project_who_checks_get`).
     BlocksV1ProjectWhoChecksGet {
@@ -2776,6 +2806,38 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
             "workflow.cancel"
         }
+        DaemonOp::BlocksV1Status {} => "blocks_v1.status",
+        DaemonOp::BlocksV1Start {
+            flow,
+            work_key,
+            computer,
+            run_id,
+            inputs,
+            project_id,
+            run_folder,
+        } => {
+            m.insert("flow".into(), json!(id("flow", flow)?));
+            m.insert("work_key".into(), json!(id("work_key", work_key)?));
+            if let Some(c) = computer {
+                m.insert("computer".into(), json!(id("computer", c)?));
+            }
+            if let Some(r) = run_id {
+                m.insert("run_id".into(), json!(id("run_id", r)?));
+            }
+            if let Some(inp) = inputs {
+                m.insert("inputs".into(), inp.clone());
+            }
+            if let Some(pid) = project_id {
+                m.insert("project_id".into(), json!(id("project_id", pid)?));
+            }
+            if let Some(rf) = run_folder {
+                m.insert(
+                    "run_folder".into(),
+                    json!(text("run_folder", rf, MAX_PATH)?),
+                );
+            }
+            "blocks_v1.start"
+        }
         DaemonOp::BlocksV1Answer {
             card_id,
             button_id,
@@ -2789,6 +2851,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 m.insert("words".into(), json!(w));
             }
             "blocks_v1.answer"
+        }
+        DaemonOp::BlocksV1Message { run_id, text: msg } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            m.insert("text".into(), json!(text("text", msg, MAX_BODY)?));
+            "blocks_v1.message"
         }
         DaemonOp::BlocksV1Stop { run_id } => {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
@@ -2813,6 +2880,14 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "blocks_v1.open_card"
         }
         DaemonOp::BlocksV1List {} => "blocks_v1.list",
+        DaemonOp::BlocksV1Report { run_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            "blocks_v1.report"
+        }
+        DaemonOp::BlocksV1ReportSeen { run_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            "blocks_v1.report_seen"
+        }
         DaemonOp::BlocksV1ProjectWhoChecksGet { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "blocks_v1.project_who_checks_get"

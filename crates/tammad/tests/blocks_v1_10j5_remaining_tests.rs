@@ -423,8 +423,8 @@ print(json.dumps({{
             assert_eq!(oc["card"]["card_kind"], "before_ai_start");
             let status = oc["card"]["display"]["status_line"].as_str().unwrap_or("");
             assert!(
-                status.contains("failed the short contract trial"),
-                "Y5 fail twin: card must say the trial failed, got: {status}"
+                status.contains("can't check"),
+                "Y5 fail twin: card must say Tamma can't check this version, got: {status}"
             );
         }
     }

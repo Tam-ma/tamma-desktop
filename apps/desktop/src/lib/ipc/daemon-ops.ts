@@ -142,6 +142,17 @@ export type DaemonOp =
   | { op: "workflow_status_answer"; project_id: string }
   | { op: "workflow_resume"; workflow_id: string; force_retest?: boolean; wait?: boolean }
   | { op: "workflow_cancel"; workflow_id: string }
+  | { op: "blocks_v1_status" }
+  | {
+      op: "blocks_v1_start";
+      flow: string;
+      work_key: string;
+      computer?: string;
+      run_id?: string;
+      inputs?: Record<string, unknown>;
+      project_id?: string;
+      run_folder?: string;
+    }
   | {
       op: "blocks_v1_answer";
       card_id: string;
@@ -149,11 +160,14 @@ export type DaemonOp =
       tick_checked?: boolean;
       words?: string;
     }
+  | { op: "blocks_v1_message"; run_id: string; text: string }
   | { op: "blocks_v1_stop"; run_id: string }
   | { op: "blocks_v1_late_no"; run_id: string }
   | { op: "blocks_v1_check_text"; run_id: string; step_id: string; version: number }
   | { op: "blocks_v1_open_card"; run_id: string }
   | { op: "blocks_v1_list" }
+  | { op: "blocks_v1_report"; run_id: string }
+  | { op: "blocks_v1_report_seen"; run_id: string }
   | { op: "blocks_v1_project_who_checks_get"; project_id: string }
   | {
       op: "blocks_v1_project_who_checks_set";

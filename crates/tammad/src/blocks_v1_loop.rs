@@ -958,15 +958,8 @@ impl BlocksV1RunLoop {
             RunsCallOutcome::Refused { code, .. } => {
                 let cid = self
                     .wf
-                    .blocks_v1_record_end_refused_card(
-                        run_id,
-                        computer,
-                        flow,
-                        version,
-                        &format!(
-                            "The server refused to end this run ({code}). The server may not know the run ended here."
-                        ),
-                        None,
+                    .blocks_v1_record_end_refused_card_for_code(
+                        run_id, computer, flow, version, &code, None,
                     )
                     .ok();
                 LoopTickOutcome::WaitingForCard { card_id: cid }
@@ -1179,30 +1172,31 @@ impl BlocksV1RunLoop {
                 let _ = self
                     .wf
                     .blocks_v1_clear_sent_start(work_key, &req.flow, &req.run_id);
-                let reason = "server fell back to legacy flow form".to_owned();
-                let _ = self.wf.blocks_v1_record_refusal_card(
+                let (reason, _, _) =
+                    tamma_workflows::Workflows::blocks_v1_refusal_card_copy("legacy_fallback");
+                let _ = self.wf.blocks_v1_record_refusal_card_for_code(
                     &req.run_id,
                     &req.computer,
                     &req.flow,
                     "",
-                    &reason,
+                    "legacy_fallback",
                     None,
                 );
                 Ok(LoopTickOutcome::Refused { reason })
             }
             Err(RunsStartCheckedErr::Start(RunsStartOutcome::Refused { code, .. })) => {
-                // X3 / X10: final refusal frees the work slot and preserves the server's refusal
-                // code on the visible refusal card.
+                // X3 / X10: final refusal frees the work slot and maps the server's refusal
+                // code to a plain sentence (keeping the raw code in Details).
                 let _ = self
                     .wf
                     .blocks_v1_clear_sent_start(work_key, &req.flow, &req.run_id);
-                let reason = format!("Server refused start: {code}");
-                let _ = self.wf.blocks_v1_record_refusal_card(
+                let (reason, _, _) = tamma_workflows::Workflows::blocks_v1_refusal_card_copy(&code);
+                let _ = self.wf.blocks_v1_record_refusal_card_for_code(
                     &req.run_id,
                     &req.computer,
                     &req.flow,
                     "",
-                    &reason,
+                    &code,
                     None,
                 );
                 Ok(LoopTickOutcome::Refused { reason })
@@ -1294,15 +1288,8 @@ impl BlocksV1RunLoop {
                     let blk_json = exp_opt.as_ref().and_then(|e| e.current_block_json.clone());
                     let cid = self
                         .wf
-                        .blocks_v1_record_end_refused_card(
-                            run_id,
-                            comp,
-                            fl,
-                            ver,
-                            &format!(
-                                "The server refused to end this run ({code}). The server may not know the run ended here."
-                            ),
-                            blk_json,
+                        .blocks_v1_record_end_refused_card_for_code(
+                            run_id, comp, fl, ver, &code, blk_json,
                         )
                         .map_err(|e| e.message)?;
                     return Ok(LoopTickOutcome::WaitingForCard { card_id: Some(cid) });
@@ -1598,14 +1585,12 @@ impl BlocksV1RunLoop {
                     RunsCallOutcome::Refused { code, .. } => {
                         let cid = self
                             .wf
-                            .blocks_v1_record_end_refused_card(
+                            .blocks_v1_record_end_refused_card_for_code(
                                 run_id,
                                 &persisted_exp.computer,
                                 &persisted_exp.flow,
                                 &persisted_exp.version,
-                                &format!(
-                                    "The server refused to end this run ({code}). The server may not know the run ended here."
-                                ),
+                                &code,
                                 persisted_exp.current_block_json.clone(),
                             )
                             .map_err(|e| e.message)?;
@@ -1853,14 +1838,12 @@ impl BlocksV1RunLoop {
                                 RunsCallOutcome::Refused { code: end_code, .. } => {
                                     let cid = self
                                         .wf
-                                        .blocks_v1_record_end_refused_card(
+                                        .blocks_v1_record_end_refused_card_for_code(
                                             run_id,
                                             &persisted_exp.computer,
                                             &persisted_exp.flow,
                                             &persisted_exp.version,
-                                            &format!(
-                                                "The server refused to end this run ({end_code}). The server may not know the run ended here."
-                                            ),
+                                            &end_code,
                                             persisted_exp.current_block_json.clone(),
                                         )
                                         .map_err(|e| e.message)?;

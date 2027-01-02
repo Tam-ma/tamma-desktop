@@ -76,6 +76,7 @@ describe("blocks.v1 window list projection (CC8)", () => {
     expect(projAItems).toHaveLength(1);
     const cardItem = projAItems[0]!;
     expect(cardItem.kind).toBe("blocks_v1_card");
+    if (cardItem.kind !== "blocks_v1_card") throw new Error("expected blocks_v1_card");
     expect(cardItem.runId).toBe("run-list-1");
     expect(cardItem.card.cardId).toBe("app:run-list-1:who_checks:1");
     expect(itemAwaitsPerson(cardItem)).toBe(true);
@@ -132,6 +133,8 @@ describe("blocks.v1 window list projection (CC8)", () => {
     const items = blocksV1Cards.inProject("proj-a");
     expect(items).toHaveLength(1);
     const waitItem = items[0]!;
+    expect(waitItem.kind).toBe("blocks_v1_card");
+    if (waitItem.kind !== "blocks_v1_card") throw new Error("expected blocks_v1_card");
     expect(waitItem.runId).toBe("run-waiting-1");
     expect(waitItem.card.kind).toBe("waiting_for_provider");
     expect(waitItem.card.statusLine).toContain("signed out");
@@ -159,8 +162,61 @@ describe("blocks.v1 window list projection (CC8)", () => {
     const items = blocksV1Cards.inProject("proj-a");
     expect(items).toHaveLength(1);
     const draftItem = items[0]!;
+    expect(draftItem.kind).toBe("blocks_v1_card");
     expect(draftItem.runId).toBe("run-ended-draft-1");
-    expect(draftItem.card.statusLine).toContain("First follow-up");
-    expect(draftItem.card.statusLine).toContain("Second follow-up");
+    if (draftItem.kind === "blocks_v1_card") {
+      expect(draftItem.card.statusLine).toContain("First follow-up");
+      expect(draftItem.card.statusLine).toContain("Second follow-up");
+    }
+  });
+
+  it("renders blocks_v1_end_report from blocks_v1_list in OrcRow and dismisses via blocks_v1_report_seen", async () => {
+    const callSpy = vi.spyOn(daemon, "call");
+    callSpy.mockResolvedValueOnce({
+      runs: [
+        {
+          run_id: "run-ended-report-1",
+          local_state: "ended",
+          display_status: "Ended",
+          updated_at: "2027-01-02T12:00:00Z",
+          project_id: "proj-a",
+          open_card: null,
+          waiting_reason: null,
+          draft_message: null,
+          end_report: {
+            run_id: "run-ended-report-1",
+            outcome: "done",
+            partial_steps: ["draft"],
+            missing_steps: [],
+            outside_changes: [],
+            who_checked: [],
+            seen: false,
+          },
+          last_answer: { has_last_answer: false, run_ended: true, effect: "default" },
+        },
+      ],
+    });
+
+    await blocksV1Cards.refresh();
+    const items = blocksV1Cards.inProject("proj-a");
+    expect(items).toHaveLength(1);
+    const reportItem = items[0]!;
+    expect(reportItem.kind).toBe("blocks_v1_end_report");
+    expect(reportItem.runId).toBe("run-ended-report-1");
+
+    callSpy
+      .mockResolvedValueOnce({ run_id: "run-ended-report-1", seen: true })
+      .mockResolvedValueOnce({ runs: [] });
+
+    render(OrcRow, { props: { item: reportItem } });
+    const dismissBtn = await screen.findByTestId("blocks-v1-end-report-dismiss");
+    await fireEvent.click(dismissBtn);
+
+    await waitFor(() => {
+      expect(callSpy).toHaveBeenCalledWith({
+        op: "blocks_v1_report_seen",
+        run_id: "run-ended-report-1",
+      });
+    });
   });
 });

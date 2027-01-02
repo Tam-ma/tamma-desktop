@@ -1632,7 +1632,14 @@ impl<'a> BlockDriver<'a> {
                 _ => None,
             };
             let label = match cleaned_flow_label {
-                Some(fl) if !fl.eq_ignore_ascii_case(app_word) => format!("{app_word}: {fl}"),
+                Some(fl)
+                    if !fl.eq_ignore_ascii_case(app_word)
+                        && !app_word
+                            .to_ascii_lowercase()
+                            .ends_with(&fl.to_ascii_lowercase()) =>
+                {
+                    format!("{app_word}: {fl}")
+                }
                 _ => app_word.to_owned(),
             };
 

@@ -137,12 +137,17 @@ cases! {
     WorkflowTiming "workflow_timing" => "workflow.timing", r#"{"workflow_id":"wf-5"}"#;
     WorkflowStatusAnswer "workflow_status_answer" => "workflow.status_answer", r#"{"project_id":"p1"}"#;
     WorkflowCancel "workflow_cancel" => "workflow.cancel", r#"{"workflow_id":"wf-1"}"#;
+    BlocksV1Status "blocks_v1_status" => "blocks_v1.status", r#"{}"#;
+    BlocksV1Start "blocks_v1_start" => "blocks_v1.start", r#"{"flow":"demo","work_key":"wk-1"}"#;
     BlocksV1Answer "blocks_v1_answer" => "blocks_v1.answer", r#"{"card_id":"card-1","button_id":"yes","tick_checked":false}"#;
+    BlocksV1Message "blocks_v1_message" => "blocks_v1.message", r#"{"run_id":"r-1","text":"hi"}"#;
     BlocksV1Stop "blocks_v1_stop" => "blocks_v1.stop", r#"{"run_id":"r-1"}"#;
     BlocksV1LateNo "blocks_v1_late_no" => "blocks_v1.late_no", r#"{"run_id":"r-1"}"#;
     BlocksV1CheckText "blocks_v1_check_text" => "blocks_v1.check_text", r#"{"run_id":"r-1","step_id":"b1/check","version":2}"#;
     BlocksV1OpenCard "blocks_v1_open_card" => "blocks_v1.open_card", r#"{"run_id":"r-1"}"#;
     BlocksV1List "blocks_v1_list" => "blocks_v1.list", r#"{}"#;
+    BlocksV1Report "blocks_v1_report" => "blocks_v1.report", r#"{"run_id":"r-1"}"#;
+    BlocksV1ReportSeen "blocks_v1_report_seen" => "blocks_v1.report_seen", r#"{"run_id":"r-1"}"#;
     BlocksV1ProjectWhoChecksGet "blocks_v1_project_who_checks_get" => "blocks_v1.project_who_checks_get", r#"{"project_id":"p1"}"#;
     BlocksV1ProjectWhoChecksSet "blocks_v1_project_who_checks_set" => "blocks_v1.project_who_checks_set", r#"{"project_id":"p1","allow_same_model_fresh":false}"#;
     WorkflowResume "workflow_resume" => "workflow.resume", r#"{"workflow_id":"wf-1","force_retest":true,"wait":false}"#;

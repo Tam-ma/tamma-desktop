@@ -2,13 +2,15 @@
  * Pure mappers from daemon `blocks_v1.open_card` / `blocks_v1.list` responses into
  * `BlocksV1CardModel`, `LastAnswerButtonState`, and `BlocksV1CardItem` entries for the window.
  */
-import type { BlocksV1CardItem } from "../ipc/types";
+import type { BlocksV1CardItem, BlocksV1EndReportItem } from "../ipc/types";
 import type {
   BlocksV1CardKind,
   BlocksV1CardModel,
   BlocksV1ChangedFile,
+  BlocksV1EndReportModel,
   BlocksV1WorkItem,
   LastAnswerButtonState,
+  WhoCheckedLink,
 } from "./blocks-v1";
 
 export function mapDaemonLastAnswer(raw: unknown): LastAnswerButtonState | null {
@@ -39,7 +41,10 @@ export function mapDaemonLastAnswer(raw: unknown): LastAnswerButtonState | null 
       ? { lastAnswerSummary: la.last_answer_summary }
       : {}),
     ...(typeof la.last_answer_author === "string" && la.last_answer_author.length > 0
-      ? { lastAnswerAuthor: la.last_answer_author }
+      ? {
+          lastAnswerAuthor:
+            la.last_answer_author === "person" ? "You" : la.last_answer_author,
+        }
       : {}),
   };
 }
@@ -256,16 +261,99 @@ export function mapDaemonOpenCard(raw: unknown): BlocksV1CardModel | null {
   };
 }
 
+export interface DaemonBlocksV1EndReport {
+  run_id?: string;
+  outcome?: string;
+  partial_steps?: string[];
+  missing_steps?: string[];
+  outside_changes?: string[];
+  who_checked?: {
+    check_step_id?: string;
+    checkStepId?: string;
+    checker_label?: string;
+    checkerLabel?: string;
+    version_shown?: number;
+    versionShown?: number;
+    check_text_id?: string;
+    checkTextId?: string;
+    status?: string;
+  }[];
+  checks?: {
+    check_step_id?: string;
+    checker_label?: string;
+    checked_by?: string;
+    version_shown?: number;
+    checked_version?: number;
+    check_text_id?: string;
+    status?: string;
+  }[];
+  seen?: boolean;
+}
+
 export interface DaemonBlocksV1ListRun {
   run_id: string;
   local_state?: string;
   display_status?: string;
   updated_at?: string;
   project_id?: string | null;
-  open_card?: { created_at?: string } & Record<string, unknown> | null;
+  open_card?: ({ created_at?: string } & Record<string, unknown>) | null;
+  end_report?: DaemonBlocksV1EndReport | null;
   last_answer?: unknown;
   waiting_reason?: string | null;
   draft_message?: string | null;
+}
+
+function mapDaemonEndReport(
+  runId: string,
+  raw: DaemonBlocksV1EndReport,
+): BlocksV1EndReportModel {
+  const rawWho = Array.isArray(raw.who_checked)
+    ? raw.who_checked
+    : Array.isArray(raw.checks)
+      ? raw.checks
+      : [];
+  const whoChecked: WhoCheckedLink[] = rawWho
+    .filter((w) => w && typeof w === "object")
+    .map((w) => {
+      const status =
+        w.status === "passed" || w.status === "not_good" || w.status === "not_done"
+          ? w.status
+          : "not_done";
+      const checkStepId = String(
+        ("checkStepId" in w ? w.checkStepId : undefined) ?? w.check_step_id ?? "",
+      );
+      const versionShown = Number(
+        ("versionShown" in w ? w.versionShown : undefined) ??
+          w.version_shown ??
+          ("checked_version" in w ? w.checked_version : undefined) ??
+          1,
+      );
+      const checkerLabel = String(
+        ("checkerLabel" in w ? w.checkerLabel : undefined) ??
+          w.checker_label ??
+          ("checked_by" in w ? w.checked_by : undefined) ??
+          "Checker",
+      );
+      return {
+        checkStepId,
+        checkerLabel,
+        versionShown,
+        checkTextId: String(
+          ("checkTextId" in w ? w.checkTextId : undefined) ??
+            w.check_text_id ??
+            `${checkStepId}:v${versionShown}`,
+        ),
+        status,
+      };
+    });
+  return {
+    runId: typeof raw.run_id === "string" && raw.run_id.length > 0 ? raw.run_id : runId,
+    outcome: typeof raw.outcome === "string" && raw.outcome.length > 0 ? raw.outcome : "ended",
+    partialSteps: Array.isArray(raw.partial_steps) ? raw.partial_steps : [],
+    missingSteps: Array.isArray(raw.missing_steps) ? raw.missing_steps : [],
+    outsideChanges: Array.isArray(raw.outside_changes) ? raw.outside_changes : [],
+    whoChecked,
+  };
 }
 
 function parseTimestampMs(raw: unknown, fallback: number): number {
@@ -277,15 +365,16 @@ function parseTimestampMs(raw: unknown, fallback: number): number {
 }
 
 /**
- * Converts a `blocks_v1.list` daemon response into `BlocksV1CardItem` entries for `projectId`.
+ * Converts a `blocks_v1.list` daemon response into `BlocksV1CardItem | BlocksV1EndReportItem`
+ * entries for `projectId`.
  * Runs without a `project_id` are shown on any open project thread so they are never stranded.
  */
 export function mapBlocksV1ListToCardItems(
   runs: readonly DaemonBlocksV1ListRun[],
   projectId: string | null | undefined,
   now = Date.now(),
-): BlocksV1CardItem[] {
-  const out: BlocksV1CardItem[] = [];
+): (BlocksV1CardItem | BlocksV1EndReportItem)[] {
+  const out: (BlocksV1CardItem | BlocksV1EndReportItem)[] = [];
   for (const run of runs) {
     if (!run || typeof run.run_id !== "string" || run.run_id.length === 0) continue;
     const runProject =
@@ -295,6 +384,17 @@ export function mapBlocksV1ListToCardItems(
     if (projectId && runProject && runProject !== projectId) continue;
     const lastAnswerState = mapDaemonLastAnswer(run.last_answer) ?? undefined;
     if (!run.open_card) {
+      // Unseen end report for any ended run (done, stopped, refused, broken off).
+      if (run.end_report && typeof run.end_report === "object" && run.end_report.seen !== true) {
+        const at = parseTimestampMs(run.updated_at, now);
+        out.push({
+          kind: "blocks_v1_end_report",
+          id: `blocks_v1:${run.run_id}:end_report`,
+          runId: run.run_id,
+          report: mapDaemonEndReport(run.run_id, run.end_report),
+          at,
+        });
+      }
       // BB8: after a run ends, surface any saved `draft_message` (messages written while the
       // final report was in flight) in the window without auto-starting a new run.
       const draft =
@@ -323,6 +423,9 @@ export function mapBlocksV1ListToCardItems(
           ...(lastAnswerState ? { lastAnswerState } : {}),
           at,
         });
+        continue;
+      }
+      if (run.end_report && typeof run.end_report === "object" && run.end_report.seen !== true) {
         continue;
       }
       // BB2: surface any active waiting_reason in the window even when no card is open.
