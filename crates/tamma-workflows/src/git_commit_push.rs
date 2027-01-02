@@ -550,11 +550,31 @@ impl Workflows {
         }
     }
 
-    /// Hardened git for daemon-side staging of agent-supplied paths: runs on top of
-    /// `repo_guard::guard` with all filter drivers, hooks, fsmonitor, lazy fetch, and protocols
-    /// switched off (`repo_guard::for_checks`).
+    /// Guarded git for daemon-side staging of agent-supplied paths: builds on `co.git`
+    /// (`repo_guard::guard`, matching merge-back at `worktrees.rs`) so the person's own global
+    /// filters (Git LFS, nbstripout, etc.) stay active while hooks, lazy fetch, and transports
+    /// are switched off and `programs::take_back` + `refuse_repo_only_filters` refuse any
+    /// repository-defined filter driver.
     fn cp_stage_git(co: &Checkout) -> std::result::Result<tamma_git::Git, &'static str> {
-        tamma_git::repo_guard::for_checks(&co.git, &co.repo, false).map_err(|_| "unsafe-config")
+        let empty_hooks = co.ws.empty_hooks_dir().map_err(|_| "unavailable")?;
+        let mut hooks_opt = std::ffi::OsString::from("core.hooksPath=");
+        hooks_opt.push(empty_hooks.as_os_str());
+        Ok(co
+            .git
+            .with_defaults([std::ffi::OsString::from("-c"), hooks_opt])
+            .with_env("GIT_NO_LAZY_FETCH", "1")
+            .with_env("GIT_ALLOW_PROTOCOL", ""))
+    }
+
+    /// Private (`0700`) temporary folder under `<state_root>/workflows/tmp/` for staging indexes,
+    /// isolated from system `/tmp` and unreachable from sandboxed commands.
+    fn cp_temp_index_dir(&self) -> std::result::Result<tempfile::TempDir, &'static str> {
+        let root = tamma_core::private_dir::ensure_private_dir(&self.cfg.root, &["tmp"])
+            .map_err(|_| "unavailable")?;
+        tempfile::Builder::new()
+            .prefix("idx-")
+            .tempdir_in(&root)
+            .map_err(|_| "unavailable")
     }
 
     /// Maps a [`tamma_git::nested::stage_paths`] error to a closed workflow reason.
@@ -573,9 +593,13 @@ impl Workflows {
     /// * Without `paths`, reads the checkout's existing index (`hy::staged`).
     /// * With `paths`, refuses if the checkout's index already has staged changes
     ///   (`already-staged`, so nothing a person staged in a shared folder is ever swept in or
-    ///   lost), then previews staging `paths` into a disposable temporary index seeded from
-    ///   `HEAD` without touching the real `.git/index`.
-    fn cp_staged_for(co: &Checkout, row: &RunRow) -> std::result::Result<ChangeSet, &'static str> {
+    ///   lost), then previews staging `paths` into a disposable private temporary index seeded
+    ///   from a copy of the checkout's real index without touching `.git/index`.
+    fn cp_staged_for(
+        &self,
+        co: &Checkout,
+        row: &RunRow,
+    ) -> std::result::Result<ChangeSet, &'static str> {
         let Some(paths) = row.paths.as_deref() else {
             return hy::staged(&co.git, &co.repo).map_err(|_| "unavailable");
         };
@@ -585,7 +609,7 @@ impl Workflows {
         }
         tamma_git::nested::validate_checkout_paths(&co.repo, paths).map_err(|_| "invalid-paths")?;
         let stage_git = Self::cp_stage_git(co)?;
-        let tmp_dir = tempfile::tempdir().map_err(|_| "unavailable")?;
+        let tmp_dir = self.cp_temp_index_dir()?;
         let tmp_index = tmp_dir.path().join("index");
         hy::seed_temp_index(&stage_git, &co.repo, &tmp_index).map_err(|_| "unavailable")?;
         tamma_git::nested::stage_paths(&stage_git, &co.repo, Some(&tmp_index), paths)
@@ -604,7 +628,7 @@ impl Workflows {
     ) -> Result<std::result::Result<Plan, &'static str>> {
         // Errors can name files: they are never logged or stored.
         let staged = match commit {
-            true => match Self::cp_staged_for(co, row) {
+            true => match self.cp_staged_for(co, row) {
                 Ok(s) => Some(s),
                 Err(reason) => return Ok(Err(reason)),
             },
@@ -688,7 +712,7 @@ impl Workflows {
         let Some(row) = self.cp_row(wf)? else {
             return failed("unavailable");
         };
-        match Self::cp_staged_for(&co, &row) {
+        match self.cp_staged_for(&co, &row) {
             Err(reason) => failed(reason),
             Ok(set) if set.is_empty() => Ok(done(json!({"outcome": "nothing-to-commit"}))),
             Ok(set) => Ok(done(
@@ -1158,8 +1182,9 @@ impl Workflows {
                 Ok(g) => g,
                 Err(reason) => return failed(reason),
             };
-            let Ok(tmp_dir) = tempfile::tempdir() else {
-                return failed("unavailable");
+            let tmp_dir = match self.cp_temp_index_dir() {
+                Ok(d) => d,
+                Err(reason) => return failed(reason),
             };
             let tmp_index = tmp_dir.path().join("index");
             if hy::seed_temp_index_at(&stage_git, &co.repo, before.as_deref(), &tmp_index).is_err()
@@ -1206,16 +1231,23 @@ impl Workflows {
             Hooks::Off { empty_dir: &empty }
         };
         let sync_paths = temp_stage.is_some();
-        let outcome = match &temp_stage {
-            Some((_, tmp_index)) => {
-                hy::commit_in_index(&co.git, &co.repo, tmp_index, &message, hooks)
-            }
+        let committed_index = temp_stage.as_ref().map(|(_, p)| p.as_path());
+        let outcome = match committed_index {
+            Some(tmp_index) => hy::commit_in_index(&co.git, &co.repo, tmp_index, &message, hooks),
             None => hy::commit_index(&co.git, &co.repo, &message, hooks),
         };
         match outcome {
-            Ok(Ran::Done(after)) => {
-                self.cp_finish(wf, &co, &empty, &branch, before, after, &expect, sync_paths)
-            }
+            Ok(Ran::Done(after)) => self.cp_finish(
+                wf,
+                &co,
+                &empty,
+                &branch,
+                before,
+                after,
+                &expect,
+                sync_paths,
+                committed_index,
+            ),
             other => {
                 if let Ok(Ran::Failed(text)) = other {
                     keep_output(&wf.workflow_id, text);
@@ -1313,6 +1345,7 @@ impl Workflows {
         after: String,
         expect: &Expect,
         sync_paths: bool,
+        committed_index: Option<&Path>,
     ) -> Result<Step> {
         if Self::cp_on_branch(co, branch).ok().flatten().as_ref() != Some(&after) {
             self.cp_update(wf, &[("committing", 0_i64.into())])?;
@@ -1332,7 +1365,16 @@ impl Workflows {
             .ok()
             .map(|r| r.check(CheckOutcome::SecretStaged).0);
         let secret = report.as_ref().is_none_or(|r| r.counts.secret > 0);
-        let allowed = recorded.as_ref().is_ok_and(|r| expect.allows(r));
+        // When a private temp index built the commit (even with hooks running), confirm the new
+        // commit's tree matches the temp index content byte-for-byte (diff against HEAD is empty).
+        let index_matches_commit = match committed_index {
+            Some(tmp_index) => Self::cp_stage_git(co)
+                .ok()
+                .and_then(|stage_git| hy::staged_in(&stage_git, &co.repo, Some(tmp_index)).ok())
+                .is_some_and(|diff| diff.is_empty()),
+            None => true,
+        };
+        let allowed = index_matches_commit && recorded.as_ref().is_ok_and(|r| expect.allows(r));
         if secret || !one || !allowed {
             if hy::undo_commit(&co.git, &co.repo, branch, &after, before.as_deref(), empty).is_err()
             {
@@ -1427,6 +1469,7 @@ impl Workflows {
             head,
             &expect,
             row.paths.is_some(),
+            None,
         )?))
     }
 

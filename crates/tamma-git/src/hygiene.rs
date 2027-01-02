@@ -752,13 +752,32 @@ pub fn seed_temp_index(git: &Git, repo: &Path, tmp_index: &Path) -> Result<()> {
 }
 
 /// Seeds a fresh temporary index file at `tmp_index` from `commit` (or empty when `None`).
+///
+/// Starts from a copy of the checkout's real index whenever it exists so tracked file
+/// timestamps and sparse-checkout `skip-worktree` flags are preserved (avoiding unnecessary
+/// re-filtering of untouched files on large or LFS repos). Resets the temporary index to
+/// `commit` only if it does not already match `commit`.
 pub fn seed_temp_index_at(
     git: &Git,
     repo: &Path,
     commit: Option<&str>,
     tmp_index: &Path,
 ) -> Result<()> {
-    let mut c = cmd(git, repo).index_file(tmp_index).arg("read-tree");
+    let real_index = real_index_path(git, repo)?;
+    let copied = match std::fs::copy(&real_index, tmp_index) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if copied {
+        let head = head_commit(git, repo)?;
+        if head.as_deref() == commit && staged_in(git, repo, Some(tmp_index))?.is_empty() {
+            return Ok(());
+        }
+    }
+    let mut c = cmd(git, repo)
+        .index_file(tmp_index)
+        .args(["read-tree", "--reset"]);
     c = match commit {
         Some(h) => c.arg("--end-of-options").arg(h),
         None => c.arg("--empty"),
@@ -767,27 +786,116 @@ pub fn seed_temp_index_at(
     Ok(())
 }
 
-/// Updates only the entries in `committed` in the checkout's real index under Git's own
-/// `index.lock`, after a commit created from a temporary index has already advanced `HEAD`.
+fn real_index_path(git: &Git, repo: &Path) -> Result<std::path::PathBuf> {
+    let path = cmd(git, repo)
+        .args(["rev-parse", "--path-format=absolute", "--git-path", "index"])
+        .run()?
+        .text();
+    if path.is_empty() {
+        return Err(GitError::Conflict(
+            "could not resolve git index path".into(),
+        ));
+    }
+    Ok(std::path::PathBuf::from(path))
+}
+
+/// Removes a held `<index>.lock` file if not disarmed on atomic rename.
+struct IndexLockGuard {
+    lock_path: std::path::PathBuf,
+    disarmed: bool,
+}
+
+impl Drop for IndexLockGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        #[cfg(windows)]
+        if let Ok(m) = std::fs::metadata(&self.lock_path) {
+            let mut p = m.permissions();
+            if p.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                p.set_readonly(false);
+                let _ = std::fs::set_permissions(&self.lock_path, p);
+            }
+        }
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+/// Updates only the entries in `committed` in the checkout's real index under a single held
+/// `<index>.lock`, after a commit created from a temporary index has already advanced `HEAD`.
 ///
-/// Any path whose real-index entry already differs from `before` (for example, because a person
-/// concurrently staged a newer or partially staged version of that file while the commit ran, or
-/// because a crash recovery re-runs this step idempotently) is left untouched so human-staged
-/// work is never overwritten or lost. Every unrelated path in the real index is never touched.
+/// Both the check for concurrent external staging (`diff-index --cached <before>`) and the
+/// selective entry update (`update-index -z --index-info`) operate on a private copy of the
+/// locked index before atomically renaming `<index>.lock` into place, eliminating any race
+/// window between check and write. Any path whose real-index entry already differs from `before`
+/// (e.g., concurrently staged by a person, or already synced before a crash) is left untouched.
 pub fn sync_index_paths(
     git: &Git,
     repo: &Path,
     before: Option<&str>,
     committed: &ChangeSet,
 ) -> Result<()> {
+    use std::io::Write;
+
     if committed.entries.is_empty() {
         return Ok(());
     }
+    let real_index = real_index_path(git, repo)?;
+    let mut lock_os = real_index.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = std::path::PathBuf::from(lock_os);
+
+    // Acquire Git's own `index.lock` atomically (`O_CREAT | O_EXCL`), retrying briefly on
+    // transient contention with another Git client.
+    let mut lock_file = None;
+    for attempt in 0..5 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(f) => {
+                lock_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 4 => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut lock_file = lock_file.ok_or_else(|| {
+        GitError::Conflict("could not acquire git index.lock for index sync".into())
+    })?;
+    let mut guard = IndexLockGuard {
+        lock_path: lock_path.clone(),
+        disarmed: false,
+    };
+
+    // Snapshot the locked real index into a private temp file so `diff-index` and `update-index`
+    // both see the exact locked bytes without colliding with our own `index.lock`.
+    let work_dir = tempfile::Builder::new().prefix("tamma-idx-").tempdir()?;
+    let work_index = work_dir.path().join("index");
+    let had_real_index = match std::fs::copy(&real_index, &work_index) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if !had_real_index {
+        cmd(git, repo)
+            .index_file(&work_index)
+            .args(["read-tree", "--empty"])
+            .run()?;
+    }
+
     let base = match before {
         Some(b) => b.to_owned(),
         None => empty_tree(git, repo)?,
     };
     let diff_out = cmd(git, repo)
+        .index_file(&work_index)
         .args([
             "diff-index",
             "--cached",
@@ -801,8 +909,7 @@ pub fn sync_index_paths(
         .run()?;
     let mut external = Vec::new();
     parse_raw(&diff_out.stdout, &mut external)?;
-    let externally_staged: std::collections::HashSet<&str> =
-        external.iter().map(|e| e.path.as_str()).collect();
+    let externally_staged: HashSet<&str> = external.iter().map(|e| e.path.as_str()).collect();
 
     // Apply deletions before additions/updates so directory/file transitions never collide.
     let mut payload = Vec::new();
@@ -828,31 +935,23 @@ pub fn sync_index_paths(
         }
     }
     if payload.is_empty() {
+        drop(lock_file);
         return Ok(());
     }
 
-    // Retry briefly if another Git client holds `index.lock` right as we finish.
-    let mut last_err = None;
-    for attempt in 0..5 {
-        let out = cmd(git, repo)
-            .args(["update-index", "-z", "--index-info"])
-            .stdin(payload.clone())
-            .run_allow_fail()?;
-        if out.success() {
-            return Ok(());
-        }
-        let locked = out.stderr.contains("index.lock");
-        last_err = Some(GitError::Command {
-            command: "update-index".into(),
-            code: out.code,
-            stderr: out.stderr,
-        });
-        if !locked || attempt == 4 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    Err(last_err.unwrap_or_else(|| GitError::Conflict("index sync failed".into())))
+    cmd(git, repo)
+        .index_file(&work_index)
+        .args(["update-index", "-z", "--index-info"])
+        .stdin(payload)
+        .run()?;
+
+    let updated_bytes = std::fs::read(&work_index)?;
+    lock_file.write_all(&updated_bytes)?;
+    lock_file.sync_all()?;
+    drop(lock_file);
+    std::fs::rename(&lock_path, &real_index)?;
+    guard.disarmed = true;
+    Ok(())
 }
 
 /// What `git commit` would record now: the index against `HEAD` (or against nothing before the

@@ -241,6 +241,7 @@ impl ProviderPort for HubProviders {
         .expect("a turn spec built from typed fields deserializes");
         spec.cwd = req.cwd.clone();
         spec.approval_policy.scratch_dir = req.scratch_dir.clone();
+        spec.require_command_sandbox = req.scratch_dir.is_some();
         spec.start_at =
             req.start_at
                 .as_ref()

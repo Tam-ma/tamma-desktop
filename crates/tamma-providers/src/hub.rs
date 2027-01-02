@@ -705,6 +705,12 @@ pub struct TurnSpec {
     /// tools before the turn starts. Not settable over `provider.turn.run`.
     #[serde(skip)]
     pub require_builtin_web_disabled: bool,
+    /// Turn asked for OS command sandboxing (e.g. a folder-backed thread turn): when the hub has
+    /// an active command sandbox and the selected driver supports confinement, fail closed if the
+    /// scratch folder is missing and cannot be recreated or if sandbox policy/verification fails.
+    /// Not settable over `provider.turn.run`.
+    #[serde(skip)]
+    pub require_command_sandbox: bool,
 }
 
 /// The account change admitted by governance.
@@ -9786,8 +9792,11 @@ impl ProviderHub {
                     }
                 }
                 // A4: the run's scratch folder is the agent's temporary folder, so its temp
-                // files stay in the run's data; the real `/tmp` stays outside the run.
-                let scratch_dir = spec
+                // files stay in the run's data; the real `/tmp` stays outside the run. If a
+                // requested scratch folder under Tamma's state root disappeared (for example,
+                // removed by a sibling/parent operation), try to recreate it safely via
+                // `ensure_private_dir` before failing closed.
+                let mut scratch_dir = spec
                     .approval_policy
                     .scratch_dir
                     .as_deref()
@@ -9796,6 +9805,31 @@ impl ProviderHub {
                             && std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir())
                     })
                     .map(PathBuf::from);
+                if scratch_dir.is_none() {
+                    if let (Some(sb), Some(wanted)) =
+                        (self.sandbox(), spec.approval_policy.scratch_dir.as_deref())
+                    {
+                        if let Ok(rel) = wanted.strip_prefix(sb.state_root()) {
+                            let segs: Option<Vec<&str>> = rel
+                                .components()
+                                .map(|c| match c {
+                                    std::path::Component::Normal(s) => s.to_str(),
+                                    _ => None,
+                                })
+                                .collect();
+                            if let Some(segs) = segs.filter(|s| !s.is_empty()) {
+                                if let Ok(dir) = tamma_core::private_dir::ensure_private_dir(
+                                    sb.state_root(),
+                                    &segs,
+                                )
+                                .and_then(tamma_core::paths::canonicalize)
+                                {
+                                    scratch_dir = Some(dir);
+                                }
+                            }
+                        }
+                    }
+                }
                 // A `private_folder` turn: an empty folder for this attempt with a temp folder
                 // in it, for the driver and the sandbox only (`cwd`, which the approval rules
                 // and Git readings use, stays none). It cannot be made: the turn does not start.
@@ -9842,6 +9876,15 @@ impl ProviderHub {
                     match (self.sandbox(), &turn_root, &scratch_dir) {
                         (Some(sb), Some(run_root), Some(scratch)) => {
                             Some((sb, run_root.clone(), scratch.clone()))
+                        }
+                        (Some(_), Some(_), None) if spec.require_command_sandbox => {
+                            let _ = inner.attempts.finish(&fence);
+                            inner.state.cost.release(&fence.attempt_id);
+                            self.save(inner)?;
+                            self.emit(events);
+                            return Err(HubError::internal(
+                                "this turn's sandbox scratch folder is unavailable; the turn did not start",
+                            ));
                         }
                         _ => None,
                     }
@@ -10035,6 +10078,7 @@ impl ProviderHub {
                     sandbox_read_only,
                     require_approval_gate: spec.require_approval_gate,
                     require_builtin_web_disabled: spec.require_builtin_web_disabled,
+                    require_command_sandbox: spec.require_command_sandbox,
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);
@@ -10204,6 +10248,19 @@ impl ProviderHub {
                                 );
                             }
                             Err(err) => {
+                                if spec.require_command_sandbox {
+                                    tracing::warn!(
+                                        code = err.code(),
+                                        "turn sandbox verification failed; failing closed"
+                                    );
+                                    let mut inner = self.lock();
+                                    let _ = inner.attempts.finish(&dispatch.fence);
+                                    inner.state.cost.release(&dispatch.fence.attempt_id);
+                                    let _ = self.save(&inner);
+                                    return Err(HubError::internal(
+                                        "command sandbox verification failed for this turn; it did not start",
+                                    ));
+                                }
                                 tracing::warn!(
                                     code = err.code(),
                                     "turn sandbox verification failed; staying unverified"
@@ -10211,6 +10268,19 @@ impl ProviderHub {
                             }
                         },
                         Err(err) => {
+                            if spec.require_command_sandbox {
+                                tracing::warn!(
+                                    code = err.code(),
+                                    "turn sandbox policy rejected; failing closed"
+                                );
+                                let mut inner = self.lock();
+                                let _ = inner.attempts.finish(&dispatch.fence);
+                                inner.state.cost.release(&dispatch.fence.attempt_id);
+                                let _ = self.save(&inner);
+                                return Err(HubError::internal(
+                                    "command sandbox policy could not be built for this turn; it did not start",
+                                ));
+                            }
                             tracing::warn!(
                                 code = err.code(),
                                 "turn sandbox policy rejected; staying unverified"

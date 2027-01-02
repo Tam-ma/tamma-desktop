@@ -776,6 +776,10 @@ pub struct TurnRequest {
     /// tools before the turn starts ([`Capabilities::disables_builtin_web_tools`]).
     #[serde(default)]
     pub require_builtin_web_disabled: bool,
+    /// Turn asked for OS command sandboxing: fail closed if the hub's command sandbox is active
+    /// and this driver supports confinement, yet policy/verification/launcher setup fails.
+    #[serde(default)]
+    pub require_command_sandbox: bool,
 }
 
 impl TurnRequest {
@@ -805,6 +809,7 @@ impl TurnRequest {
             sandbox_read_only: false,
             require_approval_gate: false,
             require_builtin_web_disabled: false,
+            require_command_sandbox: false,
         }
     }
 

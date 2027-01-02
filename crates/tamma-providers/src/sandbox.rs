@@ -67,6 +67,65 @@ fn launcher_config_path(launchers_dir: &Path, id: &str) -> PathBuf {
 #[cfg(unix)]
 const TAMMA_PORTS_FILE: &str = "tamma-ports.json";
 
+/// Environment variables forwarded (if present and non-empty) from the launcher shell script into
+/// `tammad tamma-sandbox-exec` via `/usr/bin/env -i`. Dynamic loader variables (`LD_*`, `DYLD_*`),
+/// shell startup hooks (`BASH_ENV`, `ENV`, `ZDOTDIR`, `SHELLOPTS`, `PS4`, `IFS`), `PATH`, and
+/// arbitrary repo variables are never forwarded before confinement.
+#[cfg(unix)]
+const LAUNCHER_ENV_ALLOWLIST: &[&str] = &[
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "TERM",
+    "COLORTERM",
+    "TZ",
+    "SHELL",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOPATH",
+    "GOCACHE",
+    "NPM_CONFIG_PREFIX",
+    "HOME",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "CLAUDE_CODE_TMPDIR",
+    MCP_BYPASS_TOKEN_ENV,
+    "TAMMA_AGENT_CONFIG",
+    "TAMMA_AGENT_SESSION",
+    "TAMMA_AGENT_TOKEN",
+    "TAMMA_MCP_HANDSHAKE",
+    "TAMMA_MCP_TOOLS",
+    "TAMMA_HOME",
+];
+
+/// Environment variables forwarded (if present and non-empty) into the unsandboxed `tamma mcp`
+/// process via [`exec_mcp_bypass`]. Never forwards `TAMMA_SANDBOX_MCP_BYPASS_TOKEN`, `LD_*`,
+/// `DYLD_*`, `BASH_ENV`, `ENV`, `PATH`, or arbitrary repo/harness variables.
+const MCP_BYPASS_ENV_ALLOWLIST: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "TERM",
+    "TZ",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "TAMMA_AGENT_CONFIG",
+    "TAMMA_AGENT_SESSION",
+    "TAMMA_AGENT_TOKEN",
+    "TAMMA_MCP_HANDSHAKE",
+    "TAMMA_MCP_TOOLS",
+    "TAMMA_HOME",
+];
+
 /// Environment variables forwarded (if present) from the launcher into a confined command.
 /// Credentials, `CLAUDE_CODE_SHELL_PREFIX`, `LD_*`/`DYLD_*` and Tamma session secrets are never
 /// forwarded.
@@ -115,6 +174,11 @@ impl CommandSandbox {
             state_root,
             home,
         })
+    }
+
+    /// State root that owns this sandbox's private files and scratch areas.
+    pub fn state_root(&self) -> &Path {
+        &self.state_root
     }
 
     /// Which OS confinement backend passed the self-test.
@@ -461,8 +525,9 @@ impl CommandSandbox {
             )?;
             let fail_dev = guard.failure_marker_id.dev;
             let fail_ino = guard.failure_marker_id.ino;
+            let allow_list = LAUNCHER_ENV_ALLOWLIST.join(" ");
             let script = format!(
-                "#!/bin/sh\nexec {probe_s} {EXEC_MARKER} --config {cfg_s} --failure-marker {fail_s} --failure-marker-dev {fail_dev} --failure-marker-ino {fail_ino} -- \"$@\"\n"
+                "#!/bin/sh\nset -- {probe_s} {EXEC_MARKER} --config {cfg_s} --failure-marker {fail_s} --failure-marker-dev {fail_dev} --failure-marker-ino {fail_ino} -- \"$@\"\nfor _k in {allow_list}; do\n  eval \"_v=\\${{$_k-}}\"\n  if [ -n \"$_v\" ]; then set -- \"$_k=$_v\" \"$@\"; fi\ndone\nexec /usr/bin/env -i PATH=/usr/bin:/bin \"$@\"\n"
             );
             write_private_file(&script_path, script.as_bytes(), 0o700)?;
             guard.script_path = script_path;
@@ -1540,7 +1605,18 @@ fn should_bypass_mcp(cmd_args: &[OsString], bypass: &McpBypass) -> bool {
 
 fn exec_mcp_bypass(bypass: &McpBypass) -> i32 {
     let mut cmd = tamma_core::process::Cmd::new(&bypass.program);
-    cmd.args(&bypass.args).env_remove(MCP_BYPASS_TOKEN_ENV);
+    cmd.args(&bypass.args).env_clear();
+    #[cfg(unix)]
+    cmd.env("PATH", "/usr/bin:/bin");
+    #[cfg(not(unix))]
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    for key in MCP_BYPASS_ENV_ALLOWLIST {
+        if let Some(val) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            cmd.env(key, val);
+        }
+    }
     #[cfg(unix)]
     {
         let _err = cmd.exec();

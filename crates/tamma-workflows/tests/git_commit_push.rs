@@ -2173,3 +2173,73 @@ fn paths_crash_recovery_at_each_step_never_leaves_staged_files_or_clobbers_human
         );
     }
 }
+
+/// Blocker 1 (workflow level): a repo-only filter driver (including the `git-crypt` shape where
+/// `.git/config` was already present at baseline) is refused as `unsafe-config` when committing
+/// with `paths` and never executes.
+#[cfg(unix)]
+#[test]
+fn paths_refuses_repo_only_and_git_crypt_filters_without_running_them() {
+    let (h, repo) = Harness::new().with_git();
+    let markers = h.base.join("filter-markers");
+    std::fs::create_dir_all(&markers).unwrap();
+
+    std::fs::write(
+        repo.join(".gitattributes"),
+        "*.crypt filter=git-crypt\n*.evil filter=evil\n",
+    )
+    .unwrap();
+    git(&repo, &["add", ".gitattributes"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "attrs"]);
+    git(
+        &repo,
+        &[
+            "config",
+            "filter.git-crypt.clean",
+            &format!("touch '{}/crypt-clean'; cat", markers.display()),
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "config",
+            "filter.git-crypt.smudge",
+            &format!("touch '{}/crypt-smudge'; cat", markers.display()),
+        ],
+    );
+    git(&repo, &["config", "filter.git-crypt.required", "true"]);
+    git(
+        &repo,
+        &[
+            "config",
+            "filter.evil.clean",
+            &format!("touch '{}/evil-clean'; cat", markers.display()),
+        ],
+    );
+
+    // Capture baseline AFTER the repo filters exist (the exact `git-crypt` checkout shape).
+    let base = baseline(&repo);
+    let wf = h.open();
+    dial(&wf, 100);
+    std::fs::write(repo.join("secret.crypt"), "plaintext\n").unwrap();
+    std::fs::write(repo.join("bad.evil"), "payload\n").unwrap();
+    let before = head(&repo);
+
+    for name in ["secret.crypt", "bad.evil"] {
+        let out = start_with(
+            &wf,
+            &repo,
+            "agent-commit",
+            false,
+            json!({"hook_baseline": base, "paths": [name]}),
+        );
+        assert_eq!(out["outcome"], "failed", "{name}: {out}");
+        assert_eq!(out["reason"], "unsafe-config", "{name}: {out}");
+    }
+    assert_eq!(head(&repo), before);
+    assert_eq!(
+        std::fs::read_dir(&markers).unwrap().count(),
+        0,
+        "repo-only / git-crypt filters must never execute"
+    );
+}

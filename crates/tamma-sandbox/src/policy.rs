@@ -520,7 +520,7 @@ impl PolicyBuilder {
             write_files.push(f);
         }
 
-        let deny_write = git_deny_write(&run_root, &scratch);
+        let deny_write = checkout_deny_write(&run_root, &scratch);
         let env = default_env(&scratch, &self.network);
         Ok(Policy {
             purpose: self.purpose,
@@ -551,13 +551,29 @@ pub(crate) fn name_matches(component: &str, name: &str) -> bool {
     }
 }
 
-/// The run's `.git`, plus where it leads when that is inside the run or scratch folder: a
-/// `.git` link, or a worktree's `gitdir:` file. Writing either would let a confined command
-/// plant a hook or config that Tamma's own git later runs unconfined.
-fn git_deny_write(run_root: &Path, scratch: &Path) -> Vec<PathBuf> {
+/// Paths inside the run folder that confined shell commands may never modify or create:
+/// - `.git` (plus symlink / worktree `gitdir:` targets inside the run or scratch folder):
+///   writing it would plant hooks or config that Tamma's own git later runs unconfined.
+/// - `.claude` (covering `.claude/settings*.json` and blocking directory-rename creation),
+///   `.mcp.json`, and `.tamma`: writing or planting these would alter harness/tool settings;
+///   normal edits to them go through the file-edit tool, which asks.
+fn checkout_deny_write(run_root: &Path, scratch: &Path) -> Vec<PathBuf> {
     let dot_git = run_root.join(".git");
-    let mut out = vec![dot_git.clone()];
+    let mut out = vec![
+        dot_git.clone(),
+        run_root.join(".claude"),
+        run_root.join(".mcp.json"),
+        run_root.join(".tamma"),
+    ];
     let inside = |p: &Path| p.starts_with(run_root) || p.starts_with(scratch);
+    for protected in [".claude", ".mcp.json", ".tamma"] {
+        let p = run_root.join(protected);
+        if let Ok(real) = std::fs::canonicalize(&p) {
+            if real != p && inside(&real) {
+                out.push(real);
+            }
+        }
+    }
     if let Ok(real) = std::fs::canonicalize(&dot_git) {
         if real != dot_git && inside(&real) {
             out.push(real.clone());
@@ -737,6 +753,9 @@ mod tests {
         );
         assert!(policy.read_links().is_empty());
         assert!(policy.deny_write().contains(&run.join(".git")));
+        assert!(policy.deny_write().contains(&run.join(".claude")));
+        assert!(policy.deny_write().contains(&run.join(".mcp.json")));
+        assert!(policy.deny_write().contains(&run.join(".tamma")));
         assert!(policy.deny_read().contains(&Deny::Path(state)));
         assert!(policy.deny_read().contains(&Deny::Name(".env".to_owned())));
         assert!(
