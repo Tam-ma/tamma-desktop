@@ -306,11 +306,12 @@ impl Policy {
     }
 
     /// Existing folders strictly below an outermost writable directory on the path to
-    /// `run_root`, `scratch`, or any `deny_write` entry (parent-before-child). Pinning these
-    /// prevents a confined command from renaming, removing, or symlink-swapping the run folder,
-    /// scratch folder, `.git` parent, or any intermediate ancestor to bypass write limits.
+    /// `run_root`, `scratch`, any `deny_write` entry, or `probe` (parent-before-child). Pinning
+    /// these prevents a confined command from renaming, removing, or symlink-swapping the run
+    /// folder, scratch folder, `.git` parent, probe parent, or any intermediate ancestor to
+    /// bypass write limits.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) fn pinned_dirs(&self) -> Vec<PathBuf> {
+    pub(crate) fn pinned_dirs_with_probe(&self, probe: Option<&Path>) -> Vec<PathBuf> {
         let writable = self.merged_writable_dirs();
         let mut out: Vec<PathBuf> = Vec::new();
         let mut pin = |target: &Path| {
@@ -337,9 +338,19 @@ impl Policy {
                 pin(parent);
             }
         }
+        if let Some(probe) = probe {
+            if let Some(parent) = probe.parent() {
+                pin(parent);
+            }
+        }
         out.sort();
         out.dedup();
         out
+    }
+
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    pub(crate) fn pinned_dirs(&self) -> Vec<PathBuf> {
+        self.pinned_dirs_with_probe(None)
     }
 
     /// Paths inside the run folder (or write roots / scratch) that stay unwritable (`.git` and
@@ -596,7 +607,12 @@ impl PolicyBuilder {
             write_files.push(f);
         }
 
-        let deny_write = git_deny_write(&run_root, &scratch, write_roots.as_deref());
+        let effective_write_roots = if self.read_only_run_root {
+            None
+        } else {
+            write_roots.as_deref()
+        };
+        let deny_write = git_deny_write(&run_root, &scratch, effective_write_roots);
         let env = default_env(&scratch, &self.network);
         Ok(Policy {
             purpose: self.purpose,
@@ -627,10 +643,44 @@ pub(crate) fn name_matches(component: &str, name: &str) -> bool {
     }
 }
 
-/// The run's `.git`, plus where it leads when that is inside the run, scratch, or any write
-/// root: a `.git` link, a worktree's `gitdir:` file, or that worktree's shared `commondir`.
-/// Writing any of these would let a confined command plant a hook or config that Tamma's own
-/// git later runs unconfined.
+/// Reads the first trimmed non-empty line of a small regular file (at most 4 KiB) without
+/// following symlinks or blocking on FIFOs/devices.
+fn read_small_line(path: &Path) -> Option<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 4096;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if !std::fs::symlink_metadata(path).ok()?.is_file() {
+            return None;
+        }
+        std::fs::File::open(path).ok()?
+    };
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > LIMIT as usize {
+        return None;
+    }
+    let text = String::from_utf8(buf).ok()?;
+    let line = text.lines().next()?.trim();
+    (!line.is_empty()).then(|| line.to_owned())
+}
+
+/// The run's `.git`, plus where it leads when that is inside the run, scratch, or any active
+/// write root: a `.git` link, a worktree's `gitdir:` file, or that worktree's shared
+/// `commondir`. Writing any of these would let a confined command plant a hook or config that
+/// Tamma's own git later runs unconfined.
 fn git_deny_write(
     run_root: &Path,
     scratch: &Path,
@@ -643,47 +693,40 @@ fn git_deny_write(
             || within(p, scratch)
             || write_roots.into_iter().flatten().any(|r| within(p, r))
     };
-    let read_small_line = |file: &Path| -> Option<String> {
-        let bytes = std::fs::read(file).ok().filter(|b| b.len() <= 4096)?;
-        let text = String::from_utf8(bytes).ok()?;
-        let line = text.lines().next()?.trim();
-        (!line.is_empty()).then(|| line.to_owned())
-    };
     if let Ok(real) = std::fs::canonicalize(&dot_git) {
         if real != dot_git && inside(&real) {
-            out.push(real.clone());
+            out.push(real);
         }
-        if real.is_file() {
-            // A worktree's `.git` file: `gitdir: <path>`. Small; read with a cap.
-            if let Some(dir) = read_small_line(&real)
-                .as_deref()
-                .and_then(|l| l.strip_prefix("gitdir:"))
-                .map(str::trim)
-            {
-                let dir = Path::new(dir);
-                let dir = if dir.is_absolute() {
-                    dir.to_path_buf()
+    }
+    // A worktree's `.git` file: `gitdir: <path>`. Regular files only; never follows links or
+    // blocks on a FIFO.
+    if let Some(dir) = read_small_line(&dot_git)
+        .as_deref()
+        .and_then(|l| l.strip_prefix("gitdir:"))
+        .map(str::trim)
+    {
+        let dir = Path::new(dir);
+        let dir = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            run_root.join(dir)
+        };
+        if let Some(r) = crate::defaults::resolve(&dir) {
+            if inside(&r) {
+                out.push(r.clone());
+            }
+            // Also protect the shared Git directory (`commondir`) if it lives inside any
+            // writable folder: that is where worktree hooks and shared config live.
+            if let Some(common_raw) = read_small_line(&r.join("commondir")) {
+                let common = Path::new(&common_raw);
+                let common = if common.is_absolute() {
+                    common.to_path_buf()
                 } else {
-                    run_root.join(dir)
+                    r.join(common)
                 };
-                if let Some(r) = crate::defaults::resolve(&dir) {
-                    if inside(&r) {
-                        out.push(r.clone());
-                    }
-                    // Also protect the shared Git directory (`commondir`) if it lives inside any
-                    // writable folder: that is where worktree hooks and shared config live.
-                    if let Some(common_raw) = read_small_line(&r.join("commondir")) {
-                        let common = Path::new(&common_raw);
-                        let common = if common.is_absolute() {
-                            common.to_path_buf()
-                        } else {
-                            r.join(common)
-                        };
-                        if let Some(c) = crate::defaults::resolve(&common) {
-                            if inside(&c) {
-                                out.push(c);
-                            }
-                        }
+                if let Some(c) = crate::defaults::resolve(&common) {
+                    if inside(&c) {
+                        out.push(c);
                     }
                 }
             }
@@ -1049,5 +1092,75 @@ mod tests {
                 "{allowed} below a shared folder must stay allowed"
             );
         }
+    }
+
+    #[test]
+    fn read_small_line_rejects_oversized_symlink_and_fifo_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        let ok_file = root.join("ok");
+        std::fs::write(&ok_file, "gitdir: /some/path\n").expect("write");
+        assert_eq!(
+            read_small_line(&ok_file).as_deref(),
+            Some("gitdir: /some/path")
+        );
+
+        let too_big = root.join("big");
+        std::fs::write(&too_big, vec![b'a'; 4097]).expect("write big");
+        assert_eq!(read_small_line(&too_big), None);
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&ok_file, &link).expect("symlink");
+            assert_eq!(read_small_line(&link), None);
+
+            let fifo = root.join("commondir.fifo");
+            let status = std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success());
+            assert_eq!(read_small_line(&fifo), None);
+        }
+    }
+
+    #[test]
+    fn read_only_run_root_ignores_shared_git_in_inactive_write_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        let home = root.join("home");
+        let state = home.join(".tamma");
+        let run = state.join("worktrees/wt1");
+        let scratch = state.join("scratch/wt1");
+        let ws = root.join("workspace");
+        let main_git = ws.join("repos/main/.git");
+        let wt_git = main_git.join("worktrees/wt1");
+        for d in [&run, &scratch, &wt_git] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(run.join(".git"), format!("gitdir: {}\n", wt_git.display())).expect("git");
+        std::fs::write(wt_git.join("commondir"), "../..\n").expect("commondir");
+
+        let policy = Policy::builder(
+            Purpose::AgentCommand,
+            RunPaths {
+                run_root: run.clone(),
+                scratch: scratch.clone(),
+                home,
+                state_root: state,
+            },
+        )
+        .without_home_toolchains()
+        .write_roots(vec![ws])
+        .read_only_run_root()
+        .build()
+        .expect("policy");
+
+        assert!(
+            !policy.deny_write().contains(&main_git),
+            "inactive write root's shared .git must not enter deny_write: {:?}",
+            policy.deny_write()
+        );
     }
 }

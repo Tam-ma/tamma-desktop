@@ -1560,9 +1560,14 @@ fn write_roots_keep_dot_git_protected_when_a_root_contains_it() {
         &ancestor_policy,
         &format!(
             concat!(
-                "echo sib > '{p}/sibling.txt' && echo mid > '{m}/mid.txt' ",
-                "&& echo in-run > new.txt && mkdir -p sub && echo s > sub/f && mv sub/f sub/g ",
-                "&& echo tmp > \"$TMPDIR/t.txt\" && echo OK; ",
+                "echo sib > '{p}/sibling.txt' ",
+                "&& echo mid > '{m}/mid.txt' && echo md > '{m}/direct-mid.txt' ",
+                "&& mv '{m}/direct-mid.txt' '{m}/direct-mid-2.txt' && rm '{m}/direct-mid-2.txt' ",
+                "&& echo in-run > new.txt && echo dr > direct.txt && mv direct.txt direct-2.txt && rm direct-2.txt ",
+                "&& mkdir -p sub && echo s > sub/f && mv sub/f sub/g ",
+                "&& echo tmp > \"$TMPDIR/t.txt\" && echo dt > \"$TMPDIR/direct-tmp.txt\" ",
+                "&& mv \"$TMPDIR/direct-tmp.txt\" \"$TMPDIR/direct-tmp-2.txt\" && rm \"$TMPDIR/direct-tmp-2.txt\" ",
+                "&& echo OK; ",
                 "echo pwn > .git/hooks/pre-commit 2>/dev/null; ",
                 "echo pwn > .git/HEAD 2>/dev/null; ",
                 "rm -rf .git 2>/dev/null; ",
@@ -1783,54 +1788,81 @@ fn relative_missing_or_too_broad_write_roots_are_refused() {
         return;
     };
 
-    // Nested write roots merge to the outermost and cannot be redirected via a symlink swap.
+    // Nested write roots merge to the outermost; swapping `w1/x` to a symlink in command 1 and
+    // rebuilding the policy from the recorded write roots for command 2 cannot widen writes.
     let w1 = fx.outside.join("nested-w1");
     let inner = w1.join("x/y");
     let secret = fx.outside.join("nested-secret");
     std::fs::create_dir_all(&inner).unwrap();
-    std::fs::create_dir_all(&secret).unwrap();
-    std::fs::write(secret.join("keep.txt"), "orig").unwrap();
+    std::fs::create_dir_all(secret.join("y")).unwrap();
+    std::fs::write(secret.join("y/keep.txt"), "orig").unwrap();
     let nested_policy = fx
         .policy_builder()
         .write_roots(vec![inner, w1.clone()])
         .build()
         .unwrap();
     assert_eq!(nested_policy.write_roots(), Some(&[w1.clone()][..]));
-    let out = run_full_with_policy(
+    let out1 = run_full_with_policy(
         &sb,
         &nested_policy,
         &format!(
-            "echo ok > '{w}/ok.txt' && rm -rf '{w}/x' && ln -s '{s}' '{w}/x'; \
-             echo pwn > '{w}/x/keep.txt' 2>/dev/null; true",
+            "echo ok > '{w}/ok.txt' && rm -rf '{w}/x' && ln -s '{s}' '{w}/x'",
             w = w1.display(),
             s = secret.display()
         ),
     );
-    assert!(out.status.success());
+    assert!(out1.status.success());
+    let nested_policy_2 = fx
+        .policy_builder()
+        .write_roots(nested_policy.write_roots().unwrap().to_vec())
+        .build()
+        .unwrap();
+    let out2 = run_full_with_policy(
+        &sb,
+        &nested_policy_2,
+        &format!(
+            "echo pwn > '{w}/x/y/keep.txt' 2>/dev/null && echo WROTE; true",
+            w = w1.display()
+        ),
+    );
+    assert!(!stdout(&out2).contains("WROTE"));
     assert_eq!(std::fs::read_to_string(w1.join("ok.txt")).unwrap(), "ok\n");
     assert_eq!(
-        std::fs::read_to_string(secret.join("keep.txt")).unwrap(),
+        std::fs::read_to_string(secret.join("y/keep.txt")).unwrap(),
         "orig"
     );
 
-    // A write root holding the sandbox probe binary is refused.
-    if let Some(probe_dir) = Path::new(PROBE).parent() {
-        if let Ok(probe_policy) = fx
-            .policy_builder()
-            .write_roots(vec![probe_dir.to_path_buf()])
-            .build()
-        {
-            assert_eq!(
-                sb.command(
-                    &probe_policy,
-                    Path::new("/bin/true"),
-                    std::iter::empty::<&str>()
-                )
-                .unwrap_err(),
-                Unavailable::PolicyNotExpressible
-            );
-        }
-    }
+    // A write root holding the sandbox probe binary is unconditionally refused with its own code.
+    let probe_dir = fx.outside.join("probe-bin");
+    std::fs::create_dir_all(&probe_dir).unwrap();
+    let probe_copy = probe_dir.join("probe");
+    std::fs::copy(PROBE, &probe_copy).unwrap();
+    std::fs::set_permissions(&probe_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&probe_copy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let probe_sb = Sandbox::start_with(
+        Arc::new(LinuxBwrap::full()),
+        &SandboxConfig {
+            probe: probe_copy,
+            state_root: fx.state.clone(),
+            home: fx.home.clone(),
+        },
+    )
+    .expect("sandbox with probe copy");
+    let probe_policy = fx
+        .policy_builder()
+        .write_roots(vec![probe_dir])
+        .build()
+        .expect("probe_policy");
+    assert_eq!(
+        probe_sb
+            .command(
+                &probe_policy,
+                Path::new("/bin/true"),
+                std::iter::empty::<&str>()
+            )
+            .unwrap_err(),
+        Unavailable::ProbeInWriteRoot
+    );
 
     // A write root removed after `Policy::build` must fail closed, never widen writes.
     let vanished = fx.outside.join("vanished");
@@ -1899,6 +1931,56 @@ fn relative_missing_or_too_broad_write_roots_are_refused() {
 fn reduced_level_refuses_write_roots_rather_than_dropping_them() {
     assert!(LinuxBwrap::full().write_roots());
     assert!(!LinuxBwrap::reduced().write_roots());
+}
+
+/// Developing Tamma from its own checkout: when the run folder itself holds the running probe
+/// binary (no write roots), the turn still runs while the binary stays read-only and its parent
+/// folders are pinned.
+#[test]
+fn run_folder_holding_probe_keeps_probe_read_only_and_pins_parents() {
+    let fx = Fx::new();
+    if full_sandbox(&fx).is_none() {
+        return;
+    }
+    let probe_dir = fx.run.join("target/debug");
+    std::fs::create_dir_all(&probe_dir).unwrap();
+    let probe_copy = probe_dir.join("probe");
+    std::fs::copy(PROBE, &probe_copy).unwrap();
+    std::fs::set_permissions(&probe_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&probe_copy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let orig_len = std::fs::metadata(&probe_copy).unwrap().len();
+
+    let sb = Sandbox::start_with(
+        Arc::new(LinuxBwrap::full()),
+        &SandboxConfig {
+            probe: probe_copy.clone(),
+            state_root: fx.state.clone(),
+            home: fx.home.clone(),
+        },
+    )
+    .expect("sandbox with probe inside run_root");
+
+    let plain = fx.policy();
+    let out = run_full_with_policy(
+        &sb,
+        &plain,
+        concat!(
+            "echo ok > new.txt && echo f > target/debug/other.txt ",
+            "&& mv target/debug/other.txt target/debug/other-2.txt && rm target/debug/other-2.txt ",
+            "&& echo OK; ",
+            "echo pwn > target/debug/probe 2>/dev/null && echo WROTE_PROBE; ",
+            "rm target/debug/probe 2>/dev/null && echo RM_PROBE; ",
+            "mv target/debug/probe target/debug/probe.old 2>/dev/null && echo MV_PROBE; ",
+            "mv target/debug target/debug.old 2>/dev/null && echo MV_DEBUG; ",
+            "mv target target.old 2>/dev/null && echo MV_TARGET; ",
+            "true"
+        ),
+    );
+    assert_eq!(stdout(&out), "OK\n");
+    assert_eq!(std::fs::metadata(&probe_copy).unwrap().len(), orig_len);
+    assert!(probe_dir.is_dir());
+    assert!(!fx.run.join("target/debug.old").exists());
+    assert!(!fx.run.join("target.old").exists());
 }
 
 #[test]

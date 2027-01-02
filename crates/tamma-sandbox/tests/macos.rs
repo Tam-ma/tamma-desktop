@@ -1134,15 +1134,19 @@ fn a_write_root_containing_the_run_cannot_rename_it_or_its_parents() {
     .build()
     .unwrap();
 
-    // Normal work inside the run folder, parent, and scratch folder still succeeds.
+    // Normal work inside the pinned run folder, pinned parent, and pinned scratch folder
+    // (including creating, renaming, and deleting files directly inside each pinned folder)
+    // still succeeds.
     let (code, out, err) = sh(
         &sb,
         &p,
         &format!(
-            "echo ok > new.txt && mkdir -p sub/inner && echo deep > sub/inner/f.txt \
-             && mv sub/inner/f.txt sub/inner/g.txt && rm sub/inner/g.txt \
-             && echo sib > '{mid}/sibling.txt' && echo top > '{ws}/top.txt' \
-             && echo tmp > \"$TMPDIR/t.txt\" && cat new.txt",
+            "echo ok > new.txt && echo a > direct.txt && mv direct.txt direct-2.txt && rm direct-2.txt \
+             && mkdir -p sub/inner && echo deep > sub/inner/f.txt && mv sub/inner/f.txt sub/inner/g.txt && rm sub/inner/g.txt \
+             && echo sib > '{mid}/sibling.txt' && mv '{mid}/sibling.txt' '{mid}/sibling-2.txt' && rm '{mid}/sibling-2.txt' \
+             && echo top > '{ws}/top.txt' \
+             && echo tmp > \"$TMPDIR/t.txt\" && mv \"$TMPDIR/t.txt\" \"$TMPDIR/t-2.txt\" && rm \"$TMPDIR/t-2.txt\" \
+             && cat new.txt",
             mid = mid.display(),
             ws = workspace.display(),
         ),
@@ -1184,6 +1188,14 @@ fn a_write_root_containing_the_run_cannot_rename_it_or_its_parents() {
             "write dot git hook",
             format!("echo pwn > '{}/.git/hooks/post-checkout'", repo.display()),
         ),
+        (
+            "chmod pinned run folder",
+            format!("chmod 700 '{}'", repo.display()),
+        ),
+        (
+            "touch pinned run folder",
+            format!("touch '{}'", repo.display()),
+        ),
     ] {
         let (code, out, err) = sh(&sb, &p, &cmd_str);
         assert_ne!(
@@ -1213,13 +1225,15 @@ fn write_roots_nested_worktree_git_probe_env_and_symlink_swap_are_handled() {
     let f = fixture();
     let sb = sandbox(&f);
 
-    // 1. Nested write roots merge to outermost; replacing the inner dir with a link cannot widen writes.
+    // 1. Nested write roots merge to outermost; swapping the inner dir to a symlink in one
+    //    command and then running a second command with a policy rebuilt from the recorded
+    //    write roots cannot widen writes to the symlink target.
     let w1 = f.outside.join("w1");
     let inner = w1.join("x/y");
     let secret_dir = f.outside.join("secret-dir");
     std::fs::create_dir_all(&inner).unwrap();
-    std::fs::create_dir_all(&secret_dir).unwrap();
-    std::fs::write(secret_dir.join("keep.txt"), "orig").unwrap();
+    std::fs::create_dir_all(secret_dir.join("y")).unwrap();
+    std::fs::write(secret_dir.join("y/keep.txt"), "orig").unwrap();
     let p = policy(&f)
         .write_roots(vec![inner.clone(), w1.clone()])
         .build()
@@ -1229,16 +1243,28 @@ fn write_roots_nested_worktree_git_probe_env_and_symlink_swap_are_handled() {
         &sb,
         &p,
         &format!(
-            "echo ok > '{w1}/ok.txt' && rm -rf '{w1}/x' && ln -s '{sec}' '{w1}/x'; \
-             echo pwn > '{w1}/x/keep.txt' 2>/dev/null; true",
+            "echo ok > '{w1}/ok.txt' && rm -rf '{w1}/x' && ln -s '{sec}' '{w1}/x'",
             w1 = w1.display(),
             sec = secret_dir.display()
         ),
     );
     assert_eq!(code, 0, "{err}");
+    let p2 = policy(&f)
+        .write_roots(p.write_roots().unwrap().to_vec())
+        .build()
+        .unwrap();
+    let (code, _, _) = sh(
+        &sb,
+        &p2,
+        &format!("echo pwn > '{}/x/y/keep.txt'", w1.display()),
+    );
+    assert_ne!(
+        code, 0,
+        "second command must not write through swapped symlink"
+    );
     assert_eq!(std::fs::read_to_string(w1.join("ok.txt")).unwrap(), "ok\n");
     assert_eq!(
-        std::fs::read_to_string(secret_dir.join("keep.txt")).unwrap(),
+        std::fs::read_to_string(secret_dir.join("y/keep.txt")).unwrap(),
         "orig"
     );
 
@@ -1306,7 +1332,7 @@ fn write_roots_nested_worktree_git_probe_env_and_symlink_swap_are_handled() {
         PolicyError::RootInDenied
     );
 
-    // 4. Write root holding the probe binary is refused.
+    // 4. Write root holding the probe binary is refused with its own code.
     let probe_dir = f.outside.join("probe-bin");
     std::fs::create_dir_all(&probe_dir).unwrap();
     let fake_probe = probe_dir.join("probe");
@@ -1314,7 +1340,7 @@ fn write_roots_nested_worktree_git_probe_env_and_symlink_swap_are_handled() {
     let probe_policy = policy(&f).write_roots(vec![probe_dir]).build().unwrap();
     assert_eq!(
         tamma_sandbox::macos::render(&probe_policy, &fake_probe),
-        Err(Unavailable::PolicyNotExpressible)
+        Err(Unavailable::ProbeInWriteRoot)
     );
 
     // 5. Recorded write root whose intermediate ancestor was replaced with a symlink after build
@@ -1335,6 +1361,66 @@ fn write_roots_nested_worktree_git_probe_env_and_symlink_swap_are_handled() {
         )
         .unwrap_err(),
         Unavailable::PolicyNotExpressible
+    );
+}
+
+/// Developing Tamma from its own checkout: when the run folder itself holds the running probe
+/// binary (with no write roots), the turn still runs while the binary stays read-only and its
+/// parent folders are pinned. Naming a write root that holds the probe is still refused.
+#[test]
+fn run_folder_holding_probe_keeps_probe_read_only_and_pins_parents() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let probe_dir = f.run.join("target/debug");
+    std::fs::create_dir_all(&probe_dir).unwrap();
+    let probe_copy = probe_dir.join("probe");
+    std::fs::copy(env!("CARGO_BIN_EXE_tamma-sandbox-probe"), &probe_copy).unwrap();
+    std::fs::set_permissions(&probe_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&probe_copy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let orig_len = std::fs::metadata(&probe_copy).unwrap().len();
+
+    let sb = Sandbox::start(&SandboxConfig {
+        probe: probe_copy.clone(),
+        state_root: f.state.clone(),
+        home: f.home.clone(),
+    })
+    .expect("sandbox with probe inside run_root");
+
+    // Plain turn (no write roots): normal work in run_root and target/debug works, while
+    // modifying/renaming/removing the probe or its pinned parents fails.
+    let plain = policy(&f).build().unwrap();
+    let (code, out, err) = sh(
+        &sb,
+        &plain,
+        "echo ok > new.txt && echo f > target/debug/other.txt \
+         && mv target/debug/other.txt target/debug/other-2.txt && rm target/debug/other-2.txt \
+         && cat new.txt",
+    );
+    assert_eq!((code, out.as_str()), (0, "ok\n"), "{err}");
+    for (desc, cmd_str) in [
+        ("overwrite probe", "echo pwn > target/debug/probe"),
+        ("delete probe", "rm target/debug/probe"),
+        (
+            "rename probe",
+            "mv target/debug/probe target/debug/probe.old",
+        ),
+        ("rename target/debug", "mv target/debug target/debug.old"),
+        ("rename target", "mv target target.old"),
+    ] {
+        let (code, out, err) = sh(&sb, &plain, cmd_str);
+        assert_ne!(
+            code, 0,
+            "{desc} unexpectedly succeeded: out={out} err={err}"
+        );
+    }
+    assert_eq!(std::fs::metadata(&probe_copy).unwrap().len(), orig_len);
+
+    // Explicit write root containing the probe is still refused with its dedicated code.
+    let wr = policy(&f).write_roots(vec![f.run.clone()]).build().unwrap();
+    assert_eq!(
+        sb.command(&wr, Path::new("/bin/true"), std::iter::empty::<&str>())
+            .unwrap_err(),
+        Unavailable::ProbeInWriteRoot
     );
 }
 

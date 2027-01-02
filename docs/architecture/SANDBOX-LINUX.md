@@ -189,6 +189,14 @@ Two more steps protect the command from what the host hands it:
   write rules to the roots and the scratch folder, with `.git` still mounted read-only. The
   reduced (Landlock-only) level continues to refuse write-roots policies
   (`sandbox.policy_not_expressible`) rather than dropping them.
+  - Shared socket folders (`/tmp`, `/run`, `/dev/shm`, `/var/run`, `$XDG_RUNTIME_DIR`) are
+    refused as write roots themselves, while subfolders below them stay allowed — do not pick a
+    subfolder below `/tmp` or `/run` that holds host Unix sockets (such as `tmux-*`, `ssh-*`,
+    or `gnupg`), because seccomp allows `AF_UNIX`.
+  - When a write root strictly contains `run_root`, `scratch`, or a denied `.git` parent, each
+    intermediate folder is pinned as its own bind mount so it cannot be renamed or swapped;
+    `rename(2)` between a pinned folder and its parent or a sibling therefore returns `EXDEV`
+    (so `mv` falls back to copying on Linux).
 
 ## Open question for the owner
 
