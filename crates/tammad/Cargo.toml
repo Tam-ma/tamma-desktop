@@ -87,7 +87,12 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6", features = ["sync-secret-service","crypto-rust","vendored"] }
 
+[features]
+# Test harnesses only; never enabled by the daemon binary or Desktop (V7).
+test-fixtures = ["tamma-workflows/test-fixtures"]
+
 [dev-dependencies]
+tammad = { path = ".", features = ["test-fixtures"] }
 base64.workspace = true
 tamma-core = { workspace = true, features = ["test-fixtures"] }
 tamma-decide = { workspace = true, features = ["test-fixtures"] }

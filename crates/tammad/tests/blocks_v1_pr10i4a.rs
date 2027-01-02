@@ -292,16 +292,9 @@ async fn single_connected_ai_opens_who_checks_card_and_completes_flow() {
     .unwrap();
 
     let run_id = "run-10i4a-one-ai";
+    tammad::blocks_v1_executor::ensure_verified_program_trials_recorded(&wf, &hub);
     {
         let conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
-        pre_start::record_program_trial(
-            &conn,
-            "claudeAgent",
-            "claude 2.1.358",
-            true,
-            "2026-12-31T00:00:00Z",
-        )
-        .unwrap();
         pre_start::grant_local_reads(
             &conn,
             "proj-10i4a",
@@ -446,16 +439,9 @@ async fn single_account_with_second_model_checks_automatically_in_fresh_start() 
     .unwrap();
 
     let run_id = "run-10i4a-two-models";
+    tammad::blocks_v1_executor::ensure_verified_program_trials_recorded(&wf, &hub);
     {
         let conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
-        pre_start::record_program_trial(
-            &conn,
-            "claudeAgent",
-            "claude 2.1.358",
-            true,
-            "2026-12-31T00:00:00Z",
-        )
-        .unwrap();
         pre_start::grant_local_reads(
             &conn,
             "proj-10i4a",

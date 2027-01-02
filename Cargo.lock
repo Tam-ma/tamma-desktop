@@ -4119,6 +4119,7 @@ dependencies = [
  "tamma-store",
  "tamma-threads",
  "tamma-workflows",
+ "tammad",
  "tempfile",
  "thiserror 2.0.21",
  "time",

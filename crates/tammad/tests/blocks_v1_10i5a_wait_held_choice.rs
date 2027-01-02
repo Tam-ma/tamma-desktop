@@ -447,7 +447,7 @@ async fn bb4_held_ai_result_persists_across_restart_and_drops_on_stop() {
     }
     let saved = frame
         .workflows()
-        .blocks_v1_save_held_ai_result_if_held(run_id, &held, false)
+        .blocks_v1_save_held_ai_result_if_held(run_id, &held)
         .unwrap();
     assert!(
         saved,
@@ -488,7 +488,7 @@ async fn bb4_held_ai_result_persists_across_restart_and_drops_on_stop() {
     );
     let saved_after_stop = frame
         .workflows()
-        .blocks_v1_save_held_ai_result_if_held(run_id, &held, false)
+        .blocks_v1_save_held_ai_result_if_held(run_id, &held)
         .unwrap();
     assert!(
         !saved_after_stop,

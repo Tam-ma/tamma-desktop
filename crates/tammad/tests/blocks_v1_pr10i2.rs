@@ -647,16 +647,9 @@ async fn real_text_flow_omitted_reads_review_and_failed_reply_end_to_end() {
     .unwrap();
 
     let run_id = "run-10i2-e2e";
+    tammad::blocks_v1_executor::ensure_verified_program_trials_recorded(&wf, &hub);
     {
         let conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
-        pre_start::record_program_trial(
-            &conn,
-            "claudeAgent",
-            "claude 2.1.358",
-            true,
-            "2026-12-31T00:00:00Z",
-        )
-        .unwrap();
         pre_start::grant_local_reads(
             &conn,
             "proj-10i2",

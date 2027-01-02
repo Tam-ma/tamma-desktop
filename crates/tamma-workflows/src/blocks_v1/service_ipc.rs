@@ -1897,6 +1897,7 @@ pub fn find_matching_open_flow_card(
 /// mutable SQLite connection (used by both [`Workflows::blocks_v1_open_card`] and
 /// [`BlockDriver::step_once_interactive`]).
 /// T1: accepts `private_values` so `changed_files` and display payloads are scrubbed with the
+/// Persists an open card on `conn` after scanning all displayable text against the
 /// run's configured private values before persisting.
 pub fn persist_open_card_on_conn(
     conn: &mut Connection,
@@ -1904,24 +1905,35 @@ pub fn persist_open_card_on_conn(
     private_values: &[String],
     now: &str,
 ) -> Result<String> {
-    persist_open_card_on_conn_with_faults(
-        conn,
-        spec,
-        private_values,
-        super::runner::RunnerFaults::none(),
-        now,
-        None,
-    )
+    persist_open_card_on_conn_inner(conn, spec, private_values, false, now, None)
 }
 
 /// Internal variant supporting test-only [`super::runner::RunnerFaults`] for rule-removal
 /// mutation proofs (T4) and optional atomic `blocks_v1_ai_starts` completion (CC6).
-/// Production paths always use [`persist_open_card_on_conn`] or pass `RunnerFaults::none()`.
+#[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) fn persist_open_card_on_conn_with_faults(
     conn: &mut Connection,
     spec: OpenCardSpec,
     private_values: &[String],
     faults: super::runner::RunnerFaults,
+    now: &str,
+    finish_start_id: Option<&str>,
+) -> Result<String> {
+    persist_open_card_on_conn_inner(
+        conn,
+        spec,
+        private_values,
+        faults.skip_unshowable_yes_strip,
+        now,
+        finish_start_id,
+    )
+}
+
+fn persist_open_card_on_conn_inner(
+    conn: &mut Connection,
+    spec: OpenCardSpec,
+    private_values: &[String],
+    skip_unshowable_yes_strip: bool,
     now: &str,
     finish_start_id: Option<&str>,
 ) -> Result<String> {
@@ -1945,7 +1957,7 @@ pub(crate) fn persist_open_card_on_conn_with_faults(
     let shown_version = live_snap.version_sum;
     let shown_digest = live_snap.digest;
     let effective_showable =
-        faults.skip_unshowable_yes_strip || (spec.work_showable && live_snap.all_showable);
+        skip_unshowable_yes_strip || (spec.work_showable && live_snap.all_showable);
     let snap_changed_files = live_snap.changed_files;
     let snap_unshowable_reason = live_snap.unshowable_reason;
     let prev_drv_opt = driver::load_driver_state(conn, &spec.run_id)?;
@@ -2805,7 +2817,7 @@ fn persist_app_card_for_outcome_with_start_finish(
         card_kind,
         uuid::Uuid::new_v4()
     );
-    persist_open_card_on_conn_with_faults(
+    persist_open_card_on_conn_inner(
         conn,
         OpenCardSpec {
             card_id: card_id.clone(),
@@ -2825,7 +2837,7 @@ fn persist_app_card_for_outcome_with_start_finish(
             card_display_json: Some(cleaned_display.to_string()),
         },
         private_values,
-        super::runner::RunnerFaults::none(),
+        false,
         now,
         finish_start_id,
     )?;
@@ -5939,7 +5951,7 @@ impl Workflows {
         self.blocks_v1_capture_file_baselines_once(run_id, None, tracked_files)
     }
 
-    /// Persists the OS process ID and start time for an active AI start row (U1/U4).
+    /// Persists the OS process ID and start time for an active AI start row (U1/U4/W10).
     pub fn blocks_v1_record_ai_start_process(
         &self,
         start_id: &str,
@@ -5949,6 +5961,13 @@ impl Workflows {
         self.with_conn_mut(|conn| {
             super::pre_start::record_ai_start_process(conn, start_id, pid, start_time)
         })
+    }
+
+    /// Marks an AI start row finished (used by W10 after stopping an AI whose process record
+    /// could not be saved and confirming its process group is gone).
+    pub fn blocks_v1_mark_ai_start_finished(&self, start_id: &str) -> Result<()> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| super::pre_start::mark_ai_start_finished(conn, start_id, &now))
     }
 
     /// Checks whether every unfinished AI start for `run_id` is confirmed gone using `control`
@@ -6000,7 +6019,37 @@ impl Workflows {
     /// non-AI steps OR prepare an AI step (persisting `blocks_v1_ai_starts` + `AiStartWritten`
     /// and scrubbing the brief). Returns `PreparedBlockStep::RunAi(prepared)` when the caller
     /// must release the lock, execute the AI on its own thread, and then call
-    /// [`Self::blocks_v1_finish_ai_step_with_faults`].
+    /// [`Self::blocks_v1_finish_ai_step`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn blocks_v1_prepare_step<P: driver::DriverPort>(
+        &self,
+        block: &ServerBlock,
+        port: &mut P,
+        tracked_files: &[String],
+        supported_piece: u32,
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+    ) -> Result<PreparedBlockStep> {
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            let drv = BlockDriver::with_piece(conn, supported_piece);
+            Self::blocks_v1_prepare_step_with_driver(
+                drv,
+                block,
+                port,
+                tracked_files,
+                &privs,
+                where_checked_this_session,
+                old_ai_confirmed_gone,
+                &now,
+            )
+        })
+    }
+
+    /// Test-only variant of [`Self::blocks_v1_prepare_step`] accepting [`super::runner::RunnerFaults`]
+    /// for rule-removal mutation verification (V7).
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[allow(clippy::too_many_arguments)]
     pub fn blocks_v1_prepare_step_with_faults<P: driver::DriverPort>(
         &self,
@@ -6015,67 +6064,123 @@ impl Workflows {
         let now = now_iso();
         let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
-            let mut drv = BlockDriver::with_piece_and_faults(conn, supported_piece, faults);
-            let mut st = match drv.init_or_resume_block(block, &now)? {
-                Ok(s) => s,
-                Err(outcome) => {
-                    let cid = persist_app_card_for_outcome(
-                        conn,
-                        block,
-                        &outcome,
-                        tracked_files,
-                        &privs,
-                        true,
-                        &now,
-                    )?;
-                    return Ok(PreparedBlockStep::Completed(outcome, cid));
-                }
-            };
-            match drv.prepare_step_interactive(
+            let drv = BlockDriver::with_piece_and_faults(conn, supported_piece, faults);
+            Self::blocks_v1_prepare_step_with_driver(
+                drv,
                 block,
-                &mut st,
                 port,
                 tracked_files,
                 &privs,
-                restart_recovery::ServerCapabilitiesState::KnownWithBlocksV1,
                 where_checked_this_session,
                 old_ai_confirmed_gone,
                 &now,
-            )? {
-                driver::PreparedStepOutcome::RunAi(prepared) => {
-                    Ok(PreparedBlockStep::RunAi(prepared))
-                }
-                driver::PreparedStepOutcome::Completed(outcome) => {
-                    let work_showable = match &outcome {
-                        DriverOutcome::NeedsFailedStepCard { .. } => {
-                            compute_live_work_from_store_and_disk(
-                                conn,
-                                &block.run_id,
-                                &[],
-                                tracked_files,
-                            )?
-                            .is_some()
-                        }
-                        _ => true,
-                    };
-                    let cid = persist_app_card_for_outcome(
-                        conn,
-                        block,
-                        &outcome,
-                        tracked_files,
-                        &privs,
-                        work_showable,
-                        &now,
-                    )?;
-                    Ok(PreparedBlockStep::Completed(outcome, cid))
-                }
-            }
+            )
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blocks_v1_prepare_step_with_driver<P: driver::DriverPort>(
+        mut drv: BlockDriver<'_>,
+        block: &ServerBlock,
+        port: &mut P,
+        tracked_files: &[String],
+        privs: &[String],
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+        now: &str,
+    ) -> Result<PreparedBlockStep> {
+        let mut st = match drv.init_or_resume_block(block, now)? {
+            Ok(s) => s,
+            Err(outcome) => {
+                let conn = drv.into_conn();
+                let cid = persist_app_card_for_outcome(
+                    conn,
+                    block,
+                    &outcome,
+                    tracked_files,
+                    privs,
+                    true,
+                    now,
+                )?;
+                return Ok(PreparedBlockStep::Completed(outcome, cid));
+            }
+        };
+        match drv.prepare_step_interactive(
+            block,
+            &mut st,
+            port,
+            tracked_files,
+            privs,
+            restart_recovery::ServerCapabilitiesState::KnownWithBlocksV1,
+            where_checked_this_session,
+            old_ai_confirmed_gone,
+            now,
+        )? {
+            driver::PreparedStepOutcome::RunAi(prepared) => Ok(PreparedBlockStep::RunAi(prepared)),
+            driver::PreparedStepOutcome::Completed(outcome) => {
+                let conn = drv.into_conn();
+                let work_showable = match &outcome {
+                    DriverOutcome::NeedsFailedStepCard { .. } => {
+                        compute_live_work_from_store_and_disk(
+                            conn,
+                            &block.run_id,
+                            &[],
+                            tracked_files,
+                        )?
+                        .is_some()
+                    }
+                    _ => true,
+                };
+                let cid = persist_app_card_for_outcome(
+                    conn,
+                    block,
+                    &outcome,
+                    tracked_files,
+                    privs,
+                    work_showable,
+                    now,
+                )?;
+                Ok(PreparedBlockStep::Completed(outcome, cid))
+            }
+        }
     }
 
     /// Phase 3 of an AI step (U2): re-acquires the SQLite lock briefly to verify the run was not
     /// stopped/withdrawn/moved while the AI ran, commits the reply atomically, and persists any
     /// resulting app card.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blocks_v1_finish_ai_step(
+        &self,
+        block: &ServerBlock,
+        prepared: &driver::PreparedAiStep,
+        reply: super::runner::AiStepReply,
+        chosen_opt: Option<String>,
+        author_record: Option<super::who_checks::AuthorRecord>,
+        tracked_files: &[String],
+        supported_piece: u32,
+    ) -> Result<(DriverOutcome, Option<String>)> {
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            let drv = BlockDriver::with_piece(conn, supported_piece);
+            Self::blocks_v1_finish_ai_step_with_driver(
+                drv,
+                block,
+                prepared,
+                reply,
+                chosen_opt,
+                author_record,
+                tracked_files,
+                &privs,
+                &now,
+                false,
+            )
+        })
+    }
+
+    /// Test-only variant of [`Self::blocks_v1_finish_ai_step`] accepting
+    /// [`super::runner::RunnerFaults`] for rule-removal mutation verification (V7).
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[allow(clippy::too_many_arguments)]
     pub fn blocks_v1_finish_ai_step_with_faults(
         &self,
@@ -6091,120 +6196,149 @@ impl Workflows {
         let now = now_iso();
         let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
-            let reply_text_fallback = match &reply {
-                super::runner::AiStepReply::Done { text, .. }
-                | super::runner::AiStepReply::OnlyAPart { text }
-                | super::runner::AiStepReply::Blocked { explanation: text } => Some(text.clone()),
-                super::runner::AiStepReply::Failed { maybe_text }
-                | super::runner::AiStepReply::Unusable { maybe_text, .. } => maybe_text.clone(),
-                super::runner::AiStepReply::Waiting { reason }
-                | super::runner::AiStepReply::NeedsCard { reason } => Some(reason.clone()),
-            };
-            let mut drv = BlockDriver::with_piece_and_faults(conn, supported_piece, faults);
-            let mut recovered_from_save_error = false;
-            let outcome = match drv.finish_ai_step_interactive(
+            let drv = BlockDriver::with_piece_and_faults(conn, supported_piece, faults);
+            Self::blocks_v1_finish_ai_step_with_driver(
+                drv,
                 block,
                 prepared,
                 reply,
                 chosen_opt,
-                author_record.as_ref(),
+                author_record,
+                tracked_files,
                 &privs,
                 &now,
-            ) {
-                Ok(out) => out,
-                Err(err) if !faults.split_driver_state_write => {
-                    // Never allow a save error on any AI reply to restart the AI on the next
-                    // sweep: keep the cleaned text/reason, persist the `failed_step` card first,
-                    // and only then mark the AI start finished so any failure before card
-                    // persistence fails closed.
-                    recovered_from_save_error = true;
-                    let short_detail = format!("Could not save step result: {}", err.message);
-                    let detail = match reply_text_fallback
-                        .as_deref()
-                        .filter(|t| !t.trim().is_empty())
-                        .and_then(|t| safety::scan_and_clean(t, &privs).ok())
-                    {
-                        Some(cleaned) => {
-                            format!(
-                                "Could not save step result ({}): {}",
-                                err.message, cleaned.text
-                            )
-                        }
-                        None => short_detail.clone(),
-                    };
-                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    let saved_detail = if step_progress::record_step_try_with_reason_in_tx(
+                faults.split_driver_state_write,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blocks_v1_finish_ai_step_with_driver(
+        mut drv: BlockDriver<'_>,
+        block: &ServerBlock,
+        prepared: &driver::PreparedAiStep,
+        reply: super::runner::AiStepReply,
+        chosen_opt: Option<String>,
+        author_record: Option<super::who_checks::AuthorRecord>,
+        tracked_files: &[String],
+        privs: &[String],
+        now: &str,
+        split_driver_state_write: bool,
+    ) -> Result<(DriverOutcome, Option<String>)> {
+        let reply_text_fallback = match &reply {
+            super::runner::AiStepReply::Done { text, .. }
+            | super::runner::AiStepReply::OnlyAPart { text }
+            | super::runner::AiStepReply::Blocked { explanation: text } => Some(text.clone()),
+            super::runner::AiStepReply::Failed { maybe_text }
+            | super::runner::AiStepReply::Unusable { maybe_text, .. } => maybe_text.clone(),
+            super::runner::AiStepReply::Waiting { reason }
+            | super::runner::AiStepReply::NeedsCard { reason } => Some(reason.clone()),
+        };
+        let mut recovered_from_save_error = false;
+        let outcome = match drv.finish_ai_step_interactive(
+            block,
+            prepared,
+            reply,
+            chosen_opt,
+            author_record.as_ref(),
+            privs,
+            now,
+        ) {
+            Ok(out) => out,
+            Err(err) if !split_driver_state_write => {
+                // Never allow a save error on any AI reply to restart the AI on the next
+                // sweep: keep the cleaned text/reason, persist the `failed_step` card first,
+                // and only then mark the AI start finished so any failure before card
+                // persistence fails closed.
+                recovered_from_save_error = true;
+                let short_detail = format!("Could not save step result: {}", err.message);
+                let detail = match reply_text_fallback
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                    .and_then(|t| safety::scan_and_clean(t, privs).ok())
+                {
+                    Some(cleaned) => {
+                        format!(
+                            "Could not save step result ({}): {}",
+                            err.message, cleaned.text
+                        )
+                    }
+                    None => short_detail.clone(),
+                };
+                let conn_ref = drv.conn_mut();
+                let tx = conn_ref.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let saved_detail = if step_progress::record_step_try_with_reason_in_tx(
+                    &tx,
+                    &block.run_id,
+                    &prepared.canonical_step,
+                    None,
+                    None,
+                    Some(&detail),
+                    prepared.total_starts,
+                    now,
+                )
+                .is_ok()
+                {
+                    detail
+                } else {
+                    // AA6: if saving the long text fails, fall back to the short error reason
+                    // without the long text so the card still opens and blocks a new start.
+                    step_progress::record_step_try_with_reason_in_tx(
                         &tx,
                         &block.run_id,
                         &prepared.canonical_step,
                         None,
                         None,
-                        Some(&detail),
+                        Some(&short_detail),
                         prepared.total_starts,
-                        &now,
-                    )
-                    .is_ok()
-                    {
-                        detail
-                    } else {
-                        // AA6: if saving the long text fails, fall back to the short error reason
-                        // without the long text so the card still opens and blocks a new start.
-                        step_progress::record_step_try_with_reason_in_tx(
-                            &tx,
-                            &block.run_id,
-                            &prepared.canonical_step,
-                            None,
-                            None,
-                            Some(&short_detail),
-                            prepared.total_starts,
-                            &now,
-                        )?;
-                        short_detail
-                    };
-                    tx.commit()?;
-                    DriverOutcome::NeedsFailedStepCard {
-                        stage_id: prepared.canonical_step.clone(),
-                        try_count: prepared.total_starts,
-                        last_reason: Some(saved_detail),
-                    }
+                        now,
+                    )?;
+                    short_detail
+                };
+                tx.commit()?;
+                DriverOutcome::NeedsFailedStepCard {
+                    stage_id: prepared.canonical_step.clone(),
+                    try_count: prepared.total_starts,
+                    last_reason: Some(saved_detail),
                 }
-                Err(err) => return Err(err),
-            };
-            let work_showable = match &outcome {
-                DriverOutcome::NeedsFailedStepCard { .. } => {
-                    compute_live_work_from_store_and_disk(conn, &block.run_id, &[], tracked_files)?
-                        .is_some()
-                }
-                _ => true,
-            };
-            let finish_start_in_card_tx =
-                recovered_from_save_error.then_some(prepared.start_id.as_str());
-            let cid = persist_app_card_for_outcome_with_start_finish(
-                conn,
-                block,
-                &outcome,
-                tracked_files,
-                &privs,
-                work_showable,
-                &now,
-                finish_start_in_card_tx,
-            )?;
-            if matches!(
-                outcome,
-                DriverOutcome::Stepped { .. } | DriverOutcome::BlockReportReady { .. }
-            ) {
-                let _ = conn.execute(
-                    "DELETE FROM blocks_v1_step_excluded_ais
-                     WHERE run_id = ?1 AND canonical_step = ?2",
-                    params![&block.run_id, &prepared.canonical_step],
-                );
             }
+            Err(err) => return Err(err),
+        };
+        let conn = drv.into_conn();
+        let work_showable = match &outcome {
+            DriverOutcome::NeedsFailedStepCard { .. } => {
+                compute_live_work_from_store_and_disk(conn, &block.run_id, &[], tracked_files)?
+                    .is_some()
+            }
+            _ => true,
+        };
+        let finish_start_in_card_tx =
+            recovered_from_save_error.then_some(prepared.start_id.as_str());
+        let cid = persist_app_card_for_outcome_with_start_finish(
+            conn,
+            block,
+            &outcome,
+            tracked_files,
+            privs,
+            work_showable,
+            now,
+            finish_start_in_card_tx,
+        )?;
+        if matches!(
+            outcome,
+            DriverOutcome::Stepped { .. } | DriverOutcome::BlockReportReady { .. }
+        ) {
             let _ = conn.execute(
-                "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1 AND start_id = ?2",
-                params![&block.run_id, &prepared.start_id],
+                "DELETE FROM blocks_v1_step_excluded_ais
+                 WHERE run_id = ?1 AND canonical_step = ?2",
+                params![&block.run_id, &prepared.canonical_step],
             );
-            Ok((outcome, cid))
-        })
+        }
+        let _ = conn.execute(
+            "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1 AND start_id = ?2",
+            params![&block.run_id, &prepared.start_id],
+        );
+        Ok((outcome, cid))
     }
 
     /// Executes one interactive step of `block` through `BlockDriver::step_once_interactive` and
@@ -6220,19 +6354,26 @@ impl Workflows {
         where_checked_this_session: bool,
         old_ai_confirmed_gone: bool,
     ) -> Result<(DriverOutcome, Option<String>)> {
-        self.blocks_v1_step_block_with_faults(
-            block,
-            port,
-            tracked_files,
-            supported_piece,
-            super::runner::RunnerFaults::none(),
-            where_checked_this_session,
-            old_ai_confirmed_gone,
-        )
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            let drv = BlockDriver::with_piece(conn, supported_piece);
+            Self::blocks_v1_step_block_with_driver(
+                drv,
+                block,
+                port,
+                tracked_files,
+                &privs,
+                where_checked_this_session,
+                old_ai_confirmed_gone,
+                &now,
+            )
+        })
     }
 
-    /// Variant accepting test-only [`super::runner::RunnerFaults`] for rule-removal mutation
-    /// verification (T4). Production callers always use [`Self::blocks_v1_step_block`].
+    /// Test-only variant of [`Self::blocks_v1_step_block`] accepting
+    /// [`super::runner::RunnerFaults`] for rule-removal mutation verification (V7).
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[allow(clippy::too_many_arguments)]
     pub fn blocks_v1_step_block_with_faults<P: driver::DriverPort>(
         &self,
@@ -6247,51 +6388,76 @@ impl Workflows {
         let now = now_iso();
         let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
-            let mut drv = BlockDriver::with_piece_and_faults(conn, supported_piece, faults);
-            let mut st = match drv.init_or_resume_block(block, &now)? {
-                Ok(s) => s,
-                Err(outcome) => {
-                    let cid = persist_app_card_for_outcome(
-                        conn,
-                        block,
-                        &outcome,
-                        tracked_files,
-                        &privs,
-                        true,
-                        &now,
-                    )?;
-                    return Ok((outcome, cid));
-                }
-            };
-            let outcome = drv.step_once_interactive(
+            let drv = BlockDriver::with_piece_and_faults(conn, supported_piece, faults);
+            Self::blocks_v1_step_block_with_driver(
+                drv,
                 block,
-                &mut st,
                 port,
                 tracked_files,
                 &privs,
-                restart_recovery::ServerCapabilitiesState::KnownWithBlocksV1,
                 where_checked_this_session,
                 old_ai_confirmed_gone,
                 &now,
-            )?;
-            let work_showable = match &outcome {
-                DriverOutcome::NeedsFailedStepCard { .. } => {
-                    compute_live_work_from_store_and_disk(conn, &block.run_id, &[], tracked_files)?
-                        .is_some()
-                }
-                _ => true,
-            };
-            let cid = persist_app_card_for_outcome(
-                conn,
-                block,
-                &outcome,
-                tracked_files,
-                &privs,
-                work_showable,
-                &now,
-            )?;
-            Ok((outcome, cid))
+            )
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blocks_v1_step_block_with_driver<P: driver::DriverPort>(
+        mut drv: BlockDriver<'_>,
+        block: &ServerBlock,
+        port: &mut P,
+        tracked_files: &[String],
+        privs: &[String],
+        where_checked_this_session: bool,
+        old_ai_confirmed_gone: bool,
+        now: &str,
+    ) -> Result<(DriverOutcome, Option<String>)> {
+        let mut st = match drv.init_or_resume_block(block, now)? {
+            Ok(s) => s,
+            Err(outcome) => {
+                let conn = drv.into_conn();
+                let cid = persist_app_card_for_outcome(
+                    conn,
+                    block,
+                    &outcome,
+                    tracked_files,
+                    privs,
+                    true,
+                    now,
+                )?;
+                return Ok((outcome, cid));
+            }
+        };
+        let outcome = drv.step_once_interactive(
+            block,
+            &mut st,
+            port,
+            tracked_files,
+            privs,
+            restart_recovery::ServerCapabilitiesState::KnownWithBlocksV1,
+            where_checked_this_session,
+            old_ai_confirmed_gone,
+            now,
+        )?;
+        let conn = drv.into_conn();
+        let work_showable = match &outcome {
+            DriverOutcome::NeedsFailedStepCard { .. } => {
+                compute_live_work_from_store_and_disk(conn, &block.run_id, &[], tracked_files)?
+                    .is_some()
+            }
+            _ => true,
+        };
+        let cid = persist_app_card_for_outcome(
+            conn,
+            block,
+            &outcome,
+            tracked_files,
+            privs,
+            work_showable,
+            now,
+        )?;
+        Ok((outcome, cid))
     }
 
     /// Saves local-only run metadata (`project_id`, `run_folder`) in `blocks_v1_run_local_meta`
@@ -6476,11 +6642,7 @@ impl Workflows {
         &self,
         run_id: &str,
         held: &PersistedHeldAiResult,
-        skip_late_no_hold: bool,
     ) -> Result<bool> {
-        if skip_late_no_hold {
-            return Ok(false);
-        }
         let now = now_iso();
         let privs = self.daemon_private_values();
         self.with_conn_mut(|conn| {
