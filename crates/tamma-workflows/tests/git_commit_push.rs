@@ -1890,3 +1890,286 @@ fn paths_rejects_invalid_and_escaping_paths() {
         assert_eq!(out["reason"], "invalid-paths", "{bad}: {out}");
     }
 }
+
+/// Blockers 3 & 4: committing with `paths` builds the commit from a private temporary index and
+/// updates only the committed paths in the real index afterwards, so concurrent human staging
+/// (including a partly staged file whose staged blob exists nowhere else) is preserved on both
+/// commit failure and commit success, and a moved HEAD is still refused.
+#[cfg(unix)]
+#[test]
+fn paths_preserves_person_midway_and_partial_staging_on_success_and_failure() {
+    let stage_human_in_real_index = r#"
+printf 'human-new\n' > human_new.txt
+env -u GIT_INDEX_FILE git add human_new.txt
+printf 'staged-hunk\n' > human_partial.txt
+blob=$(env -u GIT_INDEX_FILE git hash-object -w human_partial.txt)
+env -u GIT_INDEX_FILE git update-index --add --cacheinfo 100644,"$blob",human_partial.txt
+printf 'staged-hunk\nunstaged-hunk\n' > human_partial.txt
+"#;
+
+    // 1. Hook fails after a person stages `human_new.txt` and partly stages `human_partial.txt`:
+    //    the commit fails cleanly without discarding the person's staging or staging `agent.txt`.
+    {
+        let (h, repo) = Harness::new().with_git();
+        hook(
+            &repo,
+            "pre-commit",
+            &format!("{stage_human_in_real_index}\nexit 1\n"),
+        );
+        let base = baseline(&repo);
+        let wf = h.open();
+        dial(&wf, 100);
+        std::fs::write(repo.join("agent.txt"), "agent-v1\n").unwrap();
+        let before = head(&repo);
+
+        let out = start_with(
+            &wf,
+            &repo,
+            "agent-commit",
+            false,
+            json!({"hook_baseline": base, "paths": ["agent.txt"]}),
+        );
+        assert_eq!(out["outcome"], "failed", "{out}");
+        assert_eq!(out["reason"], "hook-failed", "{out}");
+        assert_eq!(head(&repo), before);
+        let staged = git(&repo, &["diff", "--cached", "--name-only"]);
+        assert!(staged.contains("human_new.txt"), "{staged}");
+        assert!(staged.contains("human_partial.txt"), "{staged}");
+        assert!(
+            !staged.contains("agent.txt"),
+            "agent.txt must never have been staged in the real index: {staged}"
+        );
+        assert_eq!(git(&repo, &["show", ":human_partial.txt"]), "staged-hunk");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("human_partial.txt")).unwrap(),
+            "staged-hunk\nunstaged-hunk\n"
+        );
+    }
+
+    // 2. Hook succeeds while a person concurrently stages `human_new.txt` and partly stages
+    //    `human_partial.txt`: only `agent.txt` is committed, `agent.txt` is synced clean in the
+    //    real index, and both human-staged files (including the partial hunk) stay intact.
+    {
+        let (h, repo) = Harness::new().with_git();
+        hook(
+            &repo,
+            "pre-commit",
+            &format!("{stage_human_in_real_index}\nexit 0\n"),
+        );
+        let base = baseline(&repo);
+        let wf = h.open();
+        dial(&wf, 100);
+        std::fs::write(repo.join("agent.txt"), "agent-v1\n").unwrap();
+        let before = head(&repo);
+
+        let out = start_with(
+            &wf,
+            &repo,
+            "agent-commit",
+            false,
+            json!({"hook_baseline": base, "paths": ["agent.txt"]}),
+        );
+        assert_eq!(out["outcome"], "committed", "{out}");
+        assert_ne!(head(&repo), before);
+        assert_eq!(
+            git(&repo, &["show", "--name-only", "--format=", "HEAD"]),
+            "agent.txt"
+        );
+        let staged = git(&repo, &["diff", "--cached", "--name-only"]);
+        assert!(staged.contains("human_new.txt"), "{staged}");
+        assert!(staged.contains("human_partial.txt"), "{staged}");
+        assert!(
+            !staged.contains("agent.txt"),
+            "committed agent.txt must be clean in real index: {staged}"
+        );
+        assert_eq!(git(&repo, &["show", ":human_partial.txt"]), "staged-hunk");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("human_partial.txt")).unwrap(),
+            "staged-hunk\nunstaged-hunk\n"
+        );
+    }
+
+    // 3. Branch HEAD moves concurrently during the commit: refused as `changed`, nothing kept on
+    //    top of the moved HEAD, and the person's staging is untouched.
+    {
+        let (h, repo) = Harness::new().with_git();
+        hook(
+            &repo,
+            "pre-commit",
+            &format!(
+                "{stage_human_in_real_index}\n\
+                 ref=$(git symbolic-ref HEAD)\n\
+                 c=$(git commit-tree HEAD^{{tree}} -p HEAD -m concurrent)\n\
+                 git update-ref \"$ref\" \"$c\"\n\
+                 exit 0\n"
+            ),
+        );
+        let base = baseline(&repo);
+        let wf = h.open();
+        dial(&wf, 100);
+        std::fs::write(repo.join("agent.txt"), "agent-v1\n").unwrap();
+
+        let out = start_with(
+            &wf,
+            &repo,
+            "agent-commit",
+            false,
+            json!({"hook_baseline": base, "paths": ["agent.txt"]}),
+        );
+        assert_eq!(out["outcome"], "failed", "{out}");
+        assert_eq!(out["reason"], "changed", "{out}");
+        assert_eq!(git(&repo, &["show", ":human_partial.txt"]), "staged-hunk");
+        let staged = git(&repo, &["diff", "--cached", "--name-only"]);
+        assert!(staged.contains("human_new.txt"), "{staged}");
+        assert!(!staged.contains("agent.txt"), "{staged}");
+    }
+}
+
+/// Blocker 4: crash recovery with `paths` at each commit boundary never leaves files staged in
+/// `.git/index` (so restart never fails with spurious `already-staged`) and finishes syncing the
+/// committed paths into the real index without clobbering concurrent human staging.
+#[test]
+fn paths_crash_recovery_at_each_step_never_leaves_staged_files_or_clobbers_human_index() {
+    use rusqlite::params;
+
+    // 1. Crash after `committing = 1` was persisted, before `git commit` ran (`head == pre`):
+    //    because the real index was never modified, recovery clears `committing` and commits
+    //    cleanly on retry instead of failing with `already-staged`.
+    {
+        let (h, repo) = Harness::new().with_git();
+        let base = baseline(&repo);
+        let wf = h.open();
+        dial(&wf, 100);
+        std::fs::write(repo.join("agent.txt"), "agent-v1\n").unwrap();
+        let before = head(&repo);
+        let out = start_with(
+            &wf,
+            &repo,
+            "agent-commit",
+            false,
+            json!({"hook_baseline": base, "paths": ["agent.txt"]}),
+        );
+        assert_eq!(out["outcome"], "committed", "{out}");
+        let run = id(&out);
+        let branch = git(&repo, &["symbolic-ref", "--short", "HEAD"]);
+        drop(wf);
+
+        // Reset branch and real index back to `before` (keeping `agent.txt` in working tree),
+        // simulating a crash right after `committing = 1` before `git commit` executed.
+        git(&repo, &["reset", "--mixed", "-q", &before]);
+        std::fs::write(repo.join("agent.txt"), "agent-v1\n").unwrap();
+        assert_eq!(git(&repo, &["diff", "--cached", "--name-only"]), "");
+
+        let c = db(&h);
+        let outputs: String = c
+            .query_row(
+                "SELECT outputs FROM workflows WHERE workflow_id = ?1",
+                [&run],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut o: Value = serde_json::from_str(&outputs).unwrap();
+        for k in ["commit", "push", "report"] {
+            o.as_object_mut().unwrap().remove(k);
+        }
+        c.execute(
+            "UPDATE workflows SET status = 'running', stage_index = 3, outputs = ?2 WHERE workflow_id = ?1",
+            params![run, o.to_string()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE git_commit_push_runs SET commit_oid = NULL, committing = 1, pre_commit_head = ?2, pre_commit_branch = ?3, message = 'retry after crash', paths = ?4 WHERE workflow_id = ?1",
+            params![run, before, branch, json!(["agent.txt"]).to_string()],
+        )
+        .unwrap();
+        drop(c);
+
+        let wf = h.open();
+        wf.drive(&run).unwrap();
+        let st = wf
+            .git_commit_push_status(json!({"workflow_id": run}))
+            .unwrap();
+        assert_eq!(st["outcome"], "committed", "{st}");
+        assert_ne!(head(&repo), before);
+        assert_eq!(
+            git(&repo, &["show", "--name-only", "--format=", "HEAD"]),
+            "agent.txt"
+        );
+        assert_eq!(git(&repo, &["diff", "--cached", "--name-only"]), "");
+    }
+
+    // 2. Crash after `git commit` advanced HEAD from the temporary index, BEFORE `sync_index_paths`
+    //    and BEFORE `commit_oid` was recorded, while a person also staged `human.txt`: recovery
+    //    validates the commit, syncs only `agent.txt` in the real index, and keeps `human.txt`
+    //    staged.
+    {
+        let (h, repo) = Harness::new().with_git();
+        let base = baseline(&repo);
+        let wf = h.open();
+        dial(&wf, 100);
+        std::fs::write(repo.join("agent.txt"), "agent-v2\n").unwrap();
+        let before = head(&repo);
+        let out = start_with(
+            &wf,
+            &repo,
+            "agent-commit",
+            false,
+            json!({"hook_baseline": base, "paths": ["agent.txt"]}),
+        );
+        assert_eq!(out["outcome"], "committed", "{out}");
+        let run = id(&out);
+        let committed_head = head(&repo);
+        let branch = git(&repo, &["symbolic-ref", "--short", "HEAD"]);
+        let count_before = git(&repo, &["rev-list", "--count", "HEAD"]);
+        drop(wf);
+
+        // Put the real index back to `before` (simulating a crash after `commit_in_index` moved
+        // HEAD to `committed_head` but before `sync_index_paths` ran), plus a human-staged file.
+        git(&repo, &["read-tree", "--reset", &before]);
+        std::fs::write(repo.join("human.txt"), "staged-by-human\n").unwrap();
+        git(&repo, &["add", "human.txt"]);
+        assert!(
+            git(&repo, &["diff", "--cached", "--name-only"]).contains("agent.txt"),
+            "before recovery, unsynced real index differs from HEAD on agent.txt"
+        );
+
+        let c = db(&h);
+        let outputs: String = c
+            .query_row(
+                "SELECT outputs FROM workflows WHERE workflow_id = ?1",
+                [&run],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut o: Value = serde_json::from_str(&outputs).unwrap();
+        for k in ["commit", "push", "report"] {
+            o.as_object_mut().unwrap().remove(k);
+        }
+        c.execute(
+            "UPDATE workflows SET status = 'running', stage_index = 3, outputs = ?2 WHERE workflow_id = ?1",
+            params![run, o.to_string()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE git_commit_push_runs SET commit_oid = NULL, committing = 1, pre_commit_head = ?2, pre_commit_branch = ?3, message = 'm', paths = ?4 WHERE workflow_id = ?1",
+            params![run, before, branch, json!(["agent.txt"]).to_string()],
+        )
+        .unwrap();
+        drop(c);
+
+        let wf = h.open();
+        wf.drive(&run).unwrap();
+        let st = wf
+            .git_commit_push_status(json!({"workflow_id": run}))
+            .unwrap();
+        assert_eq!(st["outcome"], "committed", "{st}");
+        assert_eq!(head(&repo), committed_head);
+        assert_eq!(git(&repo, &["rev-list", "--count", "HEAD"]), count_before);
+        let staged_after = git(&repo, &["diff", "--cached", "--name-only"]);
+        assert_eq!(
+            staged_after.trim(),
+            "human.txt",
+            "recovery must sync agent.txt clean and preserve human.txt: {staged_after}"
+        );
+    }
+}

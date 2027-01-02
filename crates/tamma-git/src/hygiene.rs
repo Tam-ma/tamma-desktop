@@ -10,7 +10,7 @@
 //! counts only, and is what everything outside this computer sees.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 pub use tamma_sensitive_paths::Category;
@@ -743,102 +743,116 @@ fn parse_raw(out: &[u8], into: &mut Vec<ChangedPath>) -> Result<()> {
     Ok(())
 }
 
-/// A checkout's index file as it was, to put back when a commit does not happen.
-#[derive(Debug)]
-pub struct SavedIndex {
-    path: PathBuf,
-    /// `None`: there was no index yet.
-    file: Option<(Vec<u8>, std::fs::Metadata)>,
-}
-
-impl SavedIndex {
-    pub fn read(git: &Git, checkout: &Path) -> Result<Self> {
-        use std::io::Read;
-        let path = git
-            .cmd(checkout)
-            .args(["rev-parse", "--path-format=absolute", "--git-path", "index"])
-            .run()?
-            .text();
-        let path = PathBuf::from(path);
-        let file = match std::fs::File::open(&path) {
-            Ok(mut f) => {
-                let meta = f.metadata()?;
-                let mut bytes = Vec::new();
-                f.read_to_end(&mut bytes)?;
-                Some((bytes, meta))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        Ok(SavedIndex { path, file })
-    }
-
-    /// Replaces the index the way git does: written to `index.lock`, then renamed, so it never
-    /// races another git. Its time is kept too: git compares it with the files' times to tell
-    /// which it must read again.
-    pub fn restore(&self) -> std::io::Result<()> {
-        use std::io::Write;
-        let mut lock = self.path.clone().into_os_string();
-        lock.push(".lock");
-        let mut new = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock)?;
-        let replaced = (|| {
-            let Some((bytes, meta)) = &self.file else {
-                return match std::fs::remove_file(&self.path) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                    _ => Ok(false),
-                };
-            };
-            new.write_all(bytes)?;
-            new.set_modified(meta.modified()?)?;
-            new.set_permissions(meta.permissions())?;
-            Ok(true)
-        })();
-        drop(new);
-        let cleanup_lock = || {
-            #[cfg(windows)]
-            if let Ok(m) = std::fs::metadata(&lock) {
-                let mut p = m.permissions();
-                if p.readonly() {
-                    // Windows-only: clears the DOS readonly attribute before unlinking our lockfile.
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    p.set_readonly(false);
-                    let _ = std::fs::set_permissions(&lock, p);
-                }
-            }
-            std::fs::remove_file(&lock)
-        };
-        match replaced {
-            Ok(true) => match std::fs::rename(&lock, &self.path) {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    let _ = cleanup_lock();
-                    Err(e)
-                }
-            },
-            Ok(false) => cleanup_lock(),
-            Err(e) => {
-                let _ = cleanup_lock();
-                Err(e)
-            }
-        }
-    }
-}
-
 /// Seeds a fresh temporary index file at `tmp_index` from `HEAD` (or empty before the first
 /// commit) so path staging can be previewed and checked without modifying the checkout's own
 /// `.git/index`.
 pub fn seed_temp_index(git: &Git, repo: &Path, tmp_index: &Path) -> Result<()> {
     let head = head_commit(git, repo)?;
+    seed_temp_index_at(git, repo, head.as_deref(), tmp_index)
+}
+
+/// Seeds a fresh temporary index file at `tmp_index` from `commit` (or empty when `None`).
+pub fn seed_temp_index_at(
+    git: &Git,
+    repo: &Path,
+    commit: Option<&str>,
+    tmp_index: &Path,
+) -> Result<()> {
     let mut c = cmd(git, repo).index_file(tmp_index).arg("read-tree");
-    c = match head.as_deref() {
+    c = match commit {
         Some(h) => c.arg("--end-of-options").arg(h),
         None => c.arg("--empty"),
     };
     c.run()?;
     Ok(())
+}
+
+/// Updates only the entries in `committed` in the checkout's real index under Git's own
+/// `index.lock`, after a commit created from a temporary index has already advanced `HEAD`.
+///
+/// Any path whose real-index entry already differs from `before` (for example, because a person
+/// concurrently staged a newer or partially staged version of that file while the commit ran, or
+/// because a crash recovery re-runs this step idempotently) is left untouched so human-staged
+/// work is never overwritten or lost. Every unrelated path in the real index is never touched.
+pub fn sync_index_paths(
+    git: &Git,
+    repo: &Path,
+    before: Option<&str>,
+    committed: &ChangeSet,
+) -> Result<()> {
+    if committed.entries.is_empty() {
+        return Ok(());
+    }
+    let base = match before {
+        Some(b) => b.to_owned(),
+        None => empty_tree(git, repo)?,
+    };
+    let diff_out = cmd(git, repo)
+        .args([
+            "diff-index",
+            "--cached",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            "--end-of-options",
+            &base,
+        ])
+        .run()?;
+    let mut external = Vec::new();
+    parse_raw(&diff_out.stdout, &mut external)?;
+    let externally_staged: std::collections::HashSet<&str> =
+        external.iter().map(|e| e.path.as_str()).collect();
+
+    // Apply deletions before additions/updates so directory/file transitions never collide.
+    let mut payload = Vec::new();
+    for pass_deleted in [true, false] {
+        for entry in &committed.entries {
+            if entry.deleted != pass_deleted {
+                continue;
+            }
+            if externally_staged.contains(entry.path.as_str()) {
+                continue;
+            }
+            if entry.deleted {
+                payload.extend_from_slice(b"0 ");
+                payload.extend_from_slice(entry.blob.as_bytes());
+            } else {
+                payload.extend_from_slice(entry.mode.as_bytes());
+                payload.push(b' ');
+                payload.extend_from_slice(entry.blob.as_bytes());
+            }
+            payload.push(b'\t');
+            payload.extend_from_slice(entry.path.as_bytes());
+            payload.push(0);
+        }
+    }
+    if payload.is_empty() {
+        return Ok(());
+    }
+
+    // Retry briefly if another Git client holds `index.lock` right as we finish.
+    let mut last_err = None;
+    for attempt in 0..5 {
+        let out = cmd(git, repo)
+            .args(["update-index", "-z", "--index-info"])
+            .stdin(payload.clone())
+            .run_allow_fail()?;
+        if out.success() {
+            return Ok(());
+        }
+        let locked = out.stderr.contains("index.lock");
+        last_err = Some(GitError::Command {
+            command: "update-index".into(),
+            code: out.code,
+            stderr: out.stderr,
+        });
+        if !locked || attempt == 4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err(last_err.unwrap_or_else(|| GitError::Conflict("index sync failed".into())))
 }
 
 /// What `git commit` would record now: the index against `HEAD` (or against nothing before the
@@ -1471,7 +1485,19 @@ pub fn commit_index(
     message: &str,
     hooks: Hooks<'_>,
 ) -> Result<Ran<String>> {
-    commit_index_as(git, repo, message, hooks, false)
+    commit_index_in_as(git, repo, None, message, hooks, false)
+}
+
+/// `git commit` of a private temporary index (`GIT_INDEX_FILE = index`) with `message`,
+/// without touching the checkout's real `.git/index`. Returns the new `HEAD`.
+pub fn commit_in_index(
+    git: &Git,
+    repo: &Path,
+    index: &Path,
+    message: &str,
+    hooks: Hooks<'_>,
+) -> Result<Ran<String>> {
+    commit_index_in_as(git, repo, Some(index), message, hooks, false)
 }
 
 /// [`commit_index`], as Tamma's fixed checkpoint identity when `checkpoint_identity` is set
@@ -1483,7 +1509,21 @@ pub fn commit_index_as(
     hooks: Hooks<'_>,
     checkpoint_identity: bool,
 ) -> Result<Ran<String>> {
+    commit_index_in_as(git, repo, None, message, hooks, checkpoint_identity)
+}
+
+fn commit_index_in_as(
+    git: &Git,
+    repo: &Path,
+    index: Option<&Path>,
+    message: &str,
+    hooks: Hooks<'_>,
+    checkpoint_identity: bool,
+) -> Result<Ran<String>> {
     let mut c = with_hooks(git, repo, hooks, HookEnv::Commit);
+    if let Some(index) = index {
+        c = c.index_file(index);
+    }
     if checkpoint_identity {
         c = c.checkpoint_identity();
     }

@@ -37,7 +37,9 @@ pub use import::TrustedKey;
 pub use messaging::AgentIdentity;
 pub use messaging::{AgentCheckout, AgentSessionInfo};
 pub use projects::WorktreeThreadLink;
-pub use providers::{HubProviders, NoProviders, ProviderPort, TurnRequest, TurnResult};
+pub use providers::{
+    CancelCheck, HubProviders, NoProviders, ProviderPort, TurnRequest, TurnResult,
+};
 pub use service::{
     CatalogGovernance, Faults, Governance, Kicker, Threads, ThreadsConfig, FAULT_POINTS, METHODS,
 };

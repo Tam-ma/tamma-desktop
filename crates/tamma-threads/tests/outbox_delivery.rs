@@ -228,6 +228,7 @@ fn unconfigured_provider_reports_an_empty_inventory_and_a_coded_turn_failure() {
         input: "read".into(),
         execution: Default::default(),
         agent_token: Some(serde_json::from_value(json!("sample-turn-identity")).unwrap()),
+        is_cancelled: None,
     };
     assert!(!format!("{turn:?}").contains("sample-turn-identity"));
     let err = NoProviders.turn(&turn).unwrap_err();

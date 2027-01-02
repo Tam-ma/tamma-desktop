@@ -2437,10 +2437,13 @@ fn shared_child_completed_via_process_wakes_removes_its_scratch_folder() {
     );
 }
 
-/// Finding 4: a database lookup failure during startup recovery preserves the shared scratch
-/// folder rather than treating the error as a deleted thread.
+/// Finding 4: a database lookup failure specifically during the shared scratch sweep preserves
+/// the folder rather than treating the error as a deleted thread.
 #[test]
 fn recovery_preserves_shared_scratch_folder_when_db_lookup_fails() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
     let fx = Fx::new();
     let t = fx.threads();
     let live_id = ok(
@@ -2466,22 +2469,339 @@ fn recovery_preserves_shared_scratch_folder_when_db_lookup_fails() {
     let live_scratch = fx.home.join("threads").join("temp").join(&live_id);
     assert!(live_scratch.is_dir());
 
-    // Simulate a broken `threads` table lookup during sweep: folder MUST be preserved.
-    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
-    db.execute_batch("ALTER TABLE threads RENAME TO threads_hidden;")
-        .unwrap();
-    drop(db);
+    // Inject the broken `threads` table specifically after checkout reconciliation succeeds and
+    // right before `sweep_terminal_shared_scratches()` executes, so the sweep's own DB lookup
+    // hits the error (reverting the `Err => true` fix would delete `live_scratch` here).
+    let db_path = fx.home.join("threads/threads.sqlite");
+    let sweep_entered = Arc::new(AtomicBool::new(false));
+    let entered_hook = sweep_entered.clone();
+    let db_hook = db_path.clone();
+    fx.faults.on(
+        "recover.before_scratch_sweep",
+        Arc::new(move || {
+            let db = rusqlite::Connection::open(&db_hook).unwrap();
+            db.execute_batch("ALTER TABLE threads RENAME TO threads_hidden;")
+                .unwrap();
+            entered_hook.store(true, Ordering::SeqCst);
+        }),
+    );
     let _ = t.recover();
     assert!(
+        sweep_entered.load(Ordering::SeqCst),
+        "fault hook must fire right before sweep_terminal_shared_scratches"
+    );
+    assert!(
         live_scratch.is_dir(),
-        "shared scratch folder must be preserved when DB lookup fails during recovery"
+        "shared scratch folder must be preserved when DB lookup fails during sweep"
     );
 
-    // Restore table and verify normal recovery still succeeds and keeps the live thread's folder.
-    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    // Clear the hook, restore the table, and verify normal recovery still succeeds and keeps the
+    // live thread's folder.
+    fx.faults
+        .on("recover.before_scratch_sweep", Arc::new(|| {}));
+    let db = rusqlite::Connection::open(&db_path).unwrap();
     db.execute_batch("ALTER TABLE threads_hidden RENAME TO threads;")
         .unwrap();
     drop(db);
     t.recover().unwrap();
     assert!(live_scratch.is_dir());
+}
+
+/// Blocker 2: cancelling a `worktree` parent while a `shared` child is still mid-turn defers
+/// removing BOTH the managed worktree and the child's scratch folder until the child exits.
+#[test]
+fn cancel_worktree_parent_defers_worktree_and_child_scratch_removal_until_paused_shared_child_exits(
+) {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+
+    #[derive(Debug)]
+    struct PausedChildProvider {
+        entered: std::sync::Mutex<Option<mpsc::Sender<PathBuf>>>,
+        release: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+        cancel_called: Arc<AtomicBool>,
+    }
+
+    impl tamma_threads::ProviderPort for PausedChildProvider {
+        fn inventory(&self) -> tamma_threads::Result<Vec<Value>> {
+            Ok(Vec::new())
+        }
+
+        fn turn(
+            &self,
+            req: &tamma_threads::TurnRequest,
+        ) -> tamma_threads::Result<tamma_threads::TurnResult> {
+            let scratch = req
+                .scratch_dir
+                .clone()
+                .expect("shared child turn must receive a scratch dir");
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(scratch);
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            Ok(tamma_threads::TurnResult {
+                status: "completed".into(),
+                output: "done".into(),
+                instance_id: Some("claude-work".into()),
+                model: Some("claude-opus-5-5".into()),
+                requested_model: Some("claude-opus-5-5".into()),
+                reported_model: Some("claude-opus-5-5".into()),
+                handoff: None,
+                attempts: Vec::new(),
+                output_tokens: 1,
+                reason: None,
+            })
+        }
+
+        fn cancel_thread_turns(
+            &self,
+            _project_id: &str,
+            _thread_id: &str,
+            _include_project_orc: bool,
+        ) {
+            self.cancel_called.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let fx = Fx::new();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let cancel_called = Arc::new(AtomicBool::new(false));
+    let mut cfg = fx.config();
+    cfg.providers = Arc::new(PausedChildProvider {
+        entered: std::sync::Mutex::new(Some(entered_tx)),
+        release: std::sync::Mutex::new(Some(release_rx)),
+        cancel_called: cancel_called.clone(),
+    });
+    let t = Arc::new(tamma_threads::Threads::open(cfg, fx.sink()).unwrap());
+
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({
+            "title": "WT Parent",
+            "role": "orc",
+            "project_id": "payments",
+            "repo_path": fx.repo_str(),
+            "workspace_mode": "worktree",
+        }),
+    );
+    let parent_id = parent["thread_id"].as_str().unwrap().to_owned();
+    let wt_path = PathBuf::from(parent["worktree_path"].as_str().unwrap());
+    let child_id = ok(
+        &t,
+        "thread.delegate",
+        json!({
+            "parent_thread_id": parent_id,
+            "role": "planner",
+            "task": "Review worktree",
+            "isolation": "shared",
+        }),
+    )["thread"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let driver_t = t.clone();
+    let driver_child = child_id.clone();
+    let handle = std::thread::spawn(move || driver_t.drive(&driver_child).unwrap());
+
+    let child_scratch = entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("shared child turn entered");
+    assert!(child_scratch.is_dir());
+    assert!(wt_path.is_dir());
+
+    // Cancel the worktree parent while the shared child is still running inside it.
+    let cancel = ok(&t, "thread.cancel", json!({"thread_id": parent_id}));
+    assert_eq!(cancel["outcomes"][0]["outcome"], "deferred", "{cancel}");
+    assert!(cancel_called.load(Ordering::SeqCst));
+    assert!(
+        wt_path.is_dir(),
+        "managed worktree must stay intact while its shared child is still exiting"
+    );
+    assert!(
+        child_scratch.is_dir(),
+        "shared child scratch folder must stay intact while its turn is still exiting"
+    );
+
+    // Once the paused child exits and drops its lease, BOTH the child's scratch folder and the
+    // clean managed worktree (plus its scratch area) are removed.
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+    assert!(
+        !child_scratch.exists(),
+        "shared child scratch folder must be removed once child exits"
+    );
+    assert!(
+        !wt_path.exists(),
+        "clean managed worktree must be removed once last active user exits"
+    );
+}
+
+/// Recovery sweeps leftover per-thread scratch subfolders inside managed worktrees' scratch
+/// areas for terminal/deleted shared children while keeping live children and the worktree's own
+/// scratch directory intact.
+#[test]
+fn recovery_sweeps_terminal_managed_worktree_child_scratches() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({
+            "title": "WT Parent",
+            "role": "orc",
+            "project_id": "payments",
+            "repo_path": fx.repo_str(),
+            "workspace_mode": "worktree",
+        }),
+    );
+    let parent_id = parent["thread_id"].as_str().unwrap().to_owned();
+    let wt_id = parent["worktree_id"].as_str().unwrap().to_owned();
+    let wt_scratch = fx.workspace.scratch_dir(&wt_id).unwrap();
+
+    let done_child = ok(
+        &t,
+        "thread.delegate",
+        json!({
+            "parent_thread_id": parent_id,
+            "role": "planner",
+            "task": "Done child",
+            "isolation": "shared",
+        }),
+    )["thread"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(&t, "thread.drive", json!({"thread_id": done_child}));
+    assert_eq!(state(&t, &done_child), "completed");
+
+    let live_child = ok(
+        &t,
+        "thread.delegate",
+        json!({
+            "parent_thread_id": parent_id,
+            "role": "planner",
+            "task": "Live child",
+            "isolation": "shared",
+        }),
+    )["thread"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(state(&t, &live_child), "idle");
+
+    // Plant leftover per-thread subfolders under `<worktrees>/scratch/<wt_id>/threads/`.
+    let done_dir = wt_scratch.join("threads").join(&done_child);
+    let live_dir = wt_scratch.join("threads").join(&live_child);
+    std::fs::create_dir_all(&done_dir).unwrap();
+    std::fs::create_dir_all(&live_dir).unwrap();
+    std::fs::write(done_dir.join("stale.tmp"), "stale").unwrap();
+
+    t.recover().unwrap();
+    assert!(
+        !done_dir.exists(),
+        "recover() must sweep leftover managed-worktree scratch subfolder of terminal child"
+    );
+    assert!(
+        live_dir.is_dir(),
+        "recover() must keep managed-worktree scratch subfolder of live child"
+    );
+    assert!(
+        wt_scratch.is_dir(),
+        "recover() must keep the parent worktree's own scratch directory"
+    );
+}
+
+/// A provider panic during `drive()` unwinds cleanly and releases the thread's `driving` entry
+/// so subsequent drives are not permanently stuck coalescing.
+#[test]
+fn provider_panic_clears_driving_flag_so_thread_can_be_driven_again() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct PanicOnceProvider {
+        should_panic: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl tamma_threads::ProviderPort for PanicOnceProvider {
+        fn inventory(&self) -> tamma_threads::Result<Vec<Value>> {
+            Ok(Vec::new())
+        }
+
+        fn turn(
+            &self,
+            _req: &tamma_threads::TurnRequest,
+        ) -> tamma_threads::Result<tamma_threads::TurnResult> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.should_panic.swap(false, Ordering::SeqCst) {
+                panic!("simulated provider panic");
+            }
+            Ok(tamma_threads::TurnResult {
+                status: "completed".into(),
+                output: "recovered".into(),
+                instance_id: Some("claude-work".into()),
+                model: Some("claude-opus-5-5".into()),
+                requested_model: Some("claude-opus-5-5".into()),
+                reported_model: Some("claude-opus-5-5".into()),
+                handoff: None,
+                attempts: Vec::new(),
+                output_tokens: 1,
+                reason: None,
+            })
+        }
+    }
+
+    let fx = Fx::new();
+    let should_panic = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut cfg = fx.config();
+    cfg.providers = Arc::new(PanicOnceProvider {
+        should_panic,
+        calls: calls.clone(),
+    });
+    let t = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
+
+    let tid = ok(
+        &t,
+        "thread.create",
+        json!({
+            "title": "Panic recovery",
+            "role": "orc",
+            "project_id": "payments",
+            "repo_path": fx.repo_str(),
+            "workspace_mode": "shared",
+        }),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": tid, "text": "First"}),
+    );
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = t.drive(&tid);
+    }));
+    assert!(panicked.is_err(), "first drive must panic");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Recover the interrupted attempt and drive again: because `DriveGuard` cleared `driving`
+    // during unwind, the second drive runs instead of silently coalescing.
+    t.recover().unwrap();
+    ok(&t, "thread.drive", json!({"thread_id": tid}));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "second drive must run after panic cleared driving flag"
+    );
+    assert_eq!(state(&t, &tid), "idle");
 }

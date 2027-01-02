@@ -72,6 +72,89 @@ pub struct MergeBack {
     pub message: Option<String>,
 }
 
+/// A checkout's index file as it was, to put back when a commit doesn't happen.
+struct SavedIndex {
+    path: PathBuf,
+    /// `None`: there was no index yet.
+    file: Option<(Vec<u8>, std::fs::Metadata)>,
+}
+
+impl SavedIndex {
+    fn read(git: &Git, checkout: &Path) -> Result<Self> {
+        use std::io::Read;
+        let path = git
+            .cmd(checkout)
+            .args(["rev-parse", "--path-format=absolute", "--git-path", "index"])
+            .run()?
+            .text();
+        let path = PathBuf::from(path);
+        let file = match std::fs::File::open(&path) {
+            Ok(mut f) => {
+                let meta = f.metadata()?;
+                let mut bytes = Vec::new();
+                f.read_to_end(&mut bytes)?;
+                Some((bytes, meta))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(SavedIndex { path, file })
+    }
+
+    /// Replaces the index the way git does: written to `index.lock`, then renamed, so it never
+    /// races another git. Its time is kept too: git compares it with the files' times to tell
+    /// which it must read again.
+    fn restore(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut lock = self.path.clone().into_os_string();
+        lock.push(".lock");
+        let mut new = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)?;
+        let replaced = (|| {
+            let Some((bytes, meta)) = &self.file else {
+                return match std::fs::remove_file(&self.path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                    _ => Ok(false),
+                };
+            };
+            new.write_all(bytes)?;
+            new.set_modified(meta.modified()?)?;
+            new.set_permissions(meta.permissions())?;
+            Ok(true)
+        })();
+        drop(new);
+        let cleanup_lock = || {
+            #[cfg(windows)]
+            if let Ok(m) = std::fs::metadata(&lock) {
+                let mut p = m.permissions();
+                if p.readonly() {
+                    // Windows-only: clears the DOS readonly attribute before unlinking our lockfile.
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    p.set_readonly(false);
+                    let _ = std::fs::set_permissions(&lock, p);
+                }
+            }
+            std::fs::remove_file(&lock)
+        };
+        match replaced {
+            Ok(true) => match std::fs::rename(&lock, &self.path) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = cleanup_lock();
+                    Err(e)
+                }
+            },
+            Ok(false) => cleanup_lock(),
+            Err(e) => {
+                let _ = cleanup_lock();
+                Err(e)
+            }
+        }
+    }
+}
+
 /// What makes a checkout dirty ([`Workspace::dirt`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dirt {
@@ -1833,7 +1916,7 @@ impl Workspace {
         // Whatever stops the commit, the index goes back to what it was, not to `HEAD`: the
         // agent may have staged a version that is nowhere else. Nothing stays committed either
         // way, so this is best effort.
-        let index = hygiene::SavedIndex::read(git, child)?;
+        let index = SavedIndex::read(git, child)?;
         let unstage = || {
             if let Err(error) = index.restore() {
                 tracing::warn!(%error, "the index was not put back after a failed commit");

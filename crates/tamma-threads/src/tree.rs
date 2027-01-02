@@ -14,6 +14,7 @@
 //!   dirty or foreign content is preserved and every cleanup outcome stays inspectable.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::Deserialize;
@@ -1805,6 +1806,11 @@ impl Threads {
             }
             d.insert(thread_id.to_owned(), false);
         }
+        let mut guard = DriveGuard {
+            threads: self,
+            thread_id: thread_id.to_owned(),
+            active: true,
+        };
         let out = loop {
             let out = self.drive_inner(thread_id);
             self.steer_channels
@@ -1817,6 +1823,7 @@ impl Threads {
                 continue;
             }
             driving.remove(thread_id);
+            guard.active = false;
             break out;
         };
         let _ = self.process_wakes();
@@ -1839,12 +1846,36 @@ impl Threads {
                     std::path::Path::new(repo),
                 )
             });
+            let conn = self.conn.clone();
+            let cancel_tid = intent.thread_id.clone();
+            let expected_gen = intent.generation;
+            let cancel_fn: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                let c = conn.lock().unwrap_or_else(|p| p.into_inner());
+                match c.query_row(
+                    "SELECT work_state, generation, cancel_fenced FROM threads WHERE thread_id = ?1",
+                    [&cancel_tid],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)? != 0,
+                        ))
+                    },
+                ) {
+                    Ok((state, generation, fenced)) => {
+                        fenced || generation != expected_gen || state == "cancelled"
+                    }
+                    Err(_) => true,
+                }
+            });
+            intent.request.is_cancelled = Some(crate::providers::CancelCheck(cancel_fn));
             let result = (|| {
-                let (scratch_dir, _shared_lease) =
+                let (scratch_dir, _workspace_lease) =
                     self.prepare_scratch_dir(&intent, orch.as_ref())?;
                 intent.request.scratch_dir = scratch_dir;
                 let Some((ws, id)) = self.cfg.workspace.as_ref().zip(intent.worktree_id.as_ref())
                 else {
+                    self.faults().pass("drive.before_provider");
                     return self.cfg.providers.turn(&intent.request);
                 };
                 // A crash between begin and end can leave this thread's previous capture open.
@@ -1857,6 +1888,7 @@ impl Threads {
                 }
                 let cp = ws.checkpoint_begin(id, thread_id, &intent.attempt_id)?;
                 self.record_checkpoint(&cp, &intent)?;
+                self.faults().pass("drive.before_provider");
                 let result = self.cfg.providers.turn(&intent.request);
                 self.record_checkpoint(&ws.checkpoint_end(&cp.checkpoint_id)?, &intent)?;
                 result
@@ -1875,13 +1907,14 @@ impl Threads {
     /// turn with the OS command sandbox. Fails closed (`THREAD.WORKSPACE_UNAVAILABLE`) whenever a
     /// folder-backed mode cannot prepare its scratch folder.
     ///
-    /// Returns an optional [`SharedScratchLease`] for `shared` threads so concurrent cancellation
-    /// defers deleting the scratch folder until the active turn finishes.
+    /// Returns an optional [`TurnWorkspaceLease`] for `worktree` and `shared` turns so concurrent
+    /// cancellation defers deleting the thread's scratch folder and/or its managed worktree until
+    /// every active turn using them has finished.
     fn prepare_scratch_dir<'a>(
         &'a self,
         intent: &AttemptIntent,
         orch: Option<&tamma_workflows::orc::workdir::OrcWorkdir>,
-    ) -> Result<(Option<std::path::PathBuf>, Option<SharedScratchLease<'a>>)> {
+    ) -> Result<(Option<std::path::PathBuf>, Option<TurnWorkspaceLease<'a>>)> {
         match intent.workspace_mode.as_str() {
             "worktree" => {
                 let (Some(ws), Some(id)) =
@@ -1889,13 +1922,14 @@ impl Threads {
                 else {
                     return Err(scratch_dir_unavailable());
                 };
+                let lease = self.acquire_workspace_lease(None, None, Some(id.to_owned()));
                 let dir = ws.scratch_dir(id).map_err(|_| scratch_dir_unavailable())?;
                 Ok((
                     Some(
                         tamma_core::paths::canonicalize(dir)
                             .map_err(|_| scratch_dir_unavailable())?,
                     ),
-                    None,
+                    Some(lease),
                 ))
             }
             "orch" => {
@@ -1925,8 +1959,9 @@ impl Threads {
                     })
                     .map(|rec| rec.worktree_id)
                 {
-                    let lease = self.acquire_shared_scratch_lease(
-                        &intent.thread_id,
+                    let lease = self.acquire_workspace_lease(
+                        Some(intent.thread_id.clone()),
+                        Some(managed_wt_id.clone()),
                         Some(managed_wt_id.clone()),
                     );
                     let ws = self
@@ -1948,7 +1983,8 @@ impl Threads {
                     .map_err(|_| scratch_dir_unavailable())?;
                     Ok((Some(dir), Some(lease)))
                 } else {
-                    let lease = self.acquire_shared_scratch_lease(&intent.thread_id, None);
+                    let lease =
+                        self.acquire_workspace_lease(Some(intent.thread_id.clone()), None, None);
                     let dir = self.shared_scratch_dir(&intent.thread_id)?;
                     Ok((Some(dir), Some(lease)))
                 }
@@ -1959,24 +1995,75 @@ impl Threads {
         }
     }
 
-    fn acquire_shared_scratch_lease(
+    fn acquire_workspace_lease(
         &self,
-        thread_id: &str,
+        shared_thread_id: Option<String>,
+        shared_worktree_id: Option<String>,
         worktree_id: Option<String>,
-    ) -> SharedScratchLease<'_> {
+    ) -> TurnWorkspaceLease<'_> {
+        if let Some(tid) = shared_thread_id.as_ref() {
+            let mut holds = self
+                .shared_scratch_holds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let entry = holds.entry(tid.clone()).or_default();
+            entry.active += 1;
+            if shared_worktree_id.is_some() {
+                entry.worktree_id = shared_worktree_id.clone();
+            }
+        }
+        if let Some(wt_id) = worktree_id.as_ref() {
+            let mut holds = self
+                .worktree_holds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            holds.entry(wt_id.clone()).or_default().active += 1;
+        }
+        TurnWorkspaceLease {
+            threads: self,
+            shared_thread_id,
+            shared_worktree_id,
+            worktree_id,
+        }
+    }
+
+    fn defer_worktree_removal_if_active(&self, wt_id: &str) -> bool {
         let mut holds = self
-            .shared_scratch_holds
+            .worktree_holds
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let entry = holds.entry(thread_id.to_owned()).or_default();
-        entry.active += 1;
-        if worktree_id.is_some() {
-            entry.worktree_id = worktree_id.clone();
+        if let Some(entry) = holds.get_mut(wt_id) {
+            if entry.active > 0 {
+                entry.remove_pending = true;
+                return true;
+            }
         }
-        SharedScratchLease {
-            threads: self,
-            thread_id: thread_id.to_owned(),
-            worktree_id,
+        false
+    }
+
+    fn finish_deferred_worktree_removal(&self, wt_id: &str) {
+        let Some(ws) = self.cfg.workspace.as_ref() else {
+            return;
+        };
+        let Ok(rec) = ws.get(wt_id) else {
+            return;
+        };
+        let new_state = match ws.dirt(&rec.worktree_path) {
+            Ok(Some(_)) => Some("preserved"),
+            Ok(None) => match ws.remove(wt_id, &tamma_git::RemoveOptions::default()) {
+                Ok(_) => Some("removed"),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        };
+        if let Some(ws_state) = new_state {
+            let _ = self.tx(|tx| {
+                tx.execute(
+                    "UPDATE threads SET workspace_state = ?2 WHERE worktree_id = ?1",
+                    params![wt_id, ws_state],
+                )?;
+                Ok(())
+            });
         }
     }
 
@@ -2059,44 +2146,71 @@ impl Threads {
         }
     }
 
-    /// Startup recovery sweep: removes `<threads root>/temp/<thread id>` folders left behind by
-    /// terminal or deleted threads. Preserves the folder and retries on the next recovery if the
-    /// database lookup itself fails.
+    fn should_keep_shared_scratch(&self, thread_id: &str) -> bool {
+        match self.read(|c| {
+            Ok(c.query_row(
+                "SELECT work_state FROM threads WHERE thread_id = ?1",
+                [thread_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+        }) {
+            Ok(Some(state)) => !is_terminal(&state),
+            Ok(None) => false,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "could not verify thread state during shared scratch sweep; keeping folder for next recovery"
+                );
+                true
+            }
+        }
+    }
+
+    /// Startup recovery sweep: removes `<threads root>/temp/<thread id>` folders and per-thread
+    /// `<worktrees>/scratch/<wt id>/threads/<thread id>` folders left behind by terminal or
+    /// deleted threads. Preserves any folder and retries on the next recovery if the database
+    /// lookup itself fails.
     pub(crate) fn sweep_terminal_shared_scratches(&self) -> usize {
-        let Ok(names) = tamma_core::private_dir::list_real_child_names(
-            &self.cfg.root,
-            &[SHARED_SCRATCH_SUBDIR],
-        ) else {
-            return 0;
-        };
         let mut removed = 0;
-        for name in names {
-            let keep = match self.read(|c| {
-                Ok(c.query_row(
-                    "SELECT work_state FROM threads WHERE thread_id = ?1",
-                    [&name],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?)
-            }) {
-                Ok(Some(state)) => !is_terminal(&state),
-                Ok(None) => false,
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "could not verify thread state during shared scratch sweep; keeping folder for next recovery"
-                    );
-                    true
+        if let Ok(names) =
+            tamma_core::private_dir::list_real_child_names(&self.cfg.root, &[SHARED_SCRATCH_SUBDIR])
+        {
+            for name in names {
+                if !self.should_keep_shared_scratch(&name)
+                    && tamma_core::private_dir::remove_private_dir(
+                        &self.cfg.root,
+                        &[SHARED_SCRATCH_SUBDIR, &name],
+                    )
+                    .is_ok()
+                {
+                    removed += 1;
                 }
-            };
-            if !keep
-                && tamma_core::private_dir::remove_private_dir(
-                    &self.cfg.root,
-                    &[SHARED_SCRATCH_SUBDIR, &name],
-                )
-                .is_ok()
+            }
+        }
+        if let Some(ws) = self.cfg.workspace.as_ref() {
+            if let Ok(wt_ids) =
+                tamma_core::private_dir::list_real_child_names(ws.root(), &["scratch"])
             {
-                removed += 1;
+                for wt_id in wt_ids {
+                    let Ok(thread_ids) = tamma_core::private_dir::list_real_child_names(
+                        ws.root(),
+                        &["scratch", &wt_id, SHARED_WT_SCRATCH_SUBDIR],
+                    ) else {
+                        continue;
+                    };
+                    for thread_id in thread_ids {
+                        if !self.should_keep_shared_scratch(&thread_id)
+                            && tamma_core::private_dir::remove_private_dir(
+                                ws.root(),
+                                &["scratch", &wt_id, SHARED_WT_SCRATCH_SUBDIR, &thread_id],
+                            )
+                            .is_ok()
+                        {
+                            removed += 1;
+                        }
+                    }
+                }
             }
         }
         removed
@@ -2406,6 +2520,7 @@ impl Threads {
                     scratch_dir: None,
                     agent_token,
                     execution,
+                    is_cancelled: None,
                     route: row.thread_id.clone(),
                     start_at,
                     role: routing_role,
@@ -2842,6 +2957,12 @@ impl Threads {
                 let (Some(ws), Some(wt_id)) = (&self.cfg.workspace, &r.worktree_id) else {
                     return ("none", json!({"reason": "no checkout was created"}));
                 };
+                if self.defer_worktree_removal_if_active(wt_id) {
+                    return (
+                        "deferred",
+                        json!({"reason": "waiting for active turn in worktree to finish"}),
+                    );
+                }
                 let Ok(rec) = ws.get(wt_id) else {
                     return (
                         "none",
@@ -3052,38 +3173,87 @@ const SHARED_SCRATCH_SUBDIR: &str = "temp";
 /// `shared` children working in that worktree.
 const SHARED_WT_SCRATCH_SUBDIR: &str = "threads";
 
-struct SharedScratchLease<'a> {
+struct DriveGuard<'a> {
     threads: &'a Threads,
     thread_id: String,
+    active: bool,
+}
+
+impl Drop for DriveGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.threads
+                .steer_channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&self.thread_id);
+            self.threads
+                .driving
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&self.thread_id);
+        }
+    }
+}
+
+struct TurnWorkspaceLease<'a> {
+    threads: &'a Threads,
+    shared_thread_id: Option<String>,
+    shared_worktree_id: Option<String>,
     worktree_id: Option<String>,
 }
 
-impl Drop for SharedScratchLease<'_> {
+impl Drop for TurnWorkspaceLease<'_> {
     fn drop(&mut self) {
-        let remove = {
-            let mut holds = self
-                .threads
-                .shared_scratch_holds
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = holds.get_mut(&self.thread_id) {
-                entry.active = entry.active.saturating_sub(1);
-                if entry.active == 0 {
-                    let removed = holds.remove(&self.thread_id);
-                    removed.and_then(|e| {
-                        e.remove_pending
-                            .then_some(e.worktree_id.or_else(|| self.worktree_id.clone()))
-                    })
+        if let Some(tid) = self.shared_thread_id.as_ref() {
+            let remove = {
+                let mut holds = self
+                    .threads
+                    .shared_scratch_holds
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(entry) = holds.get_mut(tid) {
+                    entry.active = entry.active.saturating_sub(1);
+                    if entry.active == 0 {
+                        let removed = holds.remove(tid);
+                        removed.and_then(|e| {
+                            e.remove_pending.then_some(
+                                e.worktree_id.or_else(|| self.shared_worktree_id.clone()),
+                            )
+                        })
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
-            } else {
-                None
+            };
+            if let Some(wt_id) = remove {
+                self.threads
+                    .delete_shared_scratch_now(tid, wt_id.as_deref());
             }
-        };
-        if let Some(wt_id) = remove {
-            self.threads
-                .delete_shared_scratch_now(&self.thread_id, wt_id.as_deref());
+        }
+        if let Some(wt_id) = self.worktree_id.as_ref() {
+            let remove_wt = {
+                let mut holds = self
+                    .threads
+                    .worktree_holds
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(entry) = holds.get_mut(wt_id) {
+                    entry.active = entry.active.saturating_sub(1);
+                    if entry.active == 0 {
+                        holds.remove(wt_id).is_some_and(|e| e.remove_pending)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if remove_wt {
+                self.threads.finish_deferred_worktree_removal(wt_id);
+            }
         }
     }
 }

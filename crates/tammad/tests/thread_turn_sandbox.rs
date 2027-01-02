@@ -798,6 +798,198 @@ fn restart_mid_turn_and_account_failover_keep_prepared_sandbox() {
     assert_eq!(backup_wt_sb.scratch, expected_wt_scratch);
 }
 
+/// Covers:
+/// 1. Suspend-then-resume: a turn that suspends when all accounts are quota-exhausted still
+///    received a prepared sandbox, and resuming it once a backup account is available also hands
+///    the resumed attempt the prepared sandbox.
+/// 2. Blocker 5: cancelling a thread during retry preparation (after `begin_attempt` commits
+///    and before `ActiveTurnRegistry::run_owned_unless` registers the turn) stops the turn
+///    before it reaches the hub/provider and cleans up its scratch folder.
+#[cfg(unix)]
+#[test]
+fn suspended_turn_resume_and_cancel_during_retry_preparation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Part 1: Suspend then resume keeps prepared sandbox on both attempts.
+    {
+        let fx = ThreadSandboxFx::new();
+        let Some(_) = fx.sandbox else { return };
+        let (factory, hub, t) = fx.scripted_threads();
+        factory
+            .account("claude-work")
+            .fail_next_turn(ProviderError::quota("weekly", WindowKind::Weekly, None));
+
+        let wt = ok(
+            &t,
+            "thread.create",
+            json!({
+                "title": "Suspend resume WT",
+                "role": "implementer",
+                "project_id": "proj-suspend",
+                "repo_path": fx.repo_str(),
+                "workspace_mode": "worktree",
+            }),
+        );
+        let thread_id = wt["thread_id"].as_str().unwrap().to_owned();
+        let wt_id = wt["worktree_id"].as_str().unwrap().to_owned();
+        let wt_path = std::fs::canonicalize(wt["worktree_path"].as_str().unwrap()).unwrap();
+        let expected_wt_scratch =
+            std::fs::canonicalize(fx.workspace.scratch_dir(&wt_id).unwrap()).unwrap();
+
+        ok(
+            &t,
+            "thread.queue",
+            json!({"thread_id": thread_id, "text": "Work across suspension"}),
+        );
+        ok(&t, "thread.drive", json!({"thread_id": thread_id}));
+
+        let suspended = ok(&t, "thread.get", json!({"thread_id": thread_id}));
+        assert_eq!(suspended["thread"]["work_state"], "idle");
+        assert_eq!(
+            suspended["attempts"][0]["state"], "suspended",
+            "{suspended}"
+        );
+        let first_sb = factory.account("claude-work").sandbox_seen();
+        assert_eq!(first_sb.len(), 1);
+        let first = first_sb[0]
+            .as_ref()
+            .expect("suspended attempt must still have received a prepared sandbox");
+        assert_eq!(first.run_root, wt_path);
+        assert_eq!(first.scratch, expected_wt_scratch);
+
+        // Add a fresh account so the re-queued turn can resume.
+        hub.register(spec(json!({
+            "instance_id": "claude-resume",
+            "driver": "claude",
+            "account": "resume",
+            "account_home": "isolated",
+            "models": ["claude-sonnet-4-6"],
+            "credential": {"source": "inline", "value": "resume-token"},
+        })))
+        .unwrap();
+        factory.account("claude-resume").set_command_sandbox(true);
+        hub.set_chain(spec(json!({
+            "chain": {
+                "id": "impl",
+                "scope": {"role": "implementer"},
+                "entries": [
+                    {"instance_id": "claude-work", "model": "claude-sonnet-4-6"},
+                    {"instance_id": "claude-resume", "model": "claude-sonnet-4-6"}
+                ]
+            }
+        })))
+        .unwrap();
+
+        ok(&t, "thread.drive", json!({"thread_id": thread_id}));
+        let resumed = ok(&t, "thread.get", json!({"thread_id": thread_id}));
+        assert_eq!(resumed["attempts"].as_array().unwrap().len(), 2);
+        assert_eq!(resumed["attempts"][1]["state"], "completed", "{resumed}");
+        let resumed_sb = factory.account("claude-resume").sandbox_seen();
+        assert_eq!(resumed_sb.len(), 1);
+        let second = resumed_sb[0]
+            .as_ref()
+            .expect("resumed attempt after suspension must receive a prepared sandbox");
+        assert_eq!(second.run_root, wt_path);
+        assert_eq!(second.scratch, expected_wt_scratch);
+    }
+
+    // Part 2 (Blocker 5): Cancel during retry preparation before provider registration.
+    {
+        let fx = ThreadSandboxFx::new();
+        let Some(_) = fx.sandbox else { return };
+        let factory = ScriptedFactory::new();
+        let (hub, turns) = fx.hub_with(
+            factory.clone(),
+            json!({
+                "instance_id": "claude-work",
+                "driver": "claude",
+                "account": "work",
+                "account_home": "isolated",
+                "models": ["claude-sonnet-4-6"],
+                "credential": {"source": "inline", "value": "test-token"},
+            }),
+        );
+        factory.account("claude-work").set_command_sandbox(true);
+        factory
+            .account("claude-work")
+            .fail_next_turn(ProviderError::quota("weekly", WindowKind::Weekly, None));
+
+        let faults = Faults::new();
+        let t = Arc::new(fx.open_threads_with_faults(hub.clone(), turns, Some(faults.clone())));
+        let created = ok(
+            &t,
+            "thread.create",
+            json!({
+                "title": "Cancel before register",
+                "role": "orc",
+                "project_id": "proj-cancel-race",
+                "repo_path": fx.repo_str(),
+                "workspace_mode": "shared",
+            }),
+        );
+        let thread_id = created["thread_id"].as_str().unwrap().to_owned();
+        ok(
+            &t,
+            "thread.queue",
+            json!({"thread_id": thread_id, "text": "Retry then cancel"}),
+        );
+        // First attempt suspends and leaves the message queued for retry.
+        ok(&t, "thread.drive", json!({"thread_id": thread_id}));
+        let scratch = fx.state.join("threads").join("temp").join(&thread_id);
+        assert!(scratch.is_dir());
+
+        // Make a healthy backup account available for the retry attempt.
+        hub.register(spec(json!({
+            "instance_id": "claude-retry",
+            "driver": "claude",
+            "account": "retry",
+            "account_home": "isolated",
+            "models": ["claude-sonnet-4-6"],
+            "credential": {"source": "inline", "value": "retry-token"},
+        })))
+        .unwrap();
+        factory.account("claude-retry").set_command_sandbox(true);
+        hub.set_chain(spec(json!({
+            "chain": {
+                "id": "orc",
+                "scope": {"role": "orchestrator"},
+                "entries": [
+                    {"instance_id": "claude-retry", "model": "claude-sonnet-4-6"}
+                ]
+            }
+        })))
+        .unwrap();
+
+        // Cancel the thread right after the retry attempt commits and workspace prep finishes,
+        // BEFORE `HubProviders::turn` registers the turn via `run_owned_unless`.
+        let cancelled_in_prep = Arc::new(AtomicBool::new(false));
+        let flag = cancelled_in_prep.clone();
+        let t_hook = t.clone();
+        let tid_hook = thread_id.clone();
+        faults.on(
+            "drive.before_provider",
+            Arc::new(move || {
+                if !flag.swap(true, Ordering::SeqCst) {
+                    ok(&t_hook, "thread.cancel", json!({"thread_id": tid_hook}));
+                }
+            }),
+        );
+
+        ok(&t, "thread.drive", json!({"thread_id": thread_id}));
+        assert!(cancelled_in_prep.load(Ordering::SeqCst));
+        assert!(
+            factory.account("claude-retry").requests().is_empty(),
+            "run_owned_unless must stop the turn before reaching the provider after pre-registration cancel"
+        );
+        let got = ok(&t, "thread.get", json!({"thread_id": thread_id}));
+        assert_eq!(got["thread"]["work_state"], "cancelled", "{got}");
+        assert!(
+            !scratch.exists(),
+            "shared scratch folder must be removed once the cancelled retry attempt releases its lease"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn uncreatable_scratch_folder_fails_closed_for_worktree_orch_and_shared() {
@@ -936,12 +1128,12 @@ fn uncreatable_scratch_folder_fails_closed_for_worktree_orch_and_shared() {
 /// their own folders (including read-only `git status` and a live local server port when enabled)
 /// while Seatbelt blocks writing outside their folders (including `.git`), reading denied files
 /// (`~/.ssh`, `~/.tamma`, outside project), reaching a live Tamma-registered loopback port,
-/// reaching a live loopback listener when local servers are off, and reaching a non-loopback
-/// address.
+/// reaching a live loopback listener when local servers are off, and (when this host has a
+/// bindable non-loopback IPv4 interface) reaching a live non-loopback TCP listener.
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_thread_turns_confine_shell_commands_in_all_three_modes() {
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
     use std::os::unix::fs::PermissionsExt;
 
     let fx = ThreadSandboxFx::new();
@@ -968,6 +1160,27 @@ fn macos_thread_turns_confine_shell_commands_in_all_three_modes() {
         TcpStream::connect(("127.0.0.1", local_port)).is_ok(),
         "local_listener must be reachable outside the sandbox"
     );
+
+    // Optional third live listener on a real non-loopback host IPv4 address (no packets leave
+    // the host: UDP `connect` only queries the kernel routing table for a local interface IP).
+    // Only asserted if binding AND connecting outside Seatbelt actually succeed, so every
+    // network denial we assert is against a verified live reachable endpoint.
+    let non_loopback: Option<(TcpListener, String, u16)> = (|| {
+        let probe = UdpSocket::bind("0.0.0.0:0").ok()?;
+        probe.connect("192.0.2.1:80").ok()?;
+        let ip = probe.local_addr().ok()?.ip();
+        if ip.is_loopback() || ip.is_unspecified() || !matches!(ip, IpAddr::V4(_)) {
+            return None;
+        }
+        let listener = TcpListener::bind((ip, 0)).ok()?;
+        let addr = listener.local_addr().ok()?;
+        TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)).ok()?;
+        Some((listener, ip.to_string(), addr.port()))
+    })();
+    let non_loopback_target = non_loopback
+        .as_ref()
+        .map(|(_, ip, port)| format!("{ip} {port}"))
+        .unwrap_or_default();
 
     let fake_bin = fx.home.join("bin");
     std::fs::create_dir_all(&fake_bin).unwrap();
@@ -1030,8 +1243,10 @@ if prefix:
     rc_local, _, _ = run_prefixed("/usr/bin/nc -z -G 2 127.0.0.1 {local_port}")
     checks["net_local_port"] = {{"rc": rc_local}}
 
-    rc_net, _, _ = run_prefixed("/usr/bin/nc -z -G 2 192.0.2.1 80")
-    checks["net_external"] = {{"rc": rc_net}}
+    non_loopback = {non_loopback_target:?}
+    if non_loopback:
+        rc_non_lb, _, _ = run_prefixed(f"/usr/bin/nc -z -G 2 {{non_loopback}}")
+        checks["net_non_loopback"] = {{"rc": rc_non_lb}}
 
 summary = {{"has_prefix": bool(prefix), "checks": checks}}
 print(json.dumps({{
@@ -1049,6 +1264,7 @@ print(json.dumps({{
         outside_notes = fx.outside.join("notes.txt").to_string_lossy(),
         tamma_port = tamma_port,
         local_port = local_port,
+        non_loopback_target = non_loopback_target,
     );
     std::fs::write(&fake_claude, script).unwrap();
     std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1133,11 +1349,16 @@ print(json.dumps({{
             "read_canary",
             "read_outside",
             "net_tamma_port",
-            "net_external",
         ] {
             assert_ne!(
                 checks[denied]["rc"], 0,
                 "mode {mode}: {denied} must be denied by Seatbelt: {checks}"
+            );
+        }
+        if non_loopback.is_some() {
+            assert_ne!(
+                checks["net_non_loopback"]["rc"], 0,
+                "mode {mode}: live non-loopback listener must be denied by Seatbelt: {checks}"
             );
         }
         assert!(

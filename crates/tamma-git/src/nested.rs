@@ -580,7 +580,7 @@ fn is_changed(git: &Git, nested: &Path, untracked: bool, depth: usize) -> Result
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::{gitlinks, has_changes, names, option_position, MAX_DEPTH};
     use crate::Git;

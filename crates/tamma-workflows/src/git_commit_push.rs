@@ -561,7 +561,7 @@ impl Workflows {
     fn cp_stage_error_reason(err: &tamma_git::GitError) -> &'static str {
         match err {
             tamma_git::GitError::RepositoryPrograms(_) => "unsafe-config",
-            tamma_git::GitError::Conflict(_) | tamma_git::GitError::CommandFailed { .. } => {
+            tamma_git::GitError::Conflict(_) | tamma_git::GitError::Command { .. } => {
                 "invalid-paths"
             }
             _ => "unavailable",
@@ -1147,34 +1147,36 @@ impl Workflows {
         let Ok(before) = hy::head_commit(&co.git, &co.repo) else {
             return failed("unavailable");
         };
-        let saved_index = if let Some(paths) = row.paths.as_deref() {
+        let temp_stage = if let Some(paths) = row.paths.as_deref() {
             let Ok(existing) = hy::staged(&co.git, &co.repo) else {
                 return failed("unavailable");
             };
             if !existing.is_empty() {
                 return failed("already-staged");
             }
-            let Ok(saved) = hy::SavedIndex::read(&co.git, &co.repo) else {
-                return failed("unavailable");
-            };
             let stage_git = match Self::cp_stage_git(&co) {
                 Ok(g) => g,
                 Err(reason) => return failed(reason),
             };
-            if let Err(err) = tamma_git::nested::stage_paths(&stage_git, &co.repo, None, paths) {
-                let _ = saved.restore();
+            let Ok(tmp_dir) = tempfile::tempdir() else {
+                return failed("unavailable");
+            };
+            let tmp_index = tmp_dir.path().join("index");
+            if hy::seed_temp_index_at(&stage_git, &co.repo, before.as_deref(), &tmp_index).is_err()
+            {
+                return failed("unavailable");
+            }
+            if let Err(err) =
+                tamma_git::nested::stage_paths(&stage_git, &co.repo, Some(&tmp_index), paths)
+            {
                 return failed(Self::cp_stage_error_reason(&err));
             }
-            let actual = match hy::staged(&stage_git, &co.repo) {
+            let actual = match hy::staged_in(&stage_git, &co.repo, Some(&tmp_index)) {
                 Ok(s) => s,
-                Err(_) => {
-                    let _ = saved.restore();
-                    return failed("unavailable");
-                }
+                Err(_) => return failed("unavailable"),
             };
             let (check_report, _) = actual.check(CheckOutcome::SecretStaged);
             if check_report.counts.secret > 0 {
-                let _ = saved.restore();
                 return Ok(done(json!({
                     "outcome": "failed",
                     "reason": "secret",
@@ -1182,10 +1184,9 @@ impl Workflows {
                 })));
             }
             if actual.fingerprint() != staged.fingerprint() {
-                let _ = saved.restore();
                 return failed("changed");
             }
-            Some(saved)
+            Some((tmp_dir, tmp_index))
         } else {
             None
         };
@@ -1204,30 +1205,22 @@ impl Workflows {
         } else {
             Hooks::Off { empty_dir: &empty }
         };
-        match hy::commit_index(&co.git, &co.repo, &message, hooks) {
-            Ok(Ran::Done(after)) => self.cp_finish(
-                wf,
-                &co,
-                &empty,
-                &branch,
-                before,
-                after,
-                &expect,
-                saved_index.as_ref(),
-            ),
+        let sync_paths = temp_stage.is_some();
+        let outcome = match &temp_stage {
+            Some((_, tmp_index)) => {
+                hy::commit_in_index(&co.git, &co.repo, tmp_index, &message, hooks)
+            }
+            None => hy::commit_index(&co.git, &co.repo, &message, hooks),
+        };
+        match outcome {
+            Ok(Ran::Done(after)) => {
+                self.cp_finish(wf, &co, &empty, &branch, before, after, &expect, sync_paths)
+            }
             other => {
                 if let Ok(Ran::Failed(text)) = other {
                     keep_output(&wf.workflow_id, text);
                 }
-                self.cp_after_failure(
-                    wf,
-                    &co,
-                    &empty,
-                    &branch,
-                    before,
-                    hooks_run,
-                    saved_index.as_ref(),
-                )
+                self.cp_after_failure(wf, &co, &empty, &branch, before, hooks_run)
             }
         }
     }
@@ -1262,7 +1255,6 @@ impl Workflows {
 
     /// `git commit` failed (a hook said no, or git did). If the branch moved anyway (a hook
     /// that commits), what it holds is checked and taken back: a failed commit is never kept.
-    #[allow(clippy::too_many_arguments)]
     fn cp_after_failure(
         &self,
         wf: &WorkflowRow,
@@ -1271,15 +1263,9 @@ impl Workflows {
         branch: &str,
         before: Option<String>,
         hooks_run: bool,
-        saved_index: Option<&hy::SavedIndex>,
     ) -> Result<Step> {
         let reason = if hooks_run { "hook-failed" } else { "git" };
         let clear = || self.cp_update(wf, &[("committing", 0_i64.into())]);
-        let restore = || {
-            if let Some(saved) = saved_index {
-                let _ = saved.restore();
-            }
-        };
         let now = match Self::cp_on_branch(co, branch) {
             Ok(now) => now,
             Err(()) => {
@@ -1289,7 +1275,6 @@ impl Workflows {
             }
         };
         let Some(moved) = now.filter(|now| Some(now) != before.as_ref()) else {
-            restore();
             clear()?;
             return failed(reason);
         };
@@ -1297,7 +1282,6 @@ impl Workflows {
         if hy::undo_commit(&co.git, &co.repo, branch, &moved, before.as_deref(), empty).is_err() {
             tracing::warn!("a failed commit could not be taken back");
         }
-        restore();
         clear()?;
         match report {
             Some(r) if r.counts.secret > 0 => Ok(done(json!({
@@ -1313,6 +1297,11 @@ impl Workflows {
     /// After a commit: `before..after` must be exactly one commit on `branch` whose first parent
     /// is `before`, with no secret, holding what `expect` allows. Anything else is taken back
     /// (on `branch`, by compare-and-swap); if `HEAD` left the branch, nothing is touched.
+    ///
+    /// When `sync_paths` is true (the commit was built from a private temporary index), updates
+    /// only the committed paths in the real `.git/index` under Git's own `index.lock` without
+    /// touching any path a person staged concurrently. If syncing fails, the commit is taken back
+    /// so `HEAD` and `.git/index` never diverge.
     #[allow(clippy::too_many_arguments)]
     fn cp_finish(
         &self,
@@ -1323,7 +1312,7 @@ impl Workflows {
         before: Option<String>,
         after: String,
         expect: &Expect,
-        saved_index: Option<&hy::SavedIndex>,
+        sync_paths: bool,
     ) -> Result<Step> {
         if Self::cp_on_branch(co, branch).ok().flatten().as_ref() != Some(&after) {
             self.cp_update(wf, &[("committing", 0_i64.into())])?;
@@ -1349,9 +1338,6 @@ impl Workflows {
             {
                 tracing::warn!("a blocked commit could not be taken back");
             }
-            if let Some(saved) = saved_index {
-                let _ = saved.restore();
-            }
             self.cp_update(wf, &[("committing", 0_i64.into())])?;
             if secret {
                 return Ok(done(json!({
@@ -1362,7 +1348,28 @@ impl Workflows {
             }
             return failed("changed");
         }
-        let files = recorded.map(|r| r.entries.len()).unwrap_or(0) as i64;
+        let recorded = recorded.unwrap_or_default();
+        if sync_paths {
+            let synced = Self::cp_stage_git(co)
+                .ok()
+                .and_then(|stage_git| {
+                    hy::sync_index_paths(&stage_git, &co.repo, before.as_deref(), &recorded).ok()
+                })
+                .is_some();
+            if !synced {
+                tracing::warn!(
+                    "could not sync committed paths into checkout index; taking back commit"
+                );
+                if hy::undo_commit(&co.git, &co.repo, branch, &after, before.as_deref(), empty)
+                    .is_err()
+                {
+                    tracing::warn!("commit could not be taken back after index sync failure");
+                }
+                self.cp_update(wf, &[("committing", 0_i64.into())])?;
+                return failed("changed");
+            }
+        }
+        let files = recorded.entries.len() as i64;
         self.cp_update(
             wf,
             &[
@@ -1412,7 +1419,14 @@ impl Workflows {
         };
         let expect = row.commit_expect.clone().unwrap_or_default();
         Ok(Some(self.cp_finish(
-            wf, co, empty, branch, pre, head, &expect, None,
+            wf,
+            co,
+            empty,
+            branch,
+            pre,
+            head,
+            &expect,
+            row.paths.is_some(),
         )?))
     }
 
