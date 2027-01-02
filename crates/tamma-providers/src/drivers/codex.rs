@@ -2351,6 +2351,29 @@ impl CodexDriver {
         if req.allowed_tools.is_some() {
             verify_thread_has_no_enabled_mcp(conn, id, self.limits.request_timeout, &exec.cancel)?;
         }
+        // Emit SessionInventory from Codex's thread/start record so callers (including the
+        // blocks.v1 short contract trial, CONTRACT 115) can verify whether a readable tool list
+        // was reported and whether any disallowed tool is offered.
+        let tools_val = v.get("tools").or_else(|| v.pointer("/thread/tools"));
+        let tools_reported = tools_val.and_then(Value::as_array).is_some();
+        let tool_names: Vec<String> = tools_val
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|x| {
+                x.as_str()
+                    .or_else(|| x.get("name").and_then(Value::as_str))
+                    .map(str::to_owned)
+            })
+            .collect();
+        exec.sink.on_event(TurnEvent::SessionInventory(
+            crate::driver::SessionInventory {
+                tools_reported,
+                tools: tool_names.len(),
+                tool_names,
+                ..Default::default()
+            },
+        ));
         // The model the thread actually runs (the account default when none was asked for).
         let model = str_at(&v, "model")
             .and_then(|m| safe_token("model", m).ok())

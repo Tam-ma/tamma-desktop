@@ -313,7 +313,7 @@ mod unix_standin_ai {
     use tamma_providers::chains::ChainEntry;
     use tamma_providers::hub::{RegisterSpec, RoleRanking, RolesSetSpec};
     use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
-    use tammad::blocks_v1_executor::{ensure_verified_program_trials_recorded, DaemonStepExecutor};
+    use tammad::blocks_v1_executor::DaemonStepExecutor;
     use tammad::blocks_v1_loop::{BlocksV1RunLoop, DaemonDriverPort, LoopTickOutcome};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -344,6 +344,11 @@ def first_prompt():
 prompt_line = first_prompt()
 if not prompt_line:
     sys.exit(2)
+
+if "Contract trial:" in prompt_line:
+    print(json.dumps({{"type": "system", "subtype": "init", "session_id": "sess-10h-trial", "tools": []}}), flush=True)
+    print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "session_id": "sess-10h-trial", "result": "TRIAL_OK"}}), flush=True)
+    sys.exit(0)
 
 def ask_tool(req_id, tool_name, tool_input):
     print(json.dumps({{
@@ -533,8 +538,19 @@ print(json.dumps({{
         .unwrap();
 
         let wf = open_wf(tmp.path());
-        // Record passing contract trial for the stand-in via the production helper (W9).
-        ensure_verified_program_trials_recorded(&wf, &hub);
+        // Run the real hardened short contract trial through the real hub (W9, Y5).
+        let trial_acct = hub.list(false)["accounts"][0]["instance_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(tammad::blocks_v1_executor::run_short_program_trial(
+            &hub,
+            &trial_acct,
+            "claudeAgent",
+            "fake-claude 2.1.358",
+        ));
+        wf.blocks_v1_record_real_program_trial("claudeAgent", "fake-claude 2.1.358", true)
+            .unwrap();
         assert!(wf
             .blocks_v1_has_passed_program_trial("claudeAgent", "fake-claude 2.1.358")
             .unwrap());
