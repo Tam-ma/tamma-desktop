@@ -2883,10 +2883,341 @@ fn strict_project_settings_notice_is_recorded_once_in_thread() {
     let body = notices[0]["body"].as_str().unwrap();
     assert!(body.contains(".claude/settings.json"), "{body}");
     assert!(
-        body.contains("All of the project's Claude settings"),
+        body.contains("project's Claude settings, MCP servers, and plugins were left off"),
         "{body}"
     );
+    assert!(body.contains("Tamma's MCP settings"), "{body}");
     assert!(body.contains("skills, agents, and commands"), "{body}");
     assert!(body.contains("CLAUDE.md"), "{body}");
+    assert!(
+        !body.contains("parent folder's .mcp.json may be ones you set up yourself"),
+        "parent MCP line must be omitted when absent: {body}"
+    );
+    assert!(
+        !body.contains("only for this project"),
+        "local MCP line must be omitted when absent: {body}"
+    );
+    assert!(
+        !body.contains("imported into CLAUDE.md"),
+        "@ import line must be omitted when absent: {body}"
+    );
     assert_eq!(notices[0]["sender_kind"], "system");
+
+    // When local Claude MCP servers and CLAUDE.md `@` imports are present, both lines appear.
+    #[derive(Debug)]
+    struct LeftOutWithExtrasProvider;
+    impl tamma_threads::ProviderPort for LeftOutWithExtrasProvider {
+        fn inventory(&self) -> tamma_threads::Result<Vec<Value>> {
+            Ok(Vec::new())
+        }
+        fn turn(
+            &self,
+            req: &tamma_threads::TurnRequest,
+        ) -> tamma_threads::Result<tamma_threads::TurnResult> {
+            req.execution.note_project_settings_left_out_details(
+                tamma_providers::driver::ProjectSettingsLeftOut {
+                    files: vec!["a parent folder's .mcp.json".into()],
+                    has_local_claude_mcp: true,
+                    has_claude_md_imports: true,
+                    has_parent_mcp: true,
+                },
+            );
+            Ok(tamma_threads::TurnResult {
+                status: "completed".into(),
+                output: "ok".into(),
+                instance_id: Some("claude-work".into()),
+                model: Some("claude-opus-5-5".into()),
+                requested_model: Some("claude-opus-5-5".into()),
+                reported_model: Some("claude-opus-5-5".into()),
+                handoff: None,
+                attempts: Vec::new(),
+                output_tokens: 1,
+                reason: None,
+            })
+        }
+    }
+    let fx2 = Fx::new();
+    let mut cfg2 = fx2.config();
+    cfg2.providers = Arc::new(LeftOutWithExtrasProvider);
+    let t2 = tamma_threads::Threads::open(cfg2, fx2.sink()).unwrap();
+    let tid2 = ok(
+        &t2,
+        "thread.create",
+        json!({
+            "title": "Settings notice with extras",
+            "role": "orc",
+            "project_id": "payments",
+            "repo_path": fx2.repo_str(),
+            "workspace_mode": "shared",
+        }),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(
+        &t2,
+        "thread.queue",
+        json!({"thread_id": tid2, "text": "Go"}),
+    );
+    ok(&t2, "thread.drive", json!({"thread_id": tid2}));
+    let msgs2 = ok(&t2, "thread.messages", json!({"thread_id": tid2}))["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let body2 = msgs2
+        .iter()
+        .find(|m| m["kind"] == "message" && m["mode"] == "notice")
+        .unwrap()["body"]
+        .as_str()
+        .unwrap();
+    assert!(
+        body2.contains(
+            "Servers in a parent folder's .mcp.json may be ones you set up yourself; you can add \
+             them in Tamma's MCP settings."
+        ),
+        "{body2}"
+    );
+    assert!(
+        body2.contains(
+            "MCP servers you added to Claude Code only for this project were left off too"
+        ),
+        "{body2}"
+    );
+    assert!(
+        body2.contains("Files imported into CLAUDE.md with @ are not loaded"),
+        "{body2}"
+    );
+}
+
+#[test]
+fn no_sandbox_notice_is_recorded_once_per_thread_with_reason_and_absent_when_sandboxed() {
+    use std::sync::Arc;
+    use tamma_providers::sandbox::NoSandboxReason;
+
+    #[derive(Debug)]
+    struct ReasonProvider(Option<NoSandboxReason>);
+
+    impl tamma_threads::ProviderPort for ReasonProvider {
+        fn inventory(&self) -> tamma_threads::Result<Vec<Value>> {
+            Ok(Vec::new())
+        }
+
+        fn turn(
+            &self,
+            req: &tamma_threads::TurnRequest,
+        ) -> tamma_threads::Result<tamma_threads::TurnResult> {
+            if let Some(reason) = self.0 {
+                req.execution.sandbox_controller().note_no_sandbox(reason);
+            }
+            Ok(tamma_threads::TurnResult {
+                status: "completed".into(),
+                output: "ok".into(),
+                instance_id: Some("claude-work".into()),
+                model: Some("claude-opus-5-5".into()),
+                requested_model: Some("claude-opus-5-5".into()),
+                reported_model: Some("claude-opus-5-5".into()),
+                handoff: None,
+                attempts: Vec::new(),
+                output_tokens: 1,
+                reason: None,
+            })
+        }
+    }
+
+    for (reason, expected_phrase) in [
+        (
+            NoSandboxReason::UnsupportedOs,
+            "this system does not have one",
+        ),
+        (NoSandboxReason::StartupFailed, "failed to start"),
+        (
+            NoSandboxReason::ToolUnsupported,
+            "this tool does not support it",
+        ),
+        (
+            NoSandboxReason::TurnSetupFailed,
+            "sandbox setup failed for this turn",
+        ),
+    ] {
+        let fx = Fx::new();
+        let mut cfg = fx.config();
+        cfg.providers = Arc::new(ReasonProvider(Some(reason)));
+        let t = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
+
+        let tid = ok(
+            &t,
+            "thread.create",
+            json!({
+                "title": "No sandbox notice",
+                "role": "orc",
+                "project_id": "payments",
+                "repo_path": fx.repo_str(),
+                "workspace_mode": "shared",
+            }),
+        )["thread_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        for text in ["First turn", "Second turn"] {
+            ok(&t, "thread.queue", json!({"thread_id": tid, "text": text}));
+            ok(&t, "thread.drive", json!({"thread_id": tid}));
+        }
+
+        let msgs = ok(&t, "thread.messages", json!({"thread_id": tid}))["messages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let notices: Vec<&Value> = msgs
+            .iter()
+            .filter(|m| m["kind"] == "message" && m["mode"] == "notice")
+            .collect();
+        assert_eq!(notices.len(), 1, "{reason:?}: {msgs:?}");
+        let body = notices[0]["body"].as_str().unwrap();
+        assert!(
+            body.contains("without Tamma's command sandbox"),
+            "{reason:?}: {body}"
+        );
+        assert!(body.contains(expected_phrase), "{reason:?}: {body}");
+        assert!(
+            body.contains("Your autonomy level decides whether Tamma asks before a command runs."),
+            "{reason:?}: {body}"
+        );
+        assert!(
+            !body.contains("Tamma still asks"),
+            "notice must not claim Tamma always asks: {body}"
+        );
+        assert_eq!(notices[0]["sender_kind"], "system");
+    }
+
+    // Control: when nothing was left out and sandbox ran, no notice is recorded.
+    let fx = Fx::new();
+    let mut cfg = fx.config();
+    cfg.providers = Arc::new(ReasonProvider(None));
+    let t = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
+    let tid = ok(
+        &t,
+        "thread.create",
+        json!({
+            "title": "Clean sandboxed thread",
+            "role": "orc",
+            "project_id": "payments",
+            "repo_path": fx.repo_str(),
+            "workspace_mode": "shared",
+        }),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(&t, "thread.queue", json!({"thread_id": tid, "text": "Hi"}));
+    ok(&t, "thread.drive", json!({"thread_id": tid}));
+    let msgs = ok(&t, "thread.messages", json!({"thread_id": tid}))["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        msgs.iter()
+            .all(|m| !(m["kind"] == "message" && m["mode"] == "notice")),
+        "clean turn must record no notice: {msgs:?}"
+    );
+
+    // Distinct reasons (and asking vs non-asking tools) on the same thread each appear once.
+    #[derive(Debug)]
+    struct SequenceReasonProvider(
+        std::sync::Mutex<std::collections::VecDeque<(NoSandboxReason, bool)>>,
+    );
+    impl tamma_threads::ProviderPort for SequenceReasonProvider {
+        fn inventory(&self) -> tamma_threads::Result<Vec<Value>> {
+            Ok(Vec::new())
+        }
+        fn turn(
+            &self,
+            req: &tamma_threads::TurnRequest,
+        ) -> tamma_threads::Result<tamma_threads::TurnResult> {
+            if let Some((reason, asks)) = self.0.lock().unwrap().pop_front() {
+                req.execution
+                    .sandbox_controller()
+                    .note_no_sandbox_with_approval(reason, asks);
+            }
+            Ok(tamma_threads::TurnResult {
+                status: "completed".into(),
+                output: "ok".into(),
+                instance_id: Some("claude-work".into()),
+                model: Some("claude-opus-5-5".into()),
+                requested_model: Some("claude-opus-5-5".into()),
+                reported_model: Some("claude-opus-5-5".into()),
+                handoff: None,
+                attempts: Vec::new(),
+                output_tokens: 1,
+                reason: None,
+            })
+        }
+    }
+    let fx = Fx::new();
+    let mut cfg = fx.config();
+    cfg.providers = Arc::new(SequenceReasonProvider(std::sync::Mutex::new(
+        std::collections::VecDeque::from([
+            (NoSandboxReason::ToolUnsupported, true),
+            (NoSandboxReason::ToolUnsupported, true),
+            (NoSandboxReason::ToolUnsupported, false),
+            (NoSandboxReason::ToolUnsupported, false),
+            (NoSandboxReason::TurnSetupFailed, true),
+            (NoSandboxReason::TurnSetupFailed, true),
+        ]),
+    )));
+    let t = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
+    let tid = ok(
+        &t,
+        "thread.create",
+        json!({
+            "title": "Per-reason dedupe",
+            "role": "orc",
+            "project_id": "payments",
+            "repo_path": fx.repo_str(),
+            "workspace_mode": "shared",
+        }),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for text in ["T1", "T2", "T3", "T4", "T5", "T6"] {
+        ok(&t, "thread.queue", json!({"thread_id": tid, "text": text}));
+        ok(&t, "thread.drive", json!({"thread_id": tid}));
+    }
+    let msgs = ok(&t, "thread.messages", json!({"thread_id": tid}))["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let notices: Vec<&str> = msgs
+        .iter()
+        .filter(|m| m["kind"] == "message" && m["mode"] == "notice")
+        .filter_map(|m| m["body"].as_str())
+        .collect();
+    assert_eq!(
+        notices.len(),
+        3,
+        "one notice per distinct reason/approval mode: {notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("this tool does not support it")
+                && n.contains(
+                    "Your autonomy level decides whether Tamma asks before a command runs."
+                )),
+        "{notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("this tool does not support it")
+                && n.contains("This tool does not ask Tamma before running commands.")),
+        "{notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("sandbox setup failed for this turn")),
+        "{notices:?}"
+    );
 }

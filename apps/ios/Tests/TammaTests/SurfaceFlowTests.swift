@@ -122,6 +122,30 @@ struct ThreadsFlowTests {
         let offline = ThreadsModel(outbox: makeOutbox(live: false))
         #expect(throws: SaqrError.self) { try offline.requestAutonomy(90) }
     }
+
+    @Test func decodesSystemNoticeMessagesFromThreadReadFixture() throws {
+        #expect(ThreadMessage.author(senderKind: "system", mode: "notice") == .system)
+        #expect(ThreadMessage.author(senderKind: nil, mode: "notice") == .system)
+        #expect(ThreadMessage.author(senderKind: "user", mode: "queue") == .user)
+        #expect(ThreadMessage.author(senderKind: "agent", mode: "queue") == .orc)
+
+        // Pin against the shared daemon `thread.read` fixture so system notices stay `.system`.
+        let fixtureURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // TammaTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // ios
+            .deletingLastPathComponent() // apps
+            .appendingPathComponent("android/core/domain/src/test/resources/fixtures/saqr/thread_read_reply.json")
+        let data = try Data(contentsOf: fixtureURL)
+        let root = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let rows = try #require(root["messages"] as? [[String: Any]])
+        let authors = rows.map {
+            ThreadMessage.author(
+                senderKind: $0["sender_kind"] as? String,
+                mode: $0["mode"] as? String)
+        }
+        #expect(authors == [.user, .system])
+    }
 }
 
 @MainActor

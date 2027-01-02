@@ -251,7 +251,7 @@ fn git_lists(cwd: &Path) -> Option<Vec<PathBuf>> {
 
 /// The files `text` may import (`@docs/a.md`, `@~/a.md`), from `folder`, each with how it is
 /// written. Takes more for an import than Claude Code does, never less.
-fn imports(text: &str, folder: &Path, home: Option<&Path>) -> Vec<(PathBuf, String)> {
+pub(crate) fn imports(text: &str, folder: &Path, home: Option<&Path>) -> Vec<(PathBuf, String)> {
     let mut found = Vec::new();
     for (at, _) in text.match_indices('@') {
         let mut word = String::new();

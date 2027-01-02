@@ -2128,6 +2128,28 @@ impl PersonWaitClock {
     }
 }
 
+/// Details about repository Claude configuration left off during an isolated turn
+/// (`--setting-sources=user`), so the thread can tell the person once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectSettingsLeftOut {
+    /// Files or general parent-folder labels that triggered project-settings isolation.
+    pub files: Vec<String>,
+    /// Whether the person also has project-scoped MCP servers in their Claude Code config
+    /// (`~/.claude.json`) that `--setting-sources=user` leaves off for this project.
+    pub has_local_claude_mcp: bool,
+    /// Whether loaded project `CLAUDE.md` / rules files contain `@` file imports, which are not
+    /// expanded when project settings are isolated.
+    pub has_claude_md_imports: bool,
+    /// Whether isolation was triggered (at least in part) by a parent folder's `.mcp.json`.
+    pub has_parent_mcp: bool,
+}
+
+impl ProjectSettingsLeftOut {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
 /// Interactive plumbing for one streaming turn.
 pub struct TurnExecutionContext {
     pub sink: Arc<dyn TurnEventSink>,
@@ -2138,7 +2160,7 @@ pub struct TurnExecutionContext {
     /// See [`Self::note_files_left_out`].
     left_out: Arc<Mutex<Vec<String>>>,
     /// See [`Self::note_project_settings_left_out`].
-    left_out_project_settings: Arc<Mutex<Vec<String>>>,
+    left_out_project_settings: Arc<Mutex<ProjectSettingsLeftOut>>,
     /// True once any tool call event has been streamed during the current attempt.
     tool_activity: Arc<AtomicBool>,
     /// True once the current attempt was allowed a tool call that may change something
@@ -2671,20 +2693,31 @@ impl TurnExecutionContext {
             .unwrap_or_default()
     }
 
-    /// Project `.claude/settings*.json` files that caused Tamma to isolate project settings
+    /// Project Claude configuration files that caused Tamma to isolate project settings
     /// (`--setting-sources=user`) for this attempt, so the thread can tell the person once.
     pub fn note_project_settings_left_out(&self, files: &[String]) {
+        self.note_project_settings_left_out_details(ProjectSettingsLeftOut {
+            files: files.to_vec(),
+            has_local_claude_mcp: false,
+            has_claude_md_imports: false,
+            has_parent_mcp: false,
+        });
+    }
+
+    /// Full details of project Claude configuration left off during an isolated turn
+    /// (`--setting-sources=user`), so the thread can tell the person once.
+    pub fn note_project_settings_left_out_details(&self, details: ProjectSettingsLeftOut) {
         if let Ok(mut left_out) = self.left_out_project_settings.lock() {
-            *left_out = files.to_vec();
+            *left_out = details;
         }
     }
 
-    /// Takes the project settings files left out of the last attempt
-    /// ([`Self::note_project_settings_left_out`]).
-    pub fn take_project_settings_left_out(&self) -> Vec<String> {
+    /// Takes the project settings details left out of the last attempt
+    /// ([`Self::note_project_settings_left_out_details`]).
+    pub fn take_project_settings_left_out(&self) -> ProjectSettingsLeftOut {
         self.left_out_project_settings
             .lock()
-            .map(|mut names| std::mem::take(&mut *names))
+            .map(|mut details| std::mem::take(&mut *details))
             .unwrap_or_default()
     }
 

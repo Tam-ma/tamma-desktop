@@ -6873,6 +6873,16 @@
       "site": "tx.execute("
     },
     {
+      "count": 1,
+      "events": [
+        "THREAD.NOTICE.RECORDED"
+      ],
+      "file": "crates/tamma-threads/src/tree.rs",
+      "function": "record_no_sandbox_notice",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
       "count": 3,
       "events": [],
       "file": "crates/tamma-threads/src/tree.rs",
@@ -6883,7 +6893,7 @@
     {
       "count": 1,
       "events": [
-        "THREAD.NOTICE"
+        "THREAD.NOTICE.RECORDED"
       ],
       "file": "crates/tamma-threads/src/tree.rs",
       "function": "record_project_settings_notice",
@@ -8231,6 +8241,16 @@
       "function": "split_orc_state",
       "kind": "durable_state",
       "site": "tx.execute_batch(MIGRATION_2_STATE)?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "WORKFLOW.BOOKMARK.CONSUMED"
+      ],
+      "file": "crates/tamma-workflows/src/deps.rs",
+      "function": "mark_bookmark_interrupted_by_shutdown",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 1,

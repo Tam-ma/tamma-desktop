@@ -124,6 +124,7 @@ export const PROJECTED_TYPES = [
   "THREAD.ROLE.UPDATED",
   "THREAD.MESSAGE.QUEUED",
   "THREAD.STEER.APPLIED",
+  "THREAD.NOTICE.RECORDED",
   "THREAD.AGENT_MESSAGE.SENT",
   "THREAD.AGENT_WAIT.STARTED",
   "THREAD.AGENT_WAIT.FINISHED",
@@ -349,6 +350,47 @@ function healthAccount(v: unknown): string | null {
   if (!v || typeof v !== "object" || Array.isArray(v)) return null;
   const a = v as Payload;
   return formatAccountDisplayName(str(a, "provider"), str(a, "account")) || str(a, "accountId");
+}
+
+const NO_SANDBOX_REASONS = new Set([
+  "unsupported_os",
+  "startup_failed",
+  "tool_unsupported",
+  "turn_setup_failed",
+]);
+
+/** Renders a `THREAD.NOTICE` event in the person's language when its kind is known. */
+export function threadNoticeText(p: Payload): string | null {
+  const kind = str(p, "kind");
+  if (kind === "no_sandbox") {
+    const reason = str(p, "reason");
+    if (reason && NO_SANDBOX_REASONS.has(reason)) {
+      if (p["asksBeforeActions"] === false) {
+        if (reason === "tool_unsupported") return i18n.t("threadNotice.noSandbox.toolNoApproval");
+        return str(p, "text");
+      }
+      return i18n.t(`threadNotice.noSandbox.${reason}` as "threadNotice.noSandbox.unsupported_os");
+    }
+  }
+  if (kind === "project_settings_left_out") {
+    const files = Array.isArray(p["files"])
+      ? p["files"].filter((f): f is string => typeof f === "string" && f.length > 0).join(", ")
+      : "";
+    if (files) {
+      const parts = [i18n.t("threadNotice.projectSettingsLeftOut", { files })];
+      if (p["hasParentMcp"] === true) {
+        parts.push(i18n.t("threadNotice.projectSettingsLeftOut.parentMcp"));
+      }
+      if (p["hasLocalClaudeMcp"] === true) {
+        parts.push(i18n.t("threadNotice.projectSettingsLeftOut.localMcp"));
+      }
+      if (p["hasClaudeMdImports"] === true) {
+        parts.push(i18n.t("threadNotice.projectSettingsLeftOut.claudeMdImports"));
+      }
+      return parts.join(" ");
+    }
+  }
+  return str(p, "text");
 }
 
 /**
@@ -2045,6 +2087,29 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         senderThreadTitle,
         hop,
         at: at(ev),
+      });
+      return;
+    }
+    case "THREAD.NOTICE.RECORDED": {
+      const projectId = str(p, "projectId") ?? str(p, "project_id") ?? tag(ev, "projectId");
+      const threadId = str(p, "threadId") ?? str(p, "thread_id") ?? tag(ev, "threadId");
+      const text = threadNoticeText(p);
+      if (!text) return;
+      const id = str(p, "messageId") ?? str(p, "message_id") ?? ev.event_id;
+      const sub = threadId ? state.subThreads.find((s) => s.id === threadId) : undefined;
+      if (sub) {
+        if (!sub.lines.some((l) => l.id === id)) sub.lines.push({ id, who: "agent", text, at: at(ev) });
+        return;
+      }
+      if (!projectId) return;
+      pushThread(state, projectId, {
+        kind: "message",
+        id,
+        role: "orc",
+        author: "Tamma",
+        text,
+        at: at(ev),
+        streaming: false,
       });
       return;
     }

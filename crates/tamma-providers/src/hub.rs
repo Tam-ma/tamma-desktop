@@ -4832,6 +4832,9 @@ pub struct ProviderHub {
     /// Startup-verified OS command sandbox (macOS Seatbelt when `tammad`'s self-test passed).
     /// `None` on unsupported OSes or when verification failed (strict fail-closed).
     sandbox: std::sync::RwLock<Option<Arc<crate::sandbox::CommandSandbox>>>,
+    /// Why `sandbox` is `None` when no host command sandbox is active (`unsupported_os` or
+    /// `startup_failed`).
+    sandbox_unavailable_reason: std::sync::RwLock<Option<crate::sandbox::NoSandboxReason>>,
     /// Set by [`ProviderHub::close`] once the daemon drains: nothing is written to
     /// `state.json` after it, so a thread still running (a model refresh past the drain's
     /// timeout, a sign-in) can't overwrite what the next daemon on this folder opens and saves.
@@ -4885,6 +4888,10 @@ struct Dispatch {
     /// verified sandbox and the selected driver supports command wrapping. Verified outside the
     /// hub lock right before dispatch.
     sandbox_candidate: Option<(Arc<crate::sandbox::CommandSandbox>, PathBuf, PathBuf)>,
+    /// Reason this attempt runs without Tamma's command sandbox when shell commands are allowed
+    /// and `sandbox_candidate` is `None`, paired with whether the driver asks Tamma before running
+    /// commands (`Capabilities::asks_before_actions`).
+    no_sandbox_reason: Option<(crate::sandbox::NoSandboxReason, bool)>,
     /// The folder of a [`TurnSpec::private_folder`] attempt, removed when the attempt's
     /// dispatch is dropped.
     _own_folder: Option<tamma_core::private_dir::PrivateDirGuard>,
@@ -5008,6 +5015,7 @@ impl ProviderHub {
             sign_in_keychain: config.sign_in_keychain,
             unattended: std::sync::atomic::AtomicBool::new(false),
             sandbox: std::sync::RwLock::new(None),
+            sandbox_unavailable_reason: std::sync::RwLock::new(None),
             closed: std::sync::atomic::AtomicBool::new(false),
             background_refreshes: Mutex::new(Vec::new()),
             local_test_server_off,
@@ -8677,7 +8685,35 @@ impl ProviderHub {
     /// Attaches (or clears) the startup-verified OS command sandbox (`#316`). Only a verified
     /// [`crate::sandbox::CommandSandbox`] enables per-turn confinement and `sandbox_verified`.
     pub fn set_sandbox(&self, sandbox: Option<Arc<crate::sandbox::CommandSandbox>>) {
+        if sandbox.is_some() {
+            *self
+                .sandbox_unavailable_reason
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+        }
         *self.sandbox.write().unwrap_or_else(|p| p.into_inner()) = sandbox;
+    }
+
+    /// Records why the daemon has no startup-verified OS command sandbox (`unsupported_os` or
+    /// `startup_failed`).
+    pub fn set_sandbox_unavailable(&self, reason: Option<crate::sandbox::NoSandboxReason>) {
+        *self
+            .sandbox_unavailable_reason
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = reason;
+    }
+
+    fn sandbox_unavailable_reason(&self) -> crate::sandbox::NoSandboxReason {
+        self.sandbox_unavailable_reason
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(|| {
+                if cfg!(unix) {
+                    crate::sandbox::NoSandboxReason::StartupFailed
+                } else {
+                    crate::sandbox::NoSandboxReason::UnsupportedOs
+                }
+            })
     }
 
     /// `provider.sandbox.local_server`: whether agent commands may run local servers and reach
@@ -10027,6 +10063,15 @@ impl ProviderHub {
                 let local_server =
                     self.local_test_server_enabled() && !private && !sandbox_read_only;
                 let tools_enabled = spec.allowed_tools.as_deref() != Some(&[]);
+                let no_sandbox_reason = compute_no_sandbox_reason(
+                    spec.allowed_tools.as_deref(),
+                    sandbox_candidate.is_some(),
+                    caps.supports_command_sandbox,
+                    self.sandbox().is_some(),
+                    || self.sandbox_unavailable_reason(),
+                    turn_root.is_some(),
+                )
+                .map(|reason| (reason, caps.asks_before_actions));
                 let launched_model = inst
                     .effective_model(&selection.model)
                     .unwrap_or(&selection.model)
@@ -10190,6 +10235,7 @@ impl ProviderHub {
                     weak,
                     executed_role,
                     sandbox_candidate,
+                    no_sandbox_reason,
                     _own_folder: own_folder,
                 }
             };
@@ -10272,6 +10318,9 @@ impl ProviderHub {
                                     };
                                         return Err(HubError::internal(msg));
                                     }
+                                    e.sandbox_controller().note_no_sandbox(
+                                        crate::sandbox::NoSandboxReason::TurnSetupFailed,
+                                    );
                                     tracing::warn!(
                                         code = err.code(),
                                         "turn sandbox verification failed; staying unverified"
@@ -10293,12 +10342,17 @@ impl ProviderHub {
                                     "command sandbox policy could not be built for this turn; it did not start",
                                 ));
                             }
+                            e.sandbox_controller()
+                                .note_no_sandbox(crate::sandbox::NoSandboxReason::TurnSetupFailed);
                             tracing::warn!(
                                 code = err.code(),
                                 "turn sandbox policy rejected; staying unverified"
                             );
                         }
                     }
+                } else if let Some((reason, asks)) = dispatch.no_sandbox_reason {
+                    e.sandbox_controller()
+                        .note_no_sandbox_with_approval(reason, asks);
                 }
             }
 
@@ -15423,5 +15477,126 @@ mod r17_findings {
         assert_eq!(hub.author_vendor_accounts(&["removed-author".into()]), None);
         assert!(!hub.is_different_provider_from_authors("codex-work", &["removed-author".into()]));
         assert!(!hub.is_different_provider_from_authors("unknown-seat", &["claude-work".into()]));
+    }
+
+    #[test]
+    fn no_sandbox_reason_skips_non_shell_turns_and_folderless_turns() {
+        use crate::sandbox::NoSandboxReason;
+
+        let read_only = vec!["Read".to_owned(), "Grep".to_owned(), "Glob".to_owned()];
+        let with_shell = vec!["Read".to_owned(), "Bash".to_owned()];
+        let empty: Vec<String> = Vec::new();
+
+        // Turns that cannot run shell commands never report a no-sandbox reason.
+        assert_eq!(
+            compute_no_sandbox_reason(
+                Some(&empty),
+                false,
+                false,
+                false,
+                || NoSandboxReason::StartupFailed,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_no_sandbox_reason(
+                Some(&read_only),
+                false,
+                false,
+                false,
+                || NoSandboxReason::StartupFailed,
+                true,
+            ),
+            None
+        );
+
+        // Missing workspace folder (`has_turn_root = false`) with a working host sandbox and
+        // sandbox-capable tool must NOT be reported as `TurnSetupFailed`.
+        assert_eq!(
+            compute_no_sandbox_reason(
+                None,
+                false,
+                true,
+                true,
+                || NoSandboxReason::StartupFailed,
+                false,
+            ),
+            None
+        );
+
+        // Folder-backed turn where scratch setup was unavailable -> `TurnSetupFailed`.
+        assert_eq!(
+            compute_no_sandbox_reason(
+                None,
+                false,
+                true,
+                true,
+                || NoSandboxReason::StartupFailed,
+                true,
+            ),
+            Some(NoSandboxReason::TurnSetupFailed)
+        );
+
+        // Shell-capable turn with unsupported tool or unavailable host sandbox reports the reason.
+        assert_eq!(
+            compute_no_sandbox_reason(
+                Some(&with_shell),
+                false,
+                false,
+                true,
+                || NoSandboxReason::StartupFailed,
+                true,
+            ),
+            Some(NoSandboxReason::ToolUnsupported)
+        );
+        assert_eq!(
+            compute_no_sandbox_reason(
+                None,
+                false,
+                true,
+                false,
+                || NoSandboxReason::UnsupportedOs,
+                true,
+            ),
+            Some(NoSandboxReason::UnsupportedOs)
+        );
+        assert_eq!(
+            compute_no_sandbox_reason(
+                None,
+                true,
+                true,
+                true,
+                || NoSandboxReason::StartupFailed,
+                true,
+            ),
+            None
+        );
+    }
+}
+
+/// Computes the no-sandbox reason for an attempt before dispatch.
+/// Returns `None` when the turn cannot run shell commands, when a sandbox candidate is ready,
+/// or when the turn simply has no workspace folder (`has_turn_root == false`) while the host
+/// sandbox and tool both support sandboxing.
+fn compute_no_sandbox_reason(
+    allowed_tools: Option<&[String]>,
+    has_sandbox_candidate: bool,
+    supports_command_sandbox: bool,
+    has_host_sandbox: bool,
+    unavailable_reason: impl FnOnce() -> crate::sandbox::NoSandboxReason,
+    has_turn_root: bool,
+) -> Option<crate::sandbox::NoSandboxReason> {
+    let can_run_commands = allowed_tools.is_none_or(crate::tool_allowlist::allows_shell);
+    if !can_run_commands || has_sandbox_candidate {
+        None
+    } else if !supports_command_sandbox {
+        Some(crate::sandbox::NoSandboxReason::ToolUnsupported)
+    } else if !has_host_sandbox {
+        Some(unavailable_reason())
+    } else if has_turn_root {
+        Some(crate::sandbox::NoSandboxReason::TurnSetupFailed)
+    } else {
+        None
     }
 }

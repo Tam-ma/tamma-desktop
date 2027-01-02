@@ -92,7 +92,7 @@ fun OrcThreadList(vm: CompanionViewModel, modifier: Modifier = Modifier) {
                     }
                     Text(t.projectName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
-                        t.messages.lastOrNull()?.text ?: stringResource(R.string.chat_no_messages),
+                        t.latestPreviewMessage()?.text ?: stringResource(R.string.chat_no_messages),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.bodyMedium,
@@ -203,6 +203,14 @@ fun OrcTranscript(vm: CompanionViewModel, threadId: String, modifier: Modifier =
                             )
                         }
                     }
+                }
+            } else if (m.role == Role.System) {
+                QuietCard {
+                    Text(
+                        m.text,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             } else {
                 // Plain agent text directly on the canvas (no bubble), preceded by collapsible "Worked" when sub-threads exist.
