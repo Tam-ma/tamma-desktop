@@ -12,6 +12,7 @@
 //!   requests and does NOT start the AI program.
 
 #![cfg(unix)]
+#![allow(clippy::disallowed_types, clippy::unwrap_used)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -19,26 +20,27 @@ use std::sync::Arc;
 
 use rusqlite::Connection;
 use serde_json::{json, Map};
-use tamma_brain_client::blocks_v1::{BlocksV1Client, HttpSettings};
+use tamma_brain_client::blocks_v1::BlocksV1Client;
+use tamma_brain_client::HttpSettings;
 use tamma_providers::chains::ChainEntry;
 use tamma_providers::hub::{RegisterSpec, RoleRanking, RolesSetSpec};
 use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
-use tamma_workflows::blocks_v1::driver::DaemonDriverPort;
+use tamma_workflows::blocks_v1::driver::ServerBlock;
 use tamma_workflows::blocks_v1::restart_recovery::{self, LocalRunState};
-use tamma_workflows::blocks_v1::service_ipc::{PersistedRunExpectation, ServerBlock};
+use tamma_workflows::blocks_v1::service_ipc::PersistedRunExpectation;
 use tamma_workflows::blocks_v1::SUPPORTED_BLOCKS_V1_PIECE;
 use tamma_workflows::{Workflows, WorkflowsConfig};
 use tammad::blocks_v1_executor::{run_short_program_trial, DaemonStepExecutor};
-use tammad::blocks_v1_loop::{BlocksV1RunLoop, LoopTickOutcome};
+use tammad::blocks_v1_loop::{BlocksV1RunLoop, DaemonDriverPort, LoopTickOutcome};
 
 fn open_wf(root: &Path) -> Arc<Workflows> {
     let dir = root.join("workflows");
     std::fs::create_dir_all(&dir).unwrap();
     Arc::new(
-        Workflows::open(WorkflowsConfig::new(
-            dir,
-            tamma_core::agent_pids::AgentPidRegistry::new(),
-        ))
+        Workflows::open(
+            WorkflowsConfig::new(dir, tamma_core::agent_pids::AgentPidRegistry::new()),
+            tamma_workflows::null_sink(),
+        )
         .unwrap(),
     )
 }
@@ -541,7 +543,9 @@ async fn k2_claude_and_codex_issue_and_pr_with_secret_open_card_and_never_start_
             matches!(out, LoopTickOutcome::WaitingForCard { card_id: Some(_) }),
             "K2 (Claude): expected WaitingForCard before starting AI, got {out:?}"
         );
-        let open = wf.blocks_v1_open_card(json!({ "run_id": run_id })).unwrap();
+        let open = wf
+            .blocks_v1_get_open_card(json!({ "run_id": run_id }))
+            .unwrap();
         let card = &open["card"];
         assert_eq!(card["card_kind"].as_str(), Some("before_ai_start"));
         let status_line = card["display"]["status_line"].as_str().unwrap_or("");
@@ -608,7 +612,9 @@ async fn k2_claude_and_codex_issue_and_pr_with_secret_open_card_and_never_start_
             matches!(out, LoopTickOutcome::WaitingForCard { card_id: Some(_) }),
             "K2 (Codex): expected WaitingForCard before starting AI, got {out:?}"
         );
-        let open = wf.blocks_v1_open_card(json!({ "run_id": run_id })).unwrap();
+        let open = wf
+            .blocks_v1_get_open_card(json!({ "run_id": run_id }))
+            .unwrap();
         let card = &open["card"];
         assert_eq!(card["card_kind"].as_str(), Some("before_ai_start"));
         let status_line = card["display"]["status_line"].as_str().unwrap_or("");
