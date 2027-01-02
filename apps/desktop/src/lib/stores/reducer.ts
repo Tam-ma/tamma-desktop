@@ -137,6 +137,8 @@ export interface DaemonState {
    * the switch again (it never trusts the event's value: the daemon's answer is the truth).
    */
   jevReasoningRevision: Record<string, number>;
+  /** Bumped on every `WORKTREE.SETUP.RESULT` so open thread notices reload `worktree.list`. */
+  worktreeSetupRevision: number;
   quota: QuotaState;
   autonomy: number;
   decisions: LawhDecision[];
@@ -211,6 +213,7 @@ export function initialDaemonState(): DaemonState {
     repoSearchOff: "",
     repoSearchHeld: {},
     jevReasoningRevision: {},
+    worktreeSetupRevision: 0,
     quota: { provider: "—", account: "—", sessionPct: null, weeklyPct: null, level: "unknown" },
     autonomy: 75,
     decisions: [],

@@ -71,7 +71,7 @@ pub use registry::{CheckoutMode, DirPin, Ownership, WorktreeRecord};
 pub use repo_lock::{RepoIdentity, RepoLocks};
 pub use restore::{RestoreOutcome, RestoreRequest};
 pub use runner::{Git, ResolvedRef};
-pub use setup::{port_base, SetupNotifier, SetupPlan, SetupResolver, SetupStatus};
+pub use setup::{port_base, DepsRetryResult, SetupNotifier, SetupPlan, SetupResolver, SetupStatus};
 pub use sync::{BaseUnread, BranchSyncOutcome, LandsOn};
 pub use unsaved::{Unsaved, MAX_NAMED};
 pub use worktrees::{
@@ -187,6 +187,7 @@ pub struct Workspace {
     deps_hooks: Mutex<deps::DepsHooks>,
     install_hosts_provider: Mutex<InstallHostsSlot>,
     running_deps_installs: Mutex<std::collections::HashMap<String, setup::RunningDepsInstall>>,
+    starting_deps_installs: Mutex<std::collections::HashSet<String>>,
     deps_install_gen: std::sync::atomic::AtomicU64,
     deps_done: std::sync::Arc<(Mutex<()>, std::sync::Condvar)>,
 }
@@ -231,6 +232,7 @@ impl Workspace {
             deps_hooks: Mutex::new(deps::DepsHooks::default()),
             install_hosts_provider: Mutex::new(InstallHostsSlot(None)),
             running_deps_installs: Mutex::default(),
+            starting_deps_installs: Mutex::default(),
             deps_install_gen: std::sync::atomic::AtomicU64::new(initial_deps_gen),
             deps_done: std::sync::Arc::new((Mutex::new(()), std::sync::Condvar::new())),
         })

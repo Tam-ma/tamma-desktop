@@ -15,7 +15,9 @@
   import { tammaAi } from "../../brain/brain.svelte";
   import { blocksV1Cards } from "../../workflows/blocks-v1-cards.svelte";
   import { chatCardRows, placeCards, waitingRows, type ChatRow } from "../../workflows/chat-cards";
+  import ThreadBlockedInstallNotice from "../dock/ThreadBlockedInstallNotice.svelte";
   const projectId = $derived(daemon.chatProjectId);
+  const subThreadIds = $derived(daemon.projectSubThreads.map((s) => s.id));
   const stream = $derived(projectId ? daemon.chatStreams[projectId] : null);
   const streamItems = $derived(projectId && stream ? streamToOrcItems(projectId, stream) : []);
   // Every live card of the project is a row of the thread, where it happened.
@@ -94,6 +96,9 @@
 </script>
 
 <div class="flex h-full min-h-0 flex-col" data-chat-thread>
+  {#if projectId}
+    <ThreadBlockedInstallNotice {projectId} excludeThreadIds={subThreadIds} />
+  {/if}
   {#if items.length === 0}
     <div class="flex flex-1 flex-col items-center justify-center gap-1.5 px-6 text-center" data-testid="thread-empty">
       {#if daemon.connection.phase === "connecting"}

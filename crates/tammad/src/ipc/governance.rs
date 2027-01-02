@@ -195,6 +195,7 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "governance.install_hosts.list" => Some("see approved package install sites"),
         "governance.install_hosts.add" => Some("add an approved package install site"),
         "governance.install_hosts.remove" => Some("remove an approved package install site"),
+        "worktree.deps_retry" => Some("retry a worktree dependency install"),
         // A project's remembered approval decisions: only the person sees or removes them.
         "governance.memory.list" => Some("see remembered approval decisions"),
         "governance.memory.remove" => Some("remove a remembered approval decision"),
@@ -2105,6 +2106,7 @@ while True:
             "governance.install_hosts.list",
             "governance.install_hosts.add",
             "governance.install_hosts.remove",
+            "worktree.deps_retry",
             "governance.memory.list",
             "governance.memory.remove",
         ] {
@@ -2127,6 +2129,7 @@ while True:
             "governance.install_hosts.list",
             "governance.install_hosts.add",
             "governance.install_hosts.remove",
+            "worktree.deps_retry",
             "governance.memory.list",
             "governance.memory.remove",
         ] {
@@ -2161,6 +2164,7 @@ while True:
             "governance.install_hosts.list",
             "governance.install_hosts.add",
             "governance.install_hosts.remove",
+            "worktree.deps_retry",
             "governance.memory.list",
             "governance.memory.remove",
         ] {

@@ -5,6 +5,7 @@
  * against, so a push makes them visibly stale instead of silently misplaced.
  */
 import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
+import type { BlockedInstallHostEntry, BlockedInstallReason } from "../ipc/types";
 
 export interface PrView {
   number: number;
@@ -150,6 +151,13 @@ export interface Checkpoint {
   attributionClean: boolean;
 }
 
+export interface WorktreeDepsView {
+  outcome: string;
+  pendingReason: string | null;
+  blockedHosts: BlockedInstallHostEntry[];
+  upstreamProxyDetected: boolean;
+}
+
 export interface WorktreeView {
   id: string;
   branch: string;
@@ -166,13 +174,67 @@ export interface WorktreeView {
   workflowId: string | null;
   prNumber: number | null;
   prUrl: string | null;
+  deps?: WorktreeDepsView;
 }
 
 const bOrNull = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
 
+/**
+ * Only ordinary public-registry blocks may be allowed directly from a standalone thread notice.
+ * Private/internal addresses, link-local/metadata/reserved addresses, and Tamma's own ports are
+ * shown with their reason and without an Allow button.
+ */
+export function isThreadAllowableReason(reason: BlockedInstallReason): boolean {
+  return (
+    reason === "host_not_allowed" ||
+    reason === "port_not_allowed" ||
+    reason === "plain_http_not_allowed"
+  );
+}
+
+function normalizeWorktreeDeps(raw: unknown): WorktreeDepsView | null {
+  if (!raw || typeof raw !== "object") return null;
+  const d = obj(raw);
+  const outcome = s(d["outcome"]);
+  if (!outcome) return null;
+  const blockedHosts: BlockedInstallHostEntry[] = arr(d["blocked_hosts"]).flatMap((item) => {
+    const o = obj(item);
+    const host = s(o["host"]);
+    if (!host) return [];
+    const rawPort = n(o["port"], 443);
+    const port = rawPort >= 1 && rawPort <= 65535 ? Math.trunc(rawPort) : 443;
+    const rawReason = s(o["reason"], "host_not_allowed");
+    const reason: BlockedInstallReason =
+      rawReason === "port_not_allowed" ||
+      rawReason === "plain_http_not_allowed" ||
+      rawReason === "private_address" ||
+      rawReason === "unallowable_address" ||
+      rawReason === "tamma_port"
+        ? rawReason
+        : "host_not_allowed";
+    const requester = sOrNull(o["requester"]);
+    return [
+      {
+        host,
+        port,
+        reason,
+        canAllow: isThreadAllowableReason(reason),
+        ...(requester ? { requester } : {}),
+      },
+    ];
+  });
+  return {
+    outcome,
+    pendingReason: sOrNull(d["pending_reason"]),
+    blockedHosts,
+    upstreamProxyDetected: b(d["upstream_proxy_detected"]),
+  };
+}
+
 export function normalizeWorktrees(raw: unknown): WorktreeView[] {
   return arr(obj(raw)["worktrees"]).map((w) => {
     const o = obj(w);
+    const deps = normalizeWorktreeDeps(o["deps"]);
     return {
       id: s(o["worktree_id"]),
       branch: s(o["branch"]),
@@ -189,6 +251,7 @@ export function normalizeWorktrees(raw: unknown): WorktreeView[] {
       workflowId: sOrNull(o["workflow_id"]),
       prNumber: nOrNull(o["pr_number"]),
       prUrl: sOrNull(o["pr_url"]),
+      ...(deps ? { deps } : {}),
     };
   });
 }

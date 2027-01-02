@@ -3332,6 +3332,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       return;
     }
     case "WORKTREE.SETUP.RESULT": {
+      state.worktreeSetupRevision += 1;
       const blockedCount = p["blocked_hosts_count"];
       if (p["outcome"] === "ready" && typeof blockedCount === "number" && blockedCount > 0) {
         effects.push({ type: "install_hosts.optional_blocked", count: Math.trunc(blockedCount) });

@@ -12,12 +12,16 @@ import { daemon } from "../../stores/daemon.svelte";
 import { applyStoredEvents } from "../../stores/projection";
 import { initialDaemonState, type Effect } from "../../stores/reducer";
 import { ui } from "../../stores/ui.svelte";
+import { i18n } from "../../i18n/i18n.svelte";
 import DecisionCard from "../lawh/DecisionCard.svelte";
+import ThreadBlockedInstallNotice from "../dock/ThreadBlockedInstallNotice.svelte";
 import InstallHostsSetting from "../settings/InstallHostsSetting.svelte";
 
 afterEach(() => {
   cleanup();
   ui.notice = null;
+  i18n.setExperimental([]);
+  i18n.setLocale("en");
   vi.restoreAllMocks();
 });
 
@@ -287,5 +291,188 @@ describe("package install hosts", () => {
       message: expect.stringContaining("2"),
     });
     expect(ui.notice?.action).toBeDefined();
+  });
+});
+
+describe("standalone thread blocked install notice", () => {
+  const worktreeFixture = (overrides: Record<string, unknown> = {}) => ({
+    worktree_id: "wt-thread-1",
+    branch: "refs/heads/tamma/thr-1",
+    generation: 1,
+    ownership_state: "active",
+    project_id: "proj-1",
+    thread_id: "thr-1",
+    run_id: null,
+    workflow_id: "thr-1",
+    deps: {
+      outcome: "failed",
+      blocked_hosts: [
+        {
+          host: "packages.vendor.example",
+          port: 443,
+          reason: "host_not_allowed",
+          requester: "npm/10.9.0",
+        },
+      ],
+      upstream_proxy_detected: false,
+    },
+    ...overrides,
+  });
+
+  it("shows blocked sites, stays after restart, updates on new site, allows+retries once, and clears on success", async () => {
+    daemon.connection = { ...daemon.connection, phase: "connected" };
+    daemon.state.lastSeq = "0";
+    daemon.state.worktreeSetupRevision = 0;
+    let currentWorktree = worktreeFixture();
+
+    const request = vi.spyOn(daemon, "request").mockImplementation(async (_cmd, payload) => {
+      const op = (payload as { op: Record<string, unknown> }).op;
+      if (op["op"] === "worktree_list") return { worktrees: [currentWorktree] };
+      if (op["op"] === "governance_install_hosts_add") return { ok: true };
+      if (op["op"] === "worktree_deps_retry") return { deps: { outcome: "pending" } };
+      return {};
+    });
+
+    // 1. Shown with exact host:port, requester, reason, and Allow + Not now buttons.
+    render(ThreadBlockedInstallNotice, { props: { threadId: "thr-1", projectId: "proj-1" } });
+    await waitFor(() => expect(screen.getByTestId("thread-blocked-install-notice")).toBeTruthy());
+    expect(screen.getByTestId("thread-blocked-install-notice").textContent).toContain("packages.vendor.example:443");
+    expect(screen.getByTestId("thread-blocked-install-notice").textContent).toContain("npm/10.9.0");
+    expect(screen.getByTestId("thread-blocked-allow-retry")).toBeTruthy();
+
+    // Clicking "Not now" hides the notice in the current session.
+    await userEvent.click(screen.getByTestId("thread-blocked-not-now"));
+    await waitFor(() => expect(screen.queryByTestId("thread-blocked-install-notice")).toBeNull());
+
+    // 2. Kept after app restart (fresh mount reads local worktree_list again).
+    cleanup();
+    render(ThreadBlockedInstallNotice, { props: { threadId: "thr-1", projectId: "proj-1" } });
+    await waitFor(() => expect(screen.getByTestId("thread-blocked-install-notice")).toBeTruthy());
+    expect(screen.getByTestId("thread-blocked-install-notice").textContent).toContain("packages.vendor.example:443");
+
+    // 3. Clicking "Allow and retry" calls governance_install_hosts_add (project scope) + worktree_deps_retry.
+    request.mockClear();
+    await userEvent.click(screen.getByTestId("thread-blocked-allow-retry"));
+    await waitFor(() =>
+      expect(ops(request)).toContainEqual({
+        op: "worktree_deps_retry",
+        worktree_id: "wt-thread-1",
+      }),
+    );
+    expect(ops(request)).toContainEqual({
+      op: "governance_install_hosts_add",
+      host: "packages.vendor.example",
+      port: 443,
+      project_id: "proj-1",
+    });
+
+    // 4. Retry hits a NEW blocked site -> WORKTREE.SETUP.RESULT bumps revision and notice updates.
+    currentWorktree = worktreeFixture({
+      deps: {
+        outcome: "failed",
+        blocked_hosts: [
+          { host: "binaries.vendor.example", port: 8443, reason: "host_not_allowed" },
+        ],
+        upstream_proxy_detected: false,
+      },
+    });
+    const effects: Effect[] = [];
+    applyStoredEvents(
+      daemon.state,
+      [
+        {
+          seq: "99",
+          event_id: "ev-setup-new-block",
+          type: "WORKTREE.SETUP.RESULT",
+          schema_version: 1,
+          recorded_at: "2027-01-02T00:00:00Z",
+          correlation_id: "corr-2",
+          payload: {
+            worktree_id: "wt-thread-1",
+            status: "no-script",
+            deps: "none",
+            ecosystem: "npm",
+            outcome: "failed",
+            blocked_hosts_count: 1,
+          },
+          tags: [],
+        },
+      ],
+      false,
+      effects,
+      false,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("thread-blocked-install-notice").textContent).toContain("binaries.vendor.example:8443"),
+    );
+
+    // 5. Once an install succeeds, WORKTREE.SETUP.RESULT clears the notice.
+    currentWorktree = worktreeFixture({
+      deps: {
+        outcome: "ready",
+        blocked_hosts: [],
+        upstream_proxy_detected: false,
+      },
+    });
+    applyStoredEvents(
+      daemon.state,
+      [
+        {
+          seq: "100",
+          event_id: "ev-setup-ready",
+          type: "WORKTREE.SETUP.RESULT",
+          schema_version: 1,
+          recorded_at: "2027-01-02T00:01:00Z",
+          correlation_id: "corr-3",
+          payload: {
+            worktree_id: "wt-thread-1",
+            status: "no-script",
+            deps: "installed",
+            ecosystem: "npm",
+            outcome: "ready",
+          },
+          tags: [],
+        },
+      ],
+      false,
+      effects,
+      false,
+    );
+    await waitFor(() => expect(screen.queryByTestId("thread-blocked-install-notice")).toBeNull());
+  });
+
+  it("shows internal/private addresses with their reason and NO Allow button (EN and AR)", async () => {
+    daemon.connection = { ...daemon.connection, phase: "connected" };
+    vi.spyOn(daemon, "request").mockResolvedValue({
+      worktrees: [
+        worktreeFixture({
+          deps: {
+            outcome: "failed",
+            blocked_hosts: [
+              { host: "npm.corp.internal", port: 8443, reason: "private_address" },
+              { host: "169.254.169.254", port: 80, reason: "unallowable_address" },
+            ],
+            upstream_proxy_detected: false,
+          },
+        }),
+      ],
+    });
+
+    render(ThreadBlockedInstallNotice, { props: { threadId: "thr-1", projectId: "proj-1" } });
+    await waitFor(() => expect(screen.getByTestId("thread-blocked-install-notice")).toBeTruthy());
+    const text = screen.getByTestId("thread-blocked-install-notice").textContent ?? "";
+    expect(text).toContain("npm.corp.internal:8443");
+    expect(text).toContain("169.254.169.254:80");
+    expect(screen.getByTestId("thread-blocked-private-note")).toBeTruthy();
+    expect(screen.queryByTestId("thread-blocked-allow-retry")).toBeNull();
+    expect(screen.getByTestId("thread-blocked-not-now")).toBeTruthy();
+
+    // Arabic copy renders cleanly too.
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    await waitFor(() =>
+      expect(screen.getByTestId("thread-blocked-install-notice").textContent).toContain("توقّف تثبيت الحزم"),
+    );
+    expect(screen.queryByTestId("thread-blocked-allow-retry")).toBeNull();
   });
 });

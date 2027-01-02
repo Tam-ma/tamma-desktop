@@ -29,8 +29,8 @@ use tamma_core::agent_pids::AgentPidRegistry;
 use tamma_core::spawn_retry::write_executable;
 use tamma_git::install_proxy::{AllowedInstallHost, BlockedReason};
 use tamma_git::{
-    CheckoutMode, CreateRequest, DepsHooks, DepsInstallRun, DepsOutcome, Git, SetupPlan, Workspace,
-    WorkspaceConfig,
+    CheckoutMode, CreateRequest, DepsHooks, DepsInstallRun, DepsOutcome, DepsRetryResult, Git,
+    SetupPlan, Workspace, WorkspaceConfig,
 };
 use tamma_sandbox::{Sandbox, SandboxConfig};
 use tamma_workflows::deps::{DepsGate, StepClass, GATE_BLOCKED};
@@ -152,6 +152,16 @@ def proxy_connect(host, port):
 
 if mode.startswith("ok:"):
     reg_port = int(mode.split(":", 1)[1])
+    resp = proxy_get("127.0.0.1", reg_port)
+    if "FAKE_PACKAGE_OK" not in resp:
+        sys.stderr.write(f"expected FAKE_PACKAGE_OK, got: {resp}\n")
+        sys.exit(3)
+    sys.exit(0)
+
+if mode.startswith("slow_ok:"):
+    import time
+    reg_port = int(mode.split(":", 1)[1])
+    time.sleep(0.6)
     resp = proxy_get("127.0.0.1", reg_port)
     if "FAKE_PACKAGE_OK" not in resp:
         sys.stderr.write(f"expected FAKE_PACKAGE_OK, got: {resp}\n")
@@ -284,6 +294,7 @@ fn run_e2e(root: &Path) {
         return;
     }
 
+    let sb = Arc::new(sb);
     let git = Git::system().unwrap();
     let (reg_port, reg_handle) = spawn_fake_registry(2);
 
@@ -304,7 +315,7 @@ fn run_e2e(root: &Path) {
     ws.set_setup_hooks(Arc::new(|_| SetupPlan::NoScript), Arc::new(|_, _| {}));
     ws.set_deps_hooks(DepsHooks {
         policy_allows: Some(Arc::new(|_| false)),
-        install_sandbox: Some(Arc::new(sb)),
+        install_sandbox: Some(Arc::clone(&sb)),
         ..DepsHooks::default()
     });
     ws.set_install_hosts_provider(Some(Arc::new(move |_wt, _wf, _root| {
@@ -505,6 +516,184 @@ fn run_e2e(root: &Path) {
 
     drop(direct_listener);
     let _ = reg_handle.join();
+
+    // 5. Standalone thread worktree retry flow:
+    //    - Refuses gone worktree (`NotFound`)
+    //    - Refuses when policy does not auto-allow (`PolicyRequired`, e.g. dial too low or scripts)
+    //    - Concurrent double press starts ONE install and refuses the second (`Conflict`)
+    //    - Full end-to-end: blocked on initial provision -> allowed via `governance_install_hosts_add`
+    //      -> retried via `retry_deps_install` -> Ready (and retry again once Ready is refused).
+    run_standalone_retry_e2e(root, &git, &state, Arc::clone(&sb));
+}
+
+fn run_standalone_retry_e2e(root: &Path, git: &Git, state: &Path, sb_arc: Arc<Sandbox>) {
+    let (reg_port, reg_handle) = spawn_fake_registry(1);
+
+    let ws_dir = state.join("worktrees-retry");
+    let ws = Arc::new(Workspace::open(WorkspaceConfig::new(ws_dir)).unwrap());
+    let wf_cfg = WorkflowsConfig::new(state.join("workflows-retry"), AgentPidRegistry::new());
+    let wf = Arc::new(Workflows::open(wf_cfg, tamma_workflows::events::null_sink()).unwrap());
+
+    // Dial starts at 50 (allows `deps.install.locked`, NEVER `deps.install.scripts` at 85).
+    let allow_locked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let allow_locked_flag = Arc::clone(&allow_locked);
+    ws.set_setup_hooks(Arc::new(|_| SetupPlan::NoScript), Arc::new(|_, _| {}));
+    ws.set_deps_hooks(DepsHooks {
+        policy_allows: Some(Arc::new(move |action_id| {
+            action_id == "deps.install.locked"
+                && allow_locked_flag.load(std::sync::atomic::Ordering::SeqCst)
+        })),
+        install_sandbox: Some(Arc::clone(&sb_arc)),
+        ..DepsHooks::default()
+    });
+    let wf_for_hosts = Arc::clone(&wf);
+    ws.set_install_hosts_provider(Some(Arc::new(move |_wt, _wf, _root| {
+        wf_for_hosts.install_hosts_for_project(Some("proj-thread-retry"))
+    })));
+
+    // 5a. Gone worktree is refused (`NotFound`).
+    assert!(
+        matches!(
+            ws.retry_deps_install("wt-does-not-exist"),
+            Err(tamma_git::GitError::NotFound(_))
+        ),
+        "missing worktree must return NotFound"
+    );
+
+    // 5b. Repo with a package install script (`deps.install.scripts`, level 85) MUST be refused by
+    //     policy when only `deps.install.locked` (level 50) is auto-allowed — never skips script gate.
+    let script_repo = root.join("repo-retry-scripts");
+    make_git_repo(git, &script_repo, &format!("ok:{reg_port}"));
+    std::fs::write(
+        script_repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/native-pkg":{"version":"1.0.0","hasInstallScript":true}}}"#,
+    )
+    .unwrap();
+    git.cmd(&script_repo).args(["add", "-A"]).run().unwrap();
+    git.cmd(&script_repo)
+        .args(["commit", "-m", "add install script package"])
+        .run()
+        .unwrap();
+    let wt_scripts = ws
+        .create(&CreateRequest {
+            repo_path: script_repo,
+            workflow_id: "thr-scripts".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    assert_eq!(
+        ws.retry_deps_install(&wt_scripts.worktree_id).unwrap(),
+        DepsRetryResult::PolicyRequired {
+            action_id: "deps.install.scripts".into(),
+        },
+        "retry must not bypass script approval policy"
+    );
+
+    // 5c. Standalone thread worktree: initial provision fails because 127.0.0.1:<reg_port> is not
+    //     yet on the approved hosts list.
+    let repo = root.join("repo-thread-retry");
+    make_git_repo(git, &repo, &format!("slow_ok:{reg_port}"));
+    let wt = ws
+        .create(&CreateRequest {
+            repo_path: repo,
+            workflow_id: "thr-standalone-1".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let outcome_after_first = ws
+        .wait_for_pending_deps_install(&wt.worktree_id, std::time::Duration::from_secs(15))
+        .unwrap();
+    assert_eq!(outcome_after_first, DepsOutcome::Failed);
+    let failed_deps = ws.get(&wt.worktree_id).unwrap().deps.unwrap();
+    assert_eq!(failed_deps.blocked_hosts.len(), 1);
+    assert_eq!(failed_deps.blocked_hosts[0].host, "127.0.0.1");
+    assert_eq!(failed_deps.blocked_hosts[0].port, reg_port);
+    assert_eq!(
+        failed_deps.blocked_hosts[0].reason,
+        BlockedReason::HostNotAllowed
+    );
+
+    // 5d. With dial lowered (`policy_allows` false), retry is refused with `PolicyRequired`.
+    allow_locked.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        ws.retry_deps_install(&wt.worktree_id).unwrap(),
+        DepsRetryResult::PolicyRequired {
+            action_id: "deps.install.locked".into(),
+        },
+        "retry must respect lowered automation dial"
+    );
+    allow_locked.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // 5e. Allow the blocked site via the existing `governance_install_hosts_add` (project scope).
+    wf.governance_install_hosts_add(
+        json!({
+            "host": "127.0.0.1",
+            "port": reg_port,
+            "project_id": "proj-thread-retry",
+            "allow_private": true,
+        }),
+        "local-uid:1",
+    )
+    .unwrap();
+
+    // 5f. Double-press: two concurrent `retry_deps_install` calls start EXACTLY ONE install, and
+    //     the second returns `Conflict("... already running ...")`.
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let ws_a = Arc::clone(&ws);
+    let ws_b = Arc::clone(&ws);
+    let id_a = wt.worktree_id.clone();
+    let id_b = wt.worktree_id.clone();
+    let bar_a = Arc::clone(&barrier);
+    let bar_b = Arc::clone(&barrier);
+    let t_a = std::thread::spawn(move || {
+        bar_a.wait();
+        ws_a.retry_deps_install(&id_a)
+    });
+    let t_b = std::thread::spawn(move || {
+        bar_b.wait();
+        ws_b.retry_deps_install(&id_b)
+    });
+    let res_a = t_a.join().unwrap();
+    let res_b = t_b.join().unwrap();
+    let started_count = [&res_a, &res_b]
+        .iter()
+        .filter(|r| matches!(r, Ok(DepsRetryResult::Started(_))))
+        .count();
+    let conflict_count = [&res_a, &res_b]
+        .iter()
+        .filter(|r| matches!(r, Err(tamma_git::GitError::Conflict(_))))
+        .count();
+    assert_eq!(
+        started_count, 1,
+        "double press must start exactly one retry: a={res_a:?} b={res_b:?}"
+    );
+    assert_eq!(
+        conflict_count, 1,
+        "second press must be refused as already running: a={res_a:?} b={res_b:?}"
+    );
+
+    // 5g. Wait for the retried sandboxed install to finish -> Ready with no blocked hosts!
+    let outcome_after_retry = ws
+        .wait_for_pending_deps_install(&wt.worktree_id, std::time::Duration::from_secs(15))
+        .unwrap();
+    assert_eq!(outcome_after_retry, DepsOutcome::Ready);
+    let ready_deps = ws.get(&wt.worktree_id).unwrap().deps.unwrap();
+    assert!(ready_deps.blocked_hosts.is_empty());
+
+    // 5h. Retrying once dependencies are already Ready is refused (`Conflict`).
+    assert!(
+        matches!(
+            ws.retry_deps_install(&wt.worktree_id),
+            Err(tamma_git::GitError::Conflict(_))
+        ),
+        "retrying an already-ready worktree must be refused"
+    );
+
+    let _ = reg_handle.join();
 }
 
 /// Live network check (run explicitly with `--ignored --nocapture`):
@@ -546,6 +735,7 @@ fn live_npm_cargo_and_blocked_script_through_proxy() {
         "sandbox {:?} must support dependency install proxy",
         sb.kind()
     );
+    let sb = Arc::new(sb);
     let sb = Arc::new(sb);
     let git = Git::system().unwrap();
     let ws = Arc::new(Workspace::open(WorkspaceConfig::new(state.join("worktrees"))).unwrap());

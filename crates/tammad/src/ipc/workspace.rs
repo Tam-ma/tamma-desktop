@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 use tamma_core::{ErrorCode, EventType, NewEvent};
 use tamma_git::diff::{DiffCursor, Layout};
 use tamma_git::{
-    CheckoutMode, CreateRequest, DiffRequest, GitError, IntegrationMode, RepoIdentity,
-    RestoreRequest, TurnCheckpoint, Workspace, WorktreeRecord,
+    CheckoutMode, CreateRequest, DepsRetryResult, DiffRequest, GitError, IntegrationMode,
+    RepoIdentity, RestoreRequest, TurnCheckpoint, Workspace, WorktreeRecord,
 };
 use tamma_store::{AppendRequest, Store};
 use tamma_workflows::orch_tools::PersonRemoval;
@@ -176,6 +176,12 @@ struct RemoveParams {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DepsRetryParams {
+    worktree_id: String,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Phase {
     Begin,
@@ -240,6 +246,7 @@ pub(crate) async fn dispatch(
     match method {
         "worktree.create" => create(state, params(raw)?).await,
         "worktree.list" => list(state, params(raw)?).await,
+        "worktree.deps_retry" => deps_retry(state, params(raw)?).await,
         "worktree.remove" => remove(state, params(raw)?).await,
         "worktree.reconcile" => {
             let result = on_workspace(state, |ws| ws.reconcile()).await;
@@ -403,6 +410,23 @@ async fn list(state: &Arc<ServerState>, p: ListParams) -> Result<Value, RpcError
     })
     .await?;
     Ok(json!({"worktrees": items}))
+}
+
+async fn deps_retry(state: &Arc<ServerState>, p: DepsRetryParams) -> Result<Value, RpcError> {
+    let id = p.worktree_id;
+    match on_workspace(state, move |ws| ws.retry_deps_install(&id)).await? {
+        DepsRetryResult::Started(deps) => Ok(json!({"deps": deps})),
+        DepsRetryResult::PolicyRequired { action_id } => Err(RpcError::new(
+            ErrorCode::Conflict,
+            format!(
+                "dependency install ({action_id}) requires approval under the current automation level"
+            ),
+        )
+        .with_data(json!({
+            "code": "DEPS.APPROVAL_REQUIRED",
+            "action_id": action_id,
+        }))),
+    }
 }
 
 async fn create(state: &Arc<ServerState>, p: CreateParams) -> Result<Value, RpcError> {

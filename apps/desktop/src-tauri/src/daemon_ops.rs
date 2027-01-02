@@ -530,6 +530,9 @@ pub enum DaemonOp {
         #[serde(default)]
         include_status: Option<bool>,
     },
+    WorktreeDepsRetry {
+        worktree_id: String,
+    },
     DiffPage {
         #[serde(default)]
         checkpoint_id: Option<String>,
@@ -3166,6 +3169,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
             put(&mut m, "include_status", *include_status);
             "worktree.list"
+        }
+        DaemonOp::WorktreeDepsRetry { worktree_id } => {
+            m.insert("worktree_id".into(), json!(id("worktree_id", worktree_id)?));
+            "worktree.deps_retry"
         }
         DaemonOp::DiffPage {
             checkpoint_id,
@@ -6559,6 +6566,10 @@ mod tests {
             ),
             (json!({"op": "pty_list"}), "pty.list"),
             (json!({"op": "worktree_list"}), "worktree.list"),
+            (
+                json!({"op": "worktree_deps_retry", "worktree_id": "wt-1"}),
+                "worktree.deps_retry",
+            ),
             (
                 json!({"op": "diff_page", "checkpoint_id": "cp-1"}),
                 "worktree.diff",

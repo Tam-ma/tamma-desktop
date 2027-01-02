@@ -42,6 +42,16 @@ struct SpawnedDepsInstall {
     proxy: Option<InstallProxy>,
 }
 
+/// Outcome of [`Workspace::retry_deps_install`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepsRetryResult {
+    /// A sandboxed background install started (or recorded an immediate spawn failure).
+    Started(Box<DepsRecord>),
+    /// The current automation policy does not auto-allow this install action (e.g. dial too low
+    /// or install scripts require human approval). Nothing was started.
+    PolicyRequired { action_id: String },
+}
+
 /// How long a setup command may run before it is stopped and marked failed.
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -308,6 +318,14 @@ impl Workspace {
         &self,
     ) -> std::sync::MutexGuard<'_, HashMap<String, RunningDepsInstall>> {
         self.running_deps_installs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn starting_deps_installs(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.starting_deps_installs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
     }
@@ -1064,6 +1082,104 @@ impl Workspace {
         match self.run_deps_install_for_plan(worktree_id, None)? {
             DepsInstallRun::Completed(r) | DepsInstallRun::PlanChanged(r) => Ok(r),
         }
+    }
+
+    /// Re-runs the sandboxed background dependency install for a worktree (for example after the
+    /// person adds a blocked package site in a standalone thread).
+    ///
+    /// Applies the exact same live plan, automation-policy (`policy_allows`), and install-sandbox
+    /// checks as initial provisioning — never skipping the dial, script-approval requirements, or
+    /// the sandbox. Refuses when the worktree does not exist, when an install is already running
+    /// or starting for `worktree_id` (so a double-click starts at most one install), or when
+    /// dependencies are already ready.
+    pub fn retry_deps_install(&self, worktree_id: &str) -> Result<DepsRetryResult> {
+        let rec = self.get(worktree_id)?;
+        {
+            let mut starting = self.starting_deps_installs();
+            let running = self.running_deps_installs();
+            if running.contains_key(worktree_id) || !starting.insert(worktree_id.to_owned()) {
+                return Err(crate::GitError::Conflict(
+                    "a dependency install is already running for this worktree".into(),
+                ));
+            }
+        }
+        struct StartingGuard<'a> {
+            ws: &'a Workspace,
+            id: &'a str,
+        }
+        impl Drop for StartingGuard<'_> {
+            fn drop(&mut self) {
+                self.ws.starting_deps_installs().remove(self.id);
+            }
+        }
+        let _guard = StartingGuard {
+            ws: self,
+            id: worktree_id,
+        };
+
+        let stored_deps = rec.deps.clone();
+        if stored_deps
+            .as_ref()
+            .is_some_and(|d| d.outcome == DepsOutcome::Ready)
+        {
+            return Err(crate::GitError::Conflict(
+                "dependencies are already installed for this worktree".into(),
+            ));
+        }
+
+        let hooks = self.deps_hooks_snapshot();
+        let det = deps::detect_ecosystem(&rec.worktree_path);
+        if !det.ecosystem.needs_worktree_deps() || det.lockfile_rel.is_none() {
+            return Err(crate::GitError::Conflict(
+                "no dependency install is needed for this worktree".into(),
+            ));
+        }
+        let rt = hooks.runtime_probe.current_runtime(det.ecosystem);
+        let target_os = rt.as_ref().map_or(std::env::consts::OS, |r| r.os.as_str());
+        let target_arch = rt
+            .as_ref()
+            .map_or(std::env::consts::ARCH, |r| r.arch.as_str());
+        let project_root = stored_deps
+            .as_ref()
+            .and_then(|d| d.project_root.clone())
+            .unwrap_or_else(|| rec.worktree_path.clone());
+        let mid_run_change = stored_deps.as_ref().and_then(|d| d.action_id.as_deref())
+            == Some(deps::DepsAction::Change.action_id());
+        let Some(plan) = deps::plan_install(
+            &self.git,
+            &rec.worktree_path,
+            Some(&rec.resolved_base_oid),
+            mid_run_change,
+            target_os,
+            target_arch,
+        ) else {
+            return Err(crate::GitError::Conflict(
+                "could not plan dependency install for this worktree".into(),
+            ));
+        };
+        let auto_allowed = hooks
+            .policy_allows
+            .as_ref()
+            .is_some_and(|allows| allows(plan.action.action_id()));
+        if !auto_allowed {
+            return Ok(DepsRetryResult::PolicyRequired {
+                action_id: plan.action.action_id().to_owned(),
+            });
+        }
+        if !self.deps_install_sandbox_available() {
+            return Err(crate::GitError::Conflict(
+                "dependency install sandbox is unavailable".into(),
+            ));
+        }
+        if self.setup.get().is_none() {
+            return Err(crate::GitError::Conflict(
+                "worktree setup watcher is unavailable".into(),
+            ));
+        }
+        let record =
+            self.apply_install_plan(&rec, &project_root, &plan, hooks.policy_allows.as_deref())?;
+        self.emit_deps_event(worktree_id);
+        Ok(DepsRetryResult::Started(Box::new(record)))
     }
 
     /// Marks a pending dependency install as skipped (e.g., declined by the user).
