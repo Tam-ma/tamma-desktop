@@ -19,7 +19,9 @@
   import { DropdownMenu } from "bits-ui";
   import { announcer } from "../../a11y/announcer.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
-  import type { DecisionOption, LawhDecision } from "../../ipc/types";
+  import type { BlockedInstallHostEntry, BlockedInstallReason, DecisionOption, LawhDecision } from "../../ipc/types";
+  import { formatInstallHost, type InstallHostScope } from "../../settings/install-hosts";
+  import type { MessageKey } from "../../i18n/catalog.en";
   import { decisionDetailRows, formatDecisionHeader } from "../../lawh/document-view";
   import { escalationReason, escalationSummary, escalationText } from "../../lawh/escalation";
   import { reversible, snoozePresets, type PerformOptions, type ReversibleKind } from "../../reversible/actions.svelte";
@@ -78,6 +80,32 @@
   // command (edited or not); Decline is the only other choice.
   const isTestCommand = $derived(isTask && decision.taskKind === "test_command");
   const isRepoConfirm = $derived(isTask && decision.taskKind === "repo_confirm");
+  const isBlockedInstallHosts = $derived(
+    isTask && decision.subjectKind === "deps_install_blocked" && (decision.blockedInstallHosts?.length ?? 0) > 0,
+  );
+  const blockedInstallHosts = $derived<BlockedInstallHostEntry[]>(
+    isBlockedInstallHosts ? (decision.blockedInstallHosts ?? []) : [],
+  );
+  let blockedHostSelected = $state<Record<string, boolean>>({});
+  let blockedHostScope = $state<InstallHostScope>("project");
+  const blockedHostKey = (h: BlockedInstallHostEntry): string => `${h.host}:${h.port}`;
+  const isBlockedHostChecked = (h: BlockedInstallHostEntry): boolean => {
+    if (!h.canAllow) return false;
+    const key = blockedHostKey(h);
+    return blockedHostSelected[key] ?? true;
+  };
+  const selectedAllowInstallHosts = $derived(
+    blockedInstallHosts
+      .filter((h) => isBlockedHostChecked(h))
+      .map((h) => ({ host: h.host, port: h.port, scope: blockedHostScope })),
+  );
+  const BLOCKED_HOST_REASON_KEY: Record<BlockedInstallReason, MessageKey> = {
+    host_not_allowed: "installHosts.blocked.reason.hostNotAllowed",
+    port_not_allowed: "installHosts.blocked.reason.portNotAllowed",
+    plain_http_not_allowed: "installHosts.blocked.reason.plainHttpNotAllowed",
+    private_address: "installHosts.blocked.reason.privateAddress",
+    tamma_port: "installHosts.blocked.reason.tammaPort",
+  };
   let choosingOtherRepo = $state(false);
   let otherRepoInput = $state("");
   let rememberLocalOnly = $state(false);
@@ -101,7 +129,7 @@
   );
   const testCommandLoading = $derived(isTestCommand && !locked && decision.testCommandCandidates === undefined && !testCommandFailed);
   const visibleOptions = $derived(
-    isRepoConfirm
+    isRepoConfirm || isBlockedInstallHosts
       ? []
       : isTestCommand
         ? decision.options.filter((o) => o.id === "reject")
@@ -159,7 +187,7 @@
   const leading = $derived(decision.options.reduce((m, o) => Math.max(m, o.votes), 0));
   const selectedOption = $derived(decision.options.find((o) => o.id === selected) ?? null);
   const pendingChoice = $derived(decision.options.find((o) => o.id === pendingOption) ?? null);
-  const requiresAck = $derived(decision.severity === "always_escalate" || offersOverride);
+  const requiresAck = $derived(!isBlockedInstallHosts && (decision.severity === "always_escalate" || offersOverride));
   const ackSatisfied = $derived(!requiresAck || ack);
   const clarifyFieldPrefix = `${overrideWarningId}-clarify`;
   function optionRequiresAck(o: DecisionOption): boolean {
@@ -218,6 +246,8 @@
     void decisionVersion;
     ack = false;
     overrideNote = "";
+    blockedHostSelected = {};
+    blockedHostScope = decision.blockedInstallDefaultScope ?? "project";
   });
 
   let lastClarificationFetchId: string | null = null;
@@ -326,6 +356,30 @@
     pendingOption = null;
     feedback = "";
     void submit(option.id);
+  }
+
+  async function submitBlockedInstallHosts(
+    response: "accept" | "reject",
+    extra: {
+      allowInstallHosts?: { host: string; port?: number; scope?: InstallHostScope }[];
+      runUnconfined?: boolean;
+    } = {},
+  ): Promise<void> {
+    if (busy || locked) return;
+    busy = true;
+    submittingId = response;
+    error = null;
+    try {
+      const r = await daemon.answerDecision(decision.id, response, extra);
+      if (r.state !== "committed") {
+        error = r.reason?.trim() || i18n.t("decision.notRecorded", { state: r.state });
+      }
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = false;
+      submittingId = null;
+    }
   }
 
   async function submitRepoConfirm(
@@ -722,8 +776,8 @@
         <p class="mt-2 text-2xs text-muted" data-testid="decided-by">{i18n.t("decision.decidedBy", { who: decision.decidedBy.who, surface: decision.decidedBy.surface, time: i18n.time(decision.decidedBy.at) })}</p>
       {/if}
     {:else}
-      <!-- A clarification can fill the pane. Pinning its fields to the bottom covers the heading and badges. -->
-      <footer class="-mx-4 mt-3 border-t border-line bg-surface px-4 py-2 {isClarification ? '' : 'sticky bottom-0 z-10'}">
+      <!-- A clarification or blocked-host list can fill the pane. Pinning its fields to the bottom covers the heading and badges. -->
+      <footer class="-mx-4 mt-3 border-t border-line bg-surface px-4 py-2 {isClarification || isBlockedInstallHosts ? '' : 'sticky bottom-0 z-10'}">
         {#if blockedByCliDaemon}
           <div
             class="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-warn/40 bg-warn/10 px-2.5 py-2 text-xs text-fg"
@@ -819,6 +873,101 @@
               </button>
             </div>
           </form>
+        {/if}
+        {#if isBlockedInstallHosts}
+          <div class="mb-2.5 flex flex-col gap-2" data-testid="blocked-install-hosts-card">
+            <ul class="divide-y divide-line rounded-lg border border-line bg-surface-2/60 px-3">
+              {#each blockedInstallHosts as entry (blockedHostKey(entry))}
+                {@const key = blockedHostKey(entry)}
+                {@const checked = isBlockedHostChecked(entry)}
+                <li class="flex items-start gap-2 py-2" data-testid="blocked-install-host-row">
+                  <input
+                    type="checkbox"
+                    class="mt-0.5"
+                    checked={checked}
+                    disabled={busy || !entry.canAllow}
+                    data-testid="blocked-install-host-toggle"
+                    onchange={(e) => {
+                      blockedHostSelected = { ...blockedHostSelected, [key]: e.currentTarget.checked };
+                    }}
+                  />
+                  <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <code class="font-mono text-xs text-fg" dir="ltr">{formatInstallHost(entry.host, entry.port)}</code>
+                      {#if entry.requester}
+                        <span class="rounded bg-surface px-1.5 py-0.5 font-mono text-2xs text-muted" dir="ltr">
+                          {i18n.t("installHosts.blocked.requestedBy", { requester: entry.requester })}
+                        </span>
+                      {/if}
+                    </div>
+                    <p class="mt-0.5 text-2xs text-muted">{i18n.t(BLOCKED_HOST_REASON_KEY[entry.reason])}</p>
+                  </div>
+                </li>
+              {/each}
+            </ul>
+
+            <p class="rounded bg-warn/10 px-2.5 py-1.5 text-2xs leading-relaxed text-warn" data-testid="blocked-install-hosts-warning">
+              {i18n.t("installHosts.dataWarning")}
+            </p>
+
+            {#if decision.blockedInstallUpstreamProxy}
+              <p class="rounded bg-surface-2 px-2.5 py-1.5 text-2xs leading-relaxed text-muted" data-testid="blocked-install-upstream-proxy">
+                {i18n.t("installHosts.blocked.upstreamProxyNotice")}
+              </p>
+            {/if}
+
+            {#if blockedInstallHosts.some((h) => h.canAllow)}
+              <label class="flex items-center gap-2 text-2xs text-muted">
+                <span>{i18n.t("installHosts.scope.label")}</span>
+                <select
+                  class="field !h-7 text-xs"
+                  bind:value={blockedHostScope}
+                  disabled={busy}
+                  data-testid="blocked-install-host-scope"
+                >
+                  <option value="project">{i18n.t("installHosts.scope.project")}</option>
+                  <option value="computer">{i18n.t("installHosts.scope.computer")}</option>
+                </select>
+              </label>
+            {/if}
+
+            <div class="flex flex-wrap items-center gap-1.5">
+              {#if blockedInstallHosts.some((h) => h.canAllow)}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  disabled={busy || selectedAllowInstallHosts.length === 0}
+                  data-testid="blocked-install-allow-retry"
+                  onclick={() =>
+                    void submitBlockedInstallHosts("accept", {
+                      allowInstallHosts: selectedAllowInstallHosts,
+                    })}
+                >
+                  {selectedAllowInstallHosts.length > 1
+                    ? i18n.t("installHosts.blocked.allowMultipleRetry", { count: selectedAllowInstallHosts.length })
+                    : i18n.t("installHosts.blocked.allowRetry")}
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost text-muted"
+                disabled={busy}
+                data-testid="blocked-install-run-unconfined"
+                onclick={() => void submitBlockedInstallHosts("accept", { runUnconfined: true })}
+              >
+                {i18n.t("installHosts.blocked.runUnconfined")}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost text-muted hover:text-danger"
+                disabled={busy}
+                data-testid="blocked-install-decline"
+                onclick={() => void submitBlockedInstallHosts("reject")}
+              >
+                {i18n.t("common.cancel")}
+              </button>
+            </div>
+          </div>
         {/if}
         {#if isRepoConfirm}
           <div class="mb-2.5 flex flex-col gap-2" data-testid="repo-confirm-card">
