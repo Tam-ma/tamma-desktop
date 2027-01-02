@@ -27,6 +27,9 @@ const BACKOFF: [Duration; 7] = [
 pub trait SpawnRetry {
     /// [`Command::spawn`], tried again while the program is busy.
     fn spawn_retrying(&mut self) -> io::Result<Child>;
+    /// [`Self::spawn_retrying`], checking `cancelled` before every attempt (including retries)
+    /// and returning `Ok(None)` if cancelled before the program starts.
+    fn spawn_retrying_unless(&mut self, cancelled: impl Fn() -> bool) -> io::Result<Option<Child>>;
     /// [`Command::output`], tried again while the program is busy.
     fn output_retrying(&mut self) -> io::Result<Output>;
     /// [`Command::status`], tried again while the program is busy.
@@ -36,6 +39,10 @@ pub trait SpawnRetry {
 impl SpawnRetry for Command {
     fn spawn_retrying(&mut self) -> io::Result<Child> {
         retry_with(|| self.spawn(), std::thread::sleep)
+    }
+
+    fn spawn_retrying_unless(&mut self, cancelled: impl Fn() -> bool) -> io::Result<Option<Child>> {
+        retry_with_unless(|| self.spawn(), std::thread::sleep, cancelled)
     }
 
     fn output_retrying(&mut self) -> io::Result<Output> {
@@ -61,6 +68,29 @@ fn retry_with<T>(
                 None => return Err(e),
             },
             done => return done,
+        }
+    }
+}
+
+/// Like [`retry_with`], checking `cancelled()` before every attempt (initial and retries) and
+/// returning `Ok(None)` if cancelled before starting.
+fn retry_with_unless<T>(
+    mut attempt: impl FnMut() -> io::Result<T>,
+    mut sleep: impl FnMut(Duration),
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Option<T>> {
+    let mut waits = BACKOFF.into_iter();
+    loop {
+        if cancelled() {
+            return Ok(None);
+        }
+        match attempt() {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => match waits.next() {
+                Some(wait) => sleep(wait),
+                None => return Err(e),
+            },
+            Ok(v) => return Ok(Some(v)),
+            Err(e) => return Err(e),
         }
     }
 }

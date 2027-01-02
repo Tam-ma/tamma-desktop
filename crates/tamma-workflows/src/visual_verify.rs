@@ -6314,8 +6314,15 @@ impl Workflows {
         }
 
         // Check for a missing project folder BEFORE opening any visual_verify or preview approval
-        // card, so a missing directory skips immediately without asking the person.
-        if preview_url.is_none() && static_dir.is_none() && explicit_preview_command.is_some() {
+        // card, so a missing directory skips immediately without asking the person (including when
+        // `preview_url` is also configured alongside `preview_command`, since `Explicit` always
+        // runs the command first). Skip only when an isolated preview worktree cannot be created
+        // from an existing `repo_path`.
+        if explicit_preview_command.is_some()
+            && !(preview_head.is_some()
+                && self.cfg.ports.workspace.is_some()
+                && repo_path.as_deref().is_some_and(Path::is_dir))
+        {
             let missing_reason = match inspect_root {
                 None => Some("preview_command configured without a project directory.".to_owned()),
                 Some(cwd) if !cwd.is_dir() => Some(format!(
@@ -6996,8 +7003,9 @@ impl Workflows {
         // Starting the app and the browser and checking the screens is one heavy step: the
         // load gate may hold it first, and its place is held while the app/browser run — but
         // released while waiting for a person to answer a computer-only preview card.
-        let mut browser_place =
-            Some(self.heavy_permit(Some(&wf.workflow_id), crate::machine::HeavyKind::Browser)?);
+        let browser_place = std::cell::RefCell::new(Some(
+            self.heavy_permit(Some(&wf.workflow_id), crate::machine::HeavyKind::Browser)?,
+        ));
         // Always attempt confined launch first whenever a browser-reachable sandbox is available.
         // Any unconfined launch (no sandbox, local servers disabled, private network, or a runtime
         // sandbox failure) asks a one-time computer-only card right before starting that single
@@ -7039,8 +7047,9 @@ impl Workflows {
                 command_local_truncated: 0,
             };
             // Release the browser heavy permit while waiting on the person, and re-acquire it
-            // only if the person approves launching the preview.
-            drop(browser_place.take());
+            // only if the person approves launching the preview (or later if falling back to a
+            // static server).
+            drop(browser_place.borrow_mut().take());
             let answer = self.authorize_cloud_action_computer_only_answer(
                 Some(wf),
                 ACTION_PREVIEW_COMMAND,
@@ -7049,11 +7058,19 @@ impl Workflows {
                 || self.is_workflow_cancelled(&wf_id_cancel),
             )?;
             if answer == crate::engine::CloudAnswer::Allowed {
-                browser_place = Some(
+                *browser_place.borrow_mut() = Some(
                     self.heavy_permit(Some(&wf.workflow_id), crate::machine::HeavyKind::Browser)?,
                 );
             }
             Ok(answer)
+        };
+        let mut ensure_browser_permit = || -> Result<()> {
+            if browser_place.borrow().is_none() {
+                *browser_place.borrow_mut() = Some(
+                    self.heavy_permit(Some(&wf.workflow_id), crate::machine::HeavyKind::Browser)?,
+                );
+            }
+            Ok(())
         };
         // Start or locate the app under test in `preview_root` (the exact checkout governed above).
         let (target_url, app_guard) = match resolve_app_under_test_with_gate(
@@ -7066,9 +7083,11 @@ impl Workflows {
             confined_sandbox,
             unconfined_notice,
             &mut authorize_unconfined,
+            &mut ensure_browser_permit,
         ) {
             Ok(pair) => pair,
             Err(AppResolveError::NoApp(reason)) => {
+                drop(ensure_browser_permit);
                 drop(authorize_unconfined);
                 drop(browser_place);
                 let skipped =
@@ -7076,6 +7095,7 @@ impl Workflows {
                 return self.finish_visual_verify(wf, stage_id, skipped);
             }
             Err(AppResolveError::Declined { skip_code, detail }) => {
+                drop(ensure_browser_permit);
                 drop(authorize_unconfined);
                 drop(browser_place);
                 drop(preview_worktree_guard);
@@ -7084,6 +7104,7 @@ impl Workflows {
                 return self.finish_visual_verify(wf, stage_id, skipped);
             }
             Err(AppResolveError::NotAsked) => {
+                drop(ensure_browser_permit);
                 drop(authorize_unconfined);
                 drop(browser_place);
                 drop(preview_worktree_guard);
@@ -7091,12 +7112,14 @@ impl Workflows {
                 return Ok(crate::engine::Step::Stale);
             }
             Err(AppResolveError::Error(err)) => {
+                drop(ensure_browser_permit);
                 drop(authorize_unconfined);
                 drop(browser_place);
                 drop(preview_worktree_guard);
                 return Err(err);
             }
             Err(AppResolveError::StartFailed(reason)) => {
+                drop(ensure_browser_permit);
                 drop(authorize_unconfined);
                 drop(browser_place);
                 if let Some(limit_reason) = preview_worktree_guard
@@ -7126,6 +7149,7 @@ impl Workflows {
                 return self.finish_visual_verify(wf, stage_id, result);
             }
         };
+        drop(ensure_browser_permit);
         drop(authorize_unconfined);
 
         // Only run the automatic data-changing interactive flow against:
@@ -10462,6 +10486,7 @@ fn resolve_app_under_test_with_timeout(
     let mut allow_all = |_cmd: &[String], _reason: UnconfinedPreviewReason<'_>| {
         Ok(crate::engine::CloudAnswer::Allowed)
     };
+    let mut noop_permit = || Ok(());
     resolve_app_under_test_with_gate(
         preview_url,
         preview_commands,
@@ -10472,6 +10497,7 @@ fn resolve_app_under_test_with_timeout(
         confined,
         None,
         &mut allow_all,
+        &mut noop_permit,
     )
 }
 
@@ -10489,6 +10515,7 @@ fn resolve_app_under_test_with_gate(
         &[String],
         UnconfinedPreviewReason<'_>,
     ) -> Result<crate::engine::CloudAnswer>,
+    ensure_browser_permit: &mut impl FnMut() -> Result<()>,
 ) -> std::result::Result<(String, AppUnderTest), AppResolveError> {
     match preview_commands {
         PreviewCommands::Explicit(cmd) => {
@@ -10640,6 +10667,8 @@ fn resolve_app_under_test_with_gate(
                                     }
                                     crate::engine::CloudAnswer::Refused => {
                                         if let Some(dir) = static_dir {
+                                            ensure_browser_permit()
+                                                .map_err(AppResolveError::Error)?;
                                             return start_static_server_with_fallback(
                                                 dir,
                                                 Some(cwd.to_path_buf()),
@@ -10698,6 +10727,7 @@ fn resolve_app_under_test_with_gate(
                             }
                             crate::engine::CloudAnswer::Refused => {
                                 if let Some(dir) = static_dir {
+                                    ensure_browser_permit().map_err(AppResolveError::Error)?;
                                     return start_static_server_with_fallback(
                                         dir,
                                         Some(cwd.to_path_buf()),
@@ -10721,6 +10751,7 @@ fn resolve_app_under_test_with_gate(
             // Never turn a previously passing static-HTML or cleanly-skipping setup into a
             // blocking setup failure when auto-detected scripts do not serve a local URL.
             if let Some(dir) = static_dir {
+                ensure_browser_permit().map_err(AppResolveError::Error)?;
                 return start_static_server_with_fallback(dir, inspect_root.map(Path::to_path_buf))
                     .map_err(AppResolveError::StartFailed);
             }

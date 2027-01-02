@@ -1783,17 +1783,57 @@ Return a JSON object with:
             return CallOutcome::failed("verify_gate.cancelled");
         }
         let confirmed = self.commands();
-        if confirmed.is_empty()
-            // Each confirmed check is also gated below as what it runs.
-            || !self.allowed(ctx, "tool:test_run", "Run the project checks?")
-            || !self.ensure_worktree(ctx)
-        {
+        if confirmed.is_empty() {
+            return CallOutcome::blocked("governance.denied");
+        }
+        // Each confirmed check is also gated below as what it runs. Use `ask_cloud_action` so a
+        // real "no" from the person or a rule is always `governance.denied` (never `STOPPING`),
+        // while shutdown or cancellation returns `STOPPING` / `verify_gate.cancelled`.
+        let gate_answer = match self.workflows.upgrade() {
+            Some(w) => match w.ask_cloud_action(
+                self.workflow.as_ref(),
+                "tool:test_run",
+                "Run the project checks?",
+                None,
+                || ctx.cancel.is_cancelled(),
+            ) {
+                Ok(ans) => ans,
+                Err(_) if w.unless_shutting_down().is_err() || ctx.cancel.is_cancelled() => {
+                    tamma_workflows::engine::CloudAnswer::NotAsked
+                }
+                Err(_) => tamma_workflows::engine::CloudAnswer::Refused,
+            },
+            None => tamma_workflows::engine::CloudAnswer::NotAsked,
+        };
+        match gate_answer {
+            tamma_workflows::engine::CloudAnswer::Allowed => {}
+            tamma_workflows::engine::CloudAnswer::Refused => {
+                return CallOutcome::blocked("governance.denied");
+            }
+            tamma_workflows::engine::CloudAnswer::NotAsked => {
+                if self
+                    .workflows
+                    .upgrade()
+                    .is_some_and(|w| w.unless_shutting_down().is_err())
+                {
+                    return CallOutcome::failed(tamma_brain_client::STOPPING);
+                }
+                if ctx.cancel.is_cancelled() {
+                    return CallOutcome::failed("verify_gate.cancelled");
+                }
+                return CallOutcome::blocked("governance.denied");
+            }
+        }
+        if !self.ensure_worktree(ctx) {
             if self
                 .workflows
                 .upgrade()
                 .is_some_and(|w| w.unless_shutting_down().is_err())
             {
                 return CallOutcome::failed(tamma_brain_client::STOPPING);
+            }
+            if ctx.cancel.is_cancelled() {
+                return CallOutcome::failed("verify_gate.cancelled");
             }
             return CallOutcome::blocked("governance.denied");
         }
@@ -1984,6 +2024,14 @@ Return a JSON object with:
                 match (confinement, &sandbox, &scratch) {
                     (CheckConfinement::Sandboxed, Some(sandbox), Some(scratch)) => {
                         let started = self.for_run(family, || {
+                            if self
+                                .workflows
+                                .upgrade()
+                                .is_some_and(|w| w.unless_shutting_down().is_err())
+                                || ctx.cancel.is_cancelled()
+                            {
+                                return Ok(None);
+                            }
                             run_check_confined(
                                 sandbox,
                                 scratch,
@@ -1993,13 +2041,24 @@ Return a JSON object with:
                                 ctx,
                                 &self.agent_pids,
                             )
+                            .map(Some)
                         });
                         let started = match started {
                             Ok(started) => started,
                             Err(e) => return held_out(&e),
                         };
                         match started {
-                            Ok(output) => break output,
+                            Ok(Some(output)) => break output,
+                            Ok(None) => {
+                                if self
+                                    .workflows
+                                    .upgrade()
+                                    .is_some_and(|w| w.unless_shutting_down().is_err())
+                                {
+                                    return CallOutcome::failed(tamma_brain_client::STOPPING);
+                                }
+                                return CallOutcome::failed("verify_gate.cancelled");
+                            }
                             // It never started: asked again as the same command unconfirmed
                             // (`shell.run.local`), and run only if that is allowed. Never run
                             // unconfined at `test.run`.
@@ -2015,10 +2074,28 @@ Return a JSON object with:
                     // No sandbox on this host (gated as above), or the sandbox failed and the
                     // check was allowed as an unconfirmed command.
                     _ => {
-                        match self
-                            .for_run(family, || run_bounded(root, &argv, ctx, &self.agent_pids))
-                        {
-                            Ok(output) => break output,
+                        match self.for_run(family, || {
+                            if self
+                                .workflows
+                                .upgrade()
+                                .is_some_and(|w| w.unless_shutting_down().is_err())
+                                || ctx.cancel.is_cancelled()
+                            {
+                                return None;
+                            }
+                            Some(run_bounded(root, &argv, ctx, &self.agent_pids))
+                        }) {
+                            Ok(Some(output)) => break output,
+                            Ok(None) => {
+                                if self
+                                    .workflows
+                                    .upgrade()
+                                    .is_some_and(|w| w.unless_shutting_down().is_err())
+                                {
+                                    return CallOutcome::failed(tamma_brain_client::STOPPING);
+                                }
+                                return CallOutcome::failed("verify_gate.cancelled");
+                            }
                             Err(e) => return held_out(&e),
                         }
                     }

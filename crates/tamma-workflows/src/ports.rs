@@ -2672,6 +2672,9 @@ impl ProcessRunner {
         timeout: Duration,
         cancelled: impl Fn() -> bool,
     ) -> CommandOutcome {
+        if cancelled() {
+            return not_run("cancelled");
+        }
         let (program, args) = match self.checked_program(cwd, argv) {
             Ok(found) => found,
             Err(outcome) => return outcome,
@@ -2718,11 +2721,15 @@ impl ProcessRunner {
         #[cfg(unix)]
         cmd.process_group(0);
         // Recorded for the run right after it starts; the record closes once it is collected.
-        let (mut child, _recorded) =
-            match cmd.spawn_retrying_long_lived(tamma_core::long_lived::LongLived::TestRunner) {
-                Ok(c) => c,
-                Err(e) => return not_run(format!("spawn failed: {e}")),
-            };
+        // Re-check `cancelled()` right before each spawn attempt, including retries.
+        let (mut child, _recorded) = match cmd.spawn_retrying_long_lived_unless(
+            tamma_core::long_lived::LongLived::TestRunner,
+            &cancelled,
+        ) {
+            Ok(Some(c)) => c,
+            Ok(None) => return not_run("cancelled"),
+            Err(e) => return not_run(format!("spawn failed: {e}")),
+        };
         let stdout = child
             .stdout
             .take()
@@ -2751,6 +2758,9 @@ impl ProcessRunner {
         timeout: Duration,
         cancelled: impl Fn() -> bool,
     ) -> std::result::Result<CommandOutcome, tamma_providers::sandbox::Unavailable> {
+        if cancelled() {
+            return Ok(not_run("cancelled"));
+        }
         let (program, args) = match self.checked_program(cwd, argv) {
             Ok(found) => found,
             // Not a sandbox failure: the same refusal an unconfined run gives.
@@ -2759,6 +2769,9 @@ impl ProcessRunner {
         let (policy, _network) = sandbox.check_policy(cwd, scratch, local_servers)?;
         let mut cmd = sandbox.check_command(&policy, &program, args)?;
         cmd.current_dir(cwd).stderr(Stdio::piped());
+        if cancelled() {
+            return Ok(not_run("cancelled"));
+        }
         // The command starts only after the probe reported that every limit applied.
         let (child, stdout, _confined) = cmd.spawn()?.into_parts();
         // Recorded for the run right after it starts, leading its own process group (the
