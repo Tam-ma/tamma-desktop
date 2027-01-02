@@ -18,12 +18,19 @@
 
   const projects = $derived(daemon.state.projects.filter((p) => !p.scratch));
   let projectId = $state<string>(untrack(() => daemon.state.activeProjectId ?? ""));
+  const selectedProjectName = $derived(projects.find((p) => p.id === projectId)?.name ?? "");
   let data = $state<InstallHostsState>({ defaultScope: "project", defaults: [], hosts: [] });
   let scope = $state<InstallHostScope>("project");
   let scopeInitialized = $state(false);
   let newHost = $state("");
+  let allowPrivate = $state(false);
   let busy = $state(false);
   let error = $state<string | null>(null);
+
+  function projectNameFor(id: string | null): string {
+    if (!id) return "";
+    return projects.find((p) => p.id === id)?.name ?? id;
+  }
 
   async function load(pid: string): Promise<void> {
     error = null;
@@ -64,8 +71,10 @@
         host,
         scope: effectiveScope,
         ...(effectiveScope === "project" && projectId ? { project_id: projectId } : {}),
+        ...(allowPrivate ? { allow_private: true } : {}),
       });
       newHost = "";
+      allowPrivate = false;
       await load(projectId);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -95,6 +104,17 @@
     {i18n.t("installHosts.dataWarning")}
   </p>
 
+  {#if projects.length > 0}
+    <label class="mb-3 flex items-center gap-2 text-xs">
+      <span>{i18n.t("installHosts.project")}</span>
+      <select class="field max-w-[16rem] text-xs" bind:value={projectId} disabled={busy} data-testid="install-hosts-project">
+        {#each projects as p (p.id)}
+          <option value={p.id}>{p.name}</option>
+        {/each}
+      </select>
+    </label>
+  {/if}
+
   {#if data.hosts.length === 0}
     <p class="text-xs text-muted">{i18n.t("installHosts.noCustom")}</p>
   {:else}
@@ -102,9 +122,22 @@
       {#each data.hosts as h (h.entryId)}
         <li class="flex items-center justify-between gap-3 py-2" data-testid="install-hosts-row">
           <div class="min-w-0 flex-1">
-            <span class="block truncate font-mono text-xs" dir="ltr">{formatInstallHost(h.host, h.port)}</span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="truncate font-mono text-xs" dir="ltr">{formatInstallHost(h.host, h.port)}</span>
+              {#if h.allowPrivate}
+                <span class="rounded bg-surface-2 px-1.5 py-0.5 text-2xs text-muted" data-testid="install-hosts-private-badge">
+                  {i18n.t("installHosts.allowPrivateBadge")}
+                </span>
+              {/if}
+            </div>
             <span class="text-2xs text-faint">
-              {i18n.t(h.scope === "computer" ? "installHosts.scope.computer" : "installHosts.scope.project")}
+              {#if h.scope === "computer"}
+                {i18n.t("installHosts.scope.computer")}
+              {:else if projectNameFor(h.projectId)}
+                {i18n.t("installHosts.scope.projectNamed", { project: projectNameFor(h.projectId) })}
+              {:else}
+                {i18n.t("installHosts.scope.project")}
+              {/if}
             </span>
           </div>
           <button
@@ -123,43 +156,58 @@
   {/if}
 
   <form
-    class="mt-3 flex flex-wrap items-center gap-2"
+    class="mt-3 flex flex-col gap-2"
     onsubmit={(e) => {
       e.preventDefault();
       void add();
     }}
   >
-    <input
-      {...plainText}
-      class="field min-w-[12rem] flex-1 text-xs"
-      dir="ltr"
-      maxlength="260"
-      placeholder={i18n.t("installHosts.addPlaceholder")}
-      aria-label={i18n.t("installHosts.addLabel")}
-      bind:value={newHost}
-      disabled={busy}
-      data-testid="install-hosts-new"
-    />
-    <select
-      class="field text-xs"
-      aria-label={i18n.t("installHosts.scope.label")}
-      bind:value={scope}
-      disabled={busy}
-      data-testid="install-hosts-scope"
-    >
-      {#if projects.length > 0}
-        <option value="project">{i18n.t("installHosts.scope.project")}</option>
-      {/if}
-      <option value="computer">{i18n.t("installHosts.scope.computer")}</option>
-    </select>
-    <button
-      type="submit"
-      class="btn btn-sm"
-      disabled={!newHost.trim() || busy}
-      data-testid="install-hosts-add"
-    >
-      {i18n.t("installHosts.add")}
-    </button>
+    <div class="flex flex-wrap items-center gap-2">
+      <input
+        {...plainText}
+        class="field min-w-[12rem] flex-1 text-xs"
+        dir="ltr"
+        maxlength="260"
+        placeholder={i18n.t("installHosts.addPlaceholder")}
+        aria-label={i18n.t("installHosts.addLabel")}
+        bind:value={newHost}
+        disabled={busy}
+        data-testid="install-hosts-new"
+      />
+      <select
+        class="field text-xs"
+        aria-label={i18n.t("installHosts.scope.label")}
+        bind:value={scope}
+        disabled={busy}
+        data-testid="install-hosts-scope"
+      >
+        {#if projects.length > 0}
+          <option value="project">
+            {selectedProjectName
+              ? i18n.t("installHosts.scope.projectNamed", { project: selectedProjectName })
+              : i18n.t("installHosts.scope.project")}
+          </option>
+        {/if}
+        <option value="computer">{i18n.t("installHosts.scope.computer")}</option>
+      </select>
+      <button
+        type="submit"
+        class="btn btn-sm"
+        disabled={!newHost.trim() || busy}
+        data-testid="install-hosts-add"
+      >
+        {i18n.t("installHosts.add")}
+      </button>
+    </div>
+    <label class="flex cursor-pointer items-center gap-2 text-2xs text-muted">
+      <input
+        type="checkbox"
+        bind:checked={allowPrivate}
+        disabled={busy}
+        data-testid="install-hosts-allow-private"
+      />
+      <span>{i18n.t("installHosts.allowPrivate")}</span>
+    </label>
   </form>
 
   {#if data.defaults.length > 0}

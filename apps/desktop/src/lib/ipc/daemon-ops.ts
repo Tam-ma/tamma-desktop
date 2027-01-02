@@ -57,7 +57,7 @@ export type DaemonOp =
   // Approved package install sites (TAM-174): defaults + person-added hosts (project or computer).
   // Only the person changes them; tammad refuses agents, the CLI, and paired phones.
   | { op: "governance_install_hosts_list"; project_id?: string }
-  | { op: "governance_install_hosts_add"; host: string; port?: number; scope?: "project" | "computer"; project_id?: string }
+  | { op: "governance_install_hosts_add"; host: string; port?: number; scope?: "project" | "computer"; project_id?: string; allow_private?: boolean }
   | { op: "governance_install_hosts_remove"; entry_id: string }
   // Remembered approval decisions, per project (omit project_id for every project), and
   // removing one so Tamma asks again for that shape. Desktop only.

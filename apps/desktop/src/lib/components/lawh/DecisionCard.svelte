@@ -92,18 +92,25 @@
   const isBlockedHostChecked = (h: BlockedInstallHostEntry): boolean => {
     if (!h.canAllow) return false;
     const key = blockedHostKey(h);
-    return blockedHostSelected[key] ?? true;
+    return blockedHostSelected[key] ?? false;
   };
   const selectedAllowInstallHosts = $derived(
     blockedInstallHosts
       .filter((h) => isBlockedHostChecked(h))
       .map((h) => ({ host: h.host, port: h.port, scope: blockedHostScope })),
   );
+  function blockedAllowLabel(count: number): string {
+    if (count <= 1) return i18n.t("installHosts.blocked.allowRetry");
+    if (count === 2) return i18n.t("installHosts.blocked.allowTwoRetry");
+    if (count <= 10) return i18n.t("installHosts.blocked.allowFewRetry", { count });
+    return i18n.t("installHosts.blocked.allowManyRetry", { count });
+  }
   const BLOCKED_HOST_REASON_KEY: Record<BlockedInstallReason, MessageKey> = {
     host_not_allowed: "installHosts.blocked.reason.hostNotAllowed",
     port_not_allowed: "installHosts.blocked.reason.portNotAllowed",
     plain_http_not_allowed: "installHosts.blocked.reason.plainHttpNotAllowed",
     private_address: "installHosts.blocked.reason.privateAddress",
+    unallowable_address: "installHosts.blocked.reason.unallowableAddress",
     tamma_port: "installHosts.blocked.reason.tammaPort",
   };
   let choosingOtherRepo = $state(false);
@@ -880,28 +887,30 @@
               {#each blockedInstallHosts as entry (blockedHostKey(entry))}
                 {@const key = blockedHostKey(entry)}
                 {@const checked = isBlockedHostChecked(entry)}
-                <li class="flex items-start gap-2 py-2" data-testid="blocked-install-host-row">
-                  <input
-                    type="checkbox"
-                    class="mt-0.5"
-                    checked={checked}
-                    disabled={busy || !entry.canAllow}
-                    data-testid="blocked-install-host-toggle"
-                    onchange={(e) => {
-                      blockedHostSelected = { ...blockedHostSelected, [key]: e.currentTarget.checked };
-                    }}
-                  />
-                  <div class="min-w-0 flex-1">
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <code class="font-mono text-xs text-fg" dir="ltr">{formatInstallHost(entry.host, entry.port)}</code>
-                      {#if entry.requester}
-                        <span class="rounded bg-surface px-1.5 py-0.5 font-mono text-2xs text-muted" dir="ltr">
-                          {i18n.t("installHosts.blocked.requestedBy", { requester: entry.requester })}
-                        </span>
-                      {/if}
-                    </div>
-                    <p class="mt-0.5 text-2xs text-muted">{i18n.t(BLOCKED_HOST_REASON_KEY[entry.reason])}</p>
-                  </div>
+                <li class="py-2" data-testid="blocked-install-host-row">
+                  <label class="flex items-start gap-2 {entry.canAllow ? 'cursor-pointer' : 'cursor-not-allowed opacity-80'}">
+                    <input
+                      type="checkbox"
+                      class="mt-0.5"
+                      checked={checked}
+                      disabled={busy || !entry.canAllow}
+                      data-testid="blocked-install-host-toggle"
+                      onchange={(e) => {
+                        blockedHostSelected = { ...blockedHostSelected, [key]: e.currentTarget.checked };
+                      }}
+                    />
+                    <span class="min-w-0 flex-1">
+                      <span class="flex flex-wrap items-center gap-1.5">
+                        <code class="font-mono text-xs text-fg" dir="ltr">{formatInstallHost(entry.host, entry.port)}</code>
+                        {#if entry.requester}
+                          <span class="rounded bg-surface px-1.5 py-0.5 font-mono text-2xs text-muted" dir="ltr">
+                            {i18n.t("installHosts.blocked.requestedBy", { requester: entry.requester })}
+                          </span>
+                        {/if}
+                      </span>
+                      <span class="mt-0.5 block text-2xs text-muted">{i18n.t(BLOCKED_HOST_REASON_KEY[entry.reason])}</span>
+                    </span>
+                  </label>
                 </li>
               {/each}
             </ul>
@@ -925,7 +934,11 @@
                   disabled={busy}
                   data-testid="blocked-install-host-scope"
                 >
-                  <option value="project">{i18n.t("installHosts.scope.project")}</option>
+                  <option value="project">
+                    {project
+                      ? i18n.t("installHosts.scope.projectNamed", { project })
+                      : i18n.t("installHosts.scope.project")}
+                  </option>
                   <option value="computer">{i18n.t("installHosts.scope.computer")}</option>
                 </select>
               </label>
@@ -943,9 +956,7 @@
                       allowInstallHosts: selectedAllowInstallHosts,
                     })}
                 >
-                  {selectedAllowInstallHosts.length > 1
-                    ? i18n.t("installHosts.blocked.allowMultipleRetry", { count: selectedAllowInstallHosts.length })
-                    : i18n.t("installHosts.blocked.allowRetry")}
+                  {blockedAllowLabel(selectedAllowInstallHosts.length)}
                 </button>
               {/if}
               <button
@@ -964,7 +975,7 @@
                 data-testid="blocked-install-decline"
                 onclick={() => void submitBlockedInstallHosts("reject")}
               >
-                {i18n.t("common.cancel")}
+                {i18n.t("installHosts.blocked.skipInstall")}
               </button>
             </div>
           </div>

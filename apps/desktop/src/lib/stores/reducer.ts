@@ -84,6 +84,8 @@ export type Effect =
   | { type: "menu"; action: MenuAction }
   | { type: "route"; route: DeepLinkRoute; requiresConfirmation: boolean }
   | { type: "notice"; level: "info" | "error"; message: string }
+  /** Quiet notice when a sandboxed package install succeeded but blocked optional site(s). */
+  | { type: "install_hosts.optional_blocked"; count: number }
   /** A committed dial change (drives the mid-run policy toast + announcements). */
   | { type: "policy"; change: PolicyChange }
   /** An engine-state transition for the 3-verbosity screen-reader announcer (D6-6). */

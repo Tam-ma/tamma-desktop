@@ -11,6 +11,7 @@ export interface InstallHostEntry {
   projectId: string | null;
   host: string;
   port: number;
+  allowPrivate: boolean;
   grantedAt: string;
   grantedBy: string;
 }
@@ -46,6 +47,7 @@ export function parseInstallHosts(raw: unknown): InstallHostsState {
             projectId: typeof r["project_id"] === "string" && r["project_id"].length > 0 ? r["project_id"] : null,
             host: r["host"],
             port,
+            allowPrivate: r["allow_private"] === true,
             grantedAt: typeof r["granted_at"] === "string" ? r["granted_at"] : "",
             grantedBy: typeof r["granted_by"] === "string" ? r["granted_by"] : "",
           },

@@ -378,7 +378,13 @@ export class DemoOps {
       case "governance_install_hosts_list":
         return { default_scope: "project", defaults: ["registry.npmjs.org", "pypi.org"], hosts: [] };
       case "governance_install_hosts_add":
-        return { entry_id: "ih-demo-1", scope: op.scope ?? "project", host: op.host, port: op.port ?? 443 };
+        return {
+          entry_id: "ih-demo-1",
+          scope: op.scope ?? "project",
+          host: op.host,
+          port: op.port ?? 443,
+          allow_private: op.allow_private === true,
+        };
       case "governance_install_hosts_remove":
         return { removed: true };
       case "roles_set":

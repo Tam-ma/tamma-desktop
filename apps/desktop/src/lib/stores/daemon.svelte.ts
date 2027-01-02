@@ -1766,6 +1766,7 @@ export class DaemonStore {
               reasonRaw === "port_not_allowed" ||
               reasonRaw === "plain_http_not_allowed" ||
               reasonRaw === "private_address" ||
+              reasonRaw === "unallowable_address" ||
               reasonRaw === "tamma_port"
                 ? reasonRaw
                 : ("host_not_allowed" as const);

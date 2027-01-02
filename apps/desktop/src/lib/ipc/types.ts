@@ -764,6 +764,7 @@ export type BlockedInstallReason =
   | "port_not_allowed"
   | "plain_http_not_allowed"
   | "private_address"
+  | "unallowable_address"
   | "tamma_port";
 
 export interface BlockedInstallHostEntry {

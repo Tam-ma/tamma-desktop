@@ -939,6 +939,8 @@ pub enum DaemonOp {
         scope: Option<String>,
         #[serde(default)]
         project_id: Option<String>,
+        #[serde(default)]
+        allow_private: Option<bool>,
     },
     /// Removes a person-approved package install site. Desktop only.
     GovernanceInstallHostsRemove {
@@ -3930,6 +3932,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             port,
             scope,
             project_id,
+            allow_private,
         } => {
             let host = host.trim();
             if host.is_empty()
@@ -3950,6 +3953,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("host".into(), json!(host));
             put(&mut m, "port", port.map(|p| json!(p)));
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            put(&mut m, "allow_private", allow_private.map(|b| json!(b)));
             "governance.install_hosts.add"
         }
         DaemonOp::GovernanceInstallHostsRemove { entry_id } => {

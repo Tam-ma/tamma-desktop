@@ -243,7 +243,7 @@ cases! {
     GovernanceHostsRevoke "governance_hosts_revoke" => "governance.hosts.revoke", r#"{"project_id":"p1","entry_id":"ah-1"}"#;
     GovernanceHostsClear "governance_hosts_clear" => "governance.hosts.clear", r#"{"project_id":"p1","entry_id":"ci-1"}"#;
     GovernanceInstallHostsList "governance_install_hosts_list" => "governance.install_hosts.list", r#"{"project_id":"p1"}"#;
-    GovernanceInstallHostsAdd "governance_install_hosts_add" => "governance.install_hosts.add", r#"{"host":"npm.corp.internal","port":8443,"scope":"project","project_id":"p1"}"#;
+    GovernanceInstallHostsAdd "governance_install_hosts_add" => "governance.install_hosts.add", r#"{"host":"npm.corp.internal","port":8443,"scope":"project","project_id":"p1","allow_private":true}"#;
     GovernanceInstallHostsRemove "governance_install_hosts_remove" => "governance.install_hosts.remove", r#"{"entry_id":"ih-1"}"#;
     GovernanceMemoryList "governance_memory_list" => "governance.memory.list", r#"{"project_id":"p1"}"#;
     GovernanceMemoryRemove "governance_memory_remove" => "governance.memory.remove", r#"{"entry_id":"am-1"}"#;
