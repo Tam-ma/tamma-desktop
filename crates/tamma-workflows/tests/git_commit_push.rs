@@ -2370,13 +2370,27 @@ fn paths_allows_repo_local_standard_lfs_and_refuses_custom_lfs_commands() {
     dial(&wf, 100);
     std::fs::write(repo.join("asset.bin"), "lfs-binary-payload\n").unwrap();
     let before = head(&repo);
-    let out = start_with(
+    let mut out = start_with(
         &wf,
         &repo,
         "agent-commit",
         false,
         json!({"hook_baseline": base, "paths": ["asset.bin"]}),
     );
+    // `git lfs install --local` also installs `.git/hooks/post-commit`, which rightly asks before
+    // running commit hooks; accept that hook card so the commit finishes.
+    if out["outcome"] == "waiting-approval" {
+        let run = id(&out);
+        let task = local_pending(&wf, &run).pop().unwrap();
+        assert_eq!(
+            task["action_key"], "effect:repo.commit.hooks_changed",
+            "{task}"
+        );
+        common::respond(&wf, &task, "accept", json!({}));
+        out = wf
+            .git_commit_push_status(json!({"workflow_id": run}))
+            .unwrap();
+    }
     assert_eq!(out["outcome"], "committed", "{out}");
     assert_ne!(head(&repo), before);
     let blob = git(&repo, &["cat-file", "blob", "HEAD:asset.bin"]);
