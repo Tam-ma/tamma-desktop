@@ -41,6 +41,15 @@
       : i18n.t("tammaAi.wait.title"),
   );
 
+  /**
+   * The choice that ends the run (`abort`) gets the app's own words, in the person's language,
+   * so it never reads like a Cancel button; every other option shows the label Tamma AI sent.
+   */
+  function optionLabel(option: BrainWait["options"][number]): string {
+    if (option.id === "abort") return i18n.t("devruns.choice.abort");
+    return option.label || option.id;
+  }
+
   async function respond(choice: string): Promise<void> {
     sending = choice;
     error = null;
@@ -99,7 +108,7 @@
         data-testid="brain-wait-option"
         data-choice={option.id}
       >
-        {sending === option.id ? i18n.t("approval.sending") : option.label || option.id}
+        {sending === option.id ? i18n.t("approval.sending") : optionLabel(option)}
       </button>
     {/each}
     {#if onStop}

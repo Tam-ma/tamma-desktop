@@ -15,6 +15,7 @@ import { overviewStatusFingerprint } from "../../lib/overview/model";
 import { statusAnswers } from "../../lib/overview/status-answer.svelte";
 import { approvalRecords } from "../../lib/stores/approval-records.svelte";
 import { daemon } from "../../lib/stores/daemon.svelte";
+import { devruns } from "../../lib/devruns/devruns.svelte";
 import type { ChromePlatform, WindowController } from "../../lib/shell/window-chrome.svelte";
 import { ui, type SettingsSection, type ThemePref } from "../../lib/stores/ui.svelte";
 import { usage } from "../../lib/stores/usage.svelte";
@@ -258,6 +259,11 @@ function applyScene(): void {
   else if (scene === "approval-records") approvalRecordsScene();
   else if (scene === "chat-queue") chatQueueScene();
   else if (scene === "chat-queue-paused") chatQueuePausedScene();
+  else if (scene === "devrun-abort") {
+    // A coding run's card that offers the choice that ends the run, under the card's Cancel.
+    transport.waitOnRedEdit();
+    void devruns.refresh();
+  }
 }
 
 // Let the fixture stream land before switching scene, then signal readiness.

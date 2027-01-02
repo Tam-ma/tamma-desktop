@@ -214,6 +214,14 @@ it("removes a cancelled development run from resume but keeps its final status",
   expect(await call({ op: "devruns_get", run_id: first! })).toMatchObject({ status: "cancelled" });
 });
 
+it("puts the demo coding run on a red-edit wait that offers to stop the run", async () => {
+  const transport = new DemoTransport({ now: () => 1000, autoplay: false });
+  transport.waitOnRedEdit();
+  const coding = obj(await transport.request("daemon_call", { op: { op: "devruns_get", run_id: "cod-demo-1" } }));
+  expect(coding).toMatchObject({ status: "active", waiting_for_you: true, wait: { reason_code: "red_tests_edited" } });
+  expect(arr(obj(coding["wait"])["options"]).map((o) => s(obj(o)["id"]))).toEqual(["restore_red_tests", "approve_red_edit", "abort"]);
+});
+
 it("keeps completed Brain runs visible and refuses responses without a pending question", async () => {
   const call = session();
   await call({ op: "brain_configure", tamma_ai_enabled: true });

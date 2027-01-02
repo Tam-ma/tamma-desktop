@@ -153,7 +153,7 @@ pub fn options(t: &MissingTool) -> Vec<WaitChoice> {
             super::debug::CHOICE_MORE_INFO,
             "Use an alternative (say which)",
         ),
-        WaitChoice::new(super::debug::CHOICE_ABORT, "Stop"),
+        WaitChoice::new(super::debug::CHOICE_ABORT, super::coding::ABORT_LABEL),
     ]
 }
 

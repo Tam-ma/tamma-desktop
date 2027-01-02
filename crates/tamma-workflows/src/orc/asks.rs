@@ -511,6 +511,7 @@ pub(crate) fn resume_after_stop(
 
 /// Formats a wait's main-chat note so the person sees the question text, structured questions,
 /// suggested options, and available choices right away (not only a generic headline).
+/// `abort` always shows as [`crate::devruns::coding::ABORT_LABEL`].
 /// `include_question_body` can be set `false` for waits whose `wait.question` holds raw shell
 /// output or diff text that stays on the card rather than in `ORC.MESSAGE.APPENDED`.
 pub(crate) fn format_wait_chat_note(
@@ -551,7 +552,13 @@ pub(crate) fn format_wait_chat_note(
             .options
             .iter()
             .map(|o| {
-                let label = o.label.trim();
+                // The choice that ends the run reads the same on every wait, whatever label a
+                // server sent, so the chat never calls it "Cancel" while the card says "Stop".
+                let label = if o.id == crate::devruns::coding::CHOICE_ABORT {
+                    crate::devruns::coding::ABORT_LABEL
+                } else {
+                    o.label.trim()
+                };
                 if label.is_empty() || label.eq_ignore_ascii_case(&o.id) {
                     o.id.clone()
                 } else {
@@ -2339,6 +2346,44 @@ mod first_reply_tests {
 mod resume_tests {
     use super::*;
     use crate::orc::queue::Written;
+
+    /// A server-labelled wait's chat note calls `abort` what the card calls it, and keeps every
+    /// other label as sent.
+    #[test]
+    fn the_chat_note_says_stop_this_run_for_abort_whatever_the_server_labelled_it() {
+        for server_label in [
+            "Cancel the run",
+            "Cancel request",
+            "Abort run",
+            "Stop triage",
+            "",
+        ] {
+            let wait = crate::requirements::ReqWait {
+                wait_id: "w1".into(),
+                stage_id: "review".into(),
+                kind: "escalation".into(),
+                reason_code: Some("stuck".into()),
+                question: "The review is stuck.".into(),
+                options: vec![
+                    crate::requirements::WaitChoice::new("known_issue", "Done with a known issue"),
+                    crate::requirements::WaitChoice::new("deny", "Stop"),
+                    crate::requirements::WaitChoice::new("abort", server_label),
+                ],
+                questions: vec![],
+                action_key: None,
+                assumed: false,
+                assumption_reason: None,
+                expires_at_ms: None,
+            };
+            let note = format_wait_chat_note("Waiting on you.", &wait, true);
+            assert!(
+                note.ends_with(
+                    "\nChoices: Done with a known issue (known_issue), Stop (deny), Stop this run (abort)"
+                ),
+                "{server_label:?}: {note}"
+            );
+        }
+    }
 
     /// #980 fifth review: the floor refuses exactly what `done_gates::release` would consume.
     #[test]
