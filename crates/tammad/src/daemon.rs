@@ -1690,8 +1690,6 @@ async fn open_workflows(
             // Background drives for non-waiting starts, responses and scheduled dispatches.
             let handle = tokio::runtime::Handle::current();
             let weak = Arc::downgrade(&wf);
-            let bg_handle = handle.clone();
-            let bg_weak = weak.clone();
             wf.set_kicker(Arc::new(move |workflow_id: String| {
                 let weak = weak.clone();
                 handle.spawn_blocking(move || {
@@ -1699,20 +1697,6 @@ async fn open_workflows(
                         if let Err(e) = wf.drive(&workflow_id) {
                             tracing::warn!(workflow_id, error = %e, "background workflow drive failed");
                         }
-                    }
-                });
-            }));
-            wf.set_background_driver(Arc::new(move |workflow_id: String, done| {
-                let weak = bg_weak.clone();
-                bg_handle.spawn_blocking(move || {
-                    if let Some(wf) = weak.upgrade() {
-                        if let Err(e) = wf.drive(&workflow_id) {
-                            tracing::warn!(workflow_id, error = %e, "background workflow drive failed");
-                        }
-                        done.store(true, std::sync::atomic::Ordering::Release);
-                        wf.notify_drive_done();
-                    } else {
-                        done.store(true, std::sync::atomic::Ordering::Release);
                     }
                 });
             }));

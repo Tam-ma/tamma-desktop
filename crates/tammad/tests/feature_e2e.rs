@@ -219,7 +219,7 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
     // The person works on another branch, so landing on `main` moves only its ref.
     git(&repo, &["checkout", "-q", "-b", "side"]);
     let daemon = tammad::start(home.config_with_sandbox()).await.unwrap();
-    let _unconfined_approver = common::approve_unconfined_checks_when_no_sandbox(&daemon).await;
+    let unconfined_approver = common::approve_unconfined_checks_when_no_sandbox(&daemon).await;
     let mut c = client(&daemon).await;
     fake_provider::register_pair(
         &mut c,
@@ -339,6 +339,7 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
         .status()
         .unwrap()
         .success());
+    unconfined_approver.assert_matches_sandbox_state("feature_e2e");
     daemon.shutdown().await;
 }
 

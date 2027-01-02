@@ -1407,7 +1407,7 @@ async fn implementation_report(scenario: &str) {
     // The person works on another branch, so landing on `main` moves only its ref.
     git(&repo, &["checkout", "-q", "-b", "side"]);
     let daemon = tammad::start(home.config_with_sandbox()).await.unwrap();
-    let _unconfined_approver = common::approve_unconfined_checks_when_no_sandbox(&daemon).await;
+    let unconfined_approver = common::approve_unconfined_checks_when_no_sandbox(&daemon).await;
     let mut c = client(&daemon).await;
     fake_provider::register(&mut c,home.dir.path(),json!([
         {"match":"Write a failing regression test","files":{"regression.test.js":"require('assert').equal(require('./sum')(3,4),7);"}},
@@ -1531,6 +1531,7 @@ async fn implementation_report(scenario: &str) {
         .status()
         .unwrap()
         .success());
+    unconfined_approver.assert_matches_sandbox_state(scenario);
     daemon.shutdown().await;
 }
 
@@ -1621,7 +1622,7 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
     );
 
     let daemon = tammad::start(home.config_with_sandbox()).await.unwrap();
-    let _unconfined_approver = common::approve_unconfined_checks_when_no_sandbox(&daemon).await;
+    let unconfined_approver = common::approve_unconfined_checks_when_no_sandbox(&daemon).await;
     let mut c = client(&daemon).await;
 
     // Deliberately put a decoy default model first so any unconfigured role would pick it
@@ -1825,6 +1826,7 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
         vec!["model-review", "model-review"]
     );
 
+    unconfined_approver.assert_matches_sandbox_state("role_model_routing");
     daemon.shutdown().await;
 }
 

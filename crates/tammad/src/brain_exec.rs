@@ -1162,18 +1162,28 @@ Return a JSON object with:
                     .map(|wf| wf.workflow_id.clone())
                     .unwrap_or_else(|| ctx.run_id.to_string());
                 let step_seq_for_floor = d.step_seq;
-                let prove_on_base = |new_test_files: &[String]| -> Result<bool, String> {
+                let prove_on_base = |new_test_files: &[String]| -> Result<
+                    bool,
+                    tamma_workflows::devruns::worktree_floors::BaseProofError,
+                > {
+                    use tamma_workflows::devruns::worktree_floors::BaseProofError;
+                    if self.shutdown.is_cancelled() {
+                        return Err(BaseProofError::Stopping);
+                    }
+                    if ctx.cancel.is_cancelled() {
+                        return Err(BaseProofError::Cancelled);
+                    }
                     let Some(wf_svc) = prove_workflows.as_ref() else {
-                        return Err(
+                        return Err(BaseProofError::Unavailable(
                         "cannot prove newly added tests fail on base: workflow service unavailable"
                             .into(),
-                    );
+                    ));
                     };
                     let Some(cmd) = test_cmd.as_ref() else {
-                        return Err(
+                        return Err(BaseProofError::Unavailable(
                         "cannot prove newly added tests fail on base: no configured test command"
                             .into(),
-                    );
+                    ));
                     };
                     wf_svc.prove_new_tests_fail_on_base(
                         r,
@@ -1242,6 +1252,16 @@ Return a JSON object with:
                         local_detail: Some(detail),
                         ..Default::default()
                     })
+                }
+                tamma_workflows::devruns::worktree_floors::FloorOutcome::Interrupted {
+                    stopping,
+                } => {
+                    delivery.invalidate_verification();
+                    if stopping {
+                        Some(CallOutcome::failed(tamma_brain_client::STOPPING))
+                    } else {
+                        Some(CallOutcome::failed("worktree_floors.cancelled"))
+                    }
                 }
                 tamma_workflows::devruns::worktree_floors::FloorOutcome::Unavailable { reason } => {
                     delivery.invalidate_verification();
@@ -1841,7 +1861,10 @@ Return a JSON object with:
                 }
                 return CallOutcome::blocked("verify_gate.unknown_check");
             };
-            if !confirmed.contains(&argv) || ctx.cancel.is_cancelled() {
+            if ctx.cancel.is_cancelled() {
+                return CallOutcome::failed("verify_gate.cancelled");
+            }
+            if !confirmed.contains(&argv) {
                 return CallOutcome::blocked("governance.denied");
             }
             // Gated as what it runs: a confirmed check unchanged since the run's base commit is

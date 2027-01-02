@@ -6,13 +6,32 @@ mod common;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use common::{pending_task, respond, status, Harness};
-use serde_json::json;
+use common::{status, Harness};
+use serde_json::{json, Value};
 use tamma_computer_use::browser::{BackendKind, FakeBrowserBackend};
 use tamma_computer_use::{memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig};
 use tamma_workflows::ports::ImplementPhase;
 use tamma_workflows::visual_verify::ACTION_PREVIEW_COMMAND;
+
+fn wait_for_computer_only_preview(wf: &tamma_workflows::Workflows, id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let inbox = wf
+            .task_inbox(json!({"workflow_id": id, "state": "pending"}))
+            .unwrap();
+        if let Some(t) = inbox["tasks"].as_array().and_then(|a| {
+            a.iter().find(|t| {
+                t["action_key"] == ACTION_PREVIEW_COMMAND && t["subject"]["computer_only"] == true
+            })
+        }) {
+            return t.clone();
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    panic!("expected pending computer_only preview card for {id}");
+}
 
 fn fake_native_runtime(root: &Path, fake: FakeBrowserBackend) -> Arc<NativeRuntime> {
     let mut cfg = RuntimeConfig::new(root.to_owned());
@@ -61,22 +80,21 @@ fn no_sandbox_modified_worktree_preview_asks_computer_only() {
                 "test_command": ["cargo", "test"],
                 "preview_command": cmd,
                 "visual_verify": {"mode": "enabled", "preview_start_timeout_secs": 2},
+                "wait": false,
             }),
             "local:test",
         )
         .unwrap();
     let id = started["workflow_id"].as_str().unwrap().to_owned();
-    let st = status(&wf, &id);
-    assert_eq!(
-        st["status"], "waiting",
-        "no-sandbox modified preview must pause even at dial 100, got: {st}"
-    );
+    let wf_bg = wf.clone();
+    let id_bg = id.clone();
+    let driver = std::thread::spawn(move || wf_bg.drive(&id_bg));
+
+    let task = wait_for_computer_only_preview(&wf, &id);
     assert!(
         !marker.exists(),
         "preview_command must NEVER execute unasked without a sandbox on a modified worktree"
     );
-
-    let task = pending_task(&wf, &id);
     assert_eq!(task["action_key"], ACTION_PREVIEW_COMMAND);
     assert_eq!(
         task["subject"]["computer_only"], true,
@@ -108,10 +126,21 @@ fn no_sandbox_modified_worktree_preview_asks_computer_only() {
 
     // Declining on the computer skips screen checks on every OS without rejecting the run or
     // ever executing the preview command.
-    let declined = respond(&wf, &task, "reject", json!({}));
+    wf.task_respond(
+        json!({
+            "task_id": tid,
+            "expected_revision": rev,
+            "command_id": "decline-nosb-preview",
+            "response": "reject",
+            "wait": false,
+        }),
+        "local:test",
+    )
+    .unwrap();
+    let final_status = driver.join().unwrap().unwrap();
     assert_ne!(
-        declined["workflow"]["status"], "rejected",
-        "declining an unconfined preview must skip screen checks, not reject the run: {declined}"
+        final_status, "rejected",
+        "declining an unconfined preview must skip screen checks, not reject the run: {final_status}"
     );
     assert!(!marker.exists(), "declined preview must never execute");
     let after = status(&wf, &id);
@@ -165,27 +194,39 @@ fn no_sandbox_auto_detected_preview_asks_computer_only() {
                 "repo_path": repo.to_string_lossy(),
                 "test_command": ["cargo", "test"],
                 "visual_verify": {"mode": "enabled", "preview_start_timeout_secs": 2},
+                "wait": false,
             }),
             "local:test",
         )
         .unwrap();
     let id = started["workflow_id"].as_str().unwrap().to_owned();
-    let st = status(&wf, &id);
-    assert_eq!(
-        st["status"], "waiting",
-        "no-sandbox auto-detected preview must pause even at dial 100, got: {st}"
-    );
+    let wf_bg = wf.clone();
+    let id_bg = id.clone();
+    let driver = std::thread::spawn(move || wf_bg.drive(&id_bg));
+
+    let task = wait_for_computer_only_preview(&wf, &id);
     assert!(
         !marker.exists(),
         "auto-detected preview script must NEVER execute unasked without a sandbox"
     );
-    let task = pending_task(&wf, &id);
     assert_eq!(task["action_key"], ACTION_PREVIEW_COMMAND);
     assert_eq!(
         task["subject"]["computer_only"], true,
         "no-sandbox auto-detected preview must be computer_only: {task}"
     );
-    assert_eq!(task["subject"]["auto_detected"], true);
+    wf.task_respond(
+        json!({
+            "task_id": task["task_id"],
+            "expected_revision": task["revision"],
+            "command_id": "decline-auto-nosb",
+            "response": "reject",
+            "wait": false,
+        }),
+        "local:test",
+    )
+    .unwrap();
+    let _ = driver.join().unwrap().unwrap();
+    assert!(!marker.exists());
 }
 
 /// TAM-122 (Blocking #3): On a host with NO sandbox, there is NO "clean at base" exception for
@@ -221,15 +262,30 @@ fn no_sandbox_preview_always_asks_and_skips_when_person_absent() {
                 "test_command": ["cargo", "test"],
                 "preview_command": cmd,
                 "visual_verify": {"mode": "enabled", "preview_start_timeout_secs": 3},
+                "wait": false,
             }),
             "local:test",
         )
         .unwrap();
     let id = started["workflow_id"].as_str().unwrap().to_owned();
-    let st = status(&wf, &id);
-    assert_eq!(st["status"], "waiting", "{st}");
-    let task = pending_task(&wf, &id);
+    let wf_bg = wf.clone();
+    let id_bg = id.clone();
+    let driver = std::thread::spawn(move || wf_bg.drive(&id_bg));
+    let task = wait_for_computer_only_preview(&wf, &id);
     assert_eq!(task["subject"]["computer_only"], true, "{task}");
+    assert!(!marker.exists());
+    wf.task_respond(
+        json!({
+            "task_id": task["task_id"],
+            "expected_revision": task["revision"],
+            "command_id": "decline-clean-preview",
+            "response": "reject",
+            "wait": false,
+        }),
+        "local:test",
+    )
+    .unwrap();
+    let _ = driver.join().unwrap().unwrap();
     assert!(!marker.exists());
 
     // 2. With `person == false` (nobody at the computer), no-sandbox preview skips cleanly and

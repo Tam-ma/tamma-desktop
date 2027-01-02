@@ -671,11 +671,11 @@ fn unconfined_check_last_moment_approval_before_shutdown_is_honored() {
     );
 }
 
-/// Desktop approval hang regression: calling `task.respond` with default `wait` (omitted, as
-/// Desktop sends it) must return promptly when the resumed drive opens a second approval card
-/// inline (for example, test check followed by lint check).
+/// Desktop approval hang regression: answering a card with `wait: false` (the default sent by
+/// Desktop's `task_respond` op) must return immediately while the background kicker drives into
+/// the next inline approval card (for example, test check followed by lint check).
 #[test]
-fn task_respond_without_wait_false_returns_while_second_card_is_open() {
+fn task_respond_with_wait_false_returns_while_second_card_is_open() {
     use std::path::Path;
     use std::time::Duration;
     use tamma_workflows::ports::{CommandOutcome, CommandRunner, ImplementPhase};
@@ -710,20 +710,16 @@ fn task_respond_without_wait_false_returns_while_second_card_is_open() {
         .on(ImplementPhase::Green, &[("src/lib.rs", "// green\n")]);
     let wf = Arc::new(h.open());
     let weak = Arc::downgrade(&wf);
-    wf.set_background_driver(Arc::new(move |workflow_id, done| {
+    wf.set_kicker(Arc::new(move |workflow_id| {
         let weak = weak.clone();
         std::thread::spawn(move || {
             if let Some(wf) = weak.upgrade() {
                 let _ = wf.drive(&workflow_id);
-                done.store(true, Ordering::Release);
-                wf.notify_drive_done();
-            } else {
-                done.store(true, Ordering::Release);
             }
         });
     }));
-    // Dial 44: plan pauses for approval, then approving plan (WITHOUT `wait: false`) drives
-    // into `implement` where the first unconfined check card opens inline.
+    // Dial 44: plan pauses for approval, then approving plan with `wait: false` kicks the
+    // background drive into `implement`, where the first unconfined check card opens inline.
     wf.governance_dial_set(json!({"value": 44, "surface": "settings"}), "local:test")
         .unwrap();
 
@@ -746,25 +742,24 @@ fn task_respond_without_wait_false_returns_while_second_card_is_open() {
     let plan_task = common::pending_task(&wf, &wid);
     assert_eq!(plan_task["action_key"], "document-type:plan");
 
-    // 1. Approve plan WITHOUT `wait: false`: must return promptly while the Red check card is open!
+    // 1. Approve plan with `wait: false`: must return immediately while the Red check card opens.
     let t0 = std::time::Instant::now();
     wf.task_respond(
         json!({
             "task_id": plan_task["task_id"],
             "expected_revision": plan_task["revision"],
-            "command_id": "accept-plan-default-wait",
+            "command_id": "accept-plan-wait-false",
             "response": "accept",
+            "wait": false,
         }),
         "local:test",
     )
     .unwrap();
     assert!(
-        t0.elapsed() < Duration::from_secs(10),
-        "approving plan must not hang when unconfined check card opens inline"
+        t0.elapsed() < Duration::from_secs(5),
+        "approving plan with wait=false must return immediately"
     );
 
-    // Wait for the Red check card to appear, then approve it WITHOUT `wait: false`: must return
-    // immediately while the active drive moves on and opens the Green check card!
     let wait_card = |wf: &Arc<tamma_workflows::Workflows>, wid: &str, prev: &str| {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
@@ -789,15 +784,16 @@ fn task_respond_without_wait_false_returns_while_second_card_is_open() {
         json!({
             "task_id": red_card["task_id"],
             "expected_revision": red_card["revision"],
-            "command_id": "accept-red-default-wait",
+            "command_id": "accept-red-wait-false",
             "response": "accept",
+            "wait": false,
         }),
         "local:test",
     )
     .unwrap();
     assert!(
         t1.elapsed() < Duration::from_secs(5),
-        "approving check card #1 must return promptly while check card #2 opens"
+        "approving check card #1 with wait=false must return promptly while check card #2 opens"
     );
     let green_card = wait_card(&wf, &wid, red_card["task_id"].as_str().unwrap());
     assert_eq!(green_card["subject"]["computer_only"], true, "{green_card}");
@@ -805,4 +801,327 @@ fn task_respond_without_wait_false_returns_while_second_card_is_open() {
     // Clean up by cancelling so the background drive exits cleanly.
     wf.workflow_cancel(json!({"workflow_id": wid}), "local:test")
         .unwrap();
+}
+
+/// Re-check #2 regression: a coding/debug child devrun asks through its parent workflow, which
+/// sits in `status = 'waiting'` while the child is `status = 'active'` in `dev_runs`. Using a
+/// real background start, the child's unconfined check must open a computer-only card and honor
+/// approval instead of returning `NotAsked`.
+#[test]
+fn waiting_parent_with_active_coding_child_asks_and_honors_approval() {
+    use std::time::Duration;
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = Arc::new(h.open());
+    let weak = Arc::downgrade(&wf);
+    wf.set_kicker(Arc::new(move |workflow_id| {
+        let weak = weak.clone();
+        std::thread::spawn(move || {
+            if let Some(wf) = weak.upgrade() {
+                let _ = wf.drive(&workflow_id);
+            }
+        });
+    }));
+    // Dial 44: workflow pauses on plan so the parent sits in `waiting` (just as when waiting on
+    // a coding child devrun).
+    wf.governance_dial_set(json!({"value": 44, "surface": "settings"}), "local:test")
+        .unwrap();
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "WAIT-PARENT-CHILD-1",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "visual_verify": "disabled",
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wid = started["workflow_id"].as_str().unwrap().to_owned();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if wf.workflow_status(json!({"workflow_id": wid})).unwrap()["status"] == "waiting" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let parent = wf.workflow_row(&wid).unwrap();
+    assert_eq!(parent.status, "waiting");
+
+    // Without an active child devrun, a waiting parent must NOT ask (returns NotAsked).
+    let msg = "This check is not locked to the project copy on this computer. Command: cargo test";
+    let without_child = wf
+        .authorize_cloud_action_computer_only_answer(
+            Some(&parent),
+            "shell.run.local",
+            "Run this project check without the sandbox lock?",
+            CardSummary {
+                shared: msg,
+                local: msg,
+                command_shared: Some("cargo test"),
+                command_shared_truncated: 0,
+                command_local: Some("cargo test"),
+                command_local_truncated: 0,
+            },
+            || false,
+        )
+        .unwrap();
+    assert_eq!(
+        without_child,
+        tamma_workflows::engine::CloudAnswer::NotAsked,
+        "a waiting parent with no active child devrun must return NotAsked"
+    );
+
+    // Insert an active coding child linked to `parent` via `work_workflow_id`.
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO dev_runs (run_id, kind, workflow_id, engine, work_workflow_id, project_id, thread_id, wire_thread_id, origin, status, phase, stage, step_seq, waiting_for, started_at_ms, updated_at_ms)
+         VALUES ('dev-child-1', 'coding', 'dev-child-1', 'local', ?1, 'proj', 'thread-1', 'thread-1', 'workflow', 'active', 'step', 'verify', 1, 'none', 1, 1)",
+        rusqlite::params![wid],
+    )
+    .unwrap();
+    drop(db);
+
+    // Now the child asks through the waiting parent: must open a computer_only card and return Allowed!
+    let wf_bg = wf.clone();
+    let wid_bg = wid.clone();
+    let approver = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let inbox = wf_bg
+                .task_inbox(json!({"workflow_id": wid_bg, "state": "pending"}))
+                .unwrap();
+            if let Some(t) = inbox["tasks"]
+                .as_array()
+                .and_then(|a| a.iter().find(|t| t["subject"]["computer_only"] == true))
+            {
+                wf_bg
+                    .task_respond(
+                        json!({
+                            "task_id": t["task_id"],
+                            "expected_revision": t["revision"],
+                            "command_id": "approve-child-check",
+                            "response": "accept",
+                            "wait": false,
+                        }),
+                        "local:test",
+                    )
+                    .unwrap();
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        false
+    });
+
+    let with_child = wf
+        .authorize_cloud_action_computer_only_answer(
+            Some(&parent),
+            "shell.run.local",
+            "Run this project check without the sandbox lock?",
+            CardSummary {
+                shared: msg,
+                local: msg,
+                command_shared: Some("cargo test"),
+                command_shared_truncated: 0,
+                command_local: Some("cargo test"),
+                command_local_truncated: 0,
+            },
+            || false,
+        )
+        .unwrap();
+    assert!(
+        approver.join().unwrap(),
+        "coding child asking through waiting parent must open a computer_only card"
+    );
+    assert_eq!(
+        with_child,
+        tamma_workflows::engine::CloudAnswer::Allowed,
+        "approved child check must return Allowed"
+    );
+}
+
+/// Re-check #3 regression: when the daemon shuts down while a wait-in-place computer-only card
+/// is pending, restart recovery (`recover()`) must retire the stale pending card so it cannot
+/// block completion, and the resumed run asks fresh and finishes cleanly.
+#[test]
+fn restart_recovery_retires_interrupted_computer_only_card_and_reasks_cleanly() {
+    use std::path::Path;
+    use std::time::Duration;
+    use tamma_workflows::ports::{CommandOutcome, CommandRunner, ImplementPhase};
+
+    #[derive(Debug)]
+    struct FailOnceThenPass(std::sync::atomic::AtomicUsize);
+    impl CommandRunner for FailOnceThenPass {
+        fn run(&self, _cwd: &Path, _argv: &[String], _timeout: Duration) -> CommandOutcome {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            CommandOutcome {
+                exit_code: Some(if n == 0 { 1 } else { 0 }),
+                timed_out: false,
+                output_tail: if n == 0 {
+                    "test result: FAILED. 0 passed; 1 failed".into()
+                } else {
+                    "test result: ok. 1 passed; 0 failed".into()
+                },
+                full_output: None,
+                report: None,
+            }
+        }
+    }
+
+    let (mut h, repo) = Harness::new().with_git();
+    h.test_runner = Some(Arc::new(FailOnceThenPass(
+        std::sync::atomic::AtomicUsize::new(0),
+    )));
+    h.implementer
+        .on(ImplementPhase::Red, &[("src/lib.rs", "// red\n")]);
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "// green\n")]);
+    let wf1 = Arc::new(h.open());
+    wf1.set_load_gate(Arc::new(tamma_workflows::machine::OsLoad::default()));
+    wf1.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+        .unwrap();
+
+    let started = wf1
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "RESTART-RETIRE-1",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "visual_verify": "disabled",
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wid = started["workflow_id"].as_str().unwrap().to_owned();
+
+    // Stop daemon #1 as soon as the first computer-only check card opens.
+    let wf1_bg = wf1.clone();
+    let wid_bg = wid.clone();
+    let stopper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Ok(inbox) = wf1_bg.task_inbox(json!({"workflow_id": wid_bg, "state": "pending"}))
+            {
+                if let Some(t) = inbox["tasks"]
+                    .as_array()
+                    .and_then(|a| a.iter().find(|t| t["subject"]["computer_only"] == true))
+                {
+                    let tid = t["task_id"].as_str().unwrap().to_owned();
+                    wf1_bg.close_load_gate();
+                    return Some(tid);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    });
+    let err = wf1.drive(&wid).expect_err("shutdown must stop drive");
+    assert_eq!(
+        err.stable_code(),
+        Some(tamma_workflows::ports::DAEMON_STOPPING)
+    );
+    let stale_task_id = stopper
+        .join()
+        .unwrap()
+        .expect("computer_only card must open before shutdown");
+    drop(wf1);
+
+    // Reopen on the same DB directory (simulating daemon restart) and call `recover()`.
+    let wf2 = Arc::new(h.open());
+    let weak = Arc::downgrade(&wf2);
+    wf2.set_kicker(Arc::new(move |workflow_id| {
+        let weak = weak.clone();
+        std::thread::spawn(move || {
+            if let Some(wf) = weak.upgrade() {
+                let _ = wf.drive(&workflow_id);
+            }
+        });
+    }));
+
+    // Approve every fresh computer-only card opened after restart; record IDs seen.
+    let wf2_bg = wf2.clone();
+    let wid_bg2 = wid.clone();
+    let stop_approver = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop_approver.clone();
+    let approver = std::thread::spawn(move || {
+        let mut fresh_ids = Vec::new();
+        while !stop_bg.load(Ordering::Acquire) {
+            if let Ok(inbox) =
+                wf2_bg.task_inbox(json!({"workflow_id": wid_bg2, "state": "pending"}))
+            {
+                if let Some(tasks) = inbox["tasks"].as_array() {
+                    for t in tasks {
+                        if t["subject"]["computer_only"] == true {
+                            let tid = t["task_id"].as_str().unwrap().to_owned();
+                            if !fresh_ids.contains(&tid) {
+                                fresh_ids.push(tid.clone());
+                                let _ = wf2_bg.task_respond(
+                                    json!({
+                                        "task_id": tid,
+                                        "expected_revision": t["revision"],
+                                        "command_id": format!("post-restart-{tid}"),
+                                        "response": "accept",
+                                        "wait": false,
+                                    }),
+                                    "local:test",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        fresh_ids
+    });
+
+    wf2.recover().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        let st = wf2.workflow_status(json!({"workflow_id": wid})).unwrap();
+        if st["status"] != "running" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    stop_approver.store(true, Ordering::Release);
+    let fresh_ids = approver.join().unwrap();
+
+    // The stale pre-restart card must be retired (cancelled), never reused, and zero pending
+    // tasks may remain.
+    assert!(
+        !fresh_ids.contains(&stale_task_id),
+        "stale pre-restart card {stale_task_id} must be retired on recover(), not answered after restart: {fresh_ids:?}"
+    );
+    assert!(
+        !fresh_ids.is_empty(),
+        "resumed run must ask fresh computer_only card(s) after restart"
+    );
+    let all = wf2
+        .task_inbox(json!({"workflow_id": wid, "state": "all", "limit": 50}))
+        .unwrap();
+    let stale_row = all["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task_id"].as_str() == Some(stale_task_id.as_str()))
+        .expect("stale card must still exist in history");
+    assert_eq!(
+        stale_row["state"], "cancelled",
+        "stale pre-restart card must be retired to cancelled: {stale_row}"
+    );
+    let pending = wf2
+        .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+        .unwrap();
+    assert!(
+        pending["tasks"].as_array().unwrap().is_empty(),
+        "no leftover pending cards may remain after restart recovery: {pending}"
+    );
 }

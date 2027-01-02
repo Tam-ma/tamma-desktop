@@ -343,8 +343,12 @@ const w = fs.watch(dir, { recursive: true }, (_ev, name) => {
   }
 });
 const srv = http.createServer((_req, res) => {
-  res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ latest, watchEvents }));
+  const body = JSON.stringify({ latest, watchEvents });
+  res.writeHead(200, {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(body),
+  });
+  res.end(body);
 });
 srv.listen(Number(process.env.PORT), "127.0.0.1");
 process.on("SIGTERM", () => { w.close(); srv.close(); process.exit(0); });
@@ -473,11 +477,15 @@ import http.server, os, socketserver
 port = int(os.environ["PORT"])
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        body = b"<html><title>confined-preview-ok</title><body>ok</body></html>"
         self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(b"<html><body>ok</body></html>")
+        self.wfile.write(body)
     def log_message(self, *args): pass
 with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
+    print(f"http://127.0.0.1:{port}/confined-proof", flush=True)
     httpd.serve_forever()
 "#;
         let started = wf
@@ -495,6 +503,18 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
             )
             .unwrap();
         let wid = started["workflow_id"].as_str().unwrap().to_owned();
+        let after = wf.workflow_status(json!({"workflow_id": wid})).unwrap();
+        let vv = &after["outputs"]["visual_verify"];
+        assert_eq!(
+            vv["skipped"], false,
+            "working macOS sandbox preview must actually run, not skip: {vv}"
+        );
+        assert!(
+            vv["url"]
+                .as_str()
+                .is_some_and(|u| u.ends_with("/confined-proof")),
+            "visual_verify must visit the confined preview server URL: {vv}"
+        );
         let all_tasks = wf
             .task_inbox(json!({"workflow_id": wid, "state": "all", "limit": 100}))
             .unwrap();
@@ -504,7 +524,9 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
                 "working macOS sandbox must never open a computer_only preview card: {t}"
             );
         }
-        println!("preview_sandbox_macos: working sandbox preview never asks at dial 75: ok");
+        println!(
+            "preview_sandbox_macos: working sandbox preview ran and never asked at dial 75: ok"
+        );
     }
 
     fn test_broken_sandbox_never_falls_back_silently() {
@@ -625,6 +647,25 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
         wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
             .unwrap();
 
+        let wait_fallback_card = |wf: &tamma_workflows::Workflows, wid: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                let inbox = wf
+                    .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+                    .unwrap();
+                if let Some(t) = inbox["tasks"].as_array().and_then(|a| {
+                    a.iter().find(|t| {
+                        t["action_key"] == ACTION_PREVIEW_COMMAND
+                            && t["subject"]["computer_only"] == true
+                    })
+                }) {
+                    return t.clone();
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            panic!("expected pending computer_only preview fallback card for {wid}");
+        };
+
         let wf_marker = root.join("wf-broken-sandbox-marker.txt");
         let started = wf
             .workflow_start(
@@ -636,25 +677,21 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
                     "test_command": ["cargo", "test"],
                     "preview_command": ["/bin/sh", "-c", format!("touch '{}'", wf_marker.display())],
                     "visual_verify": {"mode": "enabled", "preview_start_timeout_secs": 3},
+                    "wait": false,
                 }),
                 "local:test",
             )
             .unwrap();
         let wid = started["workflow_id"].as_str().unwrap().to_owned();
-        let st = wf.workflow_status(json!({"workflow_id": wid})).unwrap();
-        assert_eq!(
-            st["status"], "waiting",
-            "broken preview sandbox must pause for computer-only fallback, got: {st}"
-        );
+        let wf_bg1 = wf.clone();
+        let wid_bg1 = wid.clone();
+        let driver1 = std::thread::spawn(move || wf_bg1.drive(&wid_bg1));
+
+        let task = wait_fallback_card(&wf, &wid);
         assert!(
             !wf_marker.exists(),
             "broken preview sandbox must NEVER execute command unprotected"
         );
-
-        let inbox = wf
-            .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
-            .unwrap();
-        let task = inbox["tasks"].as_array().unwrap().first().unwrap();
         assert_eq!(task["action_key"], ACTION_PREVIEW_COMMAND);
         assert_eq!(
             task["subject"]["computer_only"], true,
@@ -689,11 +726,12 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
                 "expected_revision": rev,
                 "command_id": "decline-fallback",
                 "response": "reject",
-                "wait": true,
+                "wait": false,
             }),
             "local:test",
         )
         .unwrap();
+        let _ = driver1.join().unwrap().unwrap();
         assert!(
             !wf_marker.exists(),
             "declined sandbox fallback must NEVER execute command"
@@ -720,16 +758,18 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
                     "test_command": ["cargo", "test"],
                     "preview_command": ["/bin/sh", "-c", format!("touch '{}'; exit 1", wf_approve_marker.display())],
                     "visual_verify": {"mode": "enabled", "preview_start_timeout_secs": 3},
+                    "wait": false,
                 }),
                 "local:test",
             )
             .unwrap();
         let wid2 = started2["workflow_id"].as_str().unwrap().to_owned();
+        let wf_bg2 = wf.clone();
+        let wid_bg2 = wid2.clone();
+        let driver2 = std::thread::spawn(move || wf_bg2.drive(&wid_bg2));
+
+        let task2 = wait_fallback_card(&wf, &wid2);
         assert!(!wf_approve_marker.exists(), "must not run before approval");
-        let inbox2 = wf
-            .task_inbox(json!({"workflow_id": wid2, "state": "pending"}))
-            .unwrap();
-        let task2 = inbox2["tasks"].as_array().unwrap().first().unwrap();
         assert_eq!(task2["subject"]["computer_only"], true, "{task2}");
         wf.task_respond(
             json!({
@@ -737,11 +777,12 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
                 "expected_revision": task2["revision"],
                 "command_id": "approve-fallback-on-computer",
                 "response": "accept",
-                "wait": true,
+                "wait": false,
             }),
             "local:test",
         )
         .unwrap();
+        let _ = driver2.join().unwrap().unwrap();
         assert!(
             wf_approve_marker.exists(),
             "approving fallback card on computer must allow preview command to run unconfined"

@@ -109,6 +109,6 @@ pub use evidence::EndedRuns;
 /// Whether a principal is Tamma itself, a schedule or an agent rather than the person.
 pub use requirements::driver::is_agent_principal;
 pub use service::{
-    BackgroundDriver, DelayedKicker, Faults, Kicker, Limits, Ports, Workflows, WorkflowsConfig,
-    WorktreeWorkflowLink, FAULT_POINTS,
+    DelayedKicker, Faults, Kicker, Limits, Ports, Workflows, WorkflowsConfig, WorktreeWorkflowLink,
+    FAULT_POINTS,
 };

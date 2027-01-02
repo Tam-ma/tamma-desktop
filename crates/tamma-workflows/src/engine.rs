@@ -10357,7 +10357,25 @@ impl Workflows {
             || self.unless_shutting_down().is_err()
             || !self.read(|c| {
                 let current = load_workflow(c, &wf.workflow_id)?;
-                Ok(current.status == "running" && current.generation == wf.generation)
+                if current.generation != wf.generation {
+                    return Ok(false);
+                }
+                if current.status == "running" {
+                    return Ok(true);
+                }
+                if current.status == "waiting" {
+                    // A coding/debug child asks through its parent workflow, which sits in
+                    // `waiting` while the child devrun is active.
+                    let active_child: Option<i64> = c
+                        .query_row(
+                            "SELECT 1 FROM dev_runs WHERE work_workflow_id = ?1 AND status = 'active' LIMIT 1",
+                            rusqlite::params![wf.workflow_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    return Ok(active_child.is_some());
+                }
+                Ok(false)
             })?
         {
             return Ok(CloudAnswer::NotAsked);
@@ -10369,6 +10387,7 @@ impl Workflows {
                 "kind": "action",
                 "id": stage_id,
                 "action_key": action,
+                "inline_wait": true,
                 crate::tasks::LOCAL_SUMMARY: card.local,
             });
             if computer_only {
@@ -10402,9 +10421,6 @@ impl Workflows {
         match gate {
             None => Ok(CloudAnswer::Allowed),
             Some(Step::Waiting { bookmark_id, .. }) => {
-                // Wake any caller waiting on this drive (e.g. Desktop's `task.respond`) so it
-                // can return immediately while this new approval card is open.
-                self.drive_done.notify_all();
                 loop {
                     // Always read the card before checking shutdown or cancel, so an approval
                     // that arrived right before shutdown is honored instead of thrown away.
@@ -13015,7 +13031,7 @@ impl Workflows {
                          attempt: u32,
                          checks: Option<String>,
                          open_review: Option<Value>|
-         -> Result<Value> {
+         -> Result<Option<Value>> {
             use crate::inputs::InputKind;
             let (diagnosis, diagnosis_id) = match diagnosis {
                 Some((d, id)) => (Some(d), Some(id)),
@@ -13125,10 +13141,10 @@ impl Workflows {
                 })?;
             // A stop reply: nothing to verify, the person is asked first.
             if let Some(question) = &report.needs_person {
-                return Ok(with_models(
+                return Ok(Some(with_models(
                     json!({"needs_person": question, "provider": report.provider, "provider_instance_id": report.provider_instance_id}),
                     &report.models,
-                ));
+                )));
             }
             if let Some(bad) = report
                 .changed_files
@@ -13179,7 +13195,7 @@ impl Workflows {
                         CheckAuth::Allowed => {}
                         CheckAuth::NotAsked => {
                             self.unless_shutting_down()?;
-                            return Ok(Step::Stale);
+                            return Ok(None);
                         }
                         CheckAuth::Declined => {
                             return Err(WorkflowError::coded(
@@ -13211,7 +13227,7 @@ impl Workflows {
                             CheckAuth::Allowed => {}
                             CheckAuth::NotAsked => {
                                 self.unless_shutting_down()?;
-                                return Ok(Step::Stale);
+                                return Ok(None);
                             }
                             CheckAuth::Declined => {
                                 return Err(WorkflowError::coded(
@@ -13277,10 +13293,10 @@ impl Workflows {
                 .as_ref()
                 .filter(|r| !r.passed())
                 .map_or(&outcome.output_tail, |r| &r.output_tail);
-            Ok(with_models(
+            Ok(Some(with_models(
                 json!({"failed_check": if lint_failed { "lint" } else { "test" }, "derived": report.derived, "provider": report.provider, "provider_instance_id": report.provider_instance_id, "lint": lint_result, "test": outcome, "changed_files": report.changed_files, "summary": report.summary, "passed": passed, "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": output_tail}),
                 &report.models,
-            ))
+            )))
         };
         // A code task (or a bug whose cause is unknown) is handed to a test-first coding run
         // (or a debug run) when one can run here; the stage waits for it, then seals as below.
@@ -13305,7 +13321,9 @@ impl Workflows {
         } else {
             // 2. Red: failing tests first.
             if remediation.is_none() && state.get("red").is_none() {
-                let red = implement(ImplementPhase::Red, None, 0, None, None)?;
+                let Some(red) = implement(ImplementPhase::Red, None, 0, None, None)? else {
+                    return Ok(Step::Stale);
+                };
                 if let Some(step) = self.implement_asks(wf, stage_id, &mut state, &red)? {
                     return Ok(step);
                 }
@@ -13314,7 +13332,9 @@ impl Workflows {
             }
             // 3. Green.
             if remediation.is_none() && state.get("green").is_none() {
-                let green = implement(ImplementPhase::Green, None, 0, None, None)?;
+                let Some(green) = implement(ImplementPhase::Green, None, 0, None, None)? else {
+                    return Ok(Step::Stale);
+                };
                 if let Some(step) = self.implement_asks(wf, stage_id, &mut state, &green)? {
                     return Ok(step);
                 }
@@ -13333,13 +13353,16 @@ impl Workflows {
                     .as_str()
                     .unwrap_or("review:pending")
                     .to_owned();
-                let fix = implement(
+                let Some(fix) = implement(
                     ImplementPhase::Fix,
                     Some((feedback.clone(), review_id)),
                     0,
                     implement_checks(&state),
                     None,
-                )?;
+                )?
+                else {
+                    return Ok(Step::Stale);
+                };
                 if fix["needs_person"].is_string() {
                     // The review stays pending: the fix round runs again after the answer.
                     state["pending_review"] = feedback;
@@ -13439,13 +13462,16 @@ impl Workflows {
                 let open_review = Some(state["previous_review"].clone())
                     .filter(|r| r["issues"].as_array().is_some_and(|i| !i.is_empty()))
                     .filter(|_| review_round > 0);
-                let fix = implement(
+                let Some(fix) = implement(
                     ImplementPhase::Fix,
                     Some((diagnosis, diagnosis_id.clone())),
                     attempt + 1,
                     implement_checks(&state),
                     open_review,
-                )?;
+                )?
+                else {
+                    return Ok(Step::Stale);
+                };
                 if let Some(step) = self.implement_asks(wf, stage_id, &mut state, &fix)? {
                     return Ok(step);
                 }

@@ -168,14 +168,42 @@ impl Home {
     }
 }
 
-/// Drops the background task approving `computer_only` check cards in fixtures that run on
-/// hosts without a working OS sandbox (such as Linux CI runners with disabled user
-/// namespaces). Never enabled on macOS, where a working sandbox must not ask.
-pub struct UnconfinedCheckApprover(Option<tokio::task::JoinHandle<()>>);
+/// Drops the background task approving `computer_only` project-check cards (`shell.run.local`)
+/// in fixtures that run on hosts without a working OS sandbox (such as Linux CI runners with
+/// disabled user namespaces). Never enabled when a working sandbox is active (including macOS).
+pub struct UnconfinedCheckApprover {
+    handle: Option<tokio::task::JoinHandle<()>>,
+    approved: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    sandbox_verified: bool,
+}
+
+impl UnconfinedCheckApprover {
+    /// Number of distinct `shell.run.local` `computer_only` cards approved by this fixture helper.
+    pub fn count(&self) -> usize {
+        self.approved.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Asserts zero cards were approved when a working sandbox is active, and at least one
+    /// expected check card when no working sandbox is available.
+    pub fn assert_matches_sandbox_state(&self, context: &str) {
+        let n = self.count();
+        if self.sandbox_verified {
+            assert_eq!(
+                n, 0,
+                "{context}: working sandbox must never approve unconfined check cards"
+            );
+        } else {
+            assert!(
+                n > 0,
+                "{context}: expected unconfined shell.run.local check card(s) without a sandbox"
+            );
+        }
+    }
+}
 
 impl Drop for UnconfinedCheckApprover {
     fn drop(&mut self) {
-        if let Some(h) = self.0.take() {
+        if let Some(h) = self.handle.take() {
             h.abort();
         }
     }
@@ -184,10 +212,15 @@ impl Drop for UnconfinedCheckApprover {
 pub async fn approve_unconfined_checks_when_no_sandbox(
     daemon: &RunningDaemon,
 ) -> UnconfinedCheckApprover {
+    let approved = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // Whenever a working OS sandbox is active (macOS Seatbelt, or Linux with user namespaces),
     // never spawn an auto-approver so any unexpected `computer_only` card fails the test!
     if daemon.sandbox_verified() {
-        return UnconfinedCheckApprover(None);
+        return UnconfinedCheckApprover {
+            handle: None,
+            approved,
+            sandbox_verified: true,
+        };
     }
     #[cfg(target_os = "macos")]
     {
@@ -196,13 +229,22 @@ pub async fn approve_unconfined_checks_when_no_sandbox(
     #[cfg(not(target_os = "macos"))]
     {
         let mut bg = client(daemon).await;
+        let counter = approved.clone();
         let h = tokio::spawn(async move {
+            let mut seen = std::collections::HashSet::new();
             loop {
                 if let Ok(tasks) = bg.call("task.inbox", json!({"state": "pending"})).await {
                     if let Some(arr) = tasks["tasks"].as_array() {
                         for task in arr {
-                            if task["subject"]["computer_only"] == true {
-                                let tid = task["task_id"].as_str().unwrap_or_default();
+                            // Strictly accept only expected unconfined project checks; never
+                            // silently approve previews, installs, or other computer-only cards.
+                            if task["subject"]["computer_only"] == true
+                                && task["action_key"] == "shell.run.local"
+                            {
+                                let tid = task["task_id"].as_str().unwrap_or_default().to_owned();
+                                if !tid.is_empty() && seen.insert(tid.clone()) {
+                                    counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                }
                                 let _ = bg
                                     .call(
                                         "task.respond",
@@ -222,7 +264,11 @@ pub async fn approve_unconfined_checks_when_no_sandbox(
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         });
-        UnconfinedCheckApprover(Some(h))
+        UnconfinedCheckApprover {
+            handle: Some(h),
+            approved,
+            sandbox_verified: false,
+        }
     }
 }
 

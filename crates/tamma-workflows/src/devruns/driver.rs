@@ -2144,6 +2144,7 @@ impl Workflows {
                             match step {
                                 Ok(Some(r)) => r,
                                 Ok(None) => continue,
+                                Err(e) if e.stable_code() == Some(DEVRUN_CANCELLED) => continue,
                                 // Stopped by the shutdown: the step stays for the restart.
                                 Err(e)
                                     if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) =>
@@ -3184,7 +3185,11 @@ impl Workflows {
             crate::engine::CheckAuth::Allowed => {}
             crate::engine::CheckAuth::NotAsked => {
                 self.unless_shutting_down()?;
-                return Ok(None);
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    DEVRUN_CANCELLED,
+                    "run cancelled",
+                ));
             }
             crate::engine::CheckAuth::Declined => {
                 return Err(WorkflowError::coded(
@@ -3237,7 +3242,11 @@ impl Workflows {
             crate::engine::CheckAuth::Allowed => {}
             crate::engine::CheckAuth::NotAsked => {
                 self.unless_shutting_down()?;
-                return Ok(None);
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    DEVRUN_CANCELLED,
+                    "run cancelled",
+                ));
             }
             crate::engine::CheckAuth::Declined => {
                 return Err(WorkflowError::invalid(
@@ -3320,7 +3329,8 @@ impl Workflows {
 
     /// Proves that newly added tests in `new_test_files` fail when overlaid onto `base_ref`.
     /// Returns `Ok(true)` if the test command ran and failed (expected), `Ok(false)` if it
-    /// already passed on base (must be refused), or `Err` if verification could not run safely.
+    /// already passed on base (must be refused), or `Err` distinguishing shutdown/cancellation
+    /// from an unavailable proof.
     #[allow(clippy::too_many_arguments)]
     pub fn prove_new_tests_fail_on_base(
         &self,
@@ -3331,7 +3341,8 @@ impl Workflows {
         base_ref: &str,
         new_test_files: &[String],
         cmd: &[String],
-    ) -> std::result::Result<bool, String> {
+    ) -> std::result::Result<bool, super::worktree_floors::BaseProofError> {
+        use super::worktree_floors::BaseProofError;
         let cmd_vec = cmd.to_vec();
         match self.run_at(
             root,
@@ -3344,11 +3355,15 @@ impl Workflows {
             |_, _| (),
         ) {
             Ok((out, _, _)) if ran(&out) => Ok(!out.passed()),
-            Ok((out, _, _)) => Err(format!(
+            Ok((out, _, _)) => Err(BaseProofError::Unavailable(format!(
                 "base test command did not complete cleanly (timed_out={}, exit_code={:?})",
                 out.timed_out, out.exit_code
-            )),
-            Err((reason, detail)) => Err(format!("{reason}: {detail}")),
+            ))),
+            Err((reason, _)) if reason == SHUTTING_DOWN => Err(BaseProofError::Stopping),
+            Err((reason, _)) if reason == "cancelled" => Err(BaseProofError::Cancelled),
+            Err((reason, detail)) => {
+                Err(BaseProofError::Unavailable(format!("{reason}: {detail}")))
+            }
         }
     }
 
@@ -3420,7 +3435,10 @@ impl Workflows {
         };
         // New tests that pass on the base prove nothing: a retry that changed nothing after
         // the floor refused them must not pass verify on them either (#1153).
-        Ok(found.or_else(|| self.new_tests_pass_on_base(row, root, git, base_ref, facts)))
+        if let Some(found) = found {
+            return Ok(Some(found));
+        }
+        self.new_tests_pass_on_base(row, root, git, base_ref, facts)
     }
 
     /// Verify's proof that the tests the run added since it started fail on `base_ref`, as
@@ -3435,23 +3453,24 @@ impl Workflows {
         git: Option<&tamma_git::Git>,
         base_ref: &str,
         facts: &Facts,
-    ) -> Option<(&'static str, String)> {
+    ) -> Result<Option<(&'static str, String)>> {
+        use super::worktree_floors::BaseProofError;
         let Some(changed) = run_changes_from_base(git, root, base_ref, &facts.dirty_before) else {
-            return Some((
+            return Ok(Some((
                 FLOOR_UNAVAILABLE,
                 format!("Verify could not run the new tests on the base: {RUN_CHANGES_UNKNOWN}."),
-            ));
+            )));
         };
         let new_tests =
             super::worktree_floors::files_with_added_tests(git, root, base_ref, &changed);
         if new_tests.is_empty() {
-            return None;
+            return Ok(None);
         }
         let Some(cmd) = facts.test_command.as_ref().filter(|c| !c.is_empty()) else {
-            return Some((
+            return Ok(Some((
                 FLOOR_UNAVAILABLE,
                 "Verify could not run the new tests on the base: no configured test command".into(),
-            ));
+            )));
         };
         match self.prove_new_tests_fail_on_base(
             root,
@@ -3462,18 +3481,24 @@ impl Workflows {
             &new_tests,
             cmd,
         ) {
-            Ok(true) => None,
-            Ok(false) => Some((
+            Ok(true) => Ok(None),
+            Ok(false) => Ok(Some((
                 "new_tests_pass_on_base",
                 format!(
                     "Verify refused: new tests in {} already pass on base commit `{base_ref}` (new tests must fail on the old code and pass on the new).",
                     new_tests.join(", ")
                 ),
+            ))),
+            Err(BaseProofError::Stopping) => Err(crate::machine::shutting_down()),
+            Err(BaseProofError::Cancelled) => Err(WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                DEVRUN_CANCELLED,
+                "run cancelled",
             )),
-            Err(reason) => Some((
+            Err(BaseProofError::Unavailable(reason)) => Ok(Some((
                 FLOOR_UNAVAILABLE,
                 format!("Verify could not run the new tests on the base: {reason}"),
-            )),
+            ))),
         }
     }
 
@@ -4556,7 +4581,11 @@ impl Workflows {
         }
         let base_ref = run_base(&facts)?;
         let found =
-            self.verify_tests_against_base(row, &root, git.as_ref(), &base_ref, &mut facts)?;
+            match self.verify_tests_against_base(row, &root, git.as_ref(), &base_ref, &mut facts) {
+                Ok(found) => found,
+                Err(e) if e.stable_code() == Some(DEVRUN_CANCELLED) => return Ok(None),
+                Err(e) => return Err(e),
+            };
         if let Some((code, note)) = found {
             facts.verify_cache = None;
             facts.notes = Some(clip(&note, coding::MAX_NOTES_CHARS));
@@ -4666,7 +4695,12 @@ impl Workflows {
             let norm = check.trim().to_ascii_lowercase();
             match norm.as_str() {
                 "test" | "tests" => {
-                    if let Some(out) = self.run_test_command(work.as_ref(), &root, &mut facts)? {
+                    let test_out = match self.run_test_command(work.as_ref(), &root, &mut facts) {
+                        Ok(out) => out,
+                        Err(e) if e.stable_code() == Some(DEVRUN_CANCELLED) => return Ok(None),
+                        Err(e) => return Err(e),
+                    };
+                    if let Some(out) = test_out {
                         self.unless_shutting_down()?;
                         if work
                             .as_ref()
@@ -5251,30 +5285,38 @@ impl Workflows {
             Some(reason) => super::worktree_floors::FloorOutcome::Unavailable { reason },
             None => {
                 let base_ref = check.base_ref;
-                let prove_new_tests_fail_on_base =
-                    |new_test_files: &[String]| -> std::result::Result<bool, String> {
-                        let Some(cmd) = test_cmd.as_ref().filter(|c| !c.is_empty()) else {
-                            return Err(
+                let prove_new_tests_fail_on_base = |new_test_files: &[String]| -> std::result::Result<
+                    bool,
+                    super::worktree_floors::BaseProofError,
+                > {
+                    let Some(cmd) = test_cmd.as_ref().filter(|c| !c.is_empty()) else {
+                        return Err(super::worktree_floors::BaseProofError::Unavailable(
                                 "cannot prove newly added tests fail on base: no configured test command"
                                     .into(),
-                            );
-                        };
-                        self.prove_new_tests_fail_on_base(
-                            &root,
-                            &row.run_id,
-                            row.step_seq,
-                            git.as_ref(),
-                            base_ref,
-                            new_test_files,
-                            cmd,
-                        )
+                            ));
                     };
+                    self.prove_new_tests_fail_on_base(
+                        &root,
+                        &row.run_id,
+                        row.step_seq,
+                        git.as_ref(),
+                        base_ref,
+                        new_test_files,
+                        cmd,
+                    )
+                };
                 super::worktree_floors::enforce_post_turn_floors(
                     &check,
                     Some(prove_new_tests_fail_on_base),
                 )
             }
         };
+        if let super::worktree_floors::FloorOutcome::Interrupted { stopping } = floor_outcome {
+            if stopping {
+                return Err(crate::machine::shutting_down());
+            }
+            return Ok(None);
+        }
 
         let floor_failed = !matches!(
             floor_outcome,
@@ -5418,6 +5460,9 @@ impl Workflows {
                 receipt.status = Status::Failed;
                 receipt.notes = Some(FLOOR_UNAVAILABLE.into());
                 receipt.worktree_changed = true;
+            }
+            super::worktree_floors::FloorOutcome::Interrupted { .. } => {
+                return Ok(None);
             }
             super::worktree_floors::FloorOutcome::Clean {
                 worktree_changed,
@@ -12647,6 +12692,10 @@ enum BaseVerify {
 /// How a run the load gate turned away is told apart in [`Workflows::run_at`]'s reasons: Tamma
 /// is shutting down, and the step is left for the restart.
 const SHUTTING_DOWN: &str = "shutting_down";
+
+/// Internal step abort code when an inline unconfined-check gate saw that the workflow or devrun
+/// was cancelled while waiting (never recorded as a failed receipt or missing test command).
+const DEVRUN_CANCELLED: &str = "DEVRUN.CANCELLED";
 
 /// The reason a heavy step the load gate did not let run gives: [`SHUTTING_DOWN`] for one the
 /// shutdown turned away, `load_gate` otherwise.

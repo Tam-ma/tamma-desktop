@@ -1535,13 +1535,8 @@ impl Workflows {
         }
         if let Some(wf) = workflow {
             if p.wait.unwrap_or(true) {
-                let answered_id = response["task"]["task_id"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                // A cloud turn or an already-active drive (for example, an inline unconfined-check
-                // gate polling its bookmark) waits for approvals inside its own active drive.
-                // Joining that drive here would block this client from answering the next card.
+                // A cloud turn waits for each approval inside its active drive. Joining that
+                // drive here would prevent this client from answering its next approval.
                 let cloud_action = response["task"]["kind"] == "action"
                     && self.read(|db| {
                         let row = crate::engine::load_workflow(db, &wf)?;
@@ -1551,31 +1546,8 @@ impl Workflows {
                                 Some(crate::engine::StageDef::Cloud { .. })
                             ))
                     })?;
-                let status = if cloud_action || self.is_driving(&wf) {
+                let status = if cloud_action {
                     "running".into()
-                } else if let Some(driver) = self.background_driver() {
-                    // Drive in the background and stop waiting as soon as either the drive settles
-                    // or another pending approval card opens for this workflow (preventing Desktop
-                    // approval calls from hanging when the next check opens a card inline).
-                    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    driver(wf.clone(), done.clone());
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-                    while !done.load(std::sync::atomic::Ordering::Acquire) {
-                        if self.unless_shutting_down().is_err()
-                            || self.has_other_pending_task(&wf, &answered_id)?
-                        {
-                            break;
-                        }
-                        let left = deadline.saturating_duration_since(std::time::Instant::now());
-                        if left.is_zero() {
-                            break;
-                        }
-                        let wait = left.min(std::time::Duration::from_millis(25));
-                        let driving = crate::service::lock(&self.driving);
-                        let _ = self.drive_done.wait_timeout(driving, wait);
-                    }
-                    self.read(|db| Ok(crate::engine::load_workflow(db, &wf)?.status))
-                        .unwrap_or_else(|_| "running".into())
                 } else {
                     self.drive(&wf)?
                 };
