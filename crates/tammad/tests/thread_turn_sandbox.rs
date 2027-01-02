@@ -73,7 +73,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn ok(t: &Threads, method: &str, params: Value) -> Value {
     match t.call(method, "test", params) {
         Ok(v) => v,
-        Err(e) => panic!("{method} failed: {} ({:?})", e.message, e.stable_code()),
+        Err(e) => panic!("{method} failed ({:?})", e.stable_code()),
     }
 }
 
