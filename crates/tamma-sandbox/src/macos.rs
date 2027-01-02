@@ -165,8 +165,15 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
     // Lookups of the folders above everything allowed (no listing, no reading).
     let roots = [policy.run_root(), policy.scratch()];
     let write_roots = policy.write_roots().unwrap_or(&[]);
-    // The run and scratch folders, or the write roots and the scratch folder.
-    let writable = policy.writable_dirs();
+    // Outermost writable folders: run + scratch, or write roots + scratch, or scratch only.
+    let writable = policy.merged_writable_dirs();
+    if !policy.is_read_only_run_root()
+        && policy
+            .write_roots()
+            .is_some_and(|roots| roots.iter().any(|r| crate::policy::within(probe, r)))
+    {
+        return Err(Unavailable::ProbeInWriteRoot);
+    }
     let mut ancestors: Vec<PathBuf> = Vec::new();
     for r in roots
         .iter()
@@ -268,11 +275,26 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
     }
     p.push_str(" (regex #\"^/dev/fd/[0-9]+$\"))\n");
 
-    // 6. Unwritable paths inside the run folder.
+    // 6. Unwritable paths inside the run folder (and worktree shared git folders), plus literal
+    //    pins on intermediate folders below a writable root (including the probe binary and its
+    //    parents when a dev checkout's run folder holds it) so `run_root`, `scratch`, `.git`,
+    //    the probe, and their ancestors cannot be renamed, removed, or symlink-swapped.
     if !policy.deny_write().is_empty() {
         p.push_str("(deny file-write*");
         for d in policy.deny_write() {
             let _ = write!(p, " (subpath {})", lit(d)?);
+        }
+        p.push_str(")\n");
+    }
+    let probe_in_writable = writable.iter().any(|w| crate::policy::within(probe, w));
+    let pinned = policy.pinned_dirs_with_probe(probe_in_writable.then_some(probe));
+    if !pinned.is_empty() || probe_in_writable {
+        p.push_str("(deny file-write*");
+        for dir in &pinned {
+            let _ = write!(p, " (literal {})", lit(dir)?);
+        }
+        if probe_in_writable {
+            let _ = write!(p, " (literal {})", lit(probe)?);
         }
         p.push_str(")\n");
     }
