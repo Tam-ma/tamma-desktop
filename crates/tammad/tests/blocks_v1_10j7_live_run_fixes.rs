@@ -1,4 +1,5 @@
 //! Regression tests for PR 10j-7 (live Desktop window run fixes 1–8).
+#![allow(clippy::unwrap_used)]
 //!
 //! Covers:
 //! 1. `run_short_program_trial_in_base_dir` canonicalizes a symlinked base dir first, creates
@@ -24,27 +25,61 @@
 //!    words that Tamma can't check this version for these flows and offers `"Choose another AI"`.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::json;
-use tamma_providers::hub::ProviderHub;
+#[cfg(unix)]
+use tamma_providers::hub::RegisterSpec;
+#[cfg(unix)]
+use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
 use tamma_workflows::blocks_v1::pre_start::{
     PreStartDecision, PreStartInput, ProgramVerification, StartCardButton,
 };
 use tamma_workflows::blocks_v1::service_ipc::OpenCardSpec;
-use tamma_workflows::processes::AgentPidRegistry;
 use tamma_workflows::{Workflows, WorkflowsConfig};
-use tammad::blocks_v1_executor::{
-    is_proven_blocks_v1_program_version, parse_ai_reply_for_step,
-    run_short_program_trial_in_base_dir,
-};
+#[cfg(unix)]
+use tammad::blocks_v1_executor::run_short_program_trial_in_base_dir;
+use tammad::blocks_v1_executor::{is_proven_blocks_v1_program_version, parse_ai_reply_for_step};
 
-fn open_wf(dir: &std::path::Path) -> Arc<Workflows> {
+fn open_wf(dir: &Path) -> Arc<Workflows> {
+    std::fs::create_dir_all(dir).unwrap();
     Arc::new(
-        Workflows::open(WorkflowsConfig::new(dir, AgentPidRegistry::new()))
-            .expect("open workflows"),
+        Workflows::open(
+            WorkflowsConfig::new(
+                dir.to_path_buf(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            tamma_workflows::null_sink(),
+        )
+        .expect("open workflows"),
     )
+}
+
+#[cfg(unix)]
+fn open_test_hub(state_dir: &Path, home_dir: &Path) -> Arc<ProviderHub> {
+    let sink: tamma_providers::events::EventSink = Arc::new(|_| {});
+    let mut ambient = vec![
+        (
+            "PATH".to_owned(),
+            "/usr/bin:/bin:/usr/sbin:/sbin".to_owned(),
+        ),
+        ("HOME".to_owned(), home_dir.to_string_lossy().into_owned()),
+    ];
+    if let Ok(path) = std::env::var("PATH") {
+        ambient[0].1 = path;
+    }
+    let cfg = HubConfig {
+        secrets: None,
+        providers_dir: state_dir.join("providers"),
+        factory: Arc::new(tamma_providers::drivers::OfficialDriverFactory),
+        clock: Arc::new(tamma_providers::clock::SystemClock),
+        ambient: AmbientEnv::Fixed(ambient),
+        default_mcp_servers: Vec::new(),
+        env_secrets: Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default()),
+        sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+    };
+    Arc::new(ProviderHub::open(cfg, sink, tamma_core::agent_pids::AgentPidRegistry::new()).unwrap())
 }
 
 #[cfg(unix)]
@@ -58,20 +93,38 @@ fn point1_trial_canonicalizes_symlinked_base_dir_and_passes_with_standin() {
     let link_base = tmp.path().join("link-base");
     std::os::unix::fs::symlink(&real_base, &link_base).unwrap();
 
-    // Stand-in Claude script that emits a valid empty-tools `system/init` and `TRIAL_OK`.
+    // Stand-in Claude script speaking stream-json control handshake + empty-tools `system/init`.
     let bin_dir = tmp.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let claude_script = bin_dir.join("claude-standin");
     std::fs::write(
         &claude_script,
-        r#"#!/bin/sh
-if [ "$1" = "--version" ]; then
-  echo "2.1.358 (Claude Code)"
-  exit 0
-fi
-printf '{"type":"system","subtype":"init","session_id":"s-trial","tools":[],"mcp_servers":[]}\n'
-printf '{"type":"assistant","message":{"content":[{"type":"text","text":"TRIAL_OK"}]}}\n'
-printf '{"type":"result","subtype":"success","is_error":false,"result":"TRIAL_OK"}\n'
+        r#"#!/usr/bin/env python3
+import json, sys
+
+if "--version" in sys.argv:
+    print("2.1.358 (Claude Code)")
+    sys.exit(0)
+if "auth" in sys.argv:
+    sys.exit(1)
+
+settings = {"permissions": {"ask": ["*"]}, "disableAllHooks": True, "sandbox": {"autoAllowBashIfSandboxed": False}}
+for _ in range(2):
+    raw = sys.stdin.readline()
+    if not raw:
+        sys.exit(2)
+    asked = json.loads(raw)
+    is_ver = asked["request"]["subtype"] == "get_binary_version"
+    answer = {"version": "2.1.358"} if is_ver else {"effective": settings, "sources": []}
+    print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": asked["request_id"], "response": answer}}), flush=True)
+
+prompt_line = sys.stdin.readline()
+if not prompt_line:
+    sys.exit(2)
+
+print(json.dumps({"type": "system", "subtype": "init", "session_id": "s-trial", "tools": [], "mcp_servers": []}), flush=True)
+print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "TRIAL_OK"}]}}), flush=True)
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "TRIAL_OK"}), flush=True)
 "#,
     )
     .unwrap();
@@ -79,15 +132,28 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"TRIAL_OK
     perms.set_mode(0o755);
     std::fs::set_permissions(&claude_script, perms).unwrap();
 
-    let hub_dir = tmp.path().join("hub");
-    std::fs::create_dir_all(&hub_dir).unwrap();
-    let hub = ProviderHub::open(&hub_dir).unwrap();
-    hub.register_account(json!({
-        "instance_id": "acct-symlink-trial",
-        "driver": "claudeAgent",
-        "binary": claude_script.to_string_lossy(),
-        "default_model": "claude-sonnet-4-6"
-    }))
+    let hub_home = tmp.path().join("home");
+    std::fs::create_dir_all(&hub_home).unwrap();
+    let hub = open_test_hub(tmp.path(), &hub_home);
+    hub.register(RegisterSpec {
+        account_home: tamma_providers::registry::AccountHome::Isolated,
+        instance_id: "acct-symlink-trial".to_owned(),
+        driver: "claude".to_owned(),
+        display_name: None,
+        account: Some("acct-symlink-trial".to_owned()),
+        plan: None,
+        billing: None,
+        accent_color: None,
+        enabled: Some(true),
+        models: vec!["claude-opus-4-6".to_owned()],
+        config: Some(json!({
+            "binary": claude_script.to_string_lossy(),
+            "transport": "stream_json",
+        })),
+        env: Default::default(),
+        plan_limits: Vec::new(),
+        credential: None,
+    })
     .unwrap();
 
     // Passing the symlinked base dir MUST succeed because the trial canonicalizes it first.
@@ -135,13 +201,9 @@ fn point3_end_reports_surface_for_every_end_kind_survive_restart_and_clear_when_
     let run_broken = uuid::Uuid::new_v4().to_string();
 
     for r in [&run_done, &run_stopped, &run_refused, &run_broken] {
-        wf.blocks_v1_save_run_local_meta_with_account(
-            r,
-            Some("proj-end"),
-            None,
-            Some("acct-owner"),
-        )
-        .unwrap();
+        wf.blocks_v1_save_run_local_meta(r, Some("proj-end"), None)
+            .unwrap();
+        wf.blocks_v1_save_run_account(r, "acct-owner").unwrap();
     }
 
     // 1. Done (normal end via server answer)
@@ -239,13 +301,9 @@ fn point4_refusal_card_skips_changed_files_while_started_step_shows_real_changes
 
     let wf = open_wf(tmp.path());
     let run_ref = uuid::Uuid::new_v4().to_string();
-    wf.blocks_v1_save_run_local_meta_with_account(
-        &run_ref,
-        Some("proj-4"),
-        Some(&proj_dir.to_string_lossy()),
-        Some("acct-4"),
-    )
-    .unwrap();
+    wf.blocks_v1_save_run_local_meta(&run_ref, Some("proj-4"), Some(&proj_dir.to_string_lossy()))
+        .unwrap();
+    wf.blocks_v1_save_run_account(&run_ref, "acct-4").unwrap();
 
     // Refused start before any step ran: must NOT attach untouched project files.
     let _cid = wf
@@ -270,13 +328,14 @@ fn point4_refusal_card_skips_changed_files_while_started_step_shows_real_changes
     // Opposite case: a run that DID start a step with a baseline shows real changes as `changed`,
     // and marks `earlier_state_unknown` ONLY for a file that genuinely had no baseline.
     let run_started = uuid::Uuid::new_v4().to_string();
-    wf.blocks_v1_save_run_local_meta_with_account(
+    wf.blocks_v1_save_run_local_meta(
         &run_started,
         Some("proj-4"),
         Some(&proj_dir.to_string_lossy()),
-        Some("acct-4"),
     )
     .unwrap();
+    wf.blocks_v1_save_run_account(&run_started, "acct-4")
+        .unwrap();
     // Record baseline for `untouched` (sealed = false so an unbaselined file shows earlier_state_unknown).
     wf.blocks_v1_record_file_baseline_for_test(&run_started, &untouched, Some("original readme\n"))
         .unwrap();
@@ -531,6 +590,7 @@ fn point8_proven_version_list_is_empty_and_failed_trial_offers_another_ai() {
             step_allows_web: false,
             brief_too_long_for_ai: false,
             has_other_ai_with_larger_window: false,
+            message_waiting: false,
             program: Some(ProgramVerification {
                 program: "codex".to_owned(),
                 version: "codex-cli 0.180.0".to_owned(),
