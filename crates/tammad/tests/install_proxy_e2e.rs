@@ -31,8 +31,8 @@ use tamma_core::agent_pids::AgentPidRegistry;
 use tamma_core::spawn_retry::write_executable;
 use tamma_git::install_proxy::{AllowedInstallHost, BlockedReason};
 use tamma_git::{
-    CheckoutMode, CreateRequest, DepsHooks, DepsInstallRun, DepsOutcome, DepsRetryResult, Git,
-    SetupPlan, Workspace, WorkspaceConfig,
+    CheckoutMode, CreateRequest, DepsHooks, DepsInstallRun, DepsOutcome, DepsRetryPrepare,
+    DepsRetryResult, Git, SetupPlan, Workspace, WorkspaceConfig,
 };
 use tamma_sandbox::{Sandbox, SandboxConfig};
 use tamma_workflows::deps::{DepsGate, StepClass, GATE_BLOCKED};
@@ -700,6 +700,513 @@ fn run_standalone_retry_e2e(root: &Path, git: &Git, state: &Path, sb_arc: Arc<Sa
         ws.retry_deps_install(&wt.worktree_id).unwrap(),
         DepsRetryResult::AlreadyReady,
         "retrying an already-ready worktree must return AlreadyReady"
+    );
+
+    // 5i. Small Item 2: if policy or sandbox changes between `prepare_deps_retry` and
+    //     `start_deps_retry`, `start_deps_retry` leaves the worktree's blocked record intact
+    //     (so the notice stays) and returns the matching refusal (`PolicyRequired` / `NoSandbox`).
+    let blocked_fixture = vec![tamma_git::BlockedInstallHost {
+        host: "changed.vendor.example".into(),
+        port: 443,
+        reason: BlockedReason::HostNotAllowed,
+        requester: Some("npm/10.9.0".into()),
+    }];
+    ws.mark_deps_awaiting_blocked_host_approval(&wt.worktree_id, blocked_fixture.clone(), false)
+        .unwrap();
+    ws.set_deps_hooks(DepsHooks {
+        policy_allows: Some(Arc::new(|_| true)),
+        install_sandbox: Some(Arc::clone(&sb_arc)),
+        ..DepsHooks::default()
+    });
+    let DepsRetryPrepare::Ready(ticket_policy) = ws.prepare_deps_retry(&wt.worktree_id).unwrap()
+    else {
+        panic!("expected Ready ticket before policy change");
+    };
+    // Lower policy between prepare and start:
+    ws.set_deps_hooks(DepsHooks {
+        policy_allows: Some(Arc::new(|_| false)),
+        install_sandbox: Some(Arc::clone(&sb_arc)),
+        ..DepsHooks::default()
+    });
+    assert_eq!(
+        ws.start_deps_retry(*ticket_policy).unwrap(),
+        DepsRetryResult::PolicyRequired {
+            action_id: "deps.install.locked".into(),
+        }
+    );
+    let after_policy_drop = ws.get(&wt.worktree_id).unwrap().deps.unwrap();
+    assert_eq!(after_policy_drop.outcome, DepsOutcome::Failed);
+    assert_eq!(after_policy_drop.blocked_hosts, blocked_fixture);
+
+    // Restore policy, prepare again, then drop sandbox between prepare and start:
+    ws.set_deps_hooks(DepsHooks {
+        policy_allows: Some(Arc::new(|_| true)),
+        install_sandbox: Some(Arc::clone(&sb_arc)),
+        ..DepsHooks::default()
+    });
+    let DepsRetryPrepare::Ready(ticket_sb) = ws.prepare_deps_retry(&wt.worktree_id).unwrap() else {
+        panic!("expected Ready ticket before sandbox change");
+    };
+    ws.set_deps_hooks(DepsHooks {
+        policy_allows: Some(Arc::new(|_| true)),
+        install_sandbox: None,
+        ..DepsHooks::default()
+    });
+    assert_eq!(
+        ws.start_deps_retry(*ticket_sb).unwrap(),
+        DepsRetryResult::NoSandbox
+    );
+    let after_sb_drop = ws.get(&wt.worktree_id).unwrap().deps.unwrap();
+    assert_eq!(after_sb_drop.outcome, DepsOutcome::Failed);
+    assert_eq!(after_sb_drop.blocked_hosts, blocked_fixture);
+
+    let _ = reg_handle.join();
+}
+
+/// Real OS sandbox regression test for Item 3 & MUST (`DepsGate::Cancelled`):
+/// 1. Closing the app (`close_load_gate`) mid-way through the blocked-site retry (`deps.rs:697`)
+///    stops promptly with `DAEMON_STOPPING`. After reopening (fresh `Workflows` on the same DB),
+///    `before_step_deps_check` offers a fresh `GATE_BLOCKED` card (`DepsGate::Wait`) instead of
+///    treating the retry as used up, and accepting the fresh card allows the retry to succeed.
+/// 2. Cancelling the run mid-way through the blocked-site retry stops promptly with
+///    `DepsGate::Cancelled`, recording neither `IMPLEMENT.DEPS.DECLINED` nor
+///    `IMPLEMENT.DEPS.FAILED` on the workflow.
+const CHILD_RETRY_STOP_ENV: &str = "TAMMA_TEST_BLOCKED_RETRY_STOP_ROOT";
+
+#[test]
+fn blocked_site_retry_reoffers_card_after_app_close_and_cancels_cleanly_on_cancel() {
+    if let Some(root) = std::env::var_os(CHILD_RETRY_STOP_ENV) {
+        run_blocked_site_retry_stop_e2e(Path::new(&root));
+        return;
+    }
+
+    let neutral = tamma_core::tool_path::neutral_temp_root()
+        .expect("neutral temp root outside ~/.tamma or app dirs");
+    let tmp = tempfile::Builder::new()
+        .prefix("tpretry")
+        .tempdir_in(neutral)
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let bin = root.join("tools");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    write_executable(&bin.join("node"), "#!/bin/sh\nprintf 'v22.3.0\\n'\n").unwrap();
+    write_executable(&bin.join("npm"), FAKE_RETRY_STOP_NPM_SCRIPT).unwrap();
+
+    let base_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_entries = vec![bin.clone()];
+    path_entries.extend(std::env::split_paths(&base_path));
+    let child_path = std::env::join_paths(path_entries).unwrap();
+
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "blocked_site_retry_reoffers_card_after_app_close_and_cancels_cleanly_on_cancel",
+            "--nocapture",
+        ])
+        .env(CHILD_RETRY_STOP_ENV, &root)
+        .env("PATH", child_path)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "blocked-site retry stop e2e child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+const FAKE_RETRY_STOP_NPM_SCRIPT: &str = r#"#!/usr/bin/env python3
+import base64, os, socket, sys, time, urllib.parse
+
+mode_file = os.path.join(os.getcwd(), ".retry-mode")
+mode = open(mode_file).read().strip() if os.path.exists(mode_file) else "block"
+if mode == "sleep":
+    open(os.path.join(os.getcwd(), ".retry-started"), "w").write("1")
+    time.sleep(15)
+    sys.exit(1)
+
+proxy_url = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or ""
+parsed = urllib.parse.urlparse(proxy_url)
+proxy_host = parsed.hostname
+proxy_port = parsed.port
+user = urllib.parse.unquote(parsed.username or "")
+pw = urllib.parse.unquote(parsed.password or "")
+auth = base64.b64encode(f"{user}:{pw}".encode()).decode()
+
+target = open(os.path.join(os.getcwd(), ".retry-target")).read().strip() if mode == "allow" else "blocked-stop.example:443"
+s = socket.create_connection((proxy_host, proxy_port), timeout=5)
+req = (
+    f"CONNECT {target} HTTP/1.1\r\n"
+    f"Host: {target}\r\n"
+    f"Proxy-Authorization: Basic {auth}\r\n"
+    f"User-Agent: npm/10.9.0\r\n\r\n"
+)
+s.sendall(req.encode())
+resp = s.recv(4096).decode(errors="replace")
+if resp.startswith("HTTP/1.1 200"):
+    s.sendall(b"GET /pkg HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    body = s.recv(4096).decode(errors="replace")
+    s.close()
+    if "FAKE_PACKAGE_OK" in body:
+        sys.exit(0)
+s.close()
+sys.exit(1)
+"#;
+
+fn run_blocked_site_retry_stop_e2e(root: &Path) {
+    let home = root.join("home");
+    let state = root.join("state");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let probe_bin = PathBuf::from(env!("CARGO_BIN_EXE_tammad"));
+    let sb = match Sandbox::start(&SandboxConfig {
+        probe: probe_bin,
+        state_root: state.clone(),
+        home: home.clone(),
+    }) {
+        Ok(sb) if sb.supports_deps_install() => Arc::new(sb),
+        Ok(sb) => {
+            #[cfg(target_os = "linux")]
+            if linux_full_required() {
+                panic!("TAMMA_SANDBOX_REQUIRE=full is set, got {:?}", sb.kind());
+            }
+            eprintln!("skipping blocked-site retry stop test: {:?}", sb.kind());
+            return;
+        }
+        Err(e) => {
+            #[cfg(target_os = "linux")]
+            if linux_full_required() {
+                panic!("TAMMA_SANDBOX_REQUIRE=full is set, Sandbox::start failed: {e}");
+            }
+            eprintln!("skipping blocked-site retry stop test: {e}");
+            return;
+        }
+    };
+
+    let (reg_port, reg_handle) = spawn_fake_registry(1);
+    let git = Git::system().unwrap();
+    for args in [
+        &["init", "--template=", "-b", "main"][..],
+        &["config", "user.name", "Fixture"],
+        &["config", "user.email", "fixture@example.invalid"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        git.cmd(&repo).args(args).run().unwrap();
+    }
+    std::fs::write(repo.join("package.json"), r#"{"name":"retry-stop"}"#).unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    git.cmd(&repo).args(["add", "-A"]).run().unwrap();
+    git.cmd(&repo)
+        .args(["commit", "-m", "fixture"])
+        .run()
+        .unwrap();
+
+    let ws = Arc::new(Workspace::open(WorkspaceConfig::new(state.join("worktrees"))).unwrap());
+    ws.set_setup_hooks(Arc::new(|_| SetupPlan::NoScript), Arc::new(|_, _| {}));
+    ws.set_deps_hooks(DepsHooks {
+        policy_allows: Some(Arc::new(|_| false)),
+        install_sandbox: Some(Arc::clone(&sb)),
+        ..DepsHooks::default()
+    });
+    ws.set_install_hosts_provider(Some(Arc::new(move |_wt, _wf, _root| {
+        vec![AllowedInstallHost {
+            host: "127.0.0.1".into(),
+            port: Some(reg_port),
+            user_added: true,
+            allow_private: true,
+        }]
+    })));
+
+    let open_wf = || {
+        let mut cfg = WorkflowsConfig::new(state.join("workflows"), AgentPidRegistry::new());
+        cfg.ports.workspace = Some(Arc::clone(&ws));
+        let wf = Arc::new(Workflows::open(cfg, tamma_workflows::events::null_sink()).unwrap());
+        wf.set_load_gate(tamma_workflows::machine::OsLoad::shared());
+        tamma_workflows::tutorial::testing::seed_finished(&state.join("workflows")).unwrap();
+        wf
+    };
+
+    let make_row = |wf_id: String, issue_id: &str| WorkflowRow {
+        workflow_id: wf_id,
+        definition_id: "adl.plan".into(),
+        definition_version: 1,
+        issue_id: issue_id.into(),
+        project_id: "proj-stop".into(),
+        correlation_id: format!("corr-{issue_id}"),
+        status: "running".into(),
+        generation: 0,
+        stage_index: 0,
+        dry_run: false,
+        params: json!({"repo_path": repo}),
+        graph: Vec::new(),
+        accepted: Default::default(),
+        outputs: Default::default(),
+        escalation: None,
+        occurrence_id: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // === Sub-case A: App closes mid-way through the blocked-site retry ===
+    let wf1 = open_wf();
+    wf1.governance_dial_set(json!({"value": 75}), "local-uid:1")
+        .unwrap();
+    let started1 = wf1
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISS-APP-CLOSE",
+                "project_id": "proj-stop",
+                "repo_path": repo.to_string_lossy(),
+                "dry_run": false,
+            }),
+            "local-uid:1",
+        )
+        .unwrap();
+    let row1 = make_row(
+        started1["workflow_id"].as_str().unwrap().to_owned(),
+        "ISS-APP-CLOSE",
+    );
+    let wt1 = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: row1.workflow_id.clone(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+
+    // 1. Initial install is blocked -> opens GATE_BLOCKED card #1.
+    let DepsGate::Wait { task_id: task1, .. } = wf1
+        .before_step_deps_check(&row1, &wt1.worktree_id, StepClass::TestOrRun)
+        .unwrap()
+    else {
+        panic!("expected Wait on first blocked install");
+    };
+    let inbox1 = wf1.task_inbox_local(json!({"state": "pending"})).unwrap();
+    let rev1 = inbox1["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task_id"] == task1)
+        .unwrap()["revision"]
+        .as_i64()
+        .unwrap();
+    wf1.task_respond_from(
+        json!({
+            "task_id": task1,
+            "expected_revision": rev1,
+            "command_id": "cmd-accept-close-1",
+            "response": "accept",
+            "allow_install_hosts": [{"host": "blocked-stop.example", "port": 443}],
+            "wait": false,
+        }),
+        "local-uid:1",
+        true,
+    )
+    .unwrap();
+
+    // 2. Make the retry sleep so we can close the app right in the middle of it.
+    std::fs::write(wt1.worktree_path.join(".retry-mode"), "sleep").unwrap();
+    let started_marker1 = wt1.worktree_path.join(".retry-started");
+    let wf1_run = Arc::clone(&wf1);
+    let row1_run = row1.clone();
+    let wt1_id = wt1.worktree_id.clone();
+    let retry_thread = std::thread::spawn(move || {
+        wf1_run.before_step_deps_check(&row1_run, &wt1_id, StepClass::TestOrRun)
+    });
+
+    let wait_start = std::time::Instant::now();
+    while !started_marker1.is_file() && wait_start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        started_marker1.is_file(),
+        "blocked-site retry should have started before close_load_gate"
+    );
+
+    let close_at = std::time::Instant::now();
+    wf1.close_load_gate();
+    let retry_res = retry_thread.join().unwrap();
+    let shutdown_err = retry_res.expect_err("closing app mid-retry must return DAEMON_STOPPING");
+    assert_eq!(
+        shutdown_err.stable_code(),
+        Some(tamma_workflows::ports::DAEMON_STOPPING)
+    );
+    assert!(
+        close_at.elapsed() < std::time::Duration::from_secs(3),
+        "app close must abort blocked-site retry promptly, took {:?}",
+        close_at.elapsed()
+    );
+    drop(wf1);
+
+    // 3. Reopen the app (fresh `Workflows` on the same DB) and resume: MUST offer the card again
+    //    (fresh task id) and NOT treat the retry as used up or silently re-run.
+    let wf_reopened = open_wf();
+    let DepsGate::Wait { task_id: task2, .. } = wf_reopened
+        .before_step_deps_check(&row1, &wt1.worktree_id, StepClass::TestOrRun)
+        .unwrap()
+    else {
+        panic!("after reopening, run must offer the blocked-site card again");
+    };
+    assert_ne!(task2, task1, "reopened run must open a fresh approval card");
+
+    // 4. Accepting the re-offered card now runs the retry and succeeds!
+    std::fs::write(wt1.worktree_path.join(".retry-mode"), "allow").unwrap();
+    std::fs::write(
+        wt1.worktree_path.join(".retry-target"),
+        format!("127.0.0.1:{reg_port}"),
+    )
+    .unwrap();
+    let inbox2 = wf_reopened
+        .task_inbox_local(json!({"state": "pending"}))
+        .unwrap();
+    let rev2 = inbox2["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task_id"] == task2)
+        .unwrap()["revision"]
+        .as_i64()
+        .unwrap();
+    wf_reopened
+        .task_respond_from(
+            json!({
+                "task_id": task2,
+                "expected_revision": rev2,
+                "command_id": "cmd-accept-reopen-2",
+                "response": "accept",
+                "allow_install_hosts": [{"host": "blocked-stop.example", "port": 443}],
+                "wait": false,
+            }),
+            "local-uid:1",
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        wf_reopened
+            .before_step_deps_check(&row1, &wt1.worktree_id, StepClass::TestOrRun)
+            .unwrap(),
+        DepsGate::Proceed
+    );
+
+    // === Sub-case B: Person cancels the run mid-way through the blocked-site retry ===
+    let started2 = wf_reopened
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISS-CANCEL-RETRY",
+                "project_id": "proj-stop",
+                "repo_path": repo.to_string_lossy(),
+                "dry_run": false,
+            }),
+            "local-uid:1",
+        )
+        .unwrap();
+    let row2 = make_row(
+        started2["workflow_id"].as_str().unwrap().to_owned(),
+        "ISS-CANCEL-RETRY",
+    );
+    let wt2 = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: row2.workflow_id.clone(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+
+    let DepsGate::Wait {
+        task_id: task_c, ..
+    } = wf_reopened
+        .before_step_deps_check(&row2, &wt2.worktree_id, StepClass::TestOrRun)
+        .unwrap()
+    else {
+        panic!("expected Wait on blocked install before cancel");
+    };
+    let inbox_c = wf_reopened
+        .task_inbox_local(json!({"state": "pending"}))
+        .unwrap();
+    let rev_c = inbox_c["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task_id"] == task_c)
+        .unwrap()["revision"]
+        .as_i64()
+        .unwrap();
+    wf_reopened
+        .task_respond_from(
+            json!({
+                "task_id": task_c,
+                "expected_revision": rev_c,
+                "command_id": "cmd-accept-cancel-1",
+                "response": "accept",
+                "allow_install_hosts": [{"host": "blocked-stop.example", "port": 443}],
+                "wait": false,
+            }),
+            "local-uid:1",
+            true,
+        )
+        .unwrap();
+
+    std::fs::write(wt2.worktree_path.join(".retry-mode"), "sleep").unwrap();
+    let started_marker2 = wt2.worktree_path.join(".retry-started");
+    let wf_c_run = Arc::clone(&wf_reopened);
+    let row2_run = row2.clone();
+    let wt2_id = wt2.worktree_id.clone();
+    let cancel_thread = std::thread::spawn(move || {
+        wf_c_run.before_step_deps_check(&row2_run, &wt2_id, StepClass::TestOrRun)
+    });
+
+    let wait_start2 = std::time::Instant::now();
+    while !started_marker2.is_file() && wait_start2.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        started_marker2.is_file(),
+        "blocked-site retry should have started before workflow_cancel"
+    );
+
+    let cancel_at = std::time::Instant::now();
+    wf_reopened
+        .workflow_cancel(
+            json!({ "workflow_id": row2.workflow_id, "reason": "person cancelled" }),
+            "local-uid:1",
+        )
+        .unwrap();
+    let cancel_gate = cancel_thread.join().unwrap().unwrap();
+    assert_eq!(cancel_gate, DepsGate::Cancelled);
+    assert!(
+        cancel_at.elapsed() < std::time::Duration::from_secs(3),
+        "workflow cancel must abort blocked-site retry promptly, took {:?}",
+        cancel_at.elapsed()
+    );
+
+    let wf2_state = wf_reopened
+        .workflow_status(json!({ "workflow_id": row2.workflow_id }))
+        .unwrap();
+    assert_eq!(wf2_state["status"], "cancelled");
+    let wf2_text = wf2_state.to_string();
+    assert!(
+        !wf2_text.contains("IMPLEMENT.DEPS.DECLINED")
+            && !wf2_text.contains("IMPLEMENT.DEPS.FAILED")
+            && !wf2_text.contains("WORKFLOW.RUN.FAILED")
+            && !wf2_text.contains("WORKFLOW.RUN.REJECTED"),
+        "cancelled run must record neither DECLINED nor FAILED: {wf2_text}"
     );
 
     let _ = reg_handle.join();

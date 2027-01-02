@@ -71,6 +71,8 @@ pub enum DepsGate {
     },
     /// Person declined the dependency install.
     Declined,
+    /// The workflow run was cancelled while checking or waiting for dependencies.
+    Cancelled,
     /// Dependency install failed.
     Failed(String),
 }
@@ -86,6 +88,9 @@ impl DepsGate {
             })),
             DepsGate::Declined => Ok(Some(Step::Rejected {
                 reason: "Dependency install was declined.".into(),
+            })),
+            DepsGate::Cancelled => Ok(Some(Step::Rejected {
+                reason: "cancelled by person".into(),
             })),
             DepsGate::Failed(msg) => Err(WorkflowError::coded(
                 tamma_core::ErrorCode::Conflict,
@@ -246,7 +251,7 @@ impl Workflows {
         self.unless_shutting_down()?;
         let cancelled = self.workflow_cancel_poll(&wf.workflow_id);
         if cancelled() {
-            return Ok(DepsGate::Declined);
+            return Ok(DepsGate::Cancelled);
         }
 
         // If an auto-allowed background install is already running, wait for it to finish
@@ -261,7 +266,7 @@ impl Workflows {
                 .map_err(git_err)?;
             self.unless_shutting_down()?;
             if cancelled() {
-                return Ok(DepsGate::Declined);
+                return Ok(DepsGate::Cancelled);
             }
             return match outcome {
                 DepsOutcome::Ready
@@ -352,7 +357,7 @@ impl Workflows {
                     );
                     self.unless_shutting_down()?;
                     if cancelled() {
-                        return Ok(DepsGate::Declined);
+                        return Ok(DepsGate::Cancelled);
                     }
                     match run_res.map_err(git_err)? {
                         DepsInstallRun::Completed(done) => {
@@ -467,7 +472,7 @@ impl Workflows {
                     );
                     self.unless_shutting_down()?;
                     if cancelled() {
-                        return Ok(DepsGate::Declined);
+                        return Ok(DepsGate::Cancelled);
                     }
                     match run_res.map_err(git_err)? {
                         DepsInstallRun::Completed(done) => {
@@ -599,7 +604,15 @@ impl Workflows {
         };
 
         let (attempt, gate_state) = self.tx(|tx| {
-            let attempt = blocked_hosts_attempt(tx, &wf.project_id, &deps.blocked_hosts)?;
+            let attempt = blocked_hosts_attempt(
+                tx,
+                &wf.workflow_id,
+                wf.generation,
+                worktree_id,
+                &subject_rev,
+                &wf.project_id,
+                &deps.blocked_hosts,
+            )?;
             let gate = Gate {
                 workflow_id: &wf.workflow_id,
                 generation: wf.generation,
@@ -670,7 +683,7 @@ impl Workflows {
         })?;
 
         match gate_state {
-            (Some((decision, action)), _, _) if decision == "accept" => {
+            (Some((decision, action)), bm_id, _) if decision == "accept" => {
                 if !allow_consume_retry {
                     // Never automatically re-run on a previously consumed accept (e.g., if a
                     // retry oscillates back to an already-answered blocked set).
@@ -703,9 +716,28 @@ impl Workflows {
                     Some(plan_digest),
                     &cancelled,
                 );
-                self.unless_shutting_down()?;
+                if let Err(shutdown_err) = self.unless_shutting_down() {
+                    let completed_ready = matches!(
+                        &run_res,
+                        Ok(DepsInstallRun::Completed(d)) if d.outcome == DepsOutcome::Ready
+                    );
+                    if !completed_ready {
+                        // The app closed mid-retry: mark this bookmark as interrupted by shutdown
+                        // and keep `awaiting_blocked_host_approval`, so reopening offers the card
+                        // again instead of treating the retry as used up or silently re-running.
+                        let _ = self.tx(|tx| {
+                            mark_bookmark_interrupted_by_shutdown(tx, &wf.workflow_id, &bm_id)
+                        });
+                        let _ = ws.mark_deps_awaiting_blocked_host_approval(
+                            worktree_id,
+                            deps.blocked_hosts.clone(),
+                            deps.upstream_proxy_detected,
+                        );
+                    }
+                    return Err(shutdown_err);
+                }
                 if cancelled() {
-                    return Ok(DepsGate::Declined);
+                    return Ok(DepsGate::Cancelled);
                 }
                 match run_res.map_err(git_err)? {
                     DepsInstallRun::Completed(done) => {
@@ -714,7 +746,15 @@ impl Workflows {
                                 let new_rev =
                                     blocked_hosts_revision(plan_digest, &done.blocked_hosts);
                                 let new_attempt = self.read(|c| {
-                                    blocked_hosts_attempt(c, &wf.project_id, &done.blocked_hosts)
+                                    blocked_hosts_attempt(
+                                        c,
+                                        &wf.workflow_id,
+                                        wf.generation,
+                                        worktree_id,
+                                        &new_rev,
+                                        &wf.project_id,
+                                        &done.blocked_hosts,
+                                    )
                                 })?;
                                 if new_rev == subject_rev && new_attempt == attempt {
                                     // Same blocked set after retry (and no host was revoked in
@@ -902,7 +942,7 @@ impl Workflows {
                 );
                 self.unless_shutting_down()?;
                 if cancelled() {
-                    return Ok(DepsGate::Declined);
+                    return Ok(DepsGate::Cancelled);
                 }
                 match run_res.map_err(git_err)? {
                     DepsInstallRun::Completed(done) => Ok(gate_after_install(done.outcome)),
@@ -1140,12 +1180,56 @@ fn close_superseded_blocked_host_cards(
     Ok(())
 }
 
+/// Records on a consumed `GATE_BLOCKED` bookmark that its retry was interrupted by daemon
+/// shutdown, so reopening opens a fresh card at the next attempt instead of treating the retry
+/// as used up.
+fn mark_bookmark_interrupted_by_shutdown(
+    tx: &rusqlite::Connection,
+    workflow_id: &str,
+    bookmark_id: &str,
+) -> Result<()> {
+    let existing: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
+        "SELECT response FROM bookmarks WHERE bookmark_id = ?1",
+        [bookmark_id],
+        |r| r.get(0),
+    ))?;
+    let mut val = existing
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .unwrap_or_else(|| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("interrupted_by_shutdown".into(), json!(true));
+    }
+    tx.execute(
+        "UPDATE bookmarks SET response = ?2 WHERE bookmark_id = ?1",
+        rusqlite::params![bookmark_id, serde_json::to_string(&val)?],
+    )?;
+    crate::events::ev(
+        "WORKFLOW.BOOKMARK.CONSUMED",
+        json!({
+            "workflow_id": workflow_id,
+            "status": "interrupted",
+            "bookmark_id": bookmark_id,
+            "gate": GATE_BLOCKED,
+            "consumed_by": "daemon_shutdown",
+            "decision": "interrupted_by_shutdown",
+        }),
+    )
+    .tag("workflowId", workflow_id)
+    .emit(tx)?;
+    Ok(())
+}
+
 /// Computes the durable bookmark attempt number for `blocked`. Starts at 1 and increments for
 /// each revoked `install_proxy_hosts` entry matching a currently allowlistable blocked `(host, port)`
-/// in this project or computer-wide. If the person removes a site in Settings later and the same
-/// install is blocked again, Tamma asks with a fresh card; otherwise the one-retry rule holds.
+/// in this project or computer-wide, and for each earlier `GATE_BLOCKED` attempt for this exact
+/// revision whose retry was interrupted by daemon shutdown.
 fn blocked_hosts_attempt(
     conn: &rusqlite::Connection,
+    workflow_id: &str,
+    generation: i64,
+    worktree_id: &str,
+    subject_rev: &str,
     project_id: &str,
     blocked: &[BlockedInstallHost],
 ) -> Result<i64> {
@@ -1170,7 +1254,33 @@ fn blocked_hosts_attempt(
         )?;
         revocations = revocations.saturating_add(count);
     }
-    Ok(1i64.saturating_add(revocations))
+    let mut stmt = conn.prepare(
+        "SELECT response FROM bookmarks
+         WHERE workflow_id = ?1 AND generation = ?2 AND gate = ?3
+           AND subject_id = ?4 AND subject_revision = ?5 AND response IS NOT NULL",
+    )?;
+    let responses = stmt.query_map(
+        rusqlite::params![
+            workflow_id,
+            generation,
+            GATE_BLOCKED,
+            worktree_id,
+            subject_rev
+        ],
+        |r| r.get::<_, String>(0),
+    )?;
+    let mut interrupted: i64 = 0;
+    for raw in responses {
+        let raw = raw?;
+        if serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("interrupted_by_shutdown")?.as_bool())
+            == Some(true)
+        {
+            interrupted = interrupted.saturating_add(1);
+        }
+    }
+    Ok(1i64.saturating_add(revocations).saturating_add(interrupted))
 }
 
 fn blocked_hosts_revision(plan_digest: &str, blocked: &[BlockedInstallHost]) -> String {

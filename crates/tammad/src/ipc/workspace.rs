@@ -15,8 +15,8 @@ use tamma_core::{ErrorCode, EventType, NewEvent};
 use tamma_git::diff::{DiffCursor, Layout};
 use tamma_git::install_proxy::{normalize_host, BlockedReason};
 use tamma_git::{
-    CheckoutMode, CreateRequest, DepsRetryPrepare, DiffRequest, GitError, IntegrationMode,
-    RepoIdentity, RestoreRequest, TurnCheckpoint, Workspace, WorktreeRecord,
+    CheckoutMode, CreateRequest, DepsRetryPrepare, DepsRetryResult, DiffRequest, GitError,
+    IntegrationMode, RepoIdentity, RestoreRequest, TurnCheckpoint, Workspace, WorktreeRecord,
 };
 use tamma_store::{AppendRequest, Store};
 use tamma_workflows::orch_tools::PersonRemoval;
@@ -680,10 +680,40 @@ async fn deps_retry(
             }
         }
 
-        // 3. Start the reserved install. Only a real start failure can follow a save, and it
-        // always reports `hosts_saved`.
+        // 3. Start the reserved install. If the dial or sandbox changed between prepare and
+        // start, or if spawning fails, report the exact refusal with `hosts_saved`.
         match ws.start_deps_retry(*ticket) {
-            Ok(deps) => Ok(json!({"deps": deps})),
+            Ok(DepsRetryResult::Started(deps)) => Ok(json!({"deps": deps})),
+            Ok(DepsRetryResult::PolicyRequired { action_id }) => Err(deps_retry_err(
+                ErrorCode::Conflict,
+                "DEPS.APPROVAL_REQUIRED",
+                format!(
+                    "dependency install ({action_id}) requires approval under the current automation level"
+                ),
+                hosts_saved,
+                Some(&action_id),
+            )),
+            Ok(DepsRetryResult::NoSandbox) => Err(deps_retry_err(
+                ErrorCode::Conflict,
+                "DEPS.NO_SANDBOX",
+                "No working dependency install sandbox is available on this computer.",
+                hosts_saved,
+                None,
+            )),
+            Ok(DepsRetryResult::AlreadyRunning) => Err(deps_retry_err(
+                ErrorCode::Conflict,
+                "DEPS.ALREADY_RUNNING",
+                "A dependency install is already running for this worktree.",
+                hosts_saved,
+                None,
+            )),
+            Ok(DepsRetryResult::AlreadyReady) => Err(deps_retry_err(
+                ErrorCode::Conflict,
+                "DEPS.ALREADY_READY",
+                "Dependencies are already installed for this worktree.",
+                hosts_saved,
+                None,
+            )),
             Err(GitError::NotFound(_)) => Err(deps_retry_err(
                 ErrorCode::NotFound,
                 "DEPS.WORKTREE_NOT_FOUND",

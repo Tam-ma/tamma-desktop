@@ -2150,6 +2150,14 @@ impl Workflows {
                                 {
                                     return Ok(row.status);
                                 }
+                                // Stopped because the person cancelled the run: transition through
+                                // the driver's own cancelled outcome without recording a stall/error.
+                                Err(e) if e.stable_code() == Some(crate::ports::TURN_CANCELLED) => {
+                                    if self.read(|c| work_ended(c, &row))? {
+                                        continue;
+                                    }
+                                    return Ok(row.status);
+                                }
                                 // Its prompt is still downloading: the run waits as it is,
                                 // never stalled, and goes on when the prompt comes.
                                 Err(e) if crate::prompt_wait::is_downloading(&e) => {
@@ -3142,6 +3150,11 @@ impl Workflows {
                     tamma_core::ErrorCode::Conflict,
                     "IMPLEMENT.DEPS.DECLINED",
                     "Worktree dependency install was declined before running tests.",
+                )),
+                crate::deps::DepsGate::Cancelled => Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    crate::ports::TURN_CANCELLED,
+                    "cancelled by person",
                 )),
                 crate::deps::DepsGate::Failed(msg) => Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,

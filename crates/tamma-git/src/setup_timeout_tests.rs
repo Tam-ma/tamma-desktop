@@ -329,6 +329,121 @@ fn an_unwritable_setup_log_reports_failure_without_registering_a_child() {
     assert!(ws.running_setups().is_empty());
 }
 
+/// Deterministic regression test (Item 1): holding `deps_done` while `watch_deps_install` takes
+/// EITHER the superseded-gen branch OR the entry-gone branch must NOT prevent another thread from
+/// locking `running_deps_installs`, and the watcher must finish once `deps_done` is released.
+#[test]
+fn watch_deps_install_abort_branches_do_not_hold_running_lock_across_notify() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ws, req) = crate::transaction_failure_tests::fixture(tmp.path());
+    let ws = Arc::new(ws);
+    let rec = ws.create(&req).unwrap();
+    let id = rec.worktree_id.clone();
+
+    let mut pending = DepsRecord {
+        outcome: DepsOutcome::Pending,
+        plan_digest: Some("det-digest".into()),
+        ..Default::default()
+    };
+    let gen1 = ws
+        .register_deps_install(&id, blocked_child(&rec.worktree_path), &mut pending)
+        .unwrap()
+        .unwrap();
+    let gen2 = ws
+        .register_deps_install(&id, blocked_child(&rec.worktree_path), &mut pending)
+        .unwrap()
+        .unwrap();
+    assert_ne!(gen1, gen2);
+
+    // 1. Superseded-gen branch (`entry.gen_id == gen2 != gen1`):
+    {
+        let deps_done_guard = ws.deps_done.0.lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let ws_w = Arc::downgrade(&ws);
+        let id_w = id.clone();
+        let watcher = std::thread::spawn(move || {
+            watch_deps_install(
+                ws_w,
+                id_w,
+                gen1,
+                "det-digest".into(),
+                DepsMode::Installed,
+                Duration::ZERO,
+            );
+            let _ = done_tx.send(());
+        });
+
+        // Give the watcher time to inspect `running_deps_installs` and block inside
+        // `notify_deps_done()` waiting for `deps_done_guard`.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "watcher must still be blocked on deps_done"
+        );
+
+        let (lock_tx, lock_rx) = std::sync::mpsc::channel();
+        let ws_l = Arc::clone(&ws);
+        let locker = std::thread::spawn(move || {
+            let _g = ws_l.running_deps_installs();
+            let _ = lock_tx.send(());
+        });
+        lock_rx.recv_timeout(Duration::from_secs(2)).expect(
+            "deadlock: superseded watcher held running_deps_installs across notify_deps_done",
+        );
+        locker.join().unwrap();
+
+        drop(deps_done_guard);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("superseded watcher should finish once deps_done is released");
+        watcher.join().unwrap();
+    }
+
+    // 2. Entry-gone branch (`running_deps_installs` has no entry for `id`):
+    ws.stop_setup(&id);
+    assert!(ws.running_deps_installs().is_empty());
+    {
+        let deps_done_guard = ws.deps_done.0.lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let ws_w = Arc::downgrade(&ws);
+        let id_w = id.clone();
+        let watcher = std::thread::spawn(move || {
+            watch_deps_install(
+                ws_w,
+                id_w,
+                gen2,
+                "det-digest".into(),
+                DepsMode::Installed,
+                Duration::ZERO,
+            );
+            let _ = done_tx.send(());
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "watcher must still be blocked on deps_done"
+        );
+
+        let (lock_tx, lock_rx) = std::sync::mpsc::channel();
+        let ws_l = Arc::clone(&ws);
+        let locker = std::thread::spawn(move || {
+            let _g = ws_l.running_deps_installs();
+            let _ = lock_tx.send(());
+        });
+        lock_rx.recv_timeout(Duration::from_secs(2)).expect(
+            "deadlock: entry-gone watcher held running_deps_installs across notify_deps_done",
+        );
+        locker.join().unwrap();
+
+        drop(deps_done_guard);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("entry-gone watcher should finish once deps_done is released");
+        watcher.join().unwrap();
+    }
+}
+
 /// Regression stress test (Item 1): `watch_deps_install` must never deadlock with
 /// `wait_for_pending_deps_install` when entries are repeatedly removed (`stop_setup`) or
 /// superseded (`register_deps_install` advancing `gen_id`) under concurrent waiter contention.

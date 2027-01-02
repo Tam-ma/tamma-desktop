@@ -1004,7 +1004,8 @@ fn deps_install_wait_stops_promptly_on_shutdown_and_cancel() {
         updated_at: String::new(),
     };
 
-    // 1. Cancelled workflow returns `DepsGate::Declined` promptly without opening a card or waiting.
+    // 1. Cancelled workflow returns `DepsGate::Cancelled` promptly (never `Declined` or `Failed`),
+    //    and records neither `IMPLEMENT.DEPS.DECLINED` nor `IMPLEMENT.DEPS.FAILED` on the run.
     wf_svc
         .workflow_cancel(
             json!({ "workflow_id": wf_id, "reason": "test cancel" }),
@@ -1015,7 +1016,18 @@ fn deps_install_wait_stops_promptly_on_shutdown_and_cancel() {
     let cancelled_gate = wf_svc
         .before_step_deps_check(&wf_row, &wt_id, StepClass::TestOrRun)
         .unwrap();
-    assert_eq!(cancelled_gate, DepsGate::Declined);
+    assert_eq!(cancelled_gate, DepsGate::Cancelled);
+
+    let wf_state = wf_svc
+        .workflow_status(json!({ "workflow_id": wf_id }))
+        .unwrap();
+    assert_eq!(wf_state["status"], "cancelled");
+    let serialized = wf_state.to_string();
+    assert!(
+        !serialized.contains("IMPLEMENT.DEPS.DECLINED")
+            && !serialized.contains("IMPLEMENT.DEPS.FAILED"),
+        "cancelled run must record neither DECLINED nor FAILED: {serialized}"
+    );
 
     // 2. Closing the load gate (daemon shutdown) surfaces `DAEMON_STOPPING` promptly so the
     //    engine leaves the run untouched to resume after restart.

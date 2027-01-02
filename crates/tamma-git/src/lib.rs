@@ -191,6 +191,7 @@ pub struct Workspace {
     install_hosts_provider: Mutex<InstallHostsSlot>,
     running_deps_installs: Mutex<std::collections::HashMap<String, setup::RunningDepsInstall>>,
     starting_deps_installs: Mutex<std::collections::HashSet<String>>,
+    finalizing_deps_installs: Mutex<std::collections::HashMap<String, usize>>,
     deps_install_gen: std::sync::atomic::AtomicU64,
     deps_done: std::sync::Arc<(Mutex<()>, std::sync::Condvar)>,
 }
@@ -236,6 +237,7 @@ impl Workspace {
             install_hosts_provider: Mutex::new(InstallHostsSlot(None)),
             running_deps_installs: Mutex::default(),
             starting_deps_installs: Mutex::default(),
+            finalizing_deps_installs: Mutex::default(),
             deps_install_gen: std::sync::atomic::AtomicU64::new(initial_deps_gen),
             deps_done: std::sync::Arc::new((Mutex::new(()), std::sync::Condvar::new())),
         })

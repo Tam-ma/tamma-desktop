@@ -42,8 +42,6 @@ struct SpawnedDepsInstall {
     proxy: Option<InstallProxy>,
 }
 
-type PolicyAllowsFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
-
 /// A reserved, pre-checked dependency install retry produced by
 /// [`Workspace::prepare_deps_retry`].
 ///
@@ -55,7 +53,6 @@ pub struct PreparedDepsRetry<'a> {
     record: WorktreeRecord,
     project_root: PathBuf,
     plan: DepsInstallPlan,
-    policy_allows: Option<PolicyAllowsFn>,
 }
 
 impl std::fmt::Debug for PreparedDepsRetry<'_> {
@@ -121,6 +118,27 @@ struct StartingDepsGuard<'a> {
 impl Drop for StartingDepsGuard<'_> {
     fn drop(&mut self) {
         self.ws.starting_deps_installs().remove(&self.id);
+        self.ws.notify_deps_done();
+    }
+}
+
+struct FinalizingDepsGuard {
+    ws: Arc<Workspace>,
+    id: String,
+}
+
+impl Drop for FinalizingDepsGuard {
+    fn drop(&mut self) {
+        {
+            let mut finalizing = self.ws.finalizing_deps_installs();
+            if let Some(count) = finalizing.get_mut(&self.id) {
+                if *count <= 1 {
+                    finalizing.remove(&self.id);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
         self.ws.notify_deps_done();
     }
 }
@@ -403,6 +421,12 @@ impl Workspace {
             .unwrap_or_else(|p| p.into_inner())
     }
 
+    fn finalizing_deps_installs(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+        self.finalizing_deps_installs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
     fn next_deps_install_gen(&self) -> u64 {
         self.deps_install_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -411,9 +435,10 @@ impl Workspace {
 
     /// Wakes any thread waiting in [`Self::wait_for_pending_deps_install`].
     ///
-    /// Lock-order rule: NEVER call this while holding `running_deps_installs` or
-    /// `starting_deps_installs`. `wait_for_pending_deps_install` locks `deps_done` first and then
-    /// inspects both maps; acquiring `deps_done` while holding either map deadlocks.
+    /// Lock-order rule: NEVER call this while holding `starting_deps_installs`,
+    /// `running_deps_installs`, or `finalizing_deps_installs`. `wait_for_pending_deps_install`
+    /// locks `deps_done` first and then inspects those maps; acquiring `deps_done` while holding
+    /// any of them deadlocks.
     fn notify_deps_done(&self) {
         let (lock, cv) = &*self.deps_done;
         let _g = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -423,7 +448,11 @@ impl Workspace {
     fn try_reserve_deps_install(&self, worktree_id: &str) -> Option<StartingDepsGuard<'_>> {
         let mut starting = self.starting_deps_installs();
         let running = self.running_deps_installs();
-        if running.contains_key(worktree_id) || !starting.insert(worktree_id.to_owned()) {
+        let finalizing = self.finalizing_deps_installs();
+        if running.contains_key(worktree_id)
+            || finalizing.contains_key(worktree_id)
+            || !starting.insert(worktree_id.to_owned())
+        {
             return None;
         }
         Some(StartingDepsGuard {
@@ -432,10 +461,12 @@ impl Workspace {
         })
     }
 
-    /// True while a dependency install is currently starting or running for `worktree_id`.
+    /// True while a dependency install is currently starting, running, or finalizing for
+    /// `worktree_id`.
     pub fn is_deps_install_running(&self, worktree_id: &str) -> bool {
         self.running_deps_installs().contains_key(worktree_id)
             || self.starting_deps_installs().contains(worktree_id)
+            || self.finalizing_deps_installs().contains_key(worktree_id)
     }
     /// A worktree's own scratch folder: the agent's `TMPDIR` (and `TMP`/`TEMP` on Windows)
     /// while it works there. It sits in Tamma's worktree data, outside the checkout so git
@@ -1334,19 +1365,37 @@ impl Workspace {
             record: rec,
             project_root,
             plan,
-            policy_allows: hooks.policy_allows,
         })))
     }
 
     /// Starts the sandboxed background dependency install for a previously reserved
-    /// [`PreparedDepsRetry`] ticket, returning an error if spawning or starting the watcher fails.
-    pub fn start_deps_retry(&self, ticket: PreparedDepsRetry<'_>) -> Result<DepsRecord> {
+    /// [`PreparedDepsRetry`] ticket.
+    ///
+    /// Re-checks live automation policy and install sandbox availability before mutating the
+    /// worktree record: if the dial or sandbox changed between `prepare_deps_retry` and
+    /// `start_deps_retry`, leaves the worktree's existing `DepsRecord` intact (so any blocked-site
+    /// notice stays visible) and returns the matching refusal (`PolicyRequired` / `NoSandbox`).
+    /// Returns an error if spawning or starting the watcher fails.
+    pub fn start_deps_retry(&self, ticket: PreparedDepsRetry<'_>) -> Result<DepsRetryResult> {
         let _guard = ticket.guard;
+        let hooks = self.deps_hooks_snapshot();
+        let auto_allowed = hooks
+            .policy_allows
+            .as_ref()
+            .is_some_and(|allows| allows(ticket.plan.action.action_id()));
+        if !auto_allowed {
+            return Ok(DepsRetryResult::PolicyRequired {
+                action_id: ticket.plan.action.action_id().to_owned(),
+            });
+        }
+        if !self.deps_install_sandbox_available() {
+            return Ok(DepsRetryResult::NoSandbox);
+        }
         let record = self.apply_install_plan(
             &ticket.record,
             &ticket.project_root,
             &ticket.plan,
-            ticket.policy_allows.as_deref(),
+            hooks.policy_allows.as_deref(),
         )?;
         self.emit_deps_event(&ticket.record.worktree_id);
         if record.outcome != DepsOutcome::Pending
@@ -1357,7 +1406,7 @@ impl Workspace {
                 "dependency install could not start".into(),
             ));
         }
-        Ok(record)
+        Ok(DepsRetryResult::Started(Box::new(record)))
     }
 
     /// Re-runs the sandboxed background dependency install for a worktree (for example after the
@@ -1370,9 +1419,7 @@ impl Workspace {
     /// dependencies are already ready.
     pub fn retry_deps_install(&self, worktree_id: &str) -> Result<DepsRetryResult> {
         match self.prepare_deps_retry(worktree_id)? {
-            DepsRetryPrepare::Ready(ticket) => Ok(DepsRetryResult::Started(Box::new(
-                self.start_deps_retry(*ticket)?,
-            ))),
+            DepsRetryPrepare::Ready(ticket) => self.start_deps_retry(*ticket),
             DepsRetryPrepare::PolicyRequired { action_id } => {
                 Ok(DepsRetryResult::PolicyRequired { action_id })
             }
@@ -1855,7 +1902,7 @@ fn watch(ws: Weak<Workspace>, id: String, timeout: Duration) {
 
 enum WatchDepsStep {
     Aborted,
-    Done(Outcome, Option<RunningDepsInstall>),
+    Done(Outcome, Option<RunningDepsInstall>, FinalizingDepsGuard),
     Continue,
 }
 
@@ -1868,7 +1915,7 @@ fn watch_deps_install(
     timeout: Duration,
 ) {
     let deadline = Instant::now() + timeout;
-    let (ws, outcome, blocked_hosts, upstream_proxy_detected) = loop {
+    let (ws, outcome, blocked_hosts, upstream_proxy_detected, _finalizing_guard) = loop {
         let Some(ws) = ws.upgrade() else { return };
         let step = {
             let mut running = ws.running_deps_installs();
@@ -1885,7 +1932,21 @@ fn watch_deps_install(
                         Err(_) => Some(Outcome::WaitFailed),
                     };
                     match step {
-                        Some(outcome) => WatchDepsStep::Done(outcome, running.remove(&id)),
+                        Some(outcome) => {
+                            // Hand off seamlessly from `running_deps_installs` into
+                            // `finalizing_deps_installs` (lock order: `running` -> `finalizing`)
+                            // so no waiter can wake up and read a stale `Pending` record before
+                            // `finalize_deps_install_record` persists the outcome.
+                            {
+                                let mut finalizing = ws.finalizing_deps_installs();
+                                *finalizing.entry(id.clone()).or_insert(0) += 1;
+                            }
+                            let guard = FinalizingDepsGuard {
+                                ws: Arc::clone(&ws),
+                                id: id.clone(),
+                            };
+                            WatchDepsStep::Done(outcome, running.remove(&id), guard)
+                        }
                         None => WatchDepsStep::Continue,
                     }
                 }
@@ -1896,7 +1957,7 @@ fn watch_deps_install(
                 ws.notify_deps_done();
                 return;
             }
-            WatchDepsStep::Done(outcome, entry) => {
+            WatchDepsStep::Done(outcome, entry, finalizing_guard) => {
                 // Always kill the process group after exit so background processes spawned by
                 // install scripts cannot outlive the install, then stop the per-install proxy.
                 let (blocked, upstream) = if let Some(mut entry) = entry {
@@ -1913,7 +1974,7 @@ fn watch_deps_install(
                 } else {
                     (Vec::new(), false)
                 };
-                break (ws, outcome, blocked, upstream);
+                break (ws, outcome, blocked, upstream, finalizing_guard);
             }
             WatchDepsStep::Continue => {
                 drop(ws);
@@ -1961,7 +2022,8 @@ fn watch_deps_install(
     if updated {
         ws.emit_deps_event(&id);
     }
-    ws.notify_deps_done();
+    // Dropping `_finalizing_guard` clears `finalizing_deps_installs` and calls `notify_deps_done`.
+    drop(_finalizing_guard);
 }
 
 /// Atomically computes `next_gen = existing.saturating_add(1).max(counter_gen)` inside
