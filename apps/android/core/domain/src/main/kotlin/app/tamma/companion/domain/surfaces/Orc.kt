@@ -20,7 +20,7 @@ public enum class SubThreadStatus { Silent, NeedsIntervention, Settled }
 
 public data class SubThread(val id: String, val title: String, val status: SubThreadStatus, val summary: String, val question: String? = null)
 
-public enum class Role { User, Orc }
+public enum class Role { User, Orc, System }
 
 public data class OrcMessage(val id: String, val role: Role, val text: String, val atMs: Long, val commandId: String? = null)
 
@@ -31,7 +31,10 @@ public data class OrcThread(
     val messages: List<OrcMessage>,
     val subThreads: List<SubThread>,
     val activeTurnId: String?,
-)
+) {
+    /** Latest user or orchestrator message for list previews; system notices never take the slot. */
+    public fun latestPreviewMessage(): OrcMessage? = messages.lastOrNull { it.role != Role.System }
+}
 
 /** One action class on the dial: automated at or above `allowedFrom`; > 100 means always a human. */
 public data class DialTick(val actionClass: String, val label: String, val allowedFrom: Int) {

@@ -31,6 +31,22 @@
       "state": "done",
       "text": "Run the tests",
       "thread_id": "<thread_id>"
+    },
+    {
+      "body": "Commands in this thread run without Tamma's command sandbox because this tool does not support it. Your autonomy level decides whether Tamma asks before a command runs.",
+      "created_at": "2026-01-01T00:00:00.000Z",
+      "hop": 0,
+      "kind": "message",
+      "message_id": "<message_id>",
+      "mode": "notice",
+      "ordinal": 2,
+      "sender_attempt_id": null,
+      "sender_kind": "system",
+      "sender_thread_id": null,
+      "sender_thread_title": null,
+      "state": "done",
+      "text": "Commands in this thread run without Tamma's command sandbox because this tool does not support it. Your autonomy level decides whether Tamma asks before a command runs.",
+      "thread_id": "<thread_id>"
     }
   ],
   "outputs": [

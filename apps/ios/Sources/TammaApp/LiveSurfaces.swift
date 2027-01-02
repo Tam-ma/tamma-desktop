@@ -143,7 +143,11 @@ extension CompanionConnection {
             }
             let messages = (detail["messages"] as? [Row] ?? []).compactMap { row -> ThreadMessage? in
                 guard let key = row["message_id"] as? String, let state = row["state"] as? String else { return nil }
-                return .init(id: key, author: .user, text: row["text"] as? String ?? "Message · " + state, at: date(row))
+                let author = ThreadMessage.author(
+                    senderKind: row["sender_kind"] as? String,
+                    mode: row["mode"] as? String)
+                let text = row["text"] as? String ?? row["body"] as? String ?? "Message · " + state
+                return .init(id: key, author: author, text: text, at: date(row))
             }
             let replies = outputs.compactMap { row -> ThreadMessage? in
                 guard let key = row["output_id"] as? Int, let payload = row["payload"] as? Row,

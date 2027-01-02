@@ -7,6 +7,7 @@ import app.tamma.companion.domain.surfaces.DecisionSource
 import app.tamma.companion.domain.surfaces.LineKind
 import app.tamma.companion.domain.surfaces.OrcThread
 import app.tamma.companion.domain.surfaces.QuotaTier
+import app.tamma.companion.domain.surfaces.Role
 import app.tamma.companion.domain.surfaces.StageStatus
 import app.tamma.companion.domain.surfaces.SubThreadStatus
 import app.tamma.companion.domain.surfaces.WorkflowState
@@ -164,12 +165,37 @@ class DaemonProjectionsTest {
 
         val merged = DaemonProjections.mergeThreadDetail(existing, detail)
 
-        // The fixture holds a `summary` output and a `review` output; a review payload is a
-        // verdict with no text, so only the summary becomes a message.
+        // The fixture holds the person's message, a system no-sandbox notice, and a `summary`
+        // plus `review` output (only the summary has text).
         val output = merged[0].messages.single { it.id.startsWith("out-") }
         assertEquals("out-1", output.id)
+        assertEquals(Role.Orc, output.role)
         assertTrue(output.text.startsWith("Tests passed"), output.text)
-        assertEquals("Run the tests", merged[0].messages.single { !it.id.startsWith("out-") }.text)
+        val userMessage = merged[0].messages.single { it.role == Role.User }
+        assertEquals("Run the tests", userMessage.text)
+        val notice = merged[0].messages.single { it.role == Role.System }
+        assertTrue(notice.text.contains("without Tamma's command sandbox"), notice.text)
+        assertEquals("out-1", merged[0].latestPreviewMessage()?.id)
+    }
+
+    @Test
+    fun systemNoticesDecodeAsSystemAndDoNotBecomeListPreview() {
+        val existing = listOf(OrcThread("th-1", "p", "Thread", emptyList(), emptyList(), null))
+        val detail = json.parseToJsonElement(
+            """
+            {
+              "thread": {"thread_id": "th-1", "work_state": "idle"},
+              "messages": [
+                {"message_id": "m1", "sender_kind": "user", "mode": "queue", "text": "Hello", "created_at": "2026-11-30T10:01:00Z"},
+                {"message_id": "m2", "sender_kind": "system", "mode": "notice", "text": "Notice text", "created_at": "2026-11-30T10:02:00Z"}
+              ],
+              "outputs": []
+            }
+            """.trimIndent(),
+        )
+        val merged = DaemonProjections.mergeThreadDetail(existing, detail)[0]
+        assertEquals(listOf(Role.User, Role.System), merged.messages.map { it.role })
+        assertEquals("Hello", merged.latestPreviewMessage()?.text)
     }
 
     @Test

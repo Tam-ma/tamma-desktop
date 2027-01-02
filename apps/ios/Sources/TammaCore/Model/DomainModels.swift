@@ -134,6 +134,17 @@ public struct ThreadMessage: Identifiable, Sendable, Equatable, Codable {
         self.text = text
         self.at = at
     }
+
+    /// Maps `thread.read` message metadata (`sender_kind`, `mode`) onto a message author.
+    /// System notices (`sender_kind == "system"` or `mode == "notice"`) decode as `.system`
+    /// so they are never shown as the person's own message or an assistant reply.
+    public static func author(senderKind: String?, mode: String?) -> Author {
+        if senderKind == "system" || mode == "notice" { return .system }
+        if let kind = senderKind, !kind.isEmpty, !["user", "human", "device"].contains(kind) {
+            return .orc
+        }
+        return .user
+    }
 }
 
 /// A sub-thread rendered as a collapsed steer card (silent ones never notify).
