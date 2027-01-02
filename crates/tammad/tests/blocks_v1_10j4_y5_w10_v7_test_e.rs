@@ -146,17 +146,21 @@ fn y5_proven_versions_list_accepts_only_audited_versions() {
         "codex",
         "codex-cli 0.180.0"
     ));
-    assert!(is_proven_blocks_v1_program_version(
+    assert!(!is_proven_blocks_v1_program_version(
         "codex",
         "codex-cli 0.161.0"
     ));
     assert!(!is_proven_blocks_v1_program_version(
         "codex",
-        "codex-cli 0.181.0"
+        "codex-cli 0.180.9"
     ));
     assert!(!is_proven_blocks_v1_program_version(
         "codex",
-        "codex-cli 0.160.9"
+        "codex-cli 0.180.1-alpha.2"
+    ));
+    assert!(!is_proven_blocks_v1_program_version(
+        "codex",
+        "codex-cli 0.181.0"
     ));
     assert!(!is_proven_blocks_v1_program_version("otherCli", "2.1.358"));
 }
