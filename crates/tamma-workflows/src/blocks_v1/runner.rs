@@ -36,7 +36,8 @@ pub fn check_private_places_hook(_run_id: &str, _step_id: &str) -> Result<()> {
 }
 
 /// Optional test-only fault switches for planted-fault verification against the outside observer.
-/// Always [`RunnerFaults::none()`] in production.
+/// Compiled ONLY in test builds (`cfg(any(test, feature = "test-fixtures"))`, V7).
+#[cfg(any(test, feature = "test-fixtures"))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RunnerFaults {
     pub skip_pre_ai_refusal_check: bool,
@@ -60,6 +61,7 @@ pub struct RunnerFaults {
     pub skip_late_no_hold: bool,
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 impl RunnerFaults {
     pub const fn none() -> Self {
         Self {
@@ -190,6 +192,7 @@ pub enum PreparedAiRunnerStep {
 pub struct BlockRunner<'a> {
     conn: &'a mut Connection,
     supported_piece: u32,
+    #[cfg(any(test, feature = "test-fixtures"))]
     faults: RunnerFaults,
     observed: Vec<ObservedEvent>,
 }
@@ -197,16 +200,23 @@ pub struct BlockRunner<'a> {
 impl<'a> BlockRunner<'a> {
     /// Creates a production runner using `SUPPORTED_BLOCKS_V1_PIECE` and no injected faults.
     pub fn new(conn: &'a mut Connection) -> Self {
+        Self::with_piece(conn, SUPPORTED_BLOCKS_V1_PIECE)
+    }
+
+    /// Creates a production runner with an explicit `supported_piece` and no fault switches (V7).
+    pub fn with_piece(conn: &'a mut Connection, supported_piece: u32) -> Self {
         Self {
             conn,
-            supported_piece: SUPPORTED_BLOCKS_V1_PIECE,
+            supported_piece,
+            #[cfg(any(test, feature = "test-fixtures"))]
             faults: RunnerFaults::none(),
             observed: Vec::new(),
         }
     }
 
     /// Creates a runner with an explicit supported piece (for piece-1 playback tests while
-    /// `SUPPORTED_BLOCKS_V1_PIECE` stays `0`) and optional planted faults.
+    /// `SUPPORTED_BLOCKS_V1_PIECE` stays `0`) and optional planted faults (test-only, V7).
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn with_piece_and_faults(
         conn: &'a mut Connection,
         supported_piece: u32,
@@ -217,6 +227,114 @@ impl<'a> BlockRunner<'a> {
             supported_piece,
             faults,
             observed: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn fault_skip_pre_ai_refusal_check(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            self.faults.skip_pre_ai_refusal_check
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn fault_skip_pre_ai_scrub(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            self.faults.skip_pre_ai_scrub
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn fault_skip_card_before_answer(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            self.faults.skip_card_before_answer
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn fault_omit_open_points_from_card(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            self.faults.omit_open_points_from_card
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn fault_leak_private_text_on_wire(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            self.faults.leak_private_text_on_wire
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn fault_skip_where_check_after_restart(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            self.faults.skip_where_check_after_restart
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn fault_skip_partial_retry_cap(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            self.faults.skip_partial_retry_cap
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn fault_skip_open_point_block(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            self.faults.skip_open_point_block
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn fault_skip_late_no_hold(&self) -> bool {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            self.faults.skip_late_no_hold
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            false
         }
     }
 
@@ -288,7 +406,7 @@ impl<'a> BlockRunner<'a> {
                 )));
             }
             one_move::OutboundAction::HoldForLateNoCard => {
-                if !self.faults.skip_late_no_hold {
+                if !self.fault_skip_late_no_hold() {
                     return Ok(Some(RunnerStepOutcome::BlockedByGate(
                         RestartDecision::WaitForLateNoCard,
                     )));
@@ -320,7 +438,7 @@ impl<'a> BlockRunner<'a> {
         }
 
         let effective_where_checked =
-            where_checked_this_session || self.faults.skip_where_check_after_restart;
+            where_checked_this_session || self.fault_skip_where_check_after_restart();
         let decision = restart_recovery::decide_after_restart(
             self.conn,
             run_id,
@@ -329,7 +447,7 @@ impl<'a> BlockRunner<'a> {
             old_ai_confirmed_gone,
         )?;
         if decision != RestartDecision::ContinueRun
-            && !(self.faults.skip_late_no_hold && decision == RestartDecision::WaitForLateNoCard)
+            && !(self.fault_skip_late_no_hold() && decision == RestartDecision::WaitForLateNoCard)
         {
             if decision == RestartDecision::AskWhereFirst {
                 self.observed.push(ObservedEvent::RestartObserved {
@@ -469,7 +587,8 @@ impl<'a> BlockRunner<'a> {
         };
 
         // Single-use pre-AI refusal lookup & fail-closed final scrub recorded for the observer.
-        if !self.faults.skip_pre_ai_refusal_check {
+        if !self.fault_skip_pre_ai_refusal_check() {
+            #[cfg(any(test, feature = "test-fixtures"))]
             let pre_outcome = pre_start::check_and_record_ai_start_with_faults(
                 self.conn,
                 pre_start_input,
@@ -477,6 +596,9 @@ impl<'a> BlockRunner<'a> {
                 now,
                 self.faults.skip_late_no_hold,
             )?;
+            #[cfg(not(any(test, feature = "test-fixtures")))]
+            let pre_outcome =
+                pre_start::check_and_record_ai_start(self.conn, pre_start_input, start_id, now)?;
             self.observed.push(ObservedEvent::PreAiRefusalChecked {
                 start_id: start_id.to_owned(),
             });
@@ -486,7 +608,7 @@ impl<'a> BlockRunner<'a> {
                 ));
             }
         }
-        let scrubbed_brief = if !self.faults.skip_pre_ai_scrub {
+        let scrubbed_brief = if !self.fault_skip_pre_ai_scrub() {
             let cleaned = safety::scan_and_clean(&brief_text, private_values)
                 .map_err(|e| WorkflowError::invalid(e.reason))?;
             self.observed.push(ObservedEvent::PreAiScrubbed {
@@ -526,7 +648,7 @@ impl<'a> BlockRunner<'a> {
         // Race check against withdrawals recorded while the AI was running (`taken-back`).
         // CC6: do NOT mark the AI start finished before the result/try/card transaction commits;
         // only mark it finished inside the saving transaction (or here once withdrawal is confirmed).
-        if !self.faults.skip_pre_ai_refusal_check {
+        if !self.fault_skip_pre_ai_refusal_check() {
             if let TakenBackOutcome::LateResultIgnored {
                 saved_artifacts_summary,
             } = taken_back::try_accept_ai_result(self.conn, run_id, start_id, now)?
@@ -749,7 +871,7 @@ impl<'a> BlockRunner<'a> {
                     } => (try_count, cap_reached),
                     TryAttemptOutcome::ProgressRecorded { try_count } => (try_count, false),
                 };
-                if self.faults.skip_partial_retry_cap {
+                if self.fault_skip_partial_retry_cap() {
                     return Ok(RunnerStepOutcome::StepPartialRetryOrCard {
                         saved,
                         try_count: 1,
@@ -1039,13 +1161,13 @@ impl<'a> BlockRunner<'a> {
             .iter()
             .map(|p| p.point_id.clone())
             .collect();
-        if !self.faults.skip_card_before_answer {
+        if !self.fault_skip_card_before_answer() {
             self.observed.push(ObservedEvent::TypedCardShown {
                 card_id: card_id.clone(),
                 card_kind: ObservedCardKind::FlowQuestion,
                 question_id: Some(card.question_id.clone()),
                 no_button_ids: no_button_ids.to_vec(),
-                shown_open_point_ids: if self.faults.omit_open_points_from_card {
+                shown_open_point_ids: if self.fault_omit_open_points_from_card() {
                     Vec::new()
                 } else {
                     open_ids.clone()
@@ -1108,7 +1230,7 @@ impl<'a> BlockRunner<'a> {
             .map(|s| s.step_id)
             .collect();
 
-        if !self.faults.skip_open_point_block
+        if !self.fault_skip_open_point_block()
             && meta.ends_as_done
             && !open_points::can_report_finished(self.conn, run_id, true)
         {
@@ -1120,7 +1242,7 @@ impl<'a> BlockRunner<'a> {
                 .collect();
 
             let card_id = format!("points:{}", meta.block_id);
-            let shown_ids = if self.faults.omit_open_points_from_card {
+            let shown_ids = if self.fault_omit_open_points_from_card() {
                 Vec::new()
             } else {
                 open_point_ids.clone()
@@ -1144,7 +1266,7 @@ impl<'a> BlockRunner<'a> {
             });
         }
 
-        let wire_body = if self.faults.leak_private_text_on_wire {
+        let wire_body = if self.fault_leak_private_text_on_wire() {
             let secret = private_values.first().cloned().unwrap_or_default();
             serde_json::json!({
                 "computer": meta.computer,
