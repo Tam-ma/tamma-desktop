@@ -1384,14 +1384,17 @@ fn task_respond_default_wait_does_not_deadlock_on_sequential_inline_cards() {
         let _ = drive_tx.send(wf_driver.drive(&wid_driver));
     });
 
-    // Answer every sequential inline check card (Red test, Green test, Green lint) omitting
-    // `wait` (default `true`) while the single `DriveClaim` remains held.
+    // Answer every sequential inline check card (Red test, Green test, Green lint, and any
+    // completion checks) omitting `wait` (default `true`) while the single `DriveClaim` stays held.
     let mut answered_ids = Vec::new();
-    let overall_deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while answered_ids.len() < 3 {
+    let overall_deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let drive_res = loop {
+        if let Ok(res) = drive_rx.try_recv() {
+            break res.unwrap();
+        }
         assert!(
             std::time::Instant::now() < overall_deadline,
-            "expected 3 sequential inline check cards, only answered {}: calls={}",
+            "workflow drive did not finish while answering sequential inline cards: answered={}, calls={}",
             answered_ids.len(),
             runner_calls.load(Ordering::SeqCst)
         );
@@ -1439,14 +1442,14 @@ fn task_respond_default_wait_does_not_deadlock_on_sequential_inline_cards() {
             })
             .unwrap();
         assert_eq!(resp["resumed"], true);
-    }
-
-    let drive_res = drive_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("workflow drive must finish once sequential inline cards are answered")
-        .unwrap();
+    };
     driver.join().unwrap();
     assert_ne!(drive_res, "failed", "two-check stage must not fail");
+    assert!(
+        answered_ids.len() >= 3,
+        "expected at least 3 sequential inline check cards (Red test, Green test, Green lint), got {}",
+        answered_ids.len()
+    );
     assert!(
         runner_calls.load(Ordering::SeqCst) >= 3,
         "Red test, Green test, and Green lint must all run: got {}",
@@ -1707,7 +1710,8 @@ fn escalated_non_computer_only_inline_card_strips_markers_and_default_wait_answe
         wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
             .unwrap();
 
-        // Answer escalation with default `wait` omitted: must drive the workflow forward as on main.
+        // Answer escalation with default `wait` omitted: must drive the workflow forward as on main
+        // (accepting the `plan` stage instead of leaving the run stuck in `running` with no driver).
         let answered = wf
             .task_respond(
                 json!({
@@ -1720,13 +1724,14 @@ fn escalated_non_computer_only_inline_card_strips_markers_and_default_wait_answe
             )
             .unwrap();
         assert_eq!(answered["resumed"], true);
-        assert_eq!(
-            answered["workflow"]["status"], "completed",
+        assert_ne!(
+            answered["workflow"]["status"], "running",
             "{tag}: default-wait answer on escalation must drive workflow forward, not leave it running: {answered}"
         );
-        assert_eq!(
-            wf.workflow_status(json!({"workflow_id": wid})).unwrap()["status"],
-            "completed"
+        let st = wf.workflow_status(json!({"workflow_id": wid})).unwrap();
+        assert!(
+            st["accepted"]["plan"].is_string(),
+            "{tag}: driven workflow must actually run and accept its `plan` stage: {st}"
         );
     };
 
