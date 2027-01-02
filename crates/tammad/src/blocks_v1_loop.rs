@@ -102,6 +102,10 @@ pub trait StepExecutor: Send + std::fmt::Debug {
     fn run_folder(&mut self, _run_id: &str) -> Option<PathBuf> {
         None
     }
+    /// Runs any pending short contract trial requested via `"Try again"` on a `before_ai_start`
+    /// card for an unproven CLI version (Y5, CONTRACT 114-115). Called outside the SQLite lock.
+    fn run_pending_program_trial_if_requested(&mut self, _run_id: &str) {}
+
     fn run_task(&mut self, stage: &Value, brief: &str) -> (AiStepReply, Option<String>);
     /// Cancellable variant executed on a dedicated blocking thread with NO SQLite lock held (U2).
     /// Implementations that spawn a child AI process should invoke `on_pid(pid, start_time)` as
@@ -1500,6 +1504,34 @@ impl BlocksV1RunLoop {
                         reason,
                     });
                 }
+                CheckedServerOutcome::Call(RunsCallOutcome::UnknownRun) => {
+                    let cid = self
+                        .wf
+                        .blocks_v1_record_refusal_card_for_code(
+                            run_id,
+                            &persisted_exp.computer,
+                            &persisted_exp.flow,
+                            &persisted_exp.version,
+                            "unknown_run",
+                            persisted_exp.current_block_json.clone(),
+                        )
+                        .map_err(|e| e.message)?;
+                    return Ok(LoopTickOutcome::WaitingForCard { card_id: Some(cid) });
+                }
+                CheckedServerOutcome::Call(RunsCallOutcome::Refused { code, .. }) => {
+                    let cid = self
+                        .wf
+                        .blocks_v1_record_refusal_card_for_code(
+                            run_id,
+                            &persisted_exp.computer,
+                            &persisted_exp.flow,
+                            &persisted_exp.version,
+                            &code,
+                            persisted_exp.current_block_json.clone(),
+                        )
+                        .map_err(|e| e.message)?;
+                    return Ok(LoopTickOutcome::WaitingForCard { card_id: Some(cid) });
+                }
                 CheckedServerOutcome::Call(other) => {
                     return Ok(self.defer_from_call_outcome(run_id, &other));
                 }
@@ -1755,6 +1787,20 @@ impl BlocksV1RunLoop {
                             reason,
                         });
                     }
+                    CheckedServerOutcome::Call(RunsCallOutcome::UnknownRun) => {
+                        let cid = self
+                            .wf
+                            .blocks_v1_record_refusal_card_for_code(
+                                run_id,
+                                &persisted_exp.computer,
+                                &persisted_exp.flow,
+                                &persisted_exp.version,
+                                "unknown_run",
+                                persisted_exp.current_block_json.clone(),
+                            )
+                            .map_err(|e| e.message)?;
+                        return Ok(LoopTickOutcome::WaitingForCard { card_id: Some(cid) });
+                    }
                     CheckedServerOutcome::Call(RunsCallOutcome::Refused { code, .. }) => {
                         self.wf
                             .blocks_v1_on_report_clearly_refused(run_id)
@@ -1827,12 +1873,12 @@ impl BlocksV1RunLoop {
                                 }
                             }
                         }
-                        let _ = self.wf.blocks_v1_record_refusal_card(
+                        let _ = self.wf.blocks_v1_record_refusal_card_for_code(
                             run_id,
                             &persisted_exp.computer,
                             &persisted_exp.flow,
                             &persisted_exp.version,
-                            &format!("Server refused report: {code}"),
+                            &code,
                             persisted_exp.current_block_json.clone(),
                         );
                         return Ok(LoopTickOutcome::Refused { reason: code });
@@ -1956,6 +2002,18 @@ impl BlocksV1RunLoop {
             }
             (finish_outcome, finish_card_id)
         } else {
+            // Y5: if the person clicked `"Try again"` on a `before_ai_start` card for an unproven
+            // CLI version, run the short contract trial outside the SQLite lock before Phase 1.
+            {
+                let exec_arc = port.executor_arc();
+                let rid_trial = run_id.to_owned();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let mut exec = exec_arc.lock().unwrap_or_else(|p| p.into_inner());
+                    exec.run_pending_program_trial_if_requested(&rid_trial);
+                })
+                .await;
+            }
+
             // U4: verify any unfinished AI starts via saved PID + start time before deciding
             // whether the old AI is confirmed gone.
             let effective_old_ai_gone = if old_ai_confirmed_gone {

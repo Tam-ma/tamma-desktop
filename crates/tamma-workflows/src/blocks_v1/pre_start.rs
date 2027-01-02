@@ -225,12 +225,42 @@ pub fn has_local_read_grant(
     Ok(count > 0)
 }
 
-/// Records the outcome of a contract trial for `(program, program_version)` (W9).
+/// Records the outcome of a contract trial for `(program, program_version)` (W9, Y5).
+/// `tried_ok = true` records `1` (exact proven version); use [`record_real_program_trial`]
+/// to record `2` (passed live short contract trial, CONTRACT 114-115).
 pub fn record_program_trial(
     conn: &Connection,
     program: &str,
     program_version: &str,
     tried_ok: bool,
+    now: &str,
+) -> Result<()> {
+    record_program_trial_code(conn, program, program_version, i64::from(tried_ok), now)
+}
+
+/// Records the outcome of a real short contract trial (CONTRACT 114-115, Y5): `2` when the
+/// trial passed (tools off, empty folder untouched, clean turn) or `0` when it failed.
+pub fn record_real_program_trial(
+    conn: &Connection,
+    program: &str,
+    program_version: &str,
+    passed: bool,
+    now: &str,
+) -> Result<()> {
+    record_program_trial_code(
+        conn,
+        program,
+        program_version,
+        if passed { 2 } else { 0 },
+        now,
+    )
+}
+
+fn record_program_trial_code(
+    conn: &Connection,
+    program: &str,
+    program_version: &str,
+    code: i64,
     now: &str,
 ) -> Result<()> {
     let prog = program.trim();
@@ -242,7 +272,7 @@ pub fn record_program_trial(
         "INSERT OR REPLACE INTO blocks_v1_program_trials (
             program, program_version, tried_ok, tried_at
         ) VALUES (?1, ?2, ?3, ?4)",
-        params![prog, ver, i64::from(tried_ok), now],
+        params![prog, ver, code, now],
     )?;
     Ok(())
 }
@@ -280,7 +310,49 @@ pub fn has_passed_program_trial(
     }
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM blocks_v1_program_trials
-         WHERE program = ?1 AND program_version = ?2 AND tried_ok = 1",
+         WHERE program = ?1 AND program_version = ?2 AND tried_ok >= 1",
+        params![prog, ver],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// Returns whether `(program, program_version)` passed a real short contract trial (`tried_ok = 2`,
+/// Y5, CONTRACT 114-115).
+pub fn has_passed_real_program_trial(
+    conn: &Connection,
+    program: &str,
+    program_version: &str,
+) -> Result<bool> {
+    let prog = program.trim();
+    let ver = program_version.trim();
+    if prog.is_empty() || ver.is_empty() || ver == "unknown" {
+        return Ok(false);
+    }
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM blocks_v1_program_trials
+         WHERE program = ?1 AND program_version = ?2 AND tried_ok = 2",
+        params![prog, ver],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// Returns whether `(program, program_version)` has a recorded failed contract trial (`tried_ok = 0`,
+/// Y5).
+pub fn has_failed_program_trial(
+    conn: &Connection,
+    program: &str,
+    program_version: &str,
+) -> Result<bool> {
+    let prog = program.trim();
+    let ver = program_version.trim();
+    if prog.is_empty() || ver.is_empty() || ver == "unknown" {
+        return Ok(false);
+    }
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM blocks_v1_program_trials
+         WHERE program = ?1 AND program_version = ?2 AND tried_ok = 0",
         params![prog, ver],
         |r| r.get(0),
     )?;
@@ -451,18 +523,37 @@ fn check_and_record_ai_start_inner(
             ));
         }
         if !prog.version_tried {
-            return Ok(block(
+            let trial_failed =
+                has_failed_program_trial(&tx, &prog.program, &prog.version).unwrap_or(false);
+            let reason = if trial_failed {
+                format!(
+                    "{} {} failed the short contract trial for this step's tools",
+                    prog.program, prog.version
+                )
+            } else {
                 format!(
                     "{} {} has not been proven yet for this step's tools",
                     prog.program, prog.version
-                ),
-                vec![
+                )
+            };
+            if input.is_orchestrator {
+                return Ok(PreStartDecision::UseOrchestratorHandover { reason });
+            }
+            return Ok(PreStartDecision::ShowStartCard(StartCard {
+                reason,
+                buttons: vec![
                     StartCardButton::TryAgain,
                     StartCardButton::ChooseAnotherAi,
                     StartCardButton::EndTheRun,
                 ],
-                true,
-            ));
+                cannot_be_allowed: true,
+                project_id: (!input.project_id.trim().is_empty())
+                    .then(|| input.project_id.trim().to_owned()),
+                program: Some(prog.program.clone()),
+                program_version: Some(prog.version.clone()),
+                account_id: input.account_id.clone(),
+                model: None,
+            }));
         }
         if !input.step_allows_web && !prog.disables_builtin_web_tools {
             return Ok(block(
@@ -507,7 +598,7 @@ fn check_and_record_ai_start_inner(
                 )
             } else {
                 format!(
-                    "{} {} can read project files without Tamma seeing each read",
+                    "{} {} can read project files, issues, and pull requests without Tamma seeing each read",
                     prog.program, prog.version
                 )
             };

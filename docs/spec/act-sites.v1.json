@@ -7112,7 +7112,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/pre_start.rs",
-      "function": "record_program_trial",
+      "function": "record_program_trial_code",
       "kind": "durable_state",
       "site": "conn.execute("
     },
@@ -7473,6 +7473,14 @@
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "has_passed_program_trial_readonly",
+      "kind": "durable_state",
+      "site": "let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "has_passed_real_program_trial_readonly",
       "kind": "durable_state",
       "site": "let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;"
     },
@@ -11643,6 +11651,22 @@
       "function": "watch_recover",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/blocks_v1_executor.rs",
+      "function": "drop",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_dir_all(&self.0);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/blocks_v1_executor.rs",
+      "function": "run_short_program_trial",
+      "kind": "fs_write",
+      "site": "if std::fs::create_dir(&trial_path).is_err() {"
     },
     {
       "count": 1,
