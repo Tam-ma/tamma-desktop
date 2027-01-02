@@ -1468,10 +1468,24 @@ describe("review of #789 round 2: parity with open_questions in tamma-cli/src/ch
                 messageId: `ns-${reason}`,
                 kind: "no_sandbox",
                 reason,
+                asksBeforeActions: true,
                 text: "fallback",
               },
               String(10 + idx),
             ),
+          ),
+          ev(
+            "THREAD.NOTICE.RECORDED",
+            {
+              threadId: "t-root",
+              projectId: "p1",
+              messageId: "ns-tool-no-approval",
+              kind: "no_sandbox",
+              reason: "tool_unsupported",
+              asksBeforeActions: false,
+              text: "fallback",
+            },
+            "19",
           ),
           ev(
             "THREAD.NOTICE.RECORDED",
@@ -1513,6 +1527,9 @@ describe("review of #789 round 2: parity with open_questions in tamma-cli/src/ch
           i18n.t(`threadNotice.noSandbox.${reason}`),
         );
       }
+      expect(msgs.find((m) => m.id === "ns-tool-no-approval")?.text).toBe(
+        i18n.t("threadNotice.noSandbox.toolNoApproval"),
+      );
       expect(msgs.find((m) => m.id === "ps-1")?.text).toBe(
         i18n.t("threadNotice.projectSettingsLeftOut", { files: ".mcp.json, .claude/settings.local.json" }),
       );

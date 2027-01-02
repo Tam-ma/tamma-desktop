@@ -3079,6 +3079,14 @@ fn no_sandbox_notice_is_recorded_once_per_thread_with_reason_and_absent_when_san
             "{reason:?}: {body}"
         );
         assert!(body.contains(expected_phrase), "{reason:?}: {body}");
+        assert!(
+            body.contains("Your autonomy level decides whether Tamma asks before a command runs."),
+            "{reason:?}: {body}"
+        );
+        assert!(
+            !body.contains("Tamma still asks"),
+            "notice must not claim Tamma always asks: {body}"
+        );
         assert_eq!(notices[0]["sender_kind"], "system");
     }
 
@@ -3113,9 +3121,11 @@ fn no_sandbox_notice_is_recorded_once_per_thread_with_reason_and_absent_when_san
         "clean turn must record no notice: {msgs:?}"
     );
 
-    // Distinct reasons on the same thread each appear once (deduped per reason, not across reasons).
+    // Distinct reasons (and asking vs non-asking tools) on the same thread each appear once.
     #[derive(Debug)]
-    struct SequenceReasonProvider(std::sync::Mutex<std::collections::VecDeque<NoSandboxReason>>);
+    struct SequenceReasonProvider(
+        std::sync::Mutex<std::collections::VecDeque<(NoSandboxReason, bool)>>,
+    );
     impl tamma_threads::ProviderPort for SequenceReasonProvider {
         fn inventory(&self) -> tamma_threads::Result<Vec<Value>> {
             Ok(Vec::new())
@@ -3124,8 +3134,10 @@ fn no_sandbox_notice_is_recorded_once_per_thread_with_reason_and_absent_when_san
             &self,
             req: &tamma_threads::TurnRequest,
         ) -> tamma_threads::Result<tamma_threads::TurnResult> {
-            if let Some(reason) = self.0.lock().unwrap().pop_front() {
-                req.execution.sandbox_controller().note_no_sandbox(reason);
+            if let Some((reason, asks)) = self.0.lock().unwrap().pop_front() {
+                req.execution
+                    .sandbox_controller()
+                    .note_no_sandbox_with_approval(reason, asks);
             }
             Ok(tamma_threads::TurnResult {
                 status: "completed".into(),
@@ -3145,10 +3157,12 @@ fn no_sandbox_notice_is_recorded_once_per_thread_with_reason_and_absent_when_san
     let mut cfg = fx.config();
     cfg.providers = Arc::new(SequenceReasonProvider(std::sync::Mutex::new(
         std::collections::VecDeque::from([
-            NoSandboxReason::ToolUnsupported,
-            NoSandboxReason::ToolUnsupported,
-            NoSandboxReason::TurnSetupFailed,
-            NoSandboxReason::TurnSetupFailed,
+            (NoSandboxReason::ToolUnsupported, true),
+            (NoSandboxReason::ToolUnsupported, true),
+            (NoSandboxReason::ToolUnsupported, false),
+            (NoSandboxReason::ToolUnsupported, false),
+            (NoSandboxReason::TurnSetupFailed, true),
+            (NoSandboxReason::TurnSetupFailed, true),
         ]),
     )));
     let t = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
@@ -3166,7 +3180,7 @@ fn no_sandbox_notice_is_recorded_once_per_thread_with_reason_and_absent_when_san
         .as_str()
         .unwrap()
         .to_owned();
-    for text in ["T1", "T2", "T3", "T4"] {
+    for text in ["T1", "T2", "T3", "T4", "T5", "T6"] {
         ok(&t, "thread.queue", json!({"thread_id": tid, "text": text}));
         ok(&t, "thread.drive", json!({"thread_id": tid}));
     }
@@ -3181,13 +3195,23 @@ fn no_sandbox_notice_is_recorded_once_per_thread_with_reason_and_absent_when_san
         .collect();
     assert_eq!(
         notices.len(),
-        2,
-        "one notice per distinct reason: {notices:?}"
+        3,
+        "one notice per distinct reason/approval mode: {notices:?}"
     );
     assert!(
         notices
             .iter()
-            .any(|n| n.contains("this tool does not support it")),
+            .any(|n| n.contains("this tool does not support it")
+                && n.contains(
+                    "Your autonomy level decides whether Tamma asks before a command runs."
+                )),
+        "{notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("this tool does not support it")
+                && n.contains("This tool does not ask Tamma before running commands.")),
         "{notices:?}"
     );
     assert!(

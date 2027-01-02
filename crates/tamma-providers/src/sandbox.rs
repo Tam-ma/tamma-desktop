@@ -871,6 +871,7 @@ struct ControllerInner {
     seen_marker_id: Option<MarkerIdentity>,
     seen_nonce: Option<String>,
     no_sandbox_reason: Option<NoSandboxReason>,
+    no_sandbox_asks: bool,
 }
 
 /// Closed reason why a turn's commands run without Tamma's OS command sandbox.
@@ -955,25 +956,46 @@ impl TurnSandboxController {
         inner.seen_marker_id = None;
         inner.seen_nonce = None;
         inner.no_sandbox_reason = None;
+        inner.no_sandbox_asks = true;
     }
 
-    /// Records why this attempt runs without Tamma's command sandbox.
+    /// Records why this attempt runs without Tamma's command sandbox, assuming the driver asks
+    /// Tamma before running commands (subject to the person's autonomy level).
     pub fn note_no_sandbox(&self, reason: NoSandboxReason) {
-        self.lock().no_sandbox_reason = Some(reason);
+        self.note_no_sandbox_with_approval(reason, true);
+    }
+
+    /// Records why this attempt runs without Tamma's command sandbox and whether the driver asks
+    /// Tamma before running commands (`asks_before_actions`).
+    pub fn note_no_sandbox_with_approval(
+        &self,
+        reason: NoSandboxReason,
+        asks_before_actions: bool,
+    ) {
+        let mut inner = self.lock();
+        inner.no_sandbox_reason = Some(reason);
+        inner.no_sandbox_asks = asks_before_actions;
+    }
+
+    /// Why this attempt's shell commands run without Tamma's command sandbox, together with
+    /// whether the driver asks Tamma before running commands (`asks_before_actions`).
+    pub fn no_sandbox_notice(&self) -> Option<(NoSandboxReason, bool)> {
+        self.poll_failure_marker();
+        if self.latched_failed.load(Ordering::SeqCst) {
+            return Some((NoSandboxReason::TurnSetupFailed, true));
+        }
+        if self.active.load(Ordering::SeqCst) {
+            return None;
+        }
+        let inner = self.lock();
+        inner.no_sandbox_reason.map(|r| (r, inner.no_sandbox_asks))
     }
 
     /// Why this attempt's shell commands run without Tamma's command sandbox, if they do.
     /// Returns `None` while a sandbox launcher is actively armed and no confinement failure
     /// has latched.
     pub fn no_sandbox_reason(&self) -> Option<NoSandboxReason> {
-        self.poll_failure_marker();
-        if self.latched_failed.load(Ordering::SeqCst) {
-            return Some(NoSandboxReason::TurnSetupFailed);
-        }
-        if self.active.load(Ordering::SeqCst) {
-            return None;
-        }
-        self.lock().no_sandbox_reason
+        self.no_sandbox_notice().map(|(r, _)| r)
     }
 
     /// Hands a verified turn policy to the driver about to run. Does **not** set

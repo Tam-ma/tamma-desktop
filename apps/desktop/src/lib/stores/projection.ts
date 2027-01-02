@@ -365,6 +365,10 @@ export function threadNoticeText(p: Payload): string | null {
   if (kind === "no_sandbox") {
     const reason = str(p, "reason");
     if (reason && NO_SANDBOX_REASONS.has(reason)) {
+      if (p["asksBeforeActions"] === false) {
+        if (reason === "tool_unsupported") return i18n.t("threadNotice.noSandbox.toolNoApproval");
+        return str(p, "text");
+      }
       return i18n.t(`threadNotice.noSandbox.${reason}` as "threadNotice.noSandbox.unsupported_os");
     }
   }

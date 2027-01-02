@@ -511,30 +511,38 @@ fn record_project_settings_notice(
 }
 
 /// Records a plain-English notice once per thread for each reason when a turn runs without
-/// Tamma's command sandbox, naming why.
+/// Tamma's command sandbox, naming why and whether the person's autonomy level governs approvals
+/// or the tool runs without asking Tamma.
 fn record_no_sandbox_notice(
     tx: &Transaction<'_>,
     row: &ThreadRow,
     reason: tamma_providers::sandbox::NoSandboxReason,
+    asks_before_actions: bool,
 ) -> Result<()> {
-    let text = match reason {
+    let because = match reason {
         tamma_providers::sandbox::NoSandboxReason::UnsupportedOs => {
             "Commands in this thread run without Tamma's command sandbox because this system does \
-             not have one. Tamma still asks before running commands."
+             not have one."
         }
         tamma_providers::sandbox::NoSandboxReason::StartupFailed => {
             "Commands in this thread run without Tamma's command sandbox because it failed to \
-             start. Tamma still asks before running commands."
+             start."
         }
         tamma_providers::sandbox::NoSandboxReason::ToolUnsupported => {
             "Commands in this thread run without Tamma's command sandbox because this tool does \
-             not support it. Tamma still asks before running commands."
+             not support it."
         }
         tamma_providers::sandbox::NoSandboxReason::TurnSetupFailed => {
             "Commands in this thread run without Tamma's command sandbox because sandbox setup \
-             failed for this turn. Tamma still asks before running commands."
+             failed for this turn."
         }
     };
+    let approval_note = if asks_before_actions {
+        "Your autonomy level decides whether Tamma asks before a command runs."
+    } else {
+        "This tool does not ask Tamma before running commands."
+    };
+    let text = format!("{because} {approval_note}");
     let already: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND mode = 'notice' AND sender_kind = 'system' AND body = ?2)",
         params![&row.thread_id, text],
@@ -558,6 +566,7 @@ fn record_no_sandbox_notice(
             "messageId": id,
             "kind": "no_sandbox",
             "reason": reason.code(),
+            "asksBeforeActions": asks_before_actions,
             "text": text,
         }),
     )
@@ -2703,11 +2712,11 @@ impl Threads {
     /// Settles an attempt. Returns `true` when the drive loop should stop.
     fn finish_attempt(&self, intent: &AttemptIntent, result: Result<TurnResult>) -> Result<bool> {
         let left_out_settings = intent.request.execution.take_project_settings_left_out();
-        let no_sandbox_reason = intent
+        let no_sandbox_notice = intent
             .request
             .execution
             .sandbox_controller()
-            .no_sandbox_reason();
+            .no_sandbox_notice();
         self.tx(|tx| {
             let mut row = load_thread(tx, &intent.thread_id)?;
             let attempt_state: String = tx.query_row(
@@ -2732,8 +2741,8 @@ impl Threads {
             if !left_out_settings.is_empty() {
                 record_project_settings_notice(tx, &row, &left_out_settings)?;
             }
-            if let Some(reason) = no_sandbox_reason {
-                record_no_sandbox_notice(tx, &row, reason)?;
+            if let Some((reason, asks_before_actions)) = no_sandbox_notice {
+                record_no_sandbox_notice(tx, &row, reason, asks_before_actions)?;
             }
             match result {
                 Err(e) => {

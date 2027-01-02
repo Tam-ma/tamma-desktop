@@ -4888,9 +4888,10 @@ struct Dispatch {
     /// verified sandbox and the selected driver supports command wrapping. Verified outside the
     /// hub lock right before dispatch.
     sandbox_candidate: Option<(Arc<crate::sandbox::CommandSandbox>, PathBuf, PathBuf)>,
-    /// Reason this attempt runs without Tamma's command sandbox when tools are enabled and
-    /// `sandbox_candidate` is `None`.
-    no_sandbox_reason: Option<crate::sandbox::NoSandboxReason>,
+    /// Reason this attempt runs without Tamma's command sandbox when shell commands are allowed
+    /// and `sandbox_candidate` is `None`, paired with whether the driver asks Tamma before running
+    /// commands (`Capabilities::asks_before_actions`).
+    no_sandbox_reason: Option<(crate::sandbox::NoSandboxReason, bool)>,
     /// The folder of a [`TurnSpec::private_folder`] attempt, removed when the attempt's
     /// dispatch is dropped.
     _own_folder: Option<tamma_core::private_dir::PrivateDirGuard>,
@@ -10069,7 +10070,8 @@ impl ProviderHub {
                     self.sandbox().is_some(),
                     || self.sandbox_unavailable_reason(),
                     turn_root.is_some(),
-                );
+                )
+                .map(|reason| (reason, caps.asks_before_actions));
                 let launched_model = inst
                     .effective_model(&selection.model)
                     .unwrap_or(&selection.model)
@@ -10348,8 +10350,9 @@ impl ProviderHub {
                             );
                         }
                     }
-                } else if let Some(reason) = dispatch.no_sandbox_reason {
-                    e.sandbox_controller().note_no_sandbox(reason);
+                } else if let Some((reason, asks)) = dispatch.no_sandbox_reason {
+                    e.sandbox_controller()
+                        .note_no_sandbox_with_approval(reason, asks);
                 }
             }
 
