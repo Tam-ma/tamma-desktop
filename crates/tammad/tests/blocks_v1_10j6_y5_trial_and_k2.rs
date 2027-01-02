@@ -32,6 +32,47 @@ use tamma_workflows::blocks_v1::SUPPORTED_BLOCKS_V1_PIECE;
 use tamma_workflows::{Workflows, WorkflowsConfig};
 use tammad::blocks_v1_executor::{run_short_program_trial, DaemonStepExecutor};
 use tammad::blocks_v1_loop::{BlocksV1RunLoop, DaemonDriverPort, LoopTickOutcome};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+async fn spawn_where_server(blk: &ServerBlock) -> String {
+    let body = json!({
+        "form_version": "4.0",
+        "piece": 1,
+        "run_id": blk.run_id,
+        "flow": blk.flow,
+        "version": blk.version,
+        "block": "b1",
+        "number": blk.number,
+        "definition": blk.definition,
+        "parts": {},
+        "settings": {},
+        "texts": {},
+        "ends_as_done": ["done"],
+        "state": {},
+        "app_parts": {},
+        "at_limit": []
+    })
+    .to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    format!("http://{addr}")
+}
 
 fn open_wf(root: &Path) -> Arc<Workflows> {
     let dir = root.join("workflows");
@@ -223,6 +264,8 @@ for line in sys.stdin:
         print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "userAgent": "codex_cli_rs/0.180.0"}}}}), flush=True)
     elif method == "initialized":
         continue
+    elif method == "config/read":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"config": {{}}, "layers": []}}}}), flush=True)
     elif method == "thread/start":
         res = {{
             "thread": {{"id": "th-codex-10j6"}},
@@ -517,9 +560,10 @@ async fn k2_claude_and_codex_issue_and_pr_with_secret_open_card_and_never_start_
         let run_id = "run-k2-claude";
         let blk = make_k2_tracker_forge_block(run_id);
         seed_run(&wf, &blk);
+        let base_url = spawn_where_server(&blk).await;
 
         let client = BlocksV1Client::with_http_settings(
-            "http://127.0.0.1:9",
+            &base_url,
             None,
             1,
             &HttpSettings {
@@ -586,9 +630,10 @@ async fn k2_claude_and_codex_issue_and_pr_with_secret_open_card_and_never_start_
         let run_id = "run-k2-codex";
         let blk = make_k2_tracker_forge_block(run_id);
         seed_run(&wf, &blk);
+        let base_url = spawn_where_server(&blk).await;
 
         let client = BlocksV1Client::with_http_settings(
-            "http://127.0.0.1:9",
+            &base_url,
             None,
             1,
             &HttpSettings {
