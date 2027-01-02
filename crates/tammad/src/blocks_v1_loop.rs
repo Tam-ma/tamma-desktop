@@ -1796,14 +1796,6 @@ impl BlocksV1RunLoop {
                         return Ok(LoopTickOutcome::WaitingForCard { card_id: Some(cid) });
                     }
                     CheckedServerOutcome::Call(RunsCallOutcome::Refused { code, .. }) => {
-                        if matches!(code.as_str(), "already_ended" | "run_already_ended") {
-                            self.wf
-                                .blocks_v1_mark_run_ended_with_outcome(run_id, "stopped", None)
-                                .map_err(|e| e.message)?;
-                            return Ok(LoopTickOutcome::RunEnded {
-                                ended: "stopped".to_owned(),
-                            });
-                        }
                         self.wf
                             .blocks_v1_on_report_clearly_refused(run_id)
                             .map_err(|e| e.message)?;

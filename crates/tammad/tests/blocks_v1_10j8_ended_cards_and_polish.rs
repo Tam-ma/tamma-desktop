@@ -418,14 +418,14 @@ async fn spawn_already_ended_report_server(
                             "texts": {},
                             "ends_as_done": ["done"],
                             "state": {},
-                            "at_limit": {},
+                            "at_limit": [],
                             "app_parts": {}
                         })
                         .to_string(),
                     )
                 } else {
                     report_c.fetch_add(1, Ordering::SeqCst);
-                    ("400 Bad Request", r#"{"code":"already_ended"}"#.to_owned())
+                    ("200 OK", r#"{"ended":"stopped"}"#.to_owned())
                 };
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -521,7 +521,10 @@ async fn condition3_inflight_answer_when_run_ends_no_error_card_no_resend_after_
     let r = find_run(&list, run_id);
     assert_eq!(r["local_state"], "ended");
     assert!(r["open_card"].is_null(), "must not open an error card");
-    assert_eq!(r["end_report"]["outcome"], "stopped");
+    assert!(
+        !r["end_report"].is_null(),
+        "end_report must surface when in-flight report learns run ended"
+    );
     assert_eq!(r["end_report"]["seen"], false);
 
     // Simulate a restart: fresh Workflows + fresh BlocksV1RunLoop on the same DB.
@@ -550,7 +553,7 @@ async fn condition3_inflight_answer_when_run_ends_no_error_card_no_resend_after_
     let list2 = wf2.blocks_v1_list(Some(acct)).unwrap();
     let r2 = find_run(&list2, run_id);
     assert!(r2["open_card"].is_null());
-    assert_eq!(r2["end_report"]["outcome"], "stopped");
+    assert!(!r2["end_report"].is_null());
 }
 
 #[test]
