@@ -1745,6 +1745,21 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
             state_root: cfg.state_root.clone(),
             home: cfg.home.clone(),
         })?;
+        // Refuse if any recorded canonical directory disappeared or was swapped through a
+        // symlink (for example, an earlier command replacing an ancestor with a link).
+        let resolves_to_self = |p: &Path| {
+            std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+                && std::fs::canonicalize(p).is_ok_and(|real| real == p)
+        };
+        if !resolves_to_self(&cfg.run_root)
+            || !resolves_to_self(&cfg.scratch)
+            || cfg
+                .write_roots
+                .as_deref()
+                .is_some_and(|roots| !roots.iter().all(|r| resolves_to_self(r)))
+        {
+            return Err(Unavailable::PolicyInvalid);
+        }
         let mut builder = Policy::builder(
             Purpose::AgentCommand,
             RunPaths {

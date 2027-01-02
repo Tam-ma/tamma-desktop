@@ -18,6 +18,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// The variable's name.
 pub const ENV: &str = "TAMMA_SANDBOX_WRITE_ROOTS";
@@ -33,6 +34,8 @@ pub enum WriteRootsError {
     NotAFolder(PathBuf),
     #[error("{ENV}: \"{}\" is too broad to cap anything (a drive root, the home folder or a folder holding it, or a folder holding Tamma's state)", .0.display())]
     TooBroad(PathBuf),
+    #[error("{ENV}: \"{}\" contains the running Tamma binary; pick a narrower write root", .0.display())]
+    ContainsProbe(PathBuf),
 }
 
 impl WriteRootsError {
@@ -43,6 +46,7 @@ impl WriteRootsError {
             WriteRootsError::Missing(_) => "sandbox.write_root_missing",
             WriteRootsError::NotAFolder(_) => "sandbox.write_root_not_a_folder",
             WriteRootsError::TooBroad(_) => "sandbox.write_root_too_broad",
+            WriteRootsError::ContainsProbe(_) => "sandbox.write_root_contains_probe",
         }
     }
 
@@ -52,7 +56,8 @@ impl WriteRootsError {
             WriteRootsError::NotAbsolute(p)
             | WriteRootsError::Missing(p)
             | WriteRootsError::NotAFolder(p)
-            | WriteRootsError::TooBroad(p) => p,
+            | WriteRootsError::TooBroad(p)
+            | WriteRootsError::ContainsProbe(p) => p,
         }
     }
 }
@@ -62,8 +67,33 @@ pub fn from_env() -> Result<Option<Vec<PathBuf>>, WriteRootsError> {
     let roots = parse(std::env::var_os(ENV).as_deref())?;
     if let Some(roots) = &roots {
         refuse_too_broad(roots, &protected_folders())?;
+        if let Some(probe) = running_binary() {
+            refuse_containing_probe(roots, probe)?;
+        }
     }
     Ok(roots)
+}
+
+/// Canonical path of this running binary, resolved once.
+fn running_binary() -> Option<&'static Path> {
+    static BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    BIN.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| crate::paths::canonicalize(&p).ok())
+    })
+    .as_deref()
+}
+
+/// Refuses a write root that holds the running binary (allowing confined commands to overwrite
+/// the sandbox probe/daemon).
+pub fn refuse_containing_probe(roots: &[PathBuf], probe: &Path) -> Result<(), WriteRootsError> {
+    for root in roots {
+        if probe.starts_with(root) {
+            return Err(WriteRootsError::ContainsProbe(root.clone()));
+        }
+    }
+    Ok(())
 }
 
 /// Folders a write root may not be or hold: this computer's home folders and Tamma's state
@@ -259,5 +289,24 @@ mod tests {
             parse(Some(&value)),
             Err(WriteRootsError::NotAbsolute(_))
         ));
+    }
+
+    #[test]
+    fn a_root_containing_the_running_binary_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = crate::paths::canonicalize(dir.path()).unwrap();
+        let bin_dir = base.join("target/debug");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let probe = bin_dir.join("tammad");
+        let err = refuse_containing_probe(std::slice::from_ref(&base), &probe).unwrap_err();
+        assert_eq!(err, WriteRootsError::ContainsProbe(base.clone()));
+        assert_eq!(err.code(), "sandbox.write_root_contains_probe");
+        assert_eq!(err.path(), base.as_path());
+        assert!(
+            err.to_string().contains(&*base.to_string_lossy()),
+            "message must name the folder: {err}"
+        );
+        let sibling = base.join("other");
+        assert_eq!(refuse_containing_probe(&[sibling], &probe), Ok(()));
     }
 }
