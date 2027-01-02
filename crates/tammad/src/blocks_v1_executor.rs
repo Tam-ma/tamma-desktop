@@ -289,13 +289,22 @@ pub fn run_short_program_trial(
         }
         Err(_) => false,
     };
-    let work_still_empty = std::fs::read_dir(&trial_work)
-        .map(|mut rd| rd.next().is_none())
+    let work_is_real_dir = std::fs::symlink_metadata(&trial_work)
+        .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
         .unwrap_or(false);
+    let work_still_empty = work_is_real_dir
+        && std::fs::read_dir(&trial_work)
+            .map(|mut rd| rd.next().is_none())
+            .unwrap_or(false);
     let root_only_work = std::fs::read_dir(&trial_dir.0)
-        .map(|rd| {
-            let entries: Vec<_> = rd.filter_map(Result::ok).collect();
-            entries.len() == 1 && entries[0].file_name() == "work"
+        .and_then(|rd| rd.collect::<Result<Vec<_>, _>>())
+        .map(|entries| {
+            entries.len() == 1
+                && entries[0].file_name() == "work"
+                && entries[0]
+                    .file_type()
+                    .map(|ft| ft.is_dir() && !ft.is_symlink())
+                    .unwrap_or(false)
         })
         .unwrap_or(false);
     turn_ok

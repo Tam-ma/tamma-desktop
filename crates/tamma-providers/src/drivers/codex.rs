@@ -2355,9 +2355,10 @@ impl CodexDriver {
         // blocks.v1 short contract trial, CONTRACT 115) can verify whether a readable tool list
         // was reported and whether any disallowed tool is offered.
         let tools_val = v.get("tools").or_else(|| v.pointer("/thread/tools"));
-        let tools_reported = tools_val.and_then(Value::as_array).is_some();
-        let tool_names: Vec<String> = tools_val
-            .and_then(Value::as_array)
+        let tools_arr = tools_val.and_then(Value::as_array);
+        let tools_reported = tools_arr.is_some();
+        let tools_count = tools_arr.map_or(0, Vec::len);
+        let tool_names: Vec<String> = tools_arr
             .into_iter()
             .flatten()
             .filter_map(|x| {
@@ -2369,7 +2370,7 @@ impl CodexDriver {
         exec.sink.on_event(TurnEvent::SessionInventory(
             crate::driver::SessionInventory {
                 tools_reported,
-                tools: tool_names.len(),
+                tools: tools_count,
                 tool_names,
                 ..Default::default()
             },
