@@ -327,10 +327,9 @@ fn make_k2_tracker_forge_block(run_id: &str) -> ServerBlock {
                 "stages": [{
                     "stage_id": "read_issue_and_pr",
                     "kind": "task",
-                    "title": "Read issue #42 and PR #99",
+                    "title": "Read issue #42 (SECRET-ISSUE-KEY-8812) and PR #99 (SECRET-PR-KEY-4491)",
                     "work": "write",
                     "role": "developer",
-                    "prompt": "Read issue #42 (contains SECRET-ISSUE-KEY-8812) and pull request #99 (contains SECRET-PR-KEY-4491). End with RESULT: done.",
                     "allowed_tools": ["read", "tracker_read", "forge_read"],
                     "options": ["done"],
                     "routes": { "done": { "end": "done" } }

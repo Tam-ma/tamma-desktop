@@ -537,9 +537,25 @@ async fn bb13_choose_another_ai_omitted_when_alone_and_scoped_per_step() {
         frame.bin_dir.path(),
         "standin-bb13",
         r#"#!/usr/bin/env python3
-import sys
+import json, sys
 if "--version" in sys.argv:
     print("claude 2.1.358")
+    sys.exit(0)
+if "auth" in sys.argv:
+    sys.exit(1)
+settings = {"permissions": {"ask": ["*"]}, "disableAllHooks": True, "sandbox": {"autoAllowBashIfSandboxed": False}}
+for _ in range(2):
+    raw = sys.stdin.readline()
+    if not raw:
+        sys.exit(2)
+    asked = json.loads(raw)
+    version = asked["request"]["subtype"] == "get_binary_version"
+    answer = {"version": "2.1.358"} if version else {"effective": settings, "sources": []}
+    print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": asked["request_id"], "response": answer}}), flush=True)
+prompt_line = sys.stdin.readline()
+if "Contract trial:" in prompt_line:
+    print(json.dumps({"type": "system", "subtype": "init", "session_id": "sess-bb13-trial", "tools": []}), flush=True)
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": "sess-bb13-trial", "result": "TRIAL_OK"}), flush=True)
     sys.exit(0)
 sys.exit(1)
 "#,

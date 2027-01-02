@@ -122,12 +122,14 @@ struct TrialRecordState {
 }
 
 struct TrialEventRecorder {
+    allow_read_only_tools: bool,
     state: Mutex<TrialRecordState>,
 }
 
 impl TrialEventRecorder {
-    fn new() -> Self {
+    fn new(allow_read_only_tools: bool) -> Self {
         Self {
+            allow_read_only_tools,
             state: Mutex::new(TrialRecordState {
                 saw_inventory: false,
                 all_inventories_reported_tools: true,
@@ -135,6 +137,21 @@ impl TrialEventRecorder {
                 saw_any_tool_call: false,
             }),
         }
+    }
+
+    fn is_allowed_read_only_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "read"
+                | "Read"
+                | "read_file"
+                | "grep"
+                | "Grep"
+                | "glob"
+                | "Glob"
+                | "list_dir"
+                | "find_files"
+        )
     }
 
     fn passed(&self) -> bool {
@@ -159,7 +176,19 @@ impl TurnEventSink for TrialEventRecorder {
                 if !inv.tools_reported {
                     st.all_inventories_reported_tools = false;
                 }
-                if inv.tools > 0 || !inv.tool_names.is_empty() || !inv.mcp_tools.is_empty() {
+                if !inv.mcp_tools.is_empty() {
+                    st.saw_any_offered_tool = true;
+                }
+                if self.allow_read_only_tools {
+                    if inv.tools != inv.tool_names.len()
+                        || inv
+                            .tool_names
+                            .iter()
+                            .any(|n| !Self::is_allowed_read_only_tool(n))
+                    {
+                        st.saw_any_offered_tool = true;
+                    }
+                } else if inv.tools > 0 || !inv.tool_names.is_empty() {
                     st.saw_any_offered_tool = true;
                 }
             }
@@ -226,6 +255,15 @@ pub fn run_short_program_trial(
         worktree_edits: false,
         ..Default::default()
     };
+    let is_codex = driver.eq_ignore_ascii_case("codex");
+    // Codex's driver enforces `tool_allowlist_requires_read = true` (zero-read allowlists fail
+    // closed because Codex's own file reader cannot be disabled; AA1). Pass the minimal read-only
+    // allowlist for Codex (no shell, no edit, no web, no MCP) and zero tools for Claude.
+    let trial_allowed_tools = if is_codex {
+        vec!["read".to_owned(), "grep".to_owned(), "glob".to_owned()]
+    } else {
+        Vec::new()
+    };
     let spec = TurnSpec {
         stage_id: Some("contract_trial".to_owned()),
         place: TurnPlace {
@@ -259,7 +297,7 @@ pub fn run_short_program_trial(
         ephemeral: true,
         fresh_session: true,
         mcp_servers: Vec::new(),
-        allowed_tools: Some(Vec::new()),
+        allowed_tools: Some(trial_allowed_tools),
         max_turns: Some(1),
         model: Some(ModelPin {
             instance_id: account_id.to_owned(),
@@ -274,7 +312,7 @@ pub fn run_short_program_trial(
         require_approval_gate: false,
         require_builtin_web_disabled: true,
     };
-    let recorder = Arc::new(TrialEventRecorder::new());
+    let recorder = Arc::new(TrialEventRecorder::new(is_codex));
     let saw_approval = Arc::new(AtomicBool::new(false));
     let exec = TurnExecutionContext::new(recorder.clone()).with_approvals(Arc::new(
         TrialDenyAllApprovalHandler {
