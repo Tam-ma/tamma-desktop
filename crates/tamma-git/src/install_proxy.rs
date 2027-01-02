@@ -175,13 +175,16 @@ pub fn default_allowed_hosts() -> Vec<AllowedInstallHost> {
         .collect()
 }
 
+/// Callback type used to fetch person-added install hosts for `(worktree_id, workflow_id, project_root)`.
+pub type InstallHostLookup = dyn Fn(&str, &str, &Path) -> Vec<AllowedInstallHost> + Send + Sync;
+
 /// Collects the effective allowlist for one install: built-in [`default_allowed_hosts`] plus
 /// person-added hosts from `provider` (never from repository files or environment variables).
 pub fn collect_allowed_hosts(
     worktree_id: &str,
     workflow_id: &str,
     project_root: &Path,
-    provider: Option<&(dyn Fn(&str, &str, &Path) -> Vec<AllowedInstallHost> + Send + Sync)>,
+    provider: Option<&InstallHostLookup>,
 ) -> Vec<AllowedInstallHost> {
     let mut hosts = default_allowed_hosts();
     if let Some(get_extra) = provider {
@@ -595,11 +598,10 @@ impl SharedState {
     fn record_blocked(&self, entry: BlockedInstallHost) {
         let inserted = {
             let mut guard = self.blocked.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.len() >= MAX_RECORDED_BLOCKED {
-                false
-            } else if guard
-                .iter()
-                .any(|b| b.host == entry.host && b.port == entry.port && b.reason == entry.reason)
+            if guard.len() >= MAX_RECORDED_BLOCKED
+                || guard
+                    .iter()
+                    .any(|b| b.host == entry.host && b.port == entry.port && b.reason == entry.reason)
             {
                 false
             } else {

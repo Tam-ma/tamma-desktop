@@ -143,16 +143,17 @@ impl Workspace {
     /// Configures the person-only provider for additional package install hosts. Must ONLY read
     /// person-managed daemon storage (never repository files or environment variables).
     pub fn set_install_hosts_provider(&self, provider: Option<InstallHostsProvider>) {
-        *self
-            .install_hosts_provider
+        self.install_hosts_provider
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = provider;
+            .unwrap_or_else(|p| p.into_inner())
+            .0 = provider;
     }
 
     fn install_hosts_provider_snapshot(&self) -> Option<InstallHostsProvider> {
         self.install_hosts_provider
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .0
             .clone()
     }
 
@@ -1256,9 +1257,12 @@ impl Workspace {
                     format!("dependency install sandbox unavailable: {e}"),
                 )
             })?;
+            // Use an anonymous pipe for stderr instead of passing the hidden `<state_root>` setup
+            // log FD directly: Seatbelt denies `fstat` on FDs backed by hidden state-root files,
+            // which causes Node.js (`npm`/`pnpm`/`yarn`) to abort during startup.
             sc.current_dir(tamma_core::paths::simplified(&rec.worktree_path))
                 .stdin(Stdio::null())
-                .stderr(Stdio::from(log.try_clone()?));
+                .stderr(Stdio::piped());
             for (k, v) in env {
                 sc.env(k, v);
             }
@@ -1268,7 +1272,16 @@ impl Workspace {
                     format!("dependency install sandbox failed to start: {e}"),
                 )
             })?;
-            let (child, mut stdout, _receipt) = verified.into_parts();
+            let (mut child, mut stdout, _receipt) = verified.into_parts();
+            if let Some(mut stderr) = child.stderr.take() {
+                if let Ok(mut err_log) = log.try_clone() {
+                    let _ = std::thread::Builder::new()
+                        .name("tamma-deps-stderr".into())
+                        .spawn(move || {
+                            let _ = std::io::copy(&mut stderr, &mut err_log);
+                        });
+                }
+            }
             // Drain the probe's stdout pipe into the setup log so the installer never blocks on
             // a full pipe buffer.
             let _ = std::thread::Builder::new()

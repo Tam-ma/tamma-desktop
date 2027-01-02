@@ -3756,7 +3756,9 @@ dependencies = [
 name = "tamma-git"
 version = "0.1.86"
 dependencies = [
+ "base64 0.22.1",
  "flate2",
+ "getrandom 0.2.17",
  "hex",
  "junction",
  "nix 0.28.0",
@@ -3765,6 +3767,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2",
+ "subtle",
  "tamma-core",
  "tamma-sandbox",
  "tamma-secrets",
