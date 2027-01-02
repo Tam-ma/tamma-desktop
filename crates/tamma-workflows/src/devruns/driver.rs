@@ -3180,10 +3180,10 @@ impl Workflows {
             return Ok(None);
         };
         self.gate_devrun_deps(work, root)?;
-        if !self.authorize_windows_check(work, c, || false) {
+        if !self.authorize_unconfined_check(work, c, || false) {
             return Err(WorkflowError::coded(
                 tamma_core::ErrorCode::Conflict,
-                "VERIFY.WINDOWS_CHECK_DECLINED",
+                "VERIFY.UNCONFINED_CHECK_DECLINED",
                 "Project check was not approved on this computer.",
             ));
         }
@@ -3226,7 +3226,7 @@ impl Workflows {
             }
         }
         self.gate_devrun_deps(work, root)?;
-        if !self.authorize_windows_check(work, &c, || false) {
+        if !self.authorize_unconfined_check(work, &c, || false) {
             return Err(WorkflowError::invalid(
                 "Project check was not approved on this computer.",
             ));
@@ -3536,7 +3536,7 @@ impl Workflows {
             let cancel_flag = self.devrun_test_cancel_flag(run_id);
             let wf_opt = self.devrun_workflow_row(run_id);
             let flag_gate = cancel_flag.clone();
-            if !self.authorize_windows_check(wf_opt.as_ref(), cmd, move || {
+            if !self.authorize_unconfined_check(wf_opt.as_ref(), cmd, move || {
                 flag_gate.load(std::sync::atomic::Ordering::Acquire)
             }) {
                 return Err((
@@ -3912,7 +3912,7 @@ impl Workflows {
                 let flag = cancel_flag.clone();
                 let wf_opt = self.devrun_workflow_row(run_id);
                 let flag_gate = cancel_flag.clone();
-                if !self.authorize_windows_check(wf_opt.as_ref(), cmd, move || {
+                if !self.authorize_unconfined_check(wf_opt.as_ref(), cmd, move || {
                     flag_gate.load(std::sync::atomic::Ordering::Acquire)
                 }) {
                     return Err("Project check was not approved on this computer.".into());
@@ -4666,7 +4666,7 @@ impl Workflows {
                             self.unless_shutting_down().is_err()
                                 || cancelled.as_ref().is_some_and(|f| f())
                         };
-                        if !self.authorize_windows_check(work.as_ref(), &cmd, is_cancelled) {
+                        if !self.authorize_unconfined_check(work.as_ref(), &cmd, is_cancelled) {
                             lint_ok = Some(false);
                             report.push_str(
                                 "lint: declined (project check was not approved on this computer)\n",
@@ -4711,7 +4711,7 @@ impl Workflows {
                             self.unless_shutting_down().is_err()
                                 || cancelled.as_ref().is_some_and(|f| f())
                         };
-                        if !self.authorize_windows_check(work.as_ref(), &cmd, is_cancelled) {
+                        if !self.authorize_unconfined_check(work.as_ref(), &cmd, is_cancelled) {
                             build_ok = false;
                             report.push_str(
                                 "build: declined (project check was not approved on this computer)\n",

@@ -121,7 +121,8 @@ impl Run {
             directive: &directive,
             cancel: &cancel,
         };
-        #[cfg(windows)]
+        // Explicit test-fixture opt-in for unsandboxed `world_with_checkouts()` runners (Linux CI
+        // without user namespaces, Windows, or sandbox-less test worlds).
         let _approver = {
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let stop_bg = stop.clone();

@@ -10211,20 +10211,22 @@ impl Workflows {
         .map(CloudAnswer::allows)
     }
 
-    /// On Windows hosts where `ports.runner` is not confined inside an OS sandbox, asks the
-    /// person on this computer only before running each project check command.
-    pub(crate) fn authorize_windows_check(
+    /// Whenever `ports.runner` is not confined inside an OS sandbox (on any OS: Windows, Linux
+    /// without working user namespaces, or a failed sandbox self-test), asks the person on this
+    /// computer only before running each project check command.
+    pub(crate) fn authorize_unconfined_check(
         &self,
         workflow: Option<&WorkflowRow>,
         argv: &[String],
         cancelled: impl Fn() -> bool,
     ) -> bool {
-        if !cfg!(windows) || self.cfg.ports.runner.is_confined() {
+        if self.cfg.ports.runner.is_confined() {
             return true;
         }
         let cmd = argv.join(" ");
-        let msg =
-            format!("This check is not locked to the project copy on Windows. Command: {cmd}");
+        let msg = format!(
+            "This check is not locked to the project copy on this computer. Command: {cmd}"
+        );
         let card = CardSummary {
             shared: &msg,
             local: &msg,
@@ -10236,7 +10238,7 @@ impl Workflows {
         self.authorize_cloud_action_computer_only(
             workflow,
             "shell.run.local",
-            "Run this project check on Windows?",
+            "Run this project check without the sandbox lock?",
             card,
             cancelled,
         )
@@ -13088,7 +13090,7 @@ impl Workflows {
             self.ensure_deps_ready_for_exec(&worktree_id)?;
             let outcome = match argv.as_deref() {
                 Some(cmd) => {
-                    if !self.authorize_windows_check(Some(wf), cmd, || false) {
+                    if !self.authorize_unconfined_check(Some(wf), cmd, || false) {
                         return Err(WorkflowError::coded(
                             tamma_core::ErrorCode::Conflict,
                             "IMPLEMENT.CHECK.DECLINED",
@@ -13113,7 +13115,7 @@ impl Workflows {
                     Some(cmd) => {
                         // Re-check deps immediately before lint in case tests mutated inputs.
                         self.ensure_deps_ready_for_exec(&worktree_id)?;
-                        if !self.authorize_windows_check(Some(wf), cmd, || false) {
+                        if !self.authorize_unconfined_check(Some(wf), cmd, || false) {
                             return Err(WorkflowError::coded(
                                 tamma_core::ErrorCode::Conflict,
                                 "IMPLEMENT.CHECK.DECLINED",

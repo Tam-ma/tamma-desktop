@@ -8,7 +8,7 @@ use std::{
     path::Path,
 };
 use tamma_core::agent_pids::AgentPidRegistry;
-use tamma_workflows::visual_verify::start_preview_command;
+use tamma_workflows::visual_verify::{start_preview_command, PreviewSandbox};
 
 #[test]
 fn discovered_https_preview_keeps_its_route_and_releases_its_registered_process() {
@@ -39,7 +39,14 @@ fn discovered_https_preview_keeps_its_route_and_releases_its_registered_process(
         "--nocapture".into(),
     ];
     let pids = AgentPidRegistry::new();
-    let (url, guard) = start_preview_command(cwd.path(), &command, None, &pids).unwrap();
+    let (url, guard) = start_preview_command(
+        cwd.path(),
+        &command,
+        None,
+        &pids,
+        PreviewSandbox::Unconfined,
+    )
+    .unwrap();
     let address = url
         .strip_prefix("https://")
         .unwrap()

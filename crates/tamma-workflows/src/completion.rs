@@ -9933,7 +9933,7 @@ impl Workflows {
         for (key, argv) in commands {
             self.ensure_deps_ready_for_path(folder)
                 .map_err(|e| e.to_string())?;
-            if !self.authorize_windows_check(wf_opt.as_ref(), &argv, || false) {
+            if !self.authorize_unconfined_check(wf_opt.as_ref(), &argv, || false) {
                 return Err(format!(
                     "The project's {key} was not approved on this computer."
                 ));
@@ -10024,7 +10024,7 @@ impl Workflows {
                     report: None,
                 };
             }
-            if !self.authorize_windows_check(Some(wf), test, &cancelled) {
+            if !self.authorize_unconfined_check(Some(wf), test, &cancelled) {
                 return crate::ports::CommandOutcome {
                     exit_code: None,
                     timed_out: false,
@@ -10213,7 +10213,7 @@ impl Workflows {
         for (i, argv) in cmds.iter().enumerate() {
             self.ensure_deps_ready_for_path(dir)
                 .map_err(|e| e.to_string())?;
-            if !self.authorize_windows_check(Some(wf), argv, || false) {
+            if !self.authorize_unconfined_check(Some(wf), argv, || false) {
                 return Err("Project check was not approved on this computer.".into());
             }
             let kind = if i == 0 { "test" } else { "lint" };
@@ -10254,7 +10254,7 @@ impl Workflows {
             clean()?;
             self.ensure_deps_ready_for_path(dir)
                 .map_err(|e| e.to_string())?;
-            if !self.authorize_windows_check(Some(wf), &run.argv, || false) {
+            if !self.authorize_unconfined_check(Some(wf), &run.argv, || false) {
                 return Err("Project check was not approved on this computer.".into());
             }
             let r = self

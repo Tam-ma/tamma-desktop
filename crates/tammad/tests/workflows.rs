@@ -797,9 +797,38 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
         ImplementPhase::Green,
         &[("sum.js", "module.exports = (a,b) => a + b;")],
     );
+    // Explicit test-fixture opt-in: this test exercises real `npm test` / `npm run lint`
+    // output capture with an injected hub-less `ProcessRunner` rather than the unconfined-check
+    // prompt (tested in `tamma-workflows/tests/computer_only_checks.rs`).
+    #[derive(Debug)]
+    struct ConfinedFixtureRunner(tamma_workflows::ports::ProcessRunner);
+    impl tamma_workflows::ports::CommandRunner for ConfinedFixtureRunner {
+        fn run(
+            &self,
+            cwd: &std::path::Path,
+            argv: &[String],
+            timeout: Duration,
+        ) -> tamma_workflows::ports::CommandOutcome {
+            self.0.run(cwd, argv, timeout)
+        }
+        fn run_cancellable_with(
+            &self,
+            cwd: &std::path::Path,
+            argv: &[String],
+            timeout: Duration,
+            cancelled: &(dyn Fn() -> bool + Send + Sync),
+        ) -> tamma_workflows::ports::CommandOutcome {
+            self.0.run_cancellable_with(cwd, argv, timeout, cancelled)
+        }
+        fn is_confined(&self) -> bool {
+            true
+        }
+    }
     let daemon = fx
-        .start_with_runner(Arc::new(tamma_workflows::ports::ProcessRunner::new(
-            tamma_core::agent_pids::AgentPidRegistry::new(),
+        .start_with_runner(Arc::new(ConfinedFixtureRunner(
+            tamma_workflows::ports::ProcessRunner::new(
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
         )))
         .await;
     let mut c = client(&daemon).await;

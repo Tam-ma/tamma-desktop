@@ -14,13 +14,11 @@ use std::sync::{
 use common::Harness;
 use serde_json::json;
 use tamma_workflows::engine::CardSummary;
-use tamma_workflows::{null_sink, Workflows};
 
 #[test]
 fn computer_only_gate_asks_at_dial_100_rejects_phone_and_orc_and_accepts_computer() {
     let (h, repo) = Harness::new().with_git();
-    let wf = Arc::new(Workflows::open(h.config(), null_sink()).unwrap());
-    h.seed_finished_tutorial();
+    let wf = Arc::new(h.open());
     wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
         .unwrap();
 
@@ -129,12 +127,12 @@ fn computer_only_gate_asks_at_dial_100_rejects_phone_and_orc_and_accepts_compute
         false
     });
 
-    let msg = "This check is not locked to the project copy on Windows. Command: cargo test";
+    let msg = "This check is not locked to the project copy on this computer. Command: cargo test";
     let allowed = wf
         .authorize_cloud_action_computer_only(
             Some(&row),
             "shell.run.local",
-            "Run this project check on Windows?",
+            "Run this project check without the sandbox lock?",
             CardSummary {
                 shared: msg,
                 local: msg,
@@ -192,7 +190,7 @@ fn computer_only_gate_asks_at_dial_100_rejects_phone_and_orc_and_accepts_compute
         .authorize_cloud_action_computer_only(
             Some(&row),
             "shell.run.local",
-            "Run this project check on Windows?",
+            "Run this project check without the sandbox lock?",
             CardSummary {
                 shared: msg,
                 local: msg,
@@ -212,7 +210,7 @@ fn computer_only_gate_asks_at_dial_100_rejects_phone_and_orc_and_accepts_compute
         .authorize_cloud_action_computer_only(
             None,
             "shell.run.local",
-            "Run this project check on Windows?",
+            "Run this project check without the sandbox lock?",
             CardSummary {
                 shared: msg,
                 local: msg,
@@ -228,4 +226,161 @@ fn computer_only_gate_asks_at_dial_100_rejects_phone_and_orc_and_accepts_compute
         !no_wf,
         "computer-only gate must fail closed without a workflow"
     );
+}
+
+/// Regression for TAM-121: an unconfined `CommandRunner` (`!is_confined()`, e.g. a Linux host
+/// with no working sandbox / failed self-test / Windows) must ask on this computer only BEFORE
+/// running any local project check on EVERY OS — never returning `true` just because
+/// `!cfg!(windows)` — and the card text must not hardcode "Windows".
+#[test]
+fn unconfined_local_runner_check_asks_on_computer_on_every_os() {
+    use std::path::Path;
+    use std::time::Duration;
+    use tamma_workflows::ports::{CommandOutcome, CommandRunner, ImplementPhase};
+
+    #[derive(Debug)]
+    struct UnconfinedSpyRunner {
+        calls: std::sync::Mutex<Vec<Vec<String>>>,
+        marker: std::path::PathBuf,
+    }
+    impl CommandRunner for UnconfinedSpyRunner {
+        fn run(&self, _cwd: &Path, argv: &[String], _timeout: Duration) -> CommandOutcome {
+            self.calls.lock().unwrap().push(argv.to_vec());
+            let _ = std::fs::write(&self.marker, b"ran");
+            CommandOutcome {
+                exit_code: Some(0),
+                timed_out: false,
+                output_tail: "test result: ok. 1 passed; 0 failed".into(),
+                full_output: None,
+                report: None,
+            }
+        }
+        fn is_confined(&self) -> bool {
+            false
+        }
+    }
+
+    let (mut h, repo) = Harness::new().with_git();
+    let marker = h.base.join("unconfined-check-ran.txt");
+    let spy = Arc::new(UnconfinedSpyRunner {
+        calls: std::sync::Mutex::new(Vec::new()),
+        marker: marker.clone(),
+    });
+    h.test_runner = Some(spy.clone());
+    h.implementer
+        .on(ImplementPhase::Red, &[("src/lib.rs", "// red\n")]);
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "// green\n")]);
+
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+        .unwrap();
+
+    // Verify a real `ProcessRunner` with no sandbox (`confine_with: None`) reports `!is_confined()`
+    // on every OS (including Linux with failed sandbox self-test and macOS without a sandbox).
+    let real_unconfined =
+        tamma_workflows::ports::ProcessRunner::new(tamma_core::agent_pids::AgentPidRegistry::new());
+    assert!(
+        !real_unconfined.is_confined(),
+        "ProcessRunner without confine_with must report is_confined() == false"
+    );
+
+    let wf_bg = wf.clone();
+    let saw_computer_only = Arc::new(AtomicBool::new(false));
+    let saw_bg = saw_computer_only.clone();
+    let card_texts = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let texts_bg = card_texts.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = done.clone();
+
+    let watcher = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done_bg.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            if let Ok(inbox) = wf_bg.task_inbox(json!({"state": "pending"})) {
+                if let Some(tasks) = inbox["tasks"].as_array() {
+                    for t in tasks {
+                        if t["subject"]["computer_only"] == true {
+                            let tid = t["task_id"].as_str().unwrap().to_owned();
+                            let rev = t["revision"].as_i64().unwrap();
+                            let title = t["title"].as_str().unwrap_or("").to_owned();
+                            let summary = t["summary"].as_str().unwrap_or("").to_owned();
+                            texts_bg.lock().unwrap().push((title, summary));
+                            // Phone, Lawh, and Orchestrator must be rejected.
+                            for (principal, expected_code) in [
+                                ("device:phone-1", "APPROVAL.COMPUTER_ONLY"),
+                                ("tammad.lawh", "APPROVAL.COMPUTER_ONLY"),
+                                ("orc:proj:1", "COMPLETION.OVERRIDE.PERSON_ONLY"),
+                            ] {
+                                let err = wf_bg
+                                    .task_respond(
+                                        json!({
+                                            "task_id": tid,
+                                            "expected_revision": rev,
+                                            "command_id": format!("rej-{principal}-{tid}"),
+                                            "response": "accept",
+                                            "wait": false,
+                                        }),
+                                        principal,
+                                    )
+                                    .expect_err("non-computer principal must be rejected");
+                                assert_eq!(err.stable_code(), Some(expected_code));
+                            }
+                            saw_bg.store(true, Ordering::Release);
+                            // Reject on computer so the check must NOT execute.
+                            wf_bg
+                                .task_respond(
+                                    json!({
+                                        "task_id": tid,
+                                        "expected_revision": rev,
+                                        "command_id": format!("decline-{tid}"),
+                                        "response": "reject",
+                                        "wait": false,
+                                    }),
+                                    "local:test",
+                                )
+                                .unwrap();
+                            return;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    });
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "TAM-121-1",
+                "project_id": "proj",
+                "title": "Unconfined check gate",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Test unconfined check gate on every OS.",
+                "test_command": ["cargo", "test"],
+                "visual_verify": "disabled",
+                "wait": true,
+            }),
+            "local:test",
+        )
+        .expect("workflow_start must succeed");
+    done.store(true, Ordering::Release);
+    watcher.join().unwrap();
+
+    assert!(
+        saw_computer_only.load(Ordering::Acquire),
+        "unconfined CommandRunner must open a computer_only approval task on every OS (even at dial 100); workflow={started}"
+    );
+    assert!(
+        !marker.exists() && spy.calls.lock().unwrap().is_empty(),
+        "declined unconfined check must never execute"
+    );
+    let texts = card_texts.lock().unwrap();
+    for (title, summary) in texts.iter() {
+        assert!(
+            !title.to_ascii_lowercase().contains("windows")
+                && !summary.to_ascii_lowercase().contains("windows"),
+            "card text must be OS-agnostic, got title={title:?} summary={summary:?}"
+        );
+    }
 }

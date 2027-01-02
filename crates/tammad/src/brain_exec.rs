@@ -1863,17 +1863,29 @@ Return a JSON object with:
                     return false;
                 };
                 let summary = shell_card_summary(&command, &action, &gate_policy.commands);
-                if cfg!(windows) && !matches!(confinement, CheckConfinement::Sandboxed) {
-                    let mut win_card = summary;
-                    let note = "This check is not locked to the project copy on Windows.";
-                    win_card.shared = format!("{note} {}", win_card.shared);
-                    win_card.local = format!("{note} {}", win_card.local);
-                    return self.allowed_computer_only(
-                        ctx,
-                        &action,
-                        "Run this project check on Windows?",
-                        &win_card,
-                    );
+                if !matches!(confinement, CheckConfinement::Sandboxed) {
+                    let explicitly_opted_in = action == TEST_RUN_UNSANDBOXED_MODIFIED
+                        && !matches!(confinement, CheckConfinement::SandboxFailed)
+                        && self.workflows.upgrade().is_some_and(|w| {
+                            w.decide_action(&action).is_ok_and(|res| {
+                                res.decision == tamma_workflows::governance::Decision::Automated
+                            })
+                        });
+                    let ask_computer_only = cfg!(windows)
+                        || matches!(confinement, CheckConfinement::SandboxFailed)
+                        || (action != "test.run" && !explicitly_opted_in);
+                    if ask_computer_only {
+                        let mut unconfined_card = summary;
+                        let note = "This check is not locked to the project copy on this computer.";
+                        unconfined_card.shared = format!("{note} {}", unconfined_card.shared);
+                        unconfined_card.local = format!("{note} {}", unconfined_card.local);
+                        return self.allowed_computer_only(
+                            ctx,
+                            &action,
+                            "Run this project check without the sandbox lock?",
+                            &unconfined_card,
+                        );
+                    }
                 }
                 self.allowed_described(ctx, &action, level, "Run this project check?", &summary)
             };

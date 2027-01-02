@@ -222,16 +222,23 @@ fn creating_a_workflow_service_under_a_state_root_uses_its_workflows_store() {
 
 #[test]
 fn preview_validation_rejects_an_external_origin_before_launching_a_command() {
-    use tamma_workflows::visual_verify::start_preview_command;
+    use tamma_workflows::visual_verify::{start_preview_command, PreviewSandbox};
     let h = Harness::new();
     let registry = tamma_core::agent_pids::AgentPidRegistry::new();
     for (url, expected) in [
         ("https://example.invalid", "not a loopback"),
         ("http://127.0.0.1:3000", "empty"),
     ] {
-        let error = start_preview_command(&h.base, &[], Some(url.into()), &registry)
-            .err()
-            .unwrap();
+        let error = start_preview_command(
+            &h.base,
+            &[],
+            Some(url.into()),
+            &registry,
+            PreviewSandbox::Unconfined,
+        )
+        .err()
+        .unwrap()
+        .to_string();
         assert!(error.contains(expected), "{error}");
     }
 }

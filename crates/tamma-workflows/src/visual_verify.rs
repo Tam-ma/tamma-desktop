@@ -1083,6 +1083,39 @@ pub fn blocks_completion(wf: &WorkflowRow) -> bool {
     completion_blocker(wf).is_some()
 }
 
+/// Confinement mode for [`start_preview_command`] and [`start_preview_command_with_timeout`].
+#[derive(Debug, Clone, Copy)]
+pub enum PreviewSandbox<'a> {
+    /// Run the preview command inside this verified OS sandbox (same policy and cleaned
+    /// environment as agent shell commands, with network limited to local servers).
+    Confined(&'a tamma_providers::sandbox::CommandSandbox),
+    /// Run without an OS sandbox (only after computer-only approval or verified clean base).
+    Unconfined,
+}
+
+/// Why starting a preview command failed: separates sandbox confinement failures (the command
+/// NEVER ran; callers must never fall back to unconfined silently) from command failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewStartError {
+    /// The sandbox could not confine a browser-reachable preview server (the command never ran).
+    SandboxFailed { code: &'static str, detail: String },
+    /// The preview command itself failed to resolve, exited early, or timed out.
+    CommandFailed(String),
+}
+
+impl std::fmt::Display for PreviewStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PreviewStartError::SandboxFailed { code, detail } => {
+                write!(f, "{detail} ({code})")
+            }
+            PreviewStartError::CommandFailed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for PreviewStartError {}
+
 /// RAII guard for a spawned `preview_command` dev server in its own process group.
 ///
 /// Guarantees that the launcher AND all descendant server processes (e.g. vite/next spawned by
@@ -1097,6 +1130,12 @@ pub struct PreviewProcessGuard {
     /// Its record for the run: dropped after the group is ended, which closes it. A record
     /// left open (a crash) is what `project.processes.stop` stops.
     _recorded: tamma_core::long_lived::Recorded,
+    /// Private per-preview scratch directory for sandboxed previews, removed after the process
+    /// group is killed and reaped in `Drop::drop`.
+    _scratch: Option<tempfile::TempDir>,
+    /// Keeps any sandbox network handle alive until after the process group is stopped.
+    #[cfg(unix)]
+    _network: Option<tamma_providers::sandbox::CheckNetwork>,
 }
 
 impl PreviewProcessGuard {
@@ -1104,6 +1143,8 @@ impl PreviewProcessGuard {
         child: Child,
         agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
         recorded: tamma_core::long_lived::Recorded,
+        scratch: Option<tempfile::TempDir>,
+        #[cfg(unix)] network: Option<tamma_providers::sandbox::CheckNetwork>,
     ) -> Self {
         let pid = child.id();
         let _pid_guard = agent_pids.register(pid);
@@ -1112,6 +1153,9 @@ impl PreviewProcessGuard {
             pid,
             _pid_guard,
             _recorded: recorded,
+            _scratch: scratch,
+            #[cfg(unix)]
+            _network: network,
         }
     }
 
@@ -6574,9 +6618,13 @@ impl Workflows {
         let is_auto_detected_preview =
             explicit_preview_command.is_none() && !auto_detected_candidates.is_empty();
 
+        let preview_confinement = self.classify_preview_confinement(wf, preview_root);
+        let mut preview_gate_revision: Option<String> = None;
+
         // Govern `preview_command` as its own command-execution action BEFORE spawning any process:
         // - Explicit `preview_command` runs at `preview.run` (level 35), bound to its argv +
-        //   definition fingerprint via the revision-aware gate.
+        //   definition fingerprint via the revision-aware gate, inside the OS sandbox where one
+        //   supports browser-reachable local servers (macOS Seatbelt).
         // - Auto-detected scripts from `package.json` are UNCONFIRMED host commands, so they apply
         //   the unconfirmed-command policy (`shell.run`, level 85 — asks at default dial 75) and
         //   bind the approval bookmark to the exact detected argv(s), manifest, and lockfile state
@@ -6584,6 +6632,11 @@ impl Workflows {
         // - Whenever `preview_root` differs from `inspect_root` (e.g., uncommitted edits in the
         //   working copy vs. the committed `head`), require explicit human approval even at dial
         //   100 and show the exact script bodies and fingerprint from `preview_root`.
+        // - When the preview cannot run inside a browser-reachable sandbox (e.g. Linux bubblewrap
+        //   private network, Landlock-only, Windows, or Linux without user namespaces) and the
+        //   checkout is not verified clean at the run's base commit, require computer-only
+        //   approval (`ALWAYS_HUMAN`, `computer_only = true`) so paired phones, Lawh, and
+        //   Orchestrator cannot approve running unisolated project code.
         let mut preview_commands = if let Some(cmd) = explicit_preview_command {
             PreviewCommands::Explicit(cmd)
         } else if !auto_detected_candidates.is_empty() {
@@ -6693,147 +6746,215 @@ impl Workflows {
             };
             let checkout_differs_from_inspect = divergence.differs;
             let gate_revision = divergence.gate_revision(&preview_fingerprint);
-            let gate_res = if is_auto_detected_preview {
-                let unconfirmed_level = unconfirmed_preview_command_level();
-                let preview_summary = if checkout_differs_from_inspect {
-                    format!(
-                        "{differs_lead} Runs the auto-detected (unconfirmed) package.json preview command `{cmd_display}` from that committed checkout on this machine before checking its screens. Approval is bound to the command, package-manager config, and script definitions in that checkout (app source and build configs are not covered)."
-                    )
-                } else {
-                    format!(
-                        "Runs the auto-detected (unconfirmed) package.json preview command `{cmd_display}` on this machine before checking its screens. Approval is bound to the command, package-manager config, and script definitions (app source and build configs are not covered)."
-                    )
-                };
-                let candidates_json: Vec<Value> = auto_detected_candidates
-                    .iter()
-                    .map(|c| {
-                        json!({
-                            "script": c.script,
-                            "argv": c.argv,
-                            "command": format_command_for_prompt(&c.argv),
-                            "body": escape_arg_for_prompt(&scrub_arg_for_prompt(&c.body)),
+            preview_gate_revision = Some(gate_revision.clone());
+            let unconfined_notice = preview_confinement.unconfined_notice();
+            let person_absent = wf.params.get("person").and_then(Value::as_bool) == Some(false);
+            if let Some((skip_code, notice)) = unconfined_notice {
+                if person_absent {
+                    if is_auto_detected_preview && static_dir.is_some() {
+                        preview_commands = PreviewCommands::None;
+                        preview_worktree_guard = None;
+                        preview_worktree_fallback_reason = None;
+                        preview_worktree_skip_reason = None;
+                        preview_root = inspect_root;
+                    } else {
+                        drop(preview_worktree_guard);
+                        let skipped = VisualVerifyResult::skipped_result(
+                            &wf.workflow_id,
+                            skip_code,
+                            &format!("{notice} Skipped because nobody is on this computer to approve running it without the sandbox lock."),
+                        );
+                        return self.finish_visual_verify(wf, stage_id, skipped);
+                    }
+                }
+            }
+            if !matches!(preview_commands, PreviewCommands::None) {
+                let gate_res = if is_auto_detected_preview {
+                    let unconfirmed_level = unconfirmed_preview_command_level();
+                    let base_summary = if checkout_differs_from_inspect {
+                        format!(
+                            "{differs_lead} Runs the auto-detected (unconfirmed) package.json preview command `{cmd_display}` from that committed checkout on this machine before checking its screens. Approval is bound to the command, package-manager config, and script definitions in that checkout (app source and build configs are not covered)."
+                        )
+                    } else {
+                        format!(
+                            "Runs the auto-detected (unconfirmed) package.json preview command `{cmd_display}` on this machine before checking its screens. Approval is bound to the command, package-manager config, and script definitions (app source and build configs are not covered)."
+                        )
+                    };
+                    let candidates_json: Vec<Value> = auto_detected_candidates
+                        .iter()
+                        .map(|c| {
+                            json!({
+                                "script": c.script,
+                                "argv": c.argv,
+                                "command": format_command_for_prompt(&c.argv),
+                                "body": escape_arg_for_prompt(&scrub_arg_for_prompt(&c.body)),
+                            })
                         })
-                    })
-                    .collect();
-                let preview_subject = json!({
-                    "kind": "action",
-                    "id": preview_stage,
-                    "action_key": ACTION_PREVIEW_COMMAND,
-                    "preview_command": cmd_display,
-                    "auto_detected": true,
-                    "unconfirmed_level": unconfirmed_level,
-                    "fingerprint": preview_fingerprint,
-                    "preview_candidates": candidates_json,
-                    "checkout_differs_from_working_copy": checkout_differs_from_inspect,
-                    "working_copy_fingerprint": divergence.working_copy_fingerprint,
-                    "target_url": preview_url.as_deref().map(strip_url_credentials),
-                });
-                if checkout_differs_from_inspect {
-                    self.action_gate_human_required_at_revision(
-                        wf,
-                        &preview_stage,
-                        ACTION_PREVIEW_COMMAND,
-                        Some(unconfirmed_level),
-                        "Start the auto-detected preview command from the committed checkout?",
-                        &preview_summary,
-                        preview_subject,
-                        &gate_revision,
-                    )
+                        .collect();
+                    let mut preview_subject = json!({
+                        "kind": "action",
+                        "id": preview_stage,
+                        "action_key": ACTION_PREVIEW_COMMAND,
+                        "preview_command": cmd_display,
+                        "auto_detected": true,
+                        "unconfirmed_level": unconfirmed_level,
+                        "fingerprint": preview_fingerprint,
+                        "preview_candidates": candidates_json,
+                        "checkout_differs_from_working_copy": checkout_differs_from_inspect,
+                        "working_copy_fingerprint": divergence.working_copy_fingerprint,
+                        "target_url": preview_url.as_deref().map(strip_url_credentials),
+                    });
+                    if let Some((_, notice)) = unconfined_notice {
+                        preview_subject["computer_only"] = json!(true);
+                        let preview_summary = format!("{notice} {base_summary}");
+                        self.action_gate_human_required_at_revision(
+                            wf,
+                            &preview_stage,
+                            ACTION_PREVIEW_COMMAND,
+                            Some(crate::governance::ALWAYS_HUMAN),
+                            "Start the auto-detected preview command without the sandbox lock?",
+                            &preview_summary,
+                            preview_subject,
+                            &gate_revision,
+                        )
+                    } else if checkout_differs_from_inspect {
+                        self.action_gate_human_required_at_revision(
+                            wf,
+                            &preview_stage,
+                            ACTION_PREVIEW_COMMAND,
+                            Some(unconfirmed_level),
+                            "Start the auto-detected preview command from the committed checkout?",
+                            &base_summary,
+                            preview_subject,
+                            &gate_revision,
+                        )
+                    } else {
+                        self.action_gate_at_level(
+                            wf,
+                            &preview_stage,
+                            ACTION_PREVIEW_COMMAND,
+                            unconfirmed_level,
+                            "Start the auto-detected preview command?",
+                            &base_summary,
+                            preview_subject,
+                            &gate_revision,
+                        )
+                    }
                 } else {
-                    self.action_gate_at_level(
-                        wf,
-                        &preview_stage,
-                        ACTION_PREVIEW_COMMAND,
-                        unconfirmed_level,
-                        "Start the auto-detected preview command?",
-                        &preview_summary,
-                        preview_subject,
-                        &gate_revision,
-                    )
-                }
-            } else {
-                let preview_summary = match (checkout_differs_from_inspect, preview_url.as_deref()) {
-                    (true, Some(u)) => format!(
-                        "{differs_lead} Runs the project command `{cmd_display}` in that committed checkout to start the local app preview at {} before checking its screens.",
-                        strip_url_credentials(u)
-                    ),
-                    (true, None) => format!(
-                        "{differs_lead} Runs the project command `{cmd_display}` in that committed checkout to start the local app preview before checking its screens."
-                    ),
-                    (false, Some(u)) => format!(
-                        "Runs the project command `{cmd_display}` to start the local app preview at {} before checking its screens.",
-                        strip_url_credentials(u)
-                    ),
-                    (false, None) => format!(
-                        "Runs the project command `{cmd_display}` to start the local app preview before checking its screens."
-                    ),
+                    let base_summary = match (checkout_differs_from_inspect, preview_url.as_deref()) {
+                        (true, Some(u)) => format!(
+                            "{differs_lead} Runs the project command `{cmd_display}` in that committed checkout to start the local app preview at {} before checking its screens.",
+                            strip_url_credentials(u)
+                        ),
+                        (true, None) => format!(
+                            "{differs_lead} Runs the project command `{cmd_display}` in that committed checkout to start the local app preview before checking its screens."
+                        ),
+                        (false, Some(u)) => format!(
+                            "Runs the project command `{cmd_display}` to start the local app preview at {} before checking its screens.",
+                            strip_url_credentials(u)
+                        ),
+                        (false, None) => format!(
+                            "Runs the project command `{cmd_display}` to start the local app preview before checking its screens."
+                        ),
+                    };
+                    let mut preview_subject = json!({
+                        "kind": "action",
+                        "id": preview_stage,
+                        "action_key": ACTION_PREVIEW_COMMAND,
+                        "preview_command": cmd_display,
+                        "auto_detected": false,
+                        "fingerprint": preview_fingerprint,
+                        "checkout_differs_from_working_copy": checkout_differs_from_inspect,
+                        "working_copy_fingerprint": divergence.working_copy_fingerprint,
+                        "target_url": preview_url.as_deref().map(strip_url_credentials),
+                    });
+                    if let Some((_, notice)) = unconfined_notice {
+                        preview_subject["computer_only"] = json!(true);
+                        let preview_summary = format!("{notice} {base_summary}");
+                        self.action_gate_human_required_at_revision(
+                            wf,
+                            &preview_stage,
+                            ACTION_PREVIEW_COMMAND,
+                            Some(crate::governance::ALWAYS_HUMAN),
+                            "Start the preview command without the sandbox lock?",
+                            &preview_summary,
+                            preview_subject,
+                            &gate_revision,
+                        )
+                    } else if checkout_differs_from_inspect {
+                        self.action_gate_human_required_at_revision(
+                            wf,
+                            &preview_stage,
+                            ACTION_PREVIEW_COMMAND,
+                            None,
+                            "Start the project's preview command from the committed checkout?",
+                            &base_summary,
+                            preview_subject,
+                            &gate_revision,
+                        )
+                    } else {
+                        self.action_gate_at_revision(
+                            wf,
+                            &preview_stage,
+                            ACTION_PREVIEW_COMMAND,
+                            "Start the project's preview command?",
+                            &base_summary,
+                            preview_subject,
+                            &gate_revision,
+                        )
+                    }
                 };
-                let preview_subject = json!({
-                    "kind": "action",
-                    "id": preview_stage,
-                    "action_key": ACTION_PREVIEW_COMMAND,
-                    "preview_command": cmd_display,
-                    "auto_detected": false,
-                    "fingerprint": preview_fingerprint,
-                    "checkout_differs_from_working_copy": checkout_differs_from_inspect,
-                    "working_copy_fingerprint": divergence.working_copy_fingerprint,
-                    "target_url": preview_url.as_deref().map(strip_url_credentials),
-                });
-                if checkout_differs_from_inspect {
-                    self.action_gate_human_required_at_revision(
-                        wf,
-                        &preview_stage,
-                        ACTION_PREVIEW_COMMAND,
-                        None,
-                        "Start the project's preview command from the committed checkout?",
-                        &preview_summary,
-                        preview_subject,
-                        &gate_revision,
-                    )
-                } else {
-                    self.action_gate_at_revision(
-                        wf,
-                        &preview_stage,
-                        ACTION_PREVIEW_COMMAND,
-                        "Start the project's preview command?",
-                        &preview_summary,
-                        preview_subject,
-                        &gate_revision,
-                    )
+                match gate_res {
+                    Ok(Some(crate::engine::Step::Waiting { bookmark_id, kind })) => {
+                        self.supersede_open_visual_bookmarks(wf, &preview_stage, &bookmark_id)?;
+                        return Ok(crate::engine::Step::Waiting { bookmark_id, kind });
+                    }
+                    Ok(Some(crate::engine::Step::Rejected { .. }))
+                        if is_auto_detected_preview && static_dir.is_some() =>
+                    {
+                        // User declined running the unconfirmed auto-detected script: fall back to
+                        // the local static server instead of rejecting the entire workflow run.
+                        preview_commands = PreviewCommands::None;
+                        preview_worktree_guard = None;
+                        preview_worktree_fallback_reason = None;
+                        preview_worktree_skip_reason = None;
+                        preview_root = inspect_root;
+                    }
+                    Ok(Some(crate::engine::Step::Rejected { .. }))
+                        if matches!(
+                            preview_confinement,
+                            PreviewConfinement::SandboxBrowserUnreachable(_)
+                        ) =>
+                    {
+                        drop(preview_worktree_guard);
+                        let (code, notice) = unconfined_notice.unwrap_or((
+                            "preview_sandbox_unreachable",
+                            "The preview command could not run inside a browser-reachable sandbox.",
+                        ));
+                        let skipped = VisualVerifyResult::skipped_result(
+                            &wf.workflow_id,
+                            code,
+                            &format!("{notice} Running without the sandbox lock was declined."),
+                        );
+                        return self.finish_visual_verify(wf, stage_id, skipped);
+                    }
+                    Ok(Some(step)) => return Ok(step),
+                    Ok(None) => {}
+                    Err(err)
+                        if is_auto_detected_preview
+                            && err.stable_code() == Some("GOVERNANCE.DENIED")
+                            && static_dir.is_some() =>
+                    {
+                        // Policy explicitly disallows preview commands: fall back to the local static
+                        // server instead of failing a previously passing static HTML setup.
+                        preview_commands = PreviewCommands::None;
+                        preview_worktree_guard = None;
+                        preview_worktree_fallback_reason = None;
+                        preview_worktree_skip_reason = None;
+                        preview_root = inspect_root;
+                    }
+                    Err(err) => return Err(err),
                 }
-            };
-            match gate_res {
-                Ok(Some(crate::engine::Step::Waiting { bookmark_id, kind })) => {
-                    self.supersede_open_visual_bookmarks(wf, &preview_stage, &bookmark_id)?;
-                    return Ok(crate::engine::Step::Waiting { bookmark_id, kind });
-                }
-                Ok(Some(crate::engine::Step::Rejected { .. }))
-                    if is_auto_detected_preview && static_dir.is_some() =>
-                {
-                    // User declined running the unconfirmed auto-detected script: fall back to
-                    // the local static server instead of rejecting the entire workflow run.
-                    preview_commands = PreviewCommands::None;
-                    preview_worktree_guard = None;
-                    preview_worktree_fallback_reason = None;
-                    preview_worktree_skip_reason = None;
-                    preview_root = inspect_root;
-                }
-                Ok(Some(step)) => return Ok(step),
-                Ok(None) => {}
-                Err(err)
-                    if is_auto_detected_preview
-                        && err.stable_code() == Some("GOVERNANCE.DENIED")
-                        && static_dir.is_some() =>
-                {
-                    // Policy explicitly disallows preview commands: fall back to the local static
-                    // server instead of failing a previously passing static HTML setup.
-                    preview_commands = PreviewCommands::None;
-                    preview_worktree_guard = None;
-                    preview_worktree_fallback_reason = None;
-                    preview_worktree_skip_reason = None;
-                    preview_root = inspect_root;
-                }
-                Err(err) => return Err(err),
             }
         }
         let has_preview_command = !matches!(preview_commands, PreviewCommands::None);
@@ -6926,20 +7047,158 @@ impl Workflows {
         // load gate may hold it first, and its place is held until the app is stopped.
         let browser_place =
             self.heavy_permit(Some(&wf.workflow_id), crate::machine::HeavyKind::Browser)?;
+        let fallback_stage = format!("{stage_id}:preview-sandbox-fallback");
+        let fallback_rev = preview_gate_revision.as_deref().unwrap_or("default");
+        let fallback_decision = self.read(|c| {
+            let rev = format!("g{}:{fallback_rev}", wf.generation);
+            let bm_id = crate::tasks::bookmark_id(
+                &wf.workflow_id,
+                wf.generation,
+                "action",
+                &fallback_stage,
+                &rev,
+                0,
+            );
+            Ok(crate::tasks::get_bookmark(c, &bm_id)?
+                .and_then(|b| b.response)
+                .and_then(|r| r["decision"].as_str().map(str::to_owned)))
+        })?;
+        let launch_sandbox = match (&preview_confinement, fallback_decision.as_deref()) {
+            (PreviewConfinement::Sandboxed(sb), Some("accept")) => {
+                let _ = sb;
+                PreviewSandbox::Unconfined
+            }
+            (PreviewConfinement::Sandboxed(sb), _) => PreviewSandbox::Confined(sb.as_ref()),
+            _ => PreviewSandbox::Unconfined,
+        };
         // Start or locate the app under test in `preview_root` (the exact checkout governed above).
         let (target_url, app_guard) = match resolve_app_under_test_with_timeout(
-            preview_url,
-            preview_commands,
+            preview_url.clone(),
+            preview_commands.clone(),
             preview_root,
-            static_dir,
+            static_dir.clone(),
             preview_start_timeout,
             &self.cfg.ports.agent_pids,
+            launch_sandbox,
         ) {
             Ok(pair) => pair,
             Err(AppResolveError::NoApp(reason)) => {
                 let skipped =
                     VisualVerifyResult::skipped_result(&wf.workflow_id, "no_app_to_test", &reason);
                 return self.finish_visual_verify(wf, stage_id, skipped);
+            }
+            Err(AppResolveError::SandboxFailed { code, detail }) => {
+                // Never fall back to running unprotected silently: ask on this computer only,
+                // or skip with a clear note if nobody is present or the person declines.
+                if wf.params.get("person").and_then(Value::as_bool) == Some(false) {
+                    drop(browser_place);
+                    drop(preview_worktree_guard);
+                    let skipped = VisualVerifyResult::skipped_result(
+                        &wf.workflow_id,
+                        "preview_sandbox_failed",
+                        &format!(
+                            "The preview command could not start inside the sandbox ({code}: {detail}), and nobody is on this computer to approve running it without the sandbox lock."
+                        ),
+                    );
+                    return self.finish_visual_verify(wf, stage_id, skipped);
+                }
+                let cmd_label = preview_command_display
+                    .as_deref()
+                    .unwrap_or("the preview command");
+                let summary = format!(
+                    "The preview command `{cmd_label}` could not start inside the sandbox ({code}). Approve on this computer to run it without the sandbox lock (it can read your files, sign-ins, and network), or decline to skip screen checks."
+                );
+                let subject = json!({
+                    "kind": "action",
+                    "id": fallback_stage,
+                    "action_key": ACTION_PREVIEW_COMMAND,
+                    "preview_command": preview_command_display,
+                    "sandbox_error_code": code,
+                    "computer_only": true,
+                });
+                match self.action_gate_human_required_at_revision(
+                    wf,
+                    &fallback_stage,
+                    ACTION_PREVIEW_COMMAND,
+                    Some(crate::governance::ALWAYS_HUMAN),
+                    "Start the preview command without the sandbox lock?",
+                    &summary,
+                    subject,
+                    fallback_rev,
+                )? {
+                    Some(crate::engine::Step::Waiting { bookmark_id, kind }) => {
+                        self.supersede_open_visual_bookmarks(wf, &fallback_stage, &bookmark_id)?;
+                        drop(browser_place);
+                        drop(preview_worktree_guard);
+                        return Ok(crate::engine::Step::Waiting { bookmark_id, kind });
+                    }
+                    Some(crate::engine::Step::Rejected { .. }) => {
+                        if let (true, Some(dir)) = (is_auto_detected_preview, static_dir.clone()) {
+                            match start_static_server_with_fallback(
+                                dir,
+                                preview_root.map(Path::to_path_buf),
+                            ) {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    drop(browser_place);
+                                    drop(preview_worktree_guard);
+                                    return self.finish_visual_verify(
+                                        wf,
+                                        stage_id,
+                                        failed_setup_result(&wf.workflow_id, &err),
+                                    );
+                                }
+                            }
+                        } else {
+                            drop(browser_place);
+                            drop(preview_worktree_guard);
+                            let skipped = VisualVerifyResult::skipped_result(
+                                &wf.workflow_id,
+                                "preview_sandbox_failed",
+                                &format!(
+                                    "The preview command could not start inside the sandbox ({code}) and running without the sandbox lock was declined."
+                                ),
+                            );
+                            return self.finish_visual_verify(wf, stage_id, skipped);
+                        }
+                    }
+                    Some(step) => {
+                        drop(browser_place);
+                        drop(preview_worktree_guard);
+                        return Ok(step);
+                    }
+                    None => {
+                        // Person explicitly approved running without the sandbox lock on this computer.
+                        match resolve_app_under_test_with_timeout(
+                            preview_url,
+                            preview_commands,
+                            preview_root,
+                            static_dir,
+                            preview_start_timeout,
+                            &self.cfg.ports.agent_pids,
+                            PreviewSandbox::Unconfined,
+                        ) {
+                            Ok(pair) => pair,
+                            Err(AppResolveError::NoApp(reason)) => {
+                                let skipped = VisualVerifyResult::skipped_result(
+                                    &wf.workflow_id,
+                                    "no_app_to_test",
+                                    &reason,
+                                );
+                                drop(browser_place);
+                                drop(preview_worktree_guard);
+                                return self.finish_visual_verify(wf, stage_id, skipped);
+                            }
+                            Err(AppResolveError::StartFailed(reason))
+                            | Err(AppResolveError::SandboxFailed { detail: reason, .. }) => {
+                                let result = failed_setup_result(&wf.workflow_id, &reason);
+                                drop(browser_place);
+                                drop(preview_worktree_guard);
+                                return self.finish_visual_verify(wf, stage_id, result);
+                            }
+                        }
+                    }
+                }
             }
             Err(AppResolveError::StartFailed(reason)) => {
                 if let Some(limit_reason) = preview_worktree_guard
@@ -10190,12 +10449,104 @@ pub fn resolve_interaction_url(
 enum AppResolveError {
     NoApp(String),
     StartFailed(String),
+    SandboxFailed { code: &'static str, detail: String },
 }
 
+#[derive(Clone)]
 enum PreviewCommands {
     Explicit(Vec<String>),
     AutoDetected(Vec<Vec<String>>),
     None,
+}
+
+/// How the host can confine a preview command for `run_visual_verify`.
+enum PreviewConfinement {
+    /// Verified OS sandbox whose local servers are reachable by Tamma's host browser
+    /// (`LocalServerReach::HostLoopback`, e.g. macOS Seatbelt).
+    Sandboxed(Arc<tamma_providers::sandbox::CommandSandbox>),
+    /// Verified OS sandbox exists, but Tamma's host browser cannot reach a server inside it
+    /// (`LocalServerReach::Private` on Linux bubblewrap, or `LocalServerReach::Unsupported` on
+    /// Landlock-only Linux).
+    SandboxBrowserUnreachable(tamma_sandbox::LocalServerReach),
+    /// No working sandbox on this host, and the preview checkout is verified clean at the run's
+    /// base commit (zero edits, zero untracked files, zero ignored files).
+    NoSandboxCleanAtBase,
+    /// No working sandbox on this host, and the preview checkout is modified, has ignored files,
+    /// or has no verified base commit.
+    NoSandboxUnverified,
+}
+
+impl PreviewConfinement {
+    fn from_sandbox_and_clean(
+        sandbox: Option<Arc<tamma_providers::sandbox::CommandSandbox>>,
+        clean_at_base: bool,
+    ) -> Self {
+        match sandbox {
+            Some(sb) => match sb.local_server() {
+                tamma_sandbox::LocalServerReach::HostLoopback => Self::Sandboxed(sb),
+                other => Self::SandboxBrowserUnreachable(other),
+            },
+            None if clean_at_base => Self::NoSandboxCleanAtBase,
+            None => Self::NoSandboxUnverified,
+        }
+    }
+
+    /// Plain-English notice and skip code when starting the preview requires computer-only
+    /// approval to run without the sandbox lock. `None` when the preview runs confined or on a
+    /// verified clean base checkout.
+    fn unconfined_notice(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Sandboxed(_) | Self::NoSandboxCleanAtBase => None,
+            Self::SandboxBrowserUnreachable(tamma_sandbox::LocalServerReach::Private) => Some((
+                "preview_sandbox_unreachable",
+                "This computer's sandbox keeps local servers in a private network that Tamma's background browser cannot reach. Approving on this computer runs the preview without the sandbox lock (it can read your files, sign-ins, and network).",
+            )),
+            Self::SandboxBrowserUnreachable(_) => Some((
+                "preview_sandbox_unreachable",
+                "This computer's sandbox cannot host a local preview server. Approving on this computer runs the preview without the sandbox lock (it can read your files, sign-ins, and network).",
+            )),
+            Self::NoSandboxUnverified => Some((
+                "preview_sandbox_unavailable",
+                "This preview command is not locked to the project copy on this computer. Approving on this computer runs the preview without the sandbox lock (it can read your files, sign-ins, and network).",
+            )),
+        }
+    }
+}
+
+impl Workflows {
+    fn classify_preview_confinement(
+        &self,
+        wf: &WorkflowRow,
+        preview_root: Option<&Path>,
+    ) -> PreviewConfinement {
+        let sandbox = self.cfg.ports.runner.confining_sandbox().or_else(|| {
+            self.cfg
+                .ports
+                .hub
+                .as_ref()
+                .and_then(|h| h.confining_sandbox())
+        });
+        if sandbox.is_some() {
+            return PreviewConfinement::from_sandbox_and_clean(sandbox, false);
+        }
+        let base_oid = self
+            .cfg
+            .ports
+            .workspace
+            .as_ref()
+            .and_then(|ws| crate::engine::existing_checkout(ws, wf).ok().flatten())
+            .map(|rec| rec.resolved_base_oid);
+        let clean_at_base = preview_root
+            .zip(base_oid.as_deref())
+            .is_some_and(|(root, base)| {
+                let deadline = Some(Instant::now() + Duration::from_secs(10));
+                tamma_providers::project_checks::capture_clean_ignored_baseline_by_content_until(
+                    root, base, deadline,
+                )
+                .is_some_and(|ignored| ignored.is_empty())
+            });
+        PreviewConfinement::from_sandbox_and_clean(None, clean_at_base)
+    }
 }
 
 fn resolve_app_under_test_with_timeout(
@@ -10205,6 +10556,7 @@ fn resolve_app_under_test_with_timeout(
     static_dir: Option<PathBuf>,
     timeout: Duration,
     agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
+    sandbox: PreviewSandbox<'_>,
 ) -> std::result::Result<(String, AppUnderTest), AppResolveError> {
     match preview_commands {
         PreviewCommands::Explicit(cmd) => {
@@ -10213,8 +10565,20 @@ fn resolve_app_under_test_with_timeout(
                     "preview_command configured without a project directory.".into(),
                 )
             })?;
-            return start_preview_command_with_timeout(cwd, &cmd, preview_url, timeout, agent_pids)
-                .map_err(AppResolveError::StartFailed);
+            return start_preview_command_with_timeout(
+                cwd,
+                &cmd,
+                preview_url,
+                timeout,
+                agent_pids,
+                sandbox,
+            )
+            .map_err(|err| match err {
+                PreviewStartError::SandboxFailed { code, detail } => {
+                    AppResolveError::SandboxFailed { code, detail }
+                }
+                PreviewStartError::CommandFailed(msg) => AppResolveError::StartFailed(msg),
+            });
         }
         PreviewCommands::AutoDetected(candidates) => {
             if let Some(cwd) = inspect_root {
@@ -10227,10 +10591,14 @@ fn resolve_app_under_test_with_timeout(
                     if remaining.is_zero() {
                         break;
                     }
-                    match start_preview_command_with_timeout(cwd, cmd, None, remaining, agent_pids)
-                    {
+                    match start_preview_command_with_timeout(
+                        cwd, cmd, None, remaining, agent_pids, sandbox,
+                    ) {
                         Ok(pair) => return Ok(pair),
-                        Err(err) => {
+                        Err(PreviewStartError::SandboxFailed { code, detail }) => {
+                            return Err(AppResolveError::SandboxFailed { code, detail });
+                        }
+                        Err(PreviewStartError::CommandFailed(err)) => {
                             tracing::warn!(
                                 command = %format_command_for_prompt(cmd),
                                 error = %err,
@@ -10335,15 +10703,27 @@ fn check_url_listener_ownership(
 
 /// Starts `preview_command` in its own process group, registers its PID in `agent_pids`, and
 /// waits for its loopback URL to accept connections, for the default budget
-/// ([`PREVIEW_START_TIMEOUT`], the same one [`preview_start_budget`] gives a flow that sets none). The returned [`AppUnderTest`] terminates the
-/// entire process group and unregisters the PID on drop.
+/// ([`PREVIEW_START_TIMEOUT`], the same one [`preview_start_budget`] gives a flow that sets none).
+/// The returned [`AppUnderTest`] terminates the entire process group and unregisters the PID on drop.
+///
+/// Pass [`PreviewSandbox::Confined`] wherever the host has a verified OS sandbox supporting
+/// browser-reachable local servers; pass [`PreviewSandbox::Unconfined`] only after computer-only
+/// approval or when the checkout is verified clean at its base commit.
 pub fn start_preview_command(
     cwd: &Path,
     argv: &[String],
     expected_url: Option<String>,
     agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
-) -> std::result::Result<(String, AppUnderTest), String> {
-    start_preview_command_with_timeout(cwd, argv, expected_url, PREVIEW_START_TIMEOUT, agent_pids)
+    sandbox: PreviewSandbox<'_>,
+) -> std::result::Result<(String, AppUnderTest), PreviewStartError> {
+    start_preview_command_with_timeout(
+        cwd,
+        argv,
+        expected_url,
+        PREVIEW_START_TIMEOUT,
+        agent_pids,
+        sandbox,
+    )
 }
 
 /// Variant of [`start_preview_command`] with a custom startup timeout (for deterministic tests).
@@ -10353,79 +10733,52 @@ pub fn start_preview_command_with_timeout(
     expected_url: Option<String>,
     timeout: Duration,
     agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
-) -> std::result::Result<(String, AppUnderTest), String> {
+    sandbox: PreviewSandbox<'_>,
+) -> std::result::Result<(String, AppUnderTest), PreviewStartError> {
     start_preview_command_with_probe(
         cwd,
         argv,
         expected_url,
         timeout,
         agent_pids,
+        sandbox,
         None,
         &tamma_providers::run_ports::OsListenerProbe,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_preview_command_with_probe(
     cwd: &Path,
     argv: &[String],
     expected_url: Option<String>,
     timeout: Duration,
     agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
+    sandbox: PreviewSandbox<'_>,
     ephemeral_port_override: Option<u16>,
     probe: &dyn tamma_providers::run_ports::ListenerProbe,
-) -> std::result::Result<(String, AppUnderTest), String> {
+) -> std::result::Result<(String, AppUnderTest), PreviewStartError> {
     if let Some(u) = expected_url.as_deref() {
         if !is_loopback_url(u) {
-            return Err(format!(
+            return Err(PreviewStartError::CommandFailed(format!(
                 "preview_command only serves local previews; preview_url {} is not a loopback address",
                 strip_url_credentials(u)
-            ));
+            )));
         }
     }
     let (program, args) = argv
         .split_first()
-        .ok_or_else(|| "preview_command is empty".to_owned())?;
+        .ok_or_else(|| PreviewStartError::CommandFailed("preview_command is empty".to_owned()))?;
     // Seal an unattended data folder before anything runs; refuse when that fails.
-    agent_pids
-        .ensure_sealed()
-        .map_err(|e| format!("refused: cannot close unattended setup: {e}"))?;
+    agent_pids.ensure_sealed().map_err(|e| {
+        PreviewStartError::CommandFailed(format!("refused: cannot close unattended setup: {e}"))
+    })?;
     let raw_path = tamma_core::tool_path::var_os("PATH")
         .and_then(|p| p.into_string().ok())
         .unwrap_or_default();
-    let resolved_program = crate::ports::resolve_program(program, cwd, &raw_path)
-        .map_err(|e| format!("failed to start preview_command: {e}"))?;
-    let sanitized_path = tamma_core::tool_path::sanitize(&raw_path);
-    let mut cmd = Cmd::new(&resolved_program);
-    cmd.act_as("preview.run");
-    cmd.args(args)
-        .current_dir(tamma_core::paths::simplified(cwd))
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    cmd.env("PATH", &sanitized_path);
-    // `cmd.exe` and `CreateProcess` never look in the working folder for a program.
-    #[cfg(windows)]
-    cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-    for key in [
-        "HOME",
-        "USERPROFILE",
-        "SystemRoot",
-        "ComSpec",
-        "PATHEXT",
-        "TEMP",
-        "TMP",
-        "TMPDIR",
-        "NODE_ENV",
-    ] {
-        if let Some(val) = tamma_core::tool_path::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
+    let resolved_program = crate::ports::resolve_program(program, cwd, &raw_path).map_err(|e| {
+        PreviewStartError::CommandFailed(format!("failed to start preview_command: {e}"))
+    })?;
     let ephemeral_port = if expected_url.is_none() {
         ephemeral_port_override.or_else(|| {
             std::net::TcpListener::bind("127.0.0.1:0")
@@ -10436,24 +10789,168 @@ fn start_preview_command_with_probe(
     } else {
         None
     };
-    if let Some(port) = ephemeral_port {
-        cmd.env("PORT", port.to_string());
-        cmd.env("HOST", "127.0.0.1");
-    }
-    cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
-    // Recorded for the run right after it starts (`project.processes.stop` finds it by its id
-    // and start time if a crash leaves it running).
-    let (child, recorded) = cmd
-        .spawn_retrying_long_lived(tamma_core::long_lived::LongLived::Preview)
-        .map_err(|e| format!("failed to start preview_command: {e}"))?;
 
-    // Wrap immediately in PreviewProcessGuard so the PID is registered in `agent_pids` before
-    // any further work and any early return/timeout kills the whole group and unregisters it.
-    let mut guard = PreviewProcessGuard::new(child, agent_pids, recorded);
+    let (mut guard, stdout_reader): (PreviewProcessGuard, Option<Box<dyn Read + Send>>) =
+        match sandbox {
+            #[cfg(unix)]
+            PreviewSandbox::Confined(sb) => {
+                match sb.local_server() {
+                    tamma_sandbox::LocalServerReach::HostLoopback => {}
+                    tamma_sandbox::LocalServerReach::Private => {
+                        return Err(PreviewStartError::SandboxFailed {
+                            code: "private_network_unreachable",
+                            detail: "sandbox keeps local servers in a private network that Tamma's browser cannot reach".to_owned(),
+                        });
+                    }
+                    tamma_sandbox::LocalServerReach::Unsupported => {
+                        return Err(PreviewStartError::SandboxFailed {
+                            code: "local_server_unsupported",
+                            detail: "sandbox cannot host local preview servers".to_owned(),
+                        });
+                    }
+                }
+                let parent = tamma_core::private_dir::ensure_private_dir(
+                    sb.state_root(),
+                    &["preview-scratch"],
+                )
+                .map_err(|_| PreviewStartError::SandboxFailed {
+                    code: "scratch_unavailable",
+                    detail: "could not create private scratch directory for preview sandbox"
+                        .to_owned(),
+                })?;
+                let scratch = tempfile::Builder::new()
+                    .prefix("preview-")
+                    .tempdir_in(&parent)
+                    .map_err(|_| PreviewStartError::SandboxFailed {
+                        code: "scratch_unavailable",
+                        detail: "could not create private scratch directory for preview sandbox"
+                            .to_owned(),
+                    })?;
+                // Reuse the exact same policy and cleaned environment as agent shell commands
+                // and project checks (`ProcessRunner.confine_with`, TAM-110 / TAM-122), with
+                // local servers enabled so the preview server can listen on loopback.
+                let (policy, network) =
+                    sb.check_policy(cwd, scratch.path(), true).map_err(|e| {
+                        PreviewStartError::SandboxFailed {
+                            code: e.code(),
+                            detail: format!("preview sandbox policy failed ({})", e.code()),
+                        }
+                    })?;
+                let mut cmd = sb
+                    .check_command(&policy, &resolved_program, args)
+                    .map_err(|e| PreviewStartError::SandboxFailed {
+                        code: e.code(),
+                        detail: format!("preview sandbox command setup failed ({})", e.code()),
+                    })?;
+                if let Some(node_env) = tamma_core::tool_path::var_os("NODE_ENV") {
+                    cmd.env("NODE_ENV", node_env);
+                }
+                if let Some(port) = ephemeral_port {
+                    cmd.env("PORT", port.to_string());
+                    cmd.env("HOST", "127.0.0.1");
+                }
+                cmd.current_dir(cwd).stderr(Stdio::piped());
+                let (child, stdout, _confined) = cmd
+                    .spawn()
+                    .map_err(|e| PreviewStartError::SandboxFailed {
+                        code: e.code(),
+                        detail: format!(
+                            "preview command could not start inside the sandbox ({})",
+                            e.code()
+                        ),
+                    })?
+                    .into_parts();
+                // Recorded for the run right after it starts, leading its own process group.
+                let recorded = tamma_core::long_lived::started(
+                    tamma_core::long_lived::LongLived::Preview,
+                    child.id(),
+                    true,
+                );
+                let guard = PreviewProcessGuard::new(
+                    child,
+                    agent_pids,
+                    recorded,
+                    Some(scratch),
+                    Some(network),
+                );
+                (guard, Some(Box::new(stdout) as Box<dyn Read + Send>))
+            }
+            #[cfg(not(unix))]
+            PreviewSandbox::Confined(_) => {
+                return Err(PreviewStartError::SandboxFailed {
+                    code: "unsupported_os",
+                    detail: "preview sandbox is not available on this operating system".to_owned(),
+                });
+            }
+            PreviewSandbox::Unconfined => {
+                let sanitized_path = tamma_core::tool_path::sanitize(&raw_path);
+                let mut cmd = Cmd::new(&resolved_program);
+                cmd.act_as("preview.run");
+                cmd.args(args)
+                    .current_dir(tamma_core::paths::simplified(cwd))
+                    .env_clear()
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                cmd.env("PATH", &sanitized_path);
+                // `cmd.exe` and `CreateProcess` never look in the working folder for a program.
+                #[cfg(windows)]
+                cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
+                #[cfg(unix)]
+                {
+                    cmd.process_group(0);
+                }
+                for key in [
+                    "HOME",
+                    "USERPROFILE",
+                    "SystemRoot",
+                    "ComSpec",
+                    "PATHEXT",
+                    "TEMP",
+                    "TMP",
+                    "TMPDIR",
+                    "NODE_ENV",
+                ] {
+                    if let Some(val) = tamma_core::tool_path::var_os(key) {
+                        cmd.env(key, val);
+                    }
+                }
+                if let Some(port) = ephemeral_port {
+                    cmd.env("PORT", port.to_string());
+                    cmd.env("HOST", "127.0.0.1");
+                }
+                cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
+                // Recorded for the run right after it starts (`project.processes.stop` finds it
+                // by its id and start time if a crash leaves it running).
+                let (mut child, recorded) = cmd
+                    .spawn_retrying_long_lived(tamma_core::long_lived::LongLived::Preview)
+                    .map_err(|e| {
+                        PreviewStartError::CommandFailed(format!(
+                            "failed to start preview_command: {e}"
+                        ))
+                    })?;
+                let stdout = child
+                    .stdout
+                    .take()
+                    .map(|s| Box::new(s) as Box<dyn Read + Send>);
+                let guard = PreviewProcessGuard::new(
+                    child,
+                    agent_pids,
+                    recorded,
+                    None,
+                    #[cfg(unix)]
+                    None,
+                );
+                (guard, stdout)
+            }
+        };
+
+    // PID is already registered in `agent_pids` by PreviewProcessGuard::new above, so any early
+    // return/timeout kills the whole process group and unregisters it.
     let anchor = tamma_providers::run_ports::ProcessAnchor::capture_with(guard.pid(), probe);
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    if let Some(stdout) = guard.child.stdout.take() {
+    if let Some(stdout) = stdout_reader {
         let tx_out = tx.clone();
         std::thread::spawn(move || scan_stream_for_url(stdout, tx_out));
     }
@@ -10478,7 +10975,9 @@ fn start_preview_command_with_probe(
 
     let url = loop {
         if let Ok(Some(status)) = guard.child.try_wait() {
-            return Err(format!("preview_command exited early ({status})"));
+            return Err(PreviewStartError::CommandFailed(format!(
+                "preview_command exited early ({status})"
+            )));
         }
         let poll_wait = deadline
             .saturating_duration_since(Instant::now())
@@ -10494,7 +10993,9 @@ fn start_preview_command_with_probe(
                 // Streams closed: fail fast if the child already exited; otherwise pause briefly
                 // so a daemon that closed stdout/stderr does not busy-spin.
                 if let Ok(Some(status)) = guard.child.try_wait() {
-                    return Err(format!("preview_command exited early ({status})"));
+                    return Err(PreviewStartError::CommandFailed(format!(
+                        "preview_command exited early ({status})"
+                    )));
                 }
                 std::thread::sleep(
                     deadline
@@ -10505,7 +11006,9 @@ fn start_preview_command_with_probe(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         if let Ok(Some(status)) = guard.child.try_wait() {
-            return Err(format!("preview_command exited early ({status})"));
+            return Err(PreviewStartError::CommandFailed(format!(
+                "preview_command exited early ({status})"
+            )));
         }
         if let Some(u) = expected_url.as_ref() {
             if probe_loopback_ready(u) {
@@ -10577,12 +11080,14 @@ fn start_preview_command_with_probe(
         if Instant::now() >= deadline {
             drop(guard);
             if let Some(unowned_url) = saw_unowned_listener {
-                return Err(format!(
+                return Err(PreviewStartError::CommandFailed(format!(
                     "timed out waiting for preview_command to serve a local URL owned by this process tree (a listener answered at {}, but it is not owned by the spawned preview process; for detached/container launchers such as docker compose, pm2, or setsid, configure preview_url explicitly)",
                     strip_url_credentials(&unowned_url)
-                ));
+                )));
             }
-            return Err("timed out waiting for preview_command to serve a local URL".to_owned());
+            return Err(PreviewStartError::CommandFailed(
+                "timed out waiting for preview_command to serve a local URL".to_owned(),
+            ));
         }
     };
     Ok((url, AppUnderTest::PreviewProcess(guard)))
@@ -11477,6 +11982,7 @@ while True:
             None,
             Duration::from_secs(5),
             &agent_pids,
+            PreviewSandbox::Unconfined,
         )
         .expect("preview command should start");
         assert!(url.starts_with("http://127.0.0.1:"), "{url}");
@@ -16173,8 +16679,10 @@ mod rev580r6 {
                 None,
                 Duration::from_secs(2),
                 &pids,
+                PreviewSandbox::Unconfined,
             )
-            .expect_err("project-local or relative binary must be refused by resolve_program");
+            .expect_err("project-local or relative binary must be refused by resolve_program")
+            .to_string();
             assert!(
                 err.contains("refused:"),
                 "expected resolve_program refusal, got: {err}"
@@ -16223,6 +16731,7 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             Some(public.clone()),
             Duration::from_secs(5),
             &pids,
+            PreviewSandbox::Unconfined,
         )
         .expect("second auto-detected candidate should succeed after first fails");
         assert!(
@@ -16240,6 +16749,7 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             Some(public),
             Duration::from_secs(2),
             &pids,
+            PreviewSandbox::Unconfined,
         )
         .expect("all failing auto-detected candidates must fall back to static HTML");
         assert!(
@@ -16258,6 +16768,7 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             None,
             Duration::from_secs(2),
             &pids,
+            PreviewSandbox::Unconfined,
         )
         .expect_err("no serving candidate and no static dir must return NoApp");
         assert!(
@@ -16292,6 +16803,7 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             None,
             Duration::from_secs(5),
             &pids,
+            PreviewSandbox::Unconfined,
         )
         .expect("silent server bound to injected $PORT should be discovered");
         assert!(
@@ -16319,10 +16831,12 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             None,
             Duration::from_millis(600),
             &pids,
+            PreviewSandbox::Unconfined,
             Some(foreign_port),
             &tamma_providers::run_ports::OsListenerProbe,
         )
-        .expect_err("foreign listener on injected $PORT must not be accepted as our preview");
+        .expect_err("foreign listener on injected $PORT must not be accepted as our preview")
+        .to_string();
         assert!(
             err.contains("timed out")
                 && err.contains("not owned by the spawned preview process")
@@ -16371,6 +16885,7 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             None,
             Duration::from_secs(5),
             &pids,
+            PreviewSandbox::Unconfined,
         )
         .expect("injected $PORT must still be probed after dead/stopped logged URLs");
         assert!(
@@ -16382,6 +16897,42 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
         );
         assert!(probe_loopback_ready(&url));
         drop(guard);
+    }
+
+    #[test]
+    fn preview_confinement_handles_private_and_unsupported_networks_clearly() {
+        let priv_net =
+            PreviewConfinement::SandboxBrowserUnreachable(tamma_sandbox::LocalServerReach::Private);
+        let (code, notice) = priv_net
+            .unconfined_notice()
+            .expect("Linux bwrap Private network must require computer-only approval or skip");
+        assert_eq!(code, "preview_sandbox_unreachable");
+        assert!(
+            notice.contains("private network") && notice.contains("browser cannot reach"),
+            "{notice}"
+        );
+
+        let unsup = PreviewConfinement::SandboxBrowserUnreachable(
+            tamma_sandbox::LocalServerReach::Unsupported,
+        );
+        let (code, notice) = unsup
+            .unconfined_notice()
+            .expect("Landlock Unsupported must require computer-only approval or skip");
+        assert_eq!(code, "preview_sandbox_unreachable");
+        assert!(notice.contains("cannot host a local preview"), "{notice}");
+
+        let clean = PreviewConfinement::from_sandbox_and_clean(None, true);
+        assert!(clean.unconfined_notice().is_none());
+
+        let dirty = PreviewConfinement::from_sandbox_and_clean(None, false);
+        let (code, notice) = dirty
+            .unconfined_notice()
+            .expect("unverified no-sandbox preview must require computer-only approval");
+        assert_eq!(code, "preview_sandbox_unavailable");
+        assert!(
+            notice.contains("not locked to the project copy on this computer"),
+            "{notice}"
+        );
     }
 
     #[test]
@@ -17589,8 +18140,10 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             None,
             Duration::from_millis(800),
             &pids,
+            PreviewSandbox::Unconfined,
         )
-        .expect_err("foreign listener on logged loopback URL must be rejected");
+        .expect_err("foreign listener on logged loopback URL must be rejected")
+        .to_string();
         assert!(
             err.contains("timed out")
                 && err.contains("not owned by the spawned preview process")
@@ -17778,6 +18331,7 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             Some(public.clone()),
             Duration::from_secs(10),
             &pids,
+            PreviewSandbox::Unconfined,
         )
         .expect("preferred first candidate must not be starved by candidate count");
         assert!(matches!(guard_first, AppUnderTest::PreviewProcess(_)));
@@ -17794,6 +18348,7 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             Some(public.clone()),
             Duration::from_secs(30),
             &pids,
+            PreviewSandbox::Unconfined,
         )
         .expect("second candidate should succeed quickly after first exits early");
         let elapsed = started.elapsed();
@@ -17818,6 +18373,7 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             Some(public),
             Duration::from_secs(4),
             &pids,
+            PreviewSandbox::Unconfined,
         )
         .expect("all hanging candidates must fall back to static HTML within overall budget");
         let elapsed3 = started3.elapsed();
@@ -20535,6 +21091,25 @@ mod probes_r6 {
         row
     }
 
+    /// Creates a managed worktree in `ws` at `head` for `wf_id` so `existing_checkout` resolves
+    /// `resolved_base_oid == head` and an unmodified detached preview checkout at `head` verifies
+    /// clean at the run's base commit on no-sandbox test fixtures.
+    fn register_clean_base_worktree(
+        ws: &tamma_git::Workspace,
+        repo: &Path,
+        wf_id: &str,
+        head: &str,
+    ) {
+        ws.create(&tamma_git::CreateRequest {
+            repo_path: repo.to_path_buf(),
+            workflow_id: wf_id.to_owned(),
+            base_ref: head.to_owned(),
+            mode: tamma_git::CheckoutMode::default(),
+            start_from_origin: false,
+        })
+        .unwrap();
+    }
+
     fn done(step: crate::engine::Step) -> VisualVerifyResult {
         let crate::engine::Step::Done {
             output: Some(out), ..
@@ -20577,10 +21152,38 @@ mod probes_r6 {
             json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
             json!({}),
         );
-        let res = done(
+        let step = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        // Because `head` is unreadable and there is no sandbox, the preview gate asks on the
+        // computer only before running the auto-detected script; declining falls back to static
+        // HTML and still reports the isolated preview worktree failure.
+        let step = if matches!(step, crate::engine::Step::Waiting { .. }) {
+            let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+            let task = inbox["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["subject"]["action_key"] == ACTION_PREVIEW_COMMAND)
+                .expect("expected computer_only preview task for unreadable head");
+            assert_eq!(task["subject"]["computer_only"], true, "{task}");
+            s.task_respond(
+                json!({
+                    "task_id": task["task_id"],
+                    "expected_revision": task["revision"],
+                    "command_id": "approve-unreadable-head-preview",
+                    "response": "accept",
+                    "wait": false,
+                }),
+                "local:test",
+            )
+            .unwrap();
             s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
-                .unwrap(),
-        );
+                .unwrap()
+        } else {
+            step
+        };
+        let res = done(step);
         assert_eq!(chat.calls().len(), 1, "static flow planner must be called");
         assert_ne!(
             res.event_status(),
@@ -20612,10 +21215,38 @@ mod probes_r6 {
             json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
             json!({}),
         );
-        let res = done(
+        let step = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        // Because `head` is unreadable and there is no sandbox, the preview gate asks on the
+        // computer only before running the auto-detected script; declining falls back to static
+        // HTML and still reports the isolated preview worktree failure.
+        let step = if matches!(step, crate::engine::Step::Waiting { .. }) {
+            let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+            let task = inbox["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["subject"]["action_key"] == ACTION_PREVIEW_COMMAND)
+                .expect("expected computer_only preview task for unreadable head");
+            assert_eq!(task["subject"]["computer_only"], true, "{task}");
+            s.task_respond(
+                json!({
+                    "task_id": task["task_id"],
+                    "expected_revision": task["revision"],
+                    "command_id": "approve-unreadable-head-preview",
+                    "response": "accept",
+                    "wait": false,
+                }),
+                "local:test",
+            )
+            .unwrap();
             s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
-                .unwrap(),
-        );
+                .unwrap()
+        } else {
+            step
+        };
+        let res = done(step);
         assert_ne!(
             res.event_status(),
             "passed",
@@ -20947,7 +21578,8 @@ mod probes_r6 {
             tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
                 .unwrap(),
         );
-        // At dial 100 a clean working copy's auto-detected script runs without asking.
+        register_clean_base_worktree(&ws, &repo, "wf-budget", &head);
+        // At dial 100 a clean base checkout's auto-detected script runs without asking.
         let s = svc(tmp.path(), 100, Some(ws), None);
         let row = insert(
             &s,
@@ -21065,7 +21697,7 @@ mod probes_r6 {
             json!(escape_arg_for_prompt("node approved.js"))
         );
 
-        // Approve head1's exact task -> gate passes and runs head1's script (which writes marker).
+        // Approve head1's exact task on this computer -> gate passes and runs head1's script (which writes marker).
         s.task_respond(
             json!({
                 "task_id": t1["task_id"],
@@ -21074,7 +21706,7 @@ mod probes_r6 {
                 "response": "accept",
                 "wait": false,
             }),
-            "local",
+            "local:test",
         )
         .unwrap();
         let step2 = s
@@ -21655,10 +22287,38 @@ mod probes_r6 {
             json!({"brief": "Add a todo", "repo_path": repo}),
             json!({"implement": {"head": head}}),
         );
-        let res = done(
+        let step = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        // Because `head` is unreadable and there is no sandbox, the preview gate asks on the
+        // computer only before running the auto-detected script; declining falls back to static
+        // HTML and still reports the isolated preview worktree failure.
+        let step = if matches!(step, crate::engine::Step::Waiting { .. }) {
+            let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+            let task = inbox["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["subject"]["action_key"] == ACTION_PREVIEW_COMMAND)
+                .expect("expected computer_only preview task for unreadable head");
+            assert_eq!(task["subject"]["computer_only"], true, "{task}");
+            s.task_respond(
+                json!({
+                    "task_id": task["task_id"],
+                    "expected_revision": task["revision"],
+                    "command_id": "approve-unreadable-head-preview",
+                    "response": "accept",
+                    "wait": false,
+                }),
+                "local:test",
+            )
+            .unwrap();
             s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
-                .unwrap(),
-        );
+                .unwrap()
+        } else {
+            step
+        };
+        let res = done(step);
         assert!(res.skipped, "{res:?}");
         assert!(
             res.summary.contains(PARTIAL_CLONE_PREVIEW_REASON),
@@ -21730,6 +22390,7 @@ mod probes_r6 {
             tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
                 .unwrap(),
         );
+        register_clean_base_worktree(&ws, &repo, "wf-r7-ignored-cfg", &head);
         let s = svc(tmp.path(), 100, Some(ws.clone()), None);
         let row = insert(
             &s,
@@ -21757,6 +22418,7 @@ mod probes_r6 {
         std::fs::write(repo.join("bun.lock"), "{}\n").unwrap();
         let head_bun = commit_all(&g);
         std::fs::write(repo.join(".env.local"), "PORT=3000\n").unwrap();
+        register_clean_base_worktree(&ws, &repo, "wf-r7-ignored-bun-env", &head_bun);
         let s_bun = svc(&tmp.path().join("bun"), 100, Some(ws.clone()), None);
         let row_bun = insert(
             &s_bun,
@@ -22397,10 +23059,12 @@ mod probes_r6 {
                 tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
                     .unwrap(),
             );
+            let wf_id = format!("wf-ignored-{case}");
+            register_clean_base_worktree(&ws, &repo, &wf_id, &head);
             let s = svc(tmp.path(), 100, Some(ws), None);
             let row = insert(
                 &s,
-                &format!("wf-ignored-{case}"),
+                &wf_id,
                 json!({"repo_path": repo}),
                 json!({"implement": {"head": head}}),
             );
@@ -22550,10 +23214,38 @@ mod probes_r6 {
             json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
             json!({"implement": {"head": head}}),
         );
-        let res = done(
+        let step = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        // Because `head` is unreadable and there is no sandbox, the preview gate asks on the
+        // computer only before running the auto-detected script; declining falls back to static
+        // HTML and still reports the isolated preview worktree failure.
+        let step = if matches!(step, crate::engine::Step::Waiting { .. }) {
+            let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+            let task = inbox["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["subject"]["action_key"] == ACTION_PREVIEW_COMMAND)
+                .expect("expected computer_only preview task for unreadable head");
+            assert_eq!(task["subject"]["computer_only"], true, "{task}");
+            s.task_respond(
+                json!({
+                    "task_id": task["task_id"],
+                    "expected_revision": task["revision"],
+                    "command_id": "approve-unreadable-head-preview",
+                    "response": "accept",
+                    "wait": false,
+                }),
+                "local:test",
+            )
+            .unwrap();
             s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
-                .unwrap(),
-        );
+                .unwrap()
+        } else {
+            step
+        };
+        let res = done(step);
         assert!(res.passed, "static flow should pass: {res:?}");
         assert!(
             res.flow_skipped_reason.is_none(),
@@ -22610,10 +23302,12 @@ mod probes_r6 {
             let tmp = tempfile::tempdir().unwrap();
             let (repo, head, ws) = vite_repo(tmp.path(), gitignore);
             std::fs::write(repo.join(".npmrc"), "ignore-scripts=false\n").unwrap();
+            let wf_id = format!("wf-new-npmrc-{case}");
+            register_clean_base_worktree(&ws, &repo, &wf_id, &head);
             let s = svc(tmp.path(), 100, Some(ws), None);
             let row = insert(
                 &s,
-                &format!("wf-new-npmrc-{case}"),
+                &wf_id,
                 json!({"brief": "Add a todo", "repo_path": repo}),
                 json!({"implement": {"head": head}}),
             );
@@ -22650,10 +23344,38 @@ mod probes_r6 {
             json!({"brief": "Add a todo", "repo_path": repo}),
             json!({"implement": {"head": head}}),
         );
-        let res = done(
+        let step = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        // Because `head` is unreadable and there is no sandbox, the preview gate asks on the
+        // computer only before running the auto-detected script; declining falls back to static
+        // HTML and still reports the isolated preview worktree failure.
+        let step = if matches!(step, crate::engine::Step::Waiting { .. }) {
+            let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+            let task = inbox["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["subject"]["action_key"] == ACTION_PREVIEW_COMMAND)
+                .expect("expected computer_only preview task for unreadable head");
+            assert_eq!(task["subject"]["computer_only"], true, "{task}");
+            s.task_respond(
+                json!({
+                    "task_id": task["task_id"],
+                    "expected_revision": task["revision"],
+                    "command_id": "approve-unreadable-head-preview",
+                    "response": "accept",
+                    "wait": false,
+                }),
+                "local:test",
+            )
+            .unwrap();
             s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
-                .unwrap(),
-        );
+                .unwrap()
+        } else {
+            step
+        };
+        let res = done(step);
         assert!(res.skipped, "{res:?}");
         assert_eq!(
             res.skip_reason.as_deref(),
@@ -22754,10 +23476,38 @@ mod probes_r6 {
             json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
             json!({"implement": {"head": "0123456789012345678901234567890123456789"}}),
         );
-        let res = done(
+        let step = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        // Because `head` is unreadable and there is no sandbox, the preview gate asks on the
+        // computer only before running the auto-detected script; declining falls back to static
+        // HTML and still reports the isolated preview worktree failure.
+        let step = if matches!(step, crate::engine::Step::Waiting { .. }) {
+            let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+            let task = inbox["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["subject"]["action_key"] == ACTION_PREVIEW_COMMAND)
+                .expect("expected computer_only preview task for unreadable head");
+            assert_eq!(task["subject"]["computer_only"], true, "{task}");
+            s.task_respond(
+                json!({
+                    "task_id": task["task_id"],
+                    "expected_revision": task["revision"],
+                    "command_id": "approve-unreadable-head-preview",
+                    "response": "accept",
+                    "wait": false,
+                }),
+                "local:test",
+            )
+            .unwrap();
             s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
-                .unwrap(),
-        );
+                .unwrap()
+        } else {
+            step
+        };
+        let res = done(step);
         assert!(!res.passed, "an unreadable head must not pass: {res:?}");
         assert!(
             res.summary.contains("isolated preview")
@@ -22805,10 +23555,12 @@ mod probes_r6 {
                 tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
                     .unwrap(),
             );
+            let wf_id = format!("wf-autocrlf-{case}");
+            register_clean_base_worktree(&ws, &repo, &wf_id, &head);
             let s = svc(tmp.path(), 100, Some(ws), None);
             let row = insert(
                 &s,
-                &format!("wf-autocrlf-{case}"),
+                &wf_id,
                 json!({"brief": "Add a todo", "repo_path": repo}),
                 json!({"implement": {"head": head}}),
             );

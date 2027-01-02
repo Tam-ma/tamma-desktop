@@ -5279,10 +5279,12 @@ fn visual_verify_records_tamma_executor_with_no_model_role_across_events_and_pro
 
 #[test]
 fn fake_broker_auto_detected_preview_script_runs_at_default_dial_75_and_gates_at_dial_40() {
-    // At the shipped default dial (75), auto-detected preview commands run without asking
-    // (governed at `process.server` level 45 <= 75). When the user turns autonomy below 45
-    // (e.g. dial 40), unconfirmed preview scripts still pause for consent with a SHA-256
-    // fingerprint and fall back to static HTML when declined.
+    // TAM-122: On a no-sandbox test harness (`ports.hub == None`), an auto-detected preview
+    // script added by the agent (modified worktree) must NOT run silently at default dial 75:
+    // it asks on this computer only (`computer_only == true`), and declining falls back to
+    // static HTML. When the user turns autonomy below `process.server` (level 45, e.g. dial 40),
+    // it also pauses for consent with a SHA-256 fingerprint and falls back to static HTML when
+    // declined.
     let (h_default, repo_default) = Harness::new().with_git();
     let fake_default = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
     fake_default.set_console(vec![]);
@@ -5321,8 +5323,9 @@ fn fake_broker_auto_detected_preview_script_runs_at_default_dial_75_and_gates_at
         )
         .unwrap();
     let id_default = s_default["workflow_id"].as_str().unwrap().to_owned();
-    // Advance through any non-preview gates (plan, etc.) until `visual_verify` finishes; it must
-    // NEVER open a consent gate for `ACTION_PREVIEW_COMMAND` at default dial 75.
+    // Advance until `ACTION_PREVIEW_COMMAND` opens (computer-only without a sandbox on a
+    // modified worktree), then decline it so visual_verify falls back cleanly to static HTML.
+    let mut saw_computer_only_preview = false;
     for _ in 0..8 {
         let st_default = status(&wf_default, &id_default);
         if st_default["outputs"]
@@ -5332,27 +5335,29 @@ fn fake_broker_auto_detected_preview_script_runs_at_default_dial_75_and_gates_at
             break;
         }
         let t = pending_task(&wf_default, &id_default);
-        assert_ne!(
-            t["action_key"], ACTION_PREVIEW_COMMAND,
-            "auto-detected preview command must NOT ask at default dial 75: {t}"
-        );
         if t["task_id"].is_null() {
             break;
         }
-        let _ = respond(&wf_default, &t, "accept", json!({}));
+        if t["action_key"] == ACTION_PREVIEW_COMMAND {
+            assert_eq!(
+                t["subject"]["computer_only"], true,
+                "no-sandbox modified auto-detected preview must ask computer-only at dial 75: {t}"
+            );
+            saw_computer_only_preview = true;
+            let _ = respond(&wf_default, &t, "reject", json!({}));
+        } else {
+            let _ = respond(&wf_default, &t, "accept", json!({}));
+        }
     }
+    assert!(
+        saw_computer_only_preview,
+        "no-sandbox modified auto-detected preview must open a computer_only gate at dial 75"
+    );
     let st_default = status(&wf_default, &id_default);
     let vv_default = &st_default["outputs"]["visual_verify"];
     assert_eq!(
         vv_default["skipped"], false,
-        "visual_verify must have executed without asking for preview consent at default dial 75: {vv_default}"
-    );
-    assert!(
-        !h_default
-            .events_of("TASK.GATE.OPENED")
-            .iter()
-            .any(|e| e["action_key"] == ACTION_PREVIEW_COMMAND),
-        "no preview-command gate may open at default dial 75"
+        "declining auto-detected preview with static HTML present must fall back to static HTML: {vv_default}"
     );
 
     // At dial 40 (below `process.server` level 45), unconfirmed scripts still pause for consent.

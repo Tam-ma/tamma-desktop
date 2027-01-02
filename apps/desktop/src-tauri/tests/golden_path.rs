@@ -390,8 +390,9 @@ async fn verify_completion(
     }
     let daemon = tammad::start(config).await.unwrap();
     let mut c = client(&daemon).await;
-    #[cfg(windows)]
-    let _win_check_approver = {
+    // Explicit test-fixture opt-in for hosts without a working OS sandbox (Windows, Linux CI
+    // without user namespaces); on macOS Seatbelt no computer_only check cards are emitted.
+    let _unconfined_check_approver = {
         let mut bg = client(&daemon).await;
         let h = tokio::spawn(async move {
             loop {
@@ -718,7 +719,8 @@ async fn verify_completion(
         expected_cards.push(task["task_id"].clone());
     }
     let mut result = loop {
-        #[cfg(windows)]
+        // Explicit test-fixture opt-in for hosts without a working OS sandbox (Windows, Linux CI
+        // without user namespaces).
         {
             let tasks = call(&mut c, "task.inbox", json!({"workflow_id": id})).await;
             if let Some(arr) = tasks["tasks"].as_array() {
@@ -1111,7 +1113,8 @@ async fn pending_task(c: &mut Client, id: &Value) -> Value {
     loop {
         let tasks = call(c, "task.inbox", json!({"workflow_id":id})).await;
         if let Some(task) = tasks["tasks"].as_array().unwrap().first() {
-            #[cfg(windows)]
+            // Explicit test-fixture opt-in for hosts without a working OS sandbox (Windows, Linux CI
+            // without user namespaces).
             if task["subject"]["computer_only"] == true {
                 let tid = task["task_id"].as_str().unwrap_or_default();
                 let _ = c
