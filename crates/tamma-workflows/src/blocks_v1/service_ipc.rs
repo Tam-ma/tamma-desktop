@@ -1804,6 +1804,18 @@ pub fn has_passed_program_trial_readonly(
     pre_start::has_passed_program_trial(&conn, program, program_version)
 }
 
+/// Checks whether `(program, program_version)` passed a real short contract trial (`tried_ok = 2`,
+/// Y5, CONTRACT 114-115) over a separate read-only SQLite connection.
+pub fn has_passed_real_program_trial_readonly(
+    db_path: &Path,
+    program: &str,
+    program_version: &str,
+) -> Result<bool> {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    pre_start::has_passed_real_program_trial(&conn, program, program_version)
+}
+
 /// Computes a full [`LiveWorkSnapshot`] (version sum, digest over SQLite step texts + on-disk
 /// tracked files, and live open points) over a separate read-only SQLite connection to `db_path`
 /// (R11b). Safe to call from `DaemonDriverPort` while `BlockDriver` holds `&mut Connection`.
@@ -2772,6 +2784,8 @@ fn persist_app_card_for_outcome_with_start_finish(
                         "program_version": card.program_version,
                         "account_id": card.account_id,
                         "model": card.model,
+                        "needs_program_trial": card.cannot_be_allowed
+                            && card.buttons.contains(&StartCardButton::TryAgain),
                     }),
                 )
             }
@@ -5462,6 +5476,130 @@ impl Workflows {
         })
     }
 
+    /// Maps each server refusal code of CONTRACT 628-642 to its person-facing sentence,
+    /// whether `"Try again"` may be offered, and whether `"End the run"` may close locally if
+    /// `/end` cannot reach the run (X12).
+    pub fn blocks_v1_refusal_card_copy(code: &str) -> (String, bool, bool) {
+        match code {
+            "other_computer" => (
+                "This run belongs to another computer (`other_computer`). You can view saved work or end the run here."
+                    .to_owned(),
+                false,
+                false,
+            ),
+            "unknown_run" => (
+                "The server does not recognize this run (`unknown_run`). Saved work stays on this computer; you can end the run here."
+                    .to_owned(),
+                false,
+                true,
+            ),
+            "no_block_version" => (
+                "The server does not have this version of the flow (`no_block_version`). Saved work stays on this computer."
+                    .to_owned(),
+                false,
+                false,
+            ),
+            "withdrawn" => (
+                "This flow has been withdrawn (`withdrawn`). Saved work stays on this computer."
+                    .to_owned(),
+                false,
+                false,
+            ),
+            "other_form_version" => (
+                "This flow uses another form version that this copy of Tamma Desktop cannot run (`other_form_version`). Please update Tamma Desktop."
+                    .to_owned(),
+                false,
+                false,
+            ),
+            "not_built_yet" => (
+                "This flow uses a part that this copy of Tamma Desktop does not support yet (`not_built_yet`)."
+                    .to_owned(),
+                false,
+                false,
+            ),
+            other => (
+                format!("The server refused this step ({other})."),
+                true,
+                false,
+            ),
+        }
+    }
+
+    /// Persists a `run_refused` card tailored to a specific server refusal `code` (X12).
+    pub fn blocks_v1_record_refusal_card_for_code(
+        &self,
+        run_id: &str,
+        computer: &str,
+        flow: &str,
+        version: &str,
+        code: &str,
+        block_json: Option<String>,
+    ) -> Result<String> {
+        let (sentence, allow_try_again, allow_local_end) = Self::blocks_v1_refusal_card_copy(code);
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            let cleaned_reason = safety::scan_and_clean(&sentence, &privs)
+                .map(|c| c.text)
+                .unwrap_or_else(|_| "The server refused this step.".to_owned());
+            if restart_recovery::get_local_run_state(conn, run_id)?.is_none() {
+                restart_recovery::upsert_local_run(conn, run_id, LocalRunState::Open, &now)?;
+            }
+            let card_id = format!("app:{run_id}:run_refused:{}", uuid::Uuid::new_v4());
+            let mut buttons = Vec::new();
+            if allow_try_again && block_json.is_some() {
+                buttons.push(json!({
+                    "id": "try_again",
+                    "label": "Try again",
+                    "app_word": "Try again",
+                    "is_yes": false,
+                    "is_no": false,
+                    "takes_words": "none"
+                }));
+            }
+            buttons.push(json!({
+                "id": "end_the_run",
+                "label": "End the run",
+                "app_word": "End the run",
+                "is_yes": false,
+                "is_no": true,
+                "takes_words": "none"
+            }));
+            let display = json!({
+                "card_kind": "run_refused",
+                "refusal_code": code,
+                "title": "Run refused",
+                "status_line": cleaned_reason,
+                "reason": cleaned_reason,
+                "end_refused": allow_local_end,
+                "buttons": buttons
+            });
+            persist_open_card_on_conn(
+                conn,
+                OpenCardSpec {
+                    card_id: card_id.clone(),
+                    run_id: run_id.to_owned(),
+                    card_kind: "run_refused".to_owned(),
+                    question_id: "run_refused".to_owned(),
+                    step_id: "run".to_owned(),
+                    computer: computer.to_owned(),
+                    flow: flow.to_owned(),
+                    version: version.to_owned(),
+                    reads: Vec::new(),
+                    tracked_files: Vec::new(),
+                    work_showable: true,
+                    offers_tick: false,
+                    buttons: Vec::new(),
+                    block_json,
+                    card_display_json: Some(display.to_string()),
+                },
+                &privs,
+                &now,
+            )?;
+            Ok(card_id)
+        })
+    }
+
     /// Persists a visible `run_refused` card so server/step refusals are never silent (U8).
     pub fn blocks_v1_record_refusal_card(
         &self,
@@ -6521,6 +6659,78 @@ impl Workflows {
             ensure_tables(conn)?;
             pre_start::record_program_trial(conn, program, program_version, tried_ok, &now)
         })
+    }
+
+    /// Records the outcome of a real short contract trial (`tried_ok = 2` on pass, `0` on fail;
+    /// Y5, CONTRACT 114-115).
+    pub fn blocks_v1_record_real_program_trial(
+        &self,
+        program: &str,
+        program_version: &str,
+        passed: bool,
+    ) -> Result<()> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            ensure_tables(conn)?;
+            pre_start::record_real_program_trial(conn, program, program_version, passed, &now)
+        })
+    }
+
+    /// Consumes a queued `"try_again"` action on a `before_ai_start` card that requested a
+    /// real short contract trial for an unproven `(account_id, program, program_version)` (Y5).
+    pub fn blocks_v1_take_pending_program_trial_request(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(String, String, String)>> {
+        let pending = self.blocks_v1_pending_card_actions(run_id)?;
+        for act in pending {
+            if act.card_kind != "before_ai_start" || act.action != "try_again" {
+                continue;
+            }
+            let card_display: Option<Value> = self.read(|conn| {
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT card_display_json FROM blocks_v1_open_cards WHERE card_id = ?1",
+                        params![&act.card_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()))
+            })?;
+            let Some(disp) = card_display else {
+                continue;
+            };
+            if disp.get("needs_program_trial").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let Some(account_id) = disp
+                .get("account_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Some(program) = disp
+                .get("program")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Some(program_version) = disp
+                .get("program_version")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            self.blocks_v1_mark_card_action_applied(&act.action_id)?;
+            return Ok(Some((account_id, program, program_version)));
+        }
+        Ok(None)
     }
 
     /// Returns whether `(program, program_version)` has any recorded contract trial (passing or

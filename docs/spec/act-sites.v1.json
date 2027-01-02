@@ -7112,7 +7112,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/pre_start.rs",
-      "function": "record_program_trial",
+      "function": "record_program_trial_code",
       "kind": "durable_state",
       "site": "conn.execute("
     },
