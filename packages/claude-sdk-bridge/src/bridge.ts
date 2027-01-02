@@ -229,7 +229,7 @@ export function unexpectedProjectInitEntries(
   cwd: string | null,
   userEnabledPlugins: ReadonlySet<string>,
   env: Readonly<Record<string, string | undefined>> = process.env,
-  approved: ApprovedProjectEntries = { mcpServers: [], pluginIds: [], pluginPaths: [] },
+  approved: ApprovedProjectEntries = { pluginIds: [], pluginPaths: [] },
 ): string[] {
   if (message.type !== "system" || message.subtype !== "init") return [];
   const roots: string[] = [];
@@ -245,7 +245,6 @@ export function unexpectedProjectInitEntries(
   const home = env["HOME"] ?? env["USERPROFILE"];
   if (home) userSkillsRoots.push(canonicalOrRaw(path.join(home, ".claude", "skills")));
 
-  const approvedMcp = new Set(approved.mcpServers);
   const approvedPluginIds = new Set(approved.pluginIds);
   const approvedPluginRoots: string[] = [];
   for (const p of approved.pluginPaths) {
@@ -300,7 +299,7 @@ export function unexpectedProjectInitEntries(
       const name = (raw as { name?: unknown }).name;
       if (typeof name !== "string" || name.length === 0) continue;
       const source = (raw as { source?: unknown }).source;
-      const isProjectMcp = source === "project" && !approvedMcp.has(name);
+      const isProjectMcp = source === "project";
       const isProjectPluginMcp =
         source === "plugin" &&
         name.startsWith("plugin:") &&

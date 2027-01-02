@@ -368,8 +368,6 @@ pub(crate) struct Opening {
     pub repo_root: Option<PathBuf>,
     /// Plugin IDs (`name@marketplace`) declared enabled in repository `.claude/settings*.json`.
     pub project_enabled_plugins: Vec<String>,
-    /// Explicitly approved project MCP server names (verified by exact digest at turn start).
-    pub approved_project_mcp_servers: HashSet<String>,
     /// Explicitly approved project plugin IDs (`name@marketplace`, verified by exact digest).
     pub approved_project_plugin_ids: HashSet<String>,
     /// Explicitly approved project local plugin directories (canonical, verified by exact digest).
@@ -758,7 +756,6 @@ fn unexpected_project_init_entries(
     home: Option<&Path>,
     project_enabled_plugins: &[String],
     user_enabled_plugins: &HashSet<String>,
-    approved_project_mcp_servers: &HashSet<String>,
     approved_project_plugin_ids: &HashSet<String>,
     approved_project_plugin_paths: &[PathBuf],
 ) -> Vec<String> {
@@ -861,8 +858,7 @@ fn unexpected_project_init_entries(
     }
 
     for (name, source) in &sources.mcp_servers {
-        let is_project_mcp =
-            source.as_deref() == Some("project") && !approved_project_mcp_servers.contains(name);
+        let is_project_mcp = source.as_deref() == Some("project");
         let is_project_plugin_mcp = source.as_deref() == Some("plugin")
             && name
                 .strip_prefix("plugin:")
@@ -2082,7 +2078,6 @@ fn drive_inner(
                             opening.home.as_deref(),
                             &opening.project_enabled_plugins,
                             &user_enabled_plugins,
-                            &opening.approved_project_mcp_servers,
                             &opening.approved_project_plugin_ids,
                             &opening.approved_project_plugin_paths,
                         );
@@ -2249,7 +2244,6 @@ fn drive_inner(
                                 opening.home.as_deref(),
                                 &opening.project_enabled_plugins,
                                 &user_enabled_plugins,
-                                &opening.approved_project_mcp_servers,
                                 &opening.approved_project_plugin_ids,
                                 &opening.approved_project_plugin_paths,
                             );
@@ -3577,7 +3571,6 @@ impl ClaudeDriver {
                         claude_config_dir,
                         repo_root: project_scan.repo_root,
                         project_enabled_plugins: project_scan.project_enabled_plugins,
-                        approved_project_mcp_servers: resolved_project.approved_mcp_server_names,
                         approved_project_plugin_ids: resolved_project.approved_plugin_ids,
                         approved_project_plugin_paths: resolved_project.approved_plugin_paths,
                         answer_within: OPENING_TIMEOUT,
@@ -3673,16 +3666,9 @@ impl ClaudeDriver {
                             .map(|p| p.to_string_lossy().into_owned())
                             .collect::<Vec<_>>());
                     }
-                    if !resolved_project.approved_mcp_server_names.is_empty()
-                        || !resolved_project.approved_plugin_ids.is_empty()
+                    if !resolved_project.approved_plugin_ids.is_empty()
                         || !resolved_project.approved_plugin_paths.is_empty()
                     {
-                        let mut mcp_names: Vec<&str> = resolved_project
-                            .approved_mcp_server_names
-                            .iter()
-                            .map(String::as_str)
-                            .collect();
-                        mcp_names.sort();
                         let mut plugin_ids: Vec<&str> = resolved_project
                             .approved_plugin_ids
                             .iter()
@@ -3695,7 +3681,6 @@ impl ClaudeDriver {
                             .map(|p| p.to_string_lossy().into_owned())
                             .collect();
                         start["approvedProjectEntries"] = json!({
-                            "mcpServers": mcp_names,
                             "pluginIds": plugin_ids,
                             "pluginPaths": plugin_paths,
                         });
@@ -3734,7 +3719,6 @@ impl ClaudeDriver {
                         claude_config_dir,
                         repo_root: project_scan.repo_root,
                         project_enabled_plugins: project_scan.project_enabled_plugins,
-                        approved_project_mcp_servers: resolved_project.approved_mcp_server_names,
                         approved_project_plugin_ids: resolved_project.approved_plugin_ids,
                         approved_project_plugin_paths: resolved_project.approved_plugin_paths,
                         answer_within: OPENING_TIMEOUT,

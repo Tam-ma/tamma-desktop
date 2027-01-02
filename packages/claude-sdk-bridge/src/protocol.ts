@@ -50,7 +50,6 @@ export interface McpRemoteServer {
 export type McpServerConfig = McpStdioServer | McpRemoteServer;
 
 export interface ApprovedProjectEntries {
-  readonly mcpServers: readonly string[];
   readonly pluginIds: readonly string[];
   readonly pluginPaths: readonly string[];
 }
@@ -239,12 +238,11 @@ function parseStringArray(v: unknown, field: string, max: number): string[] {
 
 function parseApprovedProjectEntries(v: unknown): ApprovedProjectEntries {
   if (v === undefined || v === null) {
-    return { mcpServers: [], pluginIds: [], pluginPaths: [] };
+    return { pluginIds: [], pluginPaths: [] };
   }
   if (!isObject(v)) throw new ProtocolError("`approvedProjectEntries` must be an object");
-  onlyKeys(v, ["mcpServers", "pluginIds", "pluginPaths"]);
+  onlyKeys(v, ["pluginIds", "pluginPaths"]);
   return {
-    mcpServers: parseStringArray(v["mcpServers"], "approvedProjectEntries.mcpServers", 64),
     pluginIds: parseStringArray(v["pluginIds"], "approvedProjectEntries.pluginIds", 64),
     pluginPaths: parseStringArray(v["pluginPaths"], "approvedProjectEntries.pluginPaths", 64),
   };

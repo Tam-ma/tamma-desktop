@@ -898,6 +898,7 @@ class ThisRepoTests(unittest.TestCase):
         "crates/tamma-providers/src/handoff.rs: crates/tamma-context/src/projections.rs": "file names in a handoff under test",
         "crates/tamma-providers/src/handoff.rs: crates/tamma-context/src/search.rs": "file names in a handoff under test",
         "crates/tamma-providers/src/orchestrator_judge/tests.rs: .claude/settings.json": "a path in a judged command",
+        "crates/tamma-providers/src/project_claude.rs: .claude/settings.json": "path inside a temporary project",
         "crates/tamma-providers/tests/codex_and_acp.rs: .codex/hooks.json": "path inside a temporary project",
         "crates/tamma-providers/tests/codex_and_acp.rs: .gemini/settings.json": "joined to a temporary home",
         "crates/tamma-threads/tests/tree.rs: .claude/settings.json": "settings file name reported in a thread notice under test",
@@ -908,6 +909,7 @@ class ThisRepoTests(unittest.TestCase):
         "crates/tamma-workflows/tests/orch_tools_contract.rs: docs/spec/FLOW-CATALOG.md": "code.owners request data, not a file read",
         "crates/tammad/src/brain_exec/tests/full_cycle_tools.rs: .github/workflows": "folders made in a temporary project",
         "crates/tammad/src/brain_exec/tests/held_secret_write.rs: .claude/settings.json": "path inside a temporary project",
+        "crates/tammad/tests/project_claude_extensions.rs: .claude/settings.json": "path inside a temporary project",
         "crates/tammad/tests/thread_turn_sandbox.rs: .claude/settings.json": "path inside a temporary project",
     }
 

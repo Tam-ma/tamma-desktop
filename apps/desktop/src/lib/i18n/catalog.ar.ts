@@ -237,7 +237,7 @@ export const ar: Record<MessageKey, string> = {
   "projectClaude.namedIn": "مذكور في {file}",
   "projectClaude.files": "ملفات المشروع المثبّتة: {files}",
   "projectClaude.reason.unreadable": "تعذّر على Tamma قراءة هذا التعريف أو ملفاته، لذا يبقى متوقّفًا.",
-  "projectClaude.reason.reservedName": "يستخدم هذا الخادم اسمًا محجوزًا، لذا لا يمكن تفعيله.",
+  "projectClaude.reason.reservedName": "يستخدم خادم MCP هذا اسمًا محجوزًا، لذا لا يمكن تفعيله.",
   "projectClaude.reason.symlink": "يستخدم هذا التعريف أو أحد ملفاته رابطًا رمزيًا، لذا يبقى متوقّفًا.",
   "projectClaude.reason.tooManyFiles": "تحتوي هذه الإضافة على ملفات أكثر مما يستطيع Tamma فحصه، لذا تبقى متوقّفة.",
   "projectClaude.reason.invalidDefinition": "هذا التعريف غير صالح أو يستخدم متغيرات بيئة غير مسموح بها، لذا يبقى متوقّفًا.",

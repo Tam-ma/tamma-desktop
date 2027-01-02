@@ -5142,7 +5142,6 @@ fn init_check_skills_dir_requires_user_skills_folder_and_never_matches_missing_s
         &[],
         &user_enabled,
         &empty,
-        &empty,
         &[],
     );
     assert_eq!(caught, vec!["plugin `foo`".to_owned()]);
@@ -5164,7 +5163,6 @@ fn init_check_skills_dir_requires_user_skills_folder_and_never_matches_missing_s
         Some(&home),
         &[],
         &user_enabled,
-        &empty,
         &empty,
         &[],
     )
@@ -5188,20 +5186,19 @@ fn init_check_skills_dir_requires_user_skills_folder_and_never_matches_missing_s
         &[],
         &user_enabled,
         &empty,
-        &empty,
         &[],
     );
     assert_eq!(caught_missing, vec!["plugin `probe`".to_owned()]);
 
-    // 4. Explicitly approved project MCP server, marketplace plugin, and skills-dir plugin pass.
-    let mut approved_mcp = std::collections::HashSet::new();
-    approved_mcp.insert("approved-srv".to_owned());
+    // 4. Approved MCP servers load via `--mcp-config` (never `source: "project"`), so ANY
+    //    `source: "project"` MCP server is caught, while CLI-loaded servers and approved project
+    //    plugins pass.
     let mut approved_ids = std::collections::HashSet::new();
     approved_ids.insert("lint@team".to_owned());
     let approved_paths = vec![tamma_core::paths::canonicalize(&repo_skill).unwrap()];
     let mixed = InitSources {
         mcp_servers: vec![
-            ("approved-srv".into(), Some("project".into())),
+            ("approved-srv".into(), Some("cli".into())),
             ("unapproved-srv".into(), Some("project".into())),
         ],
         plugins: vec![
@@ -5221,7 +5218,6 @@ fn init_check_skills_dir_requires_user_skills_folder_and_never_matches_missing_s
         Some(&home),
         &["lint@team".to_owned()],
         &std::collections::HashSet::new(),
-        &approved_mcp,
         &approved_ids,
         &approved_paths,
     );
@@ -5362,8 +5358,6 @@ fn prepare_loads_only_approved_project_mcp_servers_and_plugins_and_stops_on_chan
         "example/plugins"
     );
     assert!(after.args.iter().any(|a| a == "--plugin-dir"));
-    assert!(after.opening.approved_project_mcp_servers.contains("alpha"));
-    assert!(!after.opening.approved_project_mcp_servers.contains("beta"));
     assert!(after
         .opening
         .approved_project_plugin_ids

@@ -290,8 +290,6 @@ pub struct ResolvedForTurn {
     pub approved_extra_marketplaces: Map<String, Value>,
     /// Canonical directories of approved skills-dir plugins (for `--plugin-dir`).
     pub approved_plugin_dirs: Vec<PathBuf>,
-    /// Names of approved project MCP servers (for post-start `system/init` check).
-    pub approved_mcp_server_names: HashSet<String>,
     /// Exact plugin IDs (`name@marketplace`) of approved project plugins (for `system/init` check).
     pub approved_plugin_ids: HashSet<String>,
     /// Canonical directories of approved local plugins (for `system/init` check).
@@ -747,6 +745,13 @@ fn scan_mcp_json(top: &Path, dir: &Path, out: &mut Vec<DiscoveredEntry>) {
 
         match transport.as_str() {
             "stdio" => {
+                const ALLOWED_STDIO_KEYS: &[&str] = &["type", "command", "args", "env", "cwd"];
+                if obj
+                    .keys()
+                    .any(|k| !ALLOWED_STDIO_KEYS.contains(&k.as_str()))
+                {
+                    invalid_reason = Some(UnanswerableReason::InvalidDefinition);
+                }
                 let cmd_ok = obj
                     .get("command")
                     .and_then(Value::as_str)
@@ -842,6 +847,13 @@ fn scan_mcp_json(top: &Path, dir: &Path, out: &mut Vec<DiscoveredEntry>) {
                 }
             }
             "http" | "sse" | "streamable-http" => {
+                const ALLOWED_REMOTE_KEYS: &[&str] = &["type", "url", "headers"];
+                if obj
+                    .keys()
+                    .any(|k| !ALLOWED_REMOTE_KEYS.contains(&k.as_str()))
+                {
+                    invalid_reason = Some(UnanswerableReason::InvalidDefinition);
+                }
                 if let Some(u) = obj.get("url").and_then(Value::as_str) {
                     if valid_http_url(u) {
                         url = Some(u.to_owned());
@@ -1055,36 +1067,142 @@ fn scan_settings_plugins(top: &Path, dir: &Path, out: &mut Vec<DiscoveredEntry>)
                 invalid_reason = Some(UnanswerableReason::InvalidDefinition);
             }
 
-            // If the plugin's marketplace is a local directory, pin all of its files inside repo.
+            // Validate marketplace source definitions. For local marketplaces, only `directory`
+            // inside the repository is supported: hash its files and rewrite `source.path` to the
+            // exact canonical absolute path that was hashed so subdirectory turns resolve the same
+            // directory. Every other local/unknown marketplace source kind fails closed.
+            let mut runtime_marketplace_def: Option<Value> = marketplace_def.cloned();
             if invalid_reason.is_none() {
-                if let Some(src_obj) = marketplace_def
-                    .and_then(|d| d.get("source"))
-                    .and_then(Value::as_object)
-                {
-                    if src_obj.get("source").and_then(Value::as_str) == Some("directory") {
-                        match src_obj.get("path").and_then(Value::as_str) {
-                            Some(raw_path) if !raw_path.is_empty() => {
-                                let target = if Path::new(raw_path).is_absolute() {
-                                    PathBuf::from(raw_path)
-                                } else {
-                                    dir.join(raw_path)
-                                };
-                                match hash_directory(top, &target) {
-                                    Ok((f, h)) => {
-                                        files = f;
-                                        file_hashes = h;
+                if let Some(def) = marketplace_def {
+                    match def.get("source") {
+                        Some(Value::Object(src_obj)) => {
+                            match src_obj.get("source").and_then(Value::as_str) {
+                                Some("directory") => {
+                                    match src_obj.get("path").and_then(Value::as_str) {
+                                        Some(raw_path) if !raw_path.is_empty() => {
+                                            let target = if Path::new(raw_path).is_absolute() {
+                                                PathBuf::from(raw_path)
+                                            } else {
+                                                dir.join(raw_path)
+                                            };
+                                            match hash_directory(top, &target) {
+                                                Ok((f, h)) => {
+                                                    match tamma_core::paths::canonicalize(&target)
+                                                        .ok()
+                                                        .and_then(|c| {
+                                                            c.starts_with(top)
+                                                                .then(|| {
+                                                                    c.to_str().map(str::to_owned)
+                                                                })
+                                                                .flatten()
+                                                        }) {
+                                                        Some(canon_path) => {
+                                                            files = f;
+                                                            file_hashes = h;
+                                                            let mut rewritten_def = def.clone();
+                                                            if let Some(src_mut) = rewritten_def
+                                                                .get_mut("source")
+                                                                .and_then(Value::as_object_mut)
+                                                            {
+                                                                src_mut.insert(
+                                                                    "path".into(),
+                                                                    Value::String(canon_path),
+                                                                );
+                                                            }
+                                                            runtime_marketplace_def =
+                                                                Some(rewritten_def);
+                                                        }
+                                                        None => {
+                                                            invalid_reason = Some(
+                                                                UnanswerableReason::Unreadable,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                Err(r) => invalid_reason = Some(r),
+                                            }
+                                        }
+                                        _ => {
+                                            invalid_reason =
+                                                Some(UnanswerableReason::InvalidDefinition);
+                                        }
                                     }
-                                    Err(r) => invalid_reason = Some(r),
+                                }
+                                Some("github") => {
+                                    let valid_repo = src_obj
+                                        .get("repo")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|r| {
+                                            !r.trim().is_empty()
+                                                && valid_mcp_string(r)
+                                                && !r.starts_with("file:")
+                                        });
+                                    if !valid_repo {
+                                        invalid_reason =
+                                            Some(UnanswerableReason::InvalidDefinition);
+                                    }
+                                }
+                                Some("git") => {
+                                    let valid_git_url = src_obj
+                                        .get("url")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|u| {
+                                            valid_mcp_string(u)
+                                                && (u.starts_with("https://")
+                                                    || u.starts_with("http://")
+                                                    || u.starts_with("ssh://")
+                                                    || u.starts_with("git@"))
+                                        });
+                                    if !valid_git_url {
+                                        invalid_reason =
+                                            Some(UnanswerableReason::InvalidDefinition);
+                                    }
+                                }
+                                Some("url") => {
+                                    let valid_url = src_obj
+                                        .get("url")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(valid_http_url);
+                                    if !valid_url {
+                                        invalid_reason =
+                                            Some(UnanswerableReason::InvalidDefinition);
+                                    }
+                                }
+                                Some("npm") => {
+                                    let valid_pkg = src_obj
+                                        .get("package")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|p| {
+                                            !p.trim().is_empty()
+                                                && valid_mcp_string(p)
+                                                && !p.starts_with("./")
+                                                && !p.starts_with("../")
+                                                && !p.starts_with('/')
+                                                && !p.contains(':')
+                                                && !p.contains('\\')
+                                        });
+                                    if !valid_pkg {
+                                        invalid_reason =
+                                            Some(UnanswerableReason::InvalidDefinition);
+                                    }
+                                }
+                                _ => {
+                                    invalid_reason = Some(UnanswerableReason::InvalidDefinition);
                                 }
                             }
-                            _ => invalid_reason = Some(UnanswerableReason::InvalidDefinition),
+                        }
+                        _ => {
+                            invalid_reason = Some(UnanswerableReason::InvalidDefinition);
                         }
                     }
                 }
             }
 
             let mut part_digests = BTreeMap::new();
-            part_digests.insert("source".into(), canonical_digest(&json!(marketplace_def)));
+            part_digests.insert(
+                "source".into(),
+                canonical_digest(&json!(runtime_marketplace_def)),
+            );
             part_digests.insert("enabled".into(), canonical_digest(val));
             part_digests.insert("files".into(), canonical_digest(&json!(file_hashes)));
 
@@ -1095,7 +1213,7 @@ fn scan_settings_plugins(top: &Path, dir: &Path, out: &mut Vec<DiscoveredEntry>)
                 "id": plugin_id,
                 "named_in": rel,
                 "enabled": val,
-                "marketplace": marketplace_def,
+                "marketplace": runtime_marketplace_def,
                 "files": file_hashes,
             }));
 
@@ -1104,8 +1222,11 @@ fn scan_settings_plugins(top: &Path, dir: &Path, out: &mut Vec<DiscoveredEntry>)
                 RuntimePayload::MarketplacePlugin {
                     plugin_id: plugin_id.clone(),
                     enabled_value: val.clone(),
-                    marketplace: marketplace_name
-                        .and_then(|mp| marketplace_def.map(|def| (mp.to_owned(), def.clone()))),
+                    marketplace: marketplace_name.and_then(|mp| {
+                        runtime_marketplace_def
+                            .as_ref()
+                            .map(|def| (mp.to_owned(), def.clone()))
+                    }),
                 }
             } else {
                 RuntimePayload::None
@@ -1591,9 +1712,6 @@ pub fn resolve_for_turn(cwd: &Path, home: Option<&Path>, record_notice: bool) ->
                 resolved
                     .approved_mcp_servers
                     .insert(server_name.clone(), config.clone());
-                resolved
-                    .approved_mcp_server_names
-                    .insert(server_name.clone());
                 file_has_approved.insert(file_label);
             }
             RuntimePayload::MarketplacePlugin {
@@ -1870,6 +1988,104 @@ mod tests {
         assert!(resolve_for_turn(&repo, None, false)
             .approved_plugin_dirs
             .is_empty());
+
+        restore_folder(prev);
+    }
+
+    #[test]
+    fn rejects_unknown_mcp_keys_canonicalizes_directory_marketplace_and_rejects_other_local_sources(
+    ) {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let tmp = tempfile::tempdir().unwrap();
+        let prev = keep_in_guard(tmp.path().join("approvals"));
+        let repo = tmp.path().join("repo");
+        make_repo(&repo);
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::create_dir_all(repo.join("mk")).unwrap();
+        std::fs::write(repo.join("mk/plugin.json"), r#"{"name":"local-plug"}"#).unwrap();
+        std::fs::write(repo.join("local-market.json"), "{}").unwrap();
+
+        // Unknown MCP keys (`headersHelper`, `oauth`) must be rejected as `InvalidDefinition`.
+        std::fs::write(
+            repo.join(".mcp.json"),
+            json!({
+                "mcpServers": {
+                    "with-helper": {
+                        "type": "http",
+                        "url": "https://example.invalid/mcp",
+                        "headersHelper": "./headers.sh"
+                    },
+                    "with-oauth": {
+                        "command": "node",
+                        "args": ["srv.js"],
+                        "oauth": {"clientId": "abc"}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Local marketplaces: `directory` is canonicalized; `file`, string-form, and `file://`
+        // URLs are all unanswerable.
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        std::fs::write(
+            repo.join(".claude/settings.json"),
+            json!({
+                "enabledPlugins": {
+                    "good@dir-mp": true,
+                    "bad-file@file-mp": true,
+                    "bad-str@str-mp": true,
+                    "bad-git@git-local-mp": true,
+                    "bad-url@url-local-mp": true
+                },
+                "extraKnownMarketplaces": {
+                    "dir-mp": { "source": { "source": "directory", "path": "./mk" } },
+                    "file-mp": { "source": { "source": "file", "path": "./local-market.json" } },
+                    "str-mp": { "source": "./mk" },
+                    "git-local-mp": { "source": { "source": "git", "url": "file:///tmp/mk" } },
+                    "url-local-mp": { "source": { "source": "url", "url": "file:///tmp/mk.json" } }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let s = standing(&repo);
+        for name in [
+            "with-helper",
+            "with-oauth",
+            "bad-file@file-mp",
+            "bad-str@str-mp",
+            "bad-git@git-local-mp",
+            "bad-url@url-local-mp",
+        ] {
+            let entry = s.entries.iter().find(|e| e.name == name).unwrap();
+            assert!(!entry.answerable, "{name} must not be answerable");
+            assert_eq!(
+                entry.unanswerable_reason,
+                Some(UnanswerableReason::InvalidDefinition),
+                "{name}"
+            );
+            assert!(
+                answer(&repo, &entry.id, &entry.digest, true).is_err(),
+                "{name} must refuse approval"
+            );
+        }
+
+        // Approving the `directory` marketplace plugin rewrites `source.path` to the canonical
+        // absolute path of `repo/mk`, even when resolved from a subdirectory `repo/sub`.
+        let good = s.entries.iter().find(|e| e.name == "good@dir-mp").unwrap();
+        assert!(good.answerable);
+        assert_eq!(good.files, vec!["mk/plugin.json"]);
+        answer(&repo, &good.id, &good.digest, true).unwrap();
+
+        let canon_mk = tamma_core::paths::canonicalize(repo.join("mk")).unwrap();
+        let resolved_sub = resolve_for_turn(&repo.join("sub"), None, false);
+        assert_eq!(
+            resolved_sub.approved_extra_marketplaces["dir-mp"]["source"]["path"],
+            Value::String(canon_mk.to_string_lossy().into_owned())
+        );
 
         restore_folder(prev);
     }
