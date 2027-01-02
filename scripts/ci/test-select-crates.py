@@ -907,6 +907,7 @@ class ThisRepoTests(unittest.TestCase):
         "crates/tamma-workflows/tests/orch_tools_contract.rs: docs/spec/FLOW-CATALOG.md": "code.owners request data, not a file read",
         "crates/tammad/src/brain_exec/tests/full_cycle_tools.rs: .github/workflows": "folders made in a temporary project",
         "crates/tammad/src/brain_exec/tests/held_secret_write.rs: .claude/settings.json": "path inside a temporary project",
+        "crates/tammad/tests/thread_turn_sandbox.rs: .claude/settings.json": "path inside a temporary project",
     }
 
     def test_every_path_a_crate_names_in_another_folder_is_scanned_or_explained(self):
