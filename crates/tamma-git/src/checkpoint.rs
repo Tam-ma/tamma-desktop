@@ -159,20 +159,6 @@ impl TurnCheckpoint {
     }
 }
 
-/// Writes the private index copy **with the real index's mtime**. Git's racy-clean detection
-/// compares entry mtimes against the index file's own mtime; a copy stamped "now" would make a
-/// same-size file edited in the same timestamp tick as the last index write look unchanged.
-fn copy_index(real: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let modified = std::fs::metadata(real)?.modified()?;
-    std::fs::write(tmp, bytes)?;
-    let f = std::fs::OpenOptions::new().write(true).open(tmp)?;
-    f.set_times(
-        std::fs::FileTimes::new()
-            .set_modified(modified)
-            .set_accessed(modified),
-    )
-}
-
 pub(crate) fn pin_ref(checkpoint_id: &str, label: &str) -> String {
     format!("refs/tamma/cp/{checkpoint_id}/{label}")
 }
@@ -562,17 +548,13 @@ impl Workspace {
             .run()?
             .stdout
             .is_empty();
-        match std::fs::read(&real_index) {
-            Ok(bytes) => copy_index(Path::new(&real_index), tmp, &bytes)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut cmd = git.cmd(wt).index_file(tmp).arg("read-tree");
-                cmd = match head {
-                    Some(h) => cmd.arg("--end-of-options").arg(h),
-                    None => cmd.arg("--empty"),
-                };
-                cmd.run()?;
-            }
-            Err(e) => return Err(e.into()),
+        if crate::hygiene::copy_index_preserving_mtime(Path::new(&real_index), tmp)?.is_none() {
+            let mut cmd = git.cmd(wt).index_file(tmp).arg("read-tree");
+            cmd = match head {
+                Some(h) => cmd.arg("--end-of-options").arg(h),
+                None => cmd.arg("--empty"),
+            };
+            cmd.run()?;
         }
         let index_tree = if conflicted {
             None

@@ -1247,6 +1247,7 @@ impl Workflows {
                 &expect,
                 sync_paths,
                 committed_index,
+                row.paths.as_deref(),
             ),
             other => {
                 if let Ok(Ran::Failed(text)) = other {
@@ -1346,6 +1347,7 @@ impl Workflows {
         expect: &Expect,
         sync_paths: bool,
         committed_index: Option<&Path>,
+        requested_paths: Option<&[String]>,
     ) -> Result<Step> {
         if Self::cp_on_branch(co, branch).ok().flatten().as_ref() != Some(&after) {
             self.cp_update(wf, &[("committing", 0_i64.into())])?;
@@ -1366,7 +1368,9 @@ impl Workflows {
             .map(|r| r.check(CheckOutcome::SecretStaged).0);
         let secret = report.as_ref().is_none_or(|r| r.counts.secret > 0);
         // When a private temp index built the commit (even with hooks running), confirm the new
-        // commit's tree matches the temp index content byte-for-byte (diff against HEAD is empty).
+        // commit's tree matches the temp index content byte-for-byte (diff against HEAD is empty),
+        // AND verify against a stat-cache-free tree index that none of `requested_paths` still
+        // differs from the working tree.
         let index_matches_commit = match committed_index {
             Some(tmp_index) => Self::cp_stage_git(co)
                 .ok()
@@ -1374,7 +1378,20 @@ impl Workflows {
                 .is_some_and(|diff| diff.is_empty()),
             None => true,
         };
-        let allowed = index_matches_commit && recorded.as_ref().is_ok_and(|r| expect.allows(r));
+        let working_tree_matches = match requested_paths {
+            Some(paths) => Self::cp_stage_git(co)
+                .ok()
+                .and_then(|stage_git| {
+                    let work_dir = self.cp_temp_index_dir().ok()?;
+                    hy::paths_match_commit(&stage_git, &co.repo, &after, paths, work_dir.path())
+                        .ok()
+                })
+                .unwrap_or(false),
+            None => true,
+        };
+        let allowed = index_matches_commit
+            && working_tree_matches
+            && recorded.as_ref().is_ok_and(|r| expect.allows(r));
         if secret || !one || !allowed {
             if hy::undo_commit(&co.git, &co.repo, branch, &after, before.as_deref(), empty).is_err()
             {
@@ -1477,6 +1494,7 @@ impl Workflows {
             head,
             &expect,
             row.paths.is_some(),
+            None,
             None,
         )?))
     }

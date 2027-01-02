@@ -2249,3 +2249,102 @@ fn paths_refuses_repo_only_and_git_crypt_filters_without_running_them() {
         "repo-only / git-crypt filters must never execute"
     );
 }
+
+/// Platform- and timing-independent regression test for the Linux index-copy mtime bug:
+/// explicitly stamps `keep.txt`, `other.txt`, and `.git/index` to a fixed past second `t0`, then
+/// makes same-size edits stamped back to `t0` so copying the index with a newer mtime would hide
+/// the edit even on macOS. Proves `keep.txt` is committed and untouched racy `other.txt` stays
+/// visible as modified in the working tree.
+#[test]
+fn paths_commits_racy_same_size_same_second_edit_regardless_of_os() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(repo.join("keep.txt"), "v1\n").unwrap();
+    std::fs::write(repo.join("other.txt"), "o1\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "seed"]);
+
+    let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let stamp = |p: &Path| {
+        let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(t0).set_accessed(t0))
+            .unwrap();
+    };
+    let real_index = Path::new(&git(
+        &repo,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    ))
+    .to_path_buf();
+    stamp(&repo.join("keep.txt"));
+    stamp(&repo.join("other.txt"));
+    git(&repo, &["update-index", "--refresh"]);
+    stamp(&real_index);
+
+    // Same-size edits stamped back to `t0` (racily clean against `.git/index` at `t0`).
+    std::fs::write(repo.join("keep.txt"), "v2\n").unwrap();
+    std::fs::write(repo.join("other.txt"), "o2\n").unwrap();
+    stamp(&repo.join("keep.txt"));
+    stamp(&repo.join("other.txt"));
+
+    let wf = h.open();
+    dial(&wf, 75);
+    let out = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({
+            "hook_baseline": baseline(&repo),
+            "paths": ["keep.txt"],
+        }),
+    );
+    assert_eq!(out["outcome"], "committed", "{out}");
+    assert_eq!(git(&repo, &["show", "HEAD:keep.txt"]), "v2");
+    assert_eq!(git(&repo, &["show", "HEAD:other.txt"]), "o1");
+    assert_eq!(git(&repo, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(git(&repo, &["diff", "--name-only"]), "other.txt");
+}
+
+/// When a requested path still differs from the working tree after the commit (for example, a
+/// pre-commit hook rewrote the file on disk without staging it), the workflow refuses the commit
+/// as `changed` and rolls it back instead of reporting `committed`.
+#[cfg(unix)]
+#[test]
+fn paths_refuses_commit_when_requested_path_differs_from_working_tree_after_hook() {
+    let (h, repo) = Harness::new().with_git();
+    hook(
+        &repo,
+        "pre-commit",
+        "printf 'rewritten-by-hook\\n' > agent.txt\nexit 0\n",
+    );
+    let base = baseline(&repo);
+    let wf = h.open();
+    dial(&wf, 100);
+    std::fs::write(repo.join("agent.txt"), "agent-v1\n").unwrap();
+    let before = head(&repo);
+
+    let out = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({"hook_baseline": base, "paths": ["agent.txt"]}),
+    );
+    let out = if out["outcome"] == "waiting-approval" {
+        let run_id = id(&out);
+        let task = common::pending_task(&wf, &run_id);
+        common::respond(&wf, &task, "accept", json!({}));
+        wf.git_commit_push_status(json!({"workflow_id": run_id}))
+            .unwrap()
+    } else {
+        out
+    };
+    assert_eq!(out["outcome"], "failed", "{out}");
+    assert_eq!(out["reason"], "changed", "{out}");
+    assert_eq!(
+        head(&repo),
+        before,
+        "commit with working-tree drift must be undone"
+    );
+}

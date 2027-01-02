@@ -2048,20 +2048,39 @@ impl Threads {
         let Ok(rec) = ws.get(wt_id) else {
             return;
         };
-        let new_state = match ws.dirt(&rec.worktree_path) {
-            Ok(Some(_)) => Some("preserved"),
+        let (ws_state, outcome) = match ws.dirt(&rec.worktree_path) {
+            Ok(Some(_)) => (Some("preserved"), Some("preserved_dirty")),
             Ok(None) => match ws.remove(wt_id, &tamma_git::RemoveOptions::default()) {
-                Ok(_) => Some("removed"),
-                Err(_) => None,
+                Ok(_) => (Some("removed"), Some("removed")),
+                Err(_) => (None, None),
             },
-            Err(_) => None,
+            Err(_) => (None, None),
         };
-        if let Some(ws_state) = new_state {
+        if let (Some(ws_state), Some(outcome)) = (ws_state, outcome) {
             let _ = self.tx(|tx| {
+                let mut stmt =
+                    tx.prepare("SELECT thread_id, project_id FROM threads WHERE worktree_id = ?1")?;
+                let rows: Vec<(String, String)> = stmt
+                    .query_map([wt_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .filter_map(std::result::Result::ok)
+                    .collect();
                 tx.execute(
                     "UPDATE threads SET workspace_state = ?2 WHERE worktree_id = ?1",
                     params![wt_id, ws_state],
                 )?;
+                for (thread_id, project_id) in rows {
+                    ev(
+                        "THREAD.CANCEL.SETTLED",
+                        json!({
+                            "threadId": thread_id,
+                            "deferred": true,
+                            "outcomes": [{"threadId": thread_id, "outcome": outcome}],
+                        }),
+                    )
+                    .tag("threadId", &thread_id)
+                    .tag("projectId", &project_id)
+                    .emit(tx)?;
+                }
                 Ok(())
             });
         }
