@@ -47,38 +47,55 @@ fn send_raw_request(port: u16, req: &str) -> String {
     out
 }
 
-#[test]
-fn install_through_fake_registry_works_requires_credential_and_stops_on_drop() {
-    // Fake registry that accepts one CONNECT-tunneled request and one plain HTTP request.
-    let fake_registry = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let fake_port = fake_registry.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        for _ in 0..2 {
-            let Ok((mut s, _)) = fake_registry.accept() else {
+/// Spawns a local fake HTTP server that serves up to `max_requests` connections.
+/// For each connection, it reads the full HTTP request head before replying (leaving no unread
+/// bytes in the receive buffer, which otherwise triggers TCP RST on Windows when closing), writes
+/// and flushes the response, and shuts down the write half cleanly.
+fn spawn_fake_http_server<F>(max_requests: usize, respond: F) -> (u16, std::thread::JoinHandle<()>)
+where
+    F: Fn(&str) -> String + Send + 'static,
+{
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        for _ in 0..max_requests {
+            let Ok((s, _)) = listener.accept() else {
                 break;
             };
             let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut reader = BufReader::new(s);
             let mut first = String::new();
             let _ = reader.read_line(&mut first);
-            // Drain headers.
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
                     break;
                 }
             }
-            let body = if first.starts_with("GET /tarball") {
-                "FAKE_TARBALL_BYTES"
-            } else {
-                "FAKE_REGISTRY_JSON"
-            };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            let mut s = reader.into_inner();
+            let resp = respond(&first);
             let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+            let _ = s.shutdown(std::net::Shutdown::Write);
         }
+    });
+    (port, handle)
+}
+
+#[test]
+fn install_through_fake_registry_works_requires_credential_and_stops_on_drop() {
+    // Fake registry that accepts one CONNECT-tunneled request and one plain HTTP request.
+    let (fake_port, server) = spawn_fake_http_server(2, |first| {
+        let body = if first.starts_with("GET /tarball") {
+            "FAKE_TARBALL_BYTES"
+        } else {
+            "FAKE_REGISTRY_JSON"
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
     });
 
     let cfg = InstallProxyConfig::new(vec![AllowedInstallHost {
@@ -171,21 +188,9 @@ fn install_through_fake_registry_works_requires_credential_and_stops_on_drop() {
 #[test]
 fn blocked_host_is_named_with_requester_and_redirects_are_checked_again() {
     // Fake approved registry that redirects to an unapproved host.
-    let fake_registry = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let fake_port = fake_registry.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        if let Ok((mut s, _)) = fake_registry.accept() {
-            let mut reader = BufReader::new(s.try_clone().unwrap());
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
-                    break;
-                }
-            }
-            let _ = s.write_all(
-                b"HTTP/1.1 302 Found\r\nLocation: https://evil-redirect.example/pkg.tgz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
-        }
+    let (fake_port, server) = spawn_fake_http_server(1, |_| {
+        "HTTP/1.1 302 Found\r\nLocation: https://evil-redirect.example/pkg.tgz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_owned()
     });
 
     let cfg = InstallProxyConfig::new(vec![AllowedInstallHost {
@@ -758,16 +763,8 @@ fn repo_config_files_cannot_add_hosts_to_proxy_allowlist() {
 
 #[test]
 fn upstream_connection_cap_returns_503_and_active_handles_do_not_leak() {
-    let fake_registry = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let fake_port = fake_registry.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        for _ in 0..2 {
-            let Ok((mut s, _)) = fake_registry.accept() else {
-                break;
-            };
-            let _ =
-                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
-        }
+    let (fake_port, server) = spawn_fake_http_server(2, |_| {
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned()
     });
 
     let cfg = InstallProxyConfig::new(vec![AllowedInstallHost {
