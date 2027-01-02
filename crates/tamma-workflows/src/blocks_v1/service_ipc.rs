@@ -5343,14 +5343,7 @@ impl Workflows {
                             one_move::clear_accepted_report_in_tx(&tx, &exp.run_id, &now)?;
                         }
                         let end_outcome = if was_stopped { "stopped" } else { "done" };
-                        let _ = mark_run_ended_in_tx(
-                            &tx,
-                            &exp.run_id,
-                            end_outcome,
-                            None,
-                            &privs,
-                            &now,
-                        )?;
+                        mark_run_ended_in_tx(&tx, &exp.run_id, end_outcome, None, &privs, &now)?;
                         save_run_expectation_in_tx(&tx, exp, &now)?;
                         tx.commit()?;
                         return Ok(Ok(None));
@@ -5475,7 +5468,7 @@ impl Workflows {
         self.with_conn_mut(|conn| {
             global_run_locks().with_lock(run_id, || {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let _ = mark_run_ended_in_tx(&tx, run_id, "stopped", None, &privs, &now)?;
+                mark_run_ended_in_tx(&tx, run_id, "stopped", None, &privs, &now)?;
                 tx.commit()?;
                 Ok(())
             })
@@ -7386,7 +7379,7 @@ impl Workflows {
         self.with_conn_mut(|conn| {
             global_run_locks().with_lock(run_id, || {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let _ = mark_run_ended_in_tx(&tx, run_id, outcome, detail, &privs, &now)?;
+                mark_run_ended_in_tx(&tx, run_id, outcome, detail, &privs, &now)?;
                 tx.commit()?;
                 Ok(())
             })
