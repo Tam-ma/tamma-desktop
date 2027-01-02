@@ -446,16 +446,16 @@ pub(crate) fn enqueue(
     Ok((id, ordinal))
 }
 
-/// Records a plain-English notice once per thread when Tamma had to leave out untrusted project
-/// Claude settings (`--setting-sources=user`), naming which file(s) were left out and what no
-/// longer applies.
+/// Records a plain-English notice once per thread when Tamma isolates project Claude settings,
+/// MCP servers, and plugins (`--setting-sources=user`), naming which files were left off and how
+/// to add an MCP server in Tamma's MCP settings.
 fn record_project_settings_notice(
     tx: &Transaction<'_>,
     row: &ThreadRow,
     files: &[String],
 ) -> Result<()> {
     let already: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND mode = 'notice' AND sender_kind = 'system' AND body LIKE '%Claude settings were left out for this thread%')",
+        "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND mode = 'notice' AND sender_kind = 'system' AND (body LIKE '%were left off for this thread%' OR body LIKE '%Claude settings were left out for this thread%'))",
         [&row.thread_id],
         |r| Ok(r.get::<_, i64>(0)? != 0),
     )?;
@@ -464,9 +464,10 @@ fn record_project_settings_notice(
     }
     let list = files.join(", ");
     let text = format!(
-        "All of the project's Claude settings were left out for this thread (because of {list}), \
-         along with its skills, agents, and commands. Only CLAUDE.md in this folder or above and \
-         top-level rules still apply."
+        "The project's Claude settings, MCP servers, and plugins were left off for this thread \
+         (because of {list}), along with its skills, agents, and commands. Only CLAUDE.md in this \
+         folder or above and top-level rules still apply. If you want to use an MCP server here, \
+         add it in Tamma's MCP settings."
     );
     let id = Uuid::now_v7().to_string();
     let ordinal = next_ordinal(tx, &row.thread_id)?;
@@ -476,13 +477,70 @@ fn record_project_settings_notice(
         params![id, row.thread_id, ordinal, text, row.generation, now()],
     )?;
     ev(
-        "THREAD.NOTICE",
+        "THREAD.NOTICE.RECORDED",
         json!({
             "threadId": row.thread_id,
             "projectId": row.project_id,
             "messageId": id,
             "kind": "project_settings_left_out",
             "files": files,
+            "text": text,
+        }),
+    )
+    .tag("threadId", &row.thread_id)
+    .tag("projectId", &row.project_id)
+    .emit(tx)?;
+    Ok(())
+}
+
+/// Records a plain-English notice once per thread when a turn runs without Tamma's command
+/// sandbox, naming why.
+fn record_no_sandbox_notice(
+    tx: &Transaction<'_>,
+    row: &ThreadRow,
+    reason: tamma_providers::sandbox::NoSandboxReason,
+) -> Result<()> {
+    let already: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND mode = 'notice' AND sender_kind = 'system' AND body LIKE '%without Tamma''s command sandbox%')",
+        [&row.thread_id],
+        |r| Ok(r.get::<_, i64>(0)? != 0),
+    )?;
+    if already {
+        return Ok(());
+    }
+    let text = match reason {
+        tamma_providers::sandbox::NoSandboxReason::UnsupportedOs => {
+            "Commands in this thread run without Tamma's command sandbox because this system does \
+             not have one. Tamma still asks before running commands."
+        }
+        tamma_providers::sandbox::NoSandboxReason::StartupFailed => {
+            "Commands in this thread run without Tamma's command sandbox because it failed to \
+             start. Tamma still asks before running commands."
+        }
+        tamma_providers::sandbox::NoSandboxReason::ToolUnsupported => {
+            "Commands in this thread run without Tamma's command sandbox because this tool does \
+             not support it. Tamma still asks before running commands."
+        }
+        tamma_providers::sandbox::NoSandboxReason::TurnSetupFailed => {
+            "Commands in this thread run without Tamma's command sandbox because sandbox setup \
+             failed for this turn. Tamma still asks before running commands."
+        }
+    };
+    let id = Uuid::now_v7().to_string();
+    let ordinal = next_ordinal(tx, &row.thread_id)?;
+    tx.execute(
+        "INSERT INTO thread_messages (message_id, thread_id, ordinal, mode, body, state, generation, created_at, sender_kind)
+         VALUES (?1, ?2, ?3, 'notice', ?4, 'done', ?5, ?6, 'system')",
+        params![id, row.thread_id, ordinal, text, row.generation, now()],
+    )?;
+    ev(
+        "THREAD.NOTICE.RECORDED",
+        json!({
+            "threadId": row.thread_id,
+            "projectId": row.project_id,
+            "messageId": id,
+            "kind": "no_sandbox",
+            "reason": reason.code(),
             "text": text,
         }),
     )
@@ -2628,6 +2686,11 @@ impl Threads {
     /// Settles an attempt. Returns `true` when the drive loop should stop.
     fn finish_attempt(&self, intent: &AttemptIntent, result: Result<TurnResult>) -> Result<bool> {
         let left_out_settings = intent.request.execution.take_project_settings_left_out();
+        let no_sandbox_reason = intent
+            .request
+            .execution
+            .sandbox_controller()
+            .no_sandbox_reason();
         self.tx(|tx| {
             let mut row = load_thread(tx, &intent.thread_id)?;
             let attempt_state: String = tx.query_row(
@@ -2651,6 +2714,9 @@ impl Threads {
             }
             if !left_out_settings.is_empty() {
                 record_project_settings_notice(tx, &row, &left_out_settings)?;
+            }
+            if let Some(reason) = no_sandbox_reason {
+                record_no_sandbox_notice(tx, &row, reason)?;
             }
             match result {
                 Err(e) => {

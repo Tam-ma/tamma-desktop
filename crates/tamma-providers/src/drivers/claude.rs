@@ -319,10 +319,20 @@ fn spawn_peer(
 // Wire codecs.
 // ---------------------------------------------------------------------------------------------
 
+/// MCP servers and plugins reported in Claude Code's `system/init` frame with their source/path
+/// metadata for post-start verification.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct InitSources {
+    pub mcp_servers: Vec<(String, Option<String>)>,
+    pub plugins: Vec<(String, Option<String>, Option<String>)>,
+}
+
 /// A decoded inbound frame.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Inbound {
     Event(TurnEvent),
+    /// Source/path metadata from `system/init` for checking project MCP servers and plugins.
+    InitCheck(InitSources),
     Approval(ApprovalRequest),
     /// A control request this adapter does not implement (answered with an error).
     UnsupportedControl {
@@ -352,6 +362,10 @@ pub(crate) struct Opening {
     /// ([`part_mentions`]).
     pub cwd: Option<PathBuf>,
     pub home: Option<PathBuf>,
+    /// Canonical repository root (or `cwd`) used to verify no project plugin or MCP server loaded.
+    pub repo_root: Option<PathBuf>,
+    /// Plugin IDs (`name@marketplace`) declared enabled in repository `.claude/settings*.json`.
+    pub project_enabled_plugins: Vec<String>,
     /// How long both answers may take ([`OPENING_TIMEOUT`]).
     pub answer_within: Duration,
     /// When this turn is confined by Tamma's command sandbox, the exact wrapper script path and
@@ -689,6 +703,122 @@ fn claude_inventory(v: &Value) -> crate::driver::SessionInventory {
     }
 }
 
+fn claude_init_sources(v: &Value) -> InitSources {
+    let mcp_servers = v
+        .get("mcp_servers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let name = str_at(s, "name")?.to_owned();
+            let source = str_at(s, "source").map(str::to_owned);
+            Some((name, source))
+        })
+        .collect();
+    let plugins = v
+        .get("plugins")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let name = p.as_str().or_else(|| str_at(p, "name"))?.to_owned();
+            let path = str_at(p, "path").map(str::to_owned);
+            let source = str_at(p, "source").map(str::to_owned);
+            Some((name, path, source))
+        })
+        .collect();
+    InitSources {
+        mcp_servers,
+        plugins,
+    }
+}
+
+/// Checks `system/init` metadata and returns names of any project-sourced MCP servers or plugins
+/// that loaded despite project-settings isolation.
+fn unexpected_project_init_entries(
+    sources: &InitSources,
+    repo_root: Option<&Path>,
+    cwd: Option<&Path>,
+    project_enabled_plugins: &[String],
+    user_enabled_plugins: &HashSet<String>,
+) -> Vec<String> {
+    let canon_roots: Vec<PathBuf> = [repo_root, cwd]
+        .into_iter()
+        .flatten()
+        .flat_map(|p| {
+            let mut v = vec![p.to_path_buf()];
+            if let Ok(c) = tamma_core::paths::canonicalize(p) {
+                if c != p {
+                    v.push(c);
+                }
+            }
+            v
+        })
+        .collect();
+
+    let path_in_repo = |raw: &str| -> bool {
+        if raw.is_empty() || raw.eq_ignore_ascii_case("builtin") {
+            return false;
+        }
+        let p = Path::new(raw);
+        let canon = tamma_core::paths::canonicalize(p).ok();
+        canon_roots.iter().any(|root| {
+            p.starts_with(root) || canon.as_deref().is_some_and(|c| c.starts_with(root))
+        })
+    };
+
+    let mut project_plugin_names: HashSet<String> = HashSet::new();
+    let mut found: Vec<String> = Vec::new();
+
+    for (name, path, source) in &sources.plugins {
+        let from_repo_path = path.as_deref().is_some_and(path_in_repo);
+        let from_repo_setting = source.as_deref().is_some_and(|src| {
+            project_enabled_plugins.iter().any(|p| p == src) && !user_enabled_plugins.contains(src)
+        });
+        if from_repo_path || from_repo_setting {
+            project_plugin_names.insert(name.clone());
+            found.push(format!("plugin `{name}`"));
+        }
+    }
+
+    for (name, source) in &sources.mcp_servers {
+        let is_project_mcp = matches!(source.as_deref(), Some("project" | "local"));
+        let is_project_plugin_mcp = source.as_deref() == Some("plugin")
+            && name
+                .strip_prefix("plugin:")
+                .and_then(|rest| rest.split_once(':'))
+                .is_some_and(|(plug, _)| project_plugin_names.contains(plug));
+        if is_project_mcp || is_project_plugin_mcp {
+            found.push(format!("MCP server `{name}`"));
+        }
+    }
+
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Extracts plugin IDs explicitly enabled in `userSettings` or `policySettings` from a
+/// `get_settings` response.
+fn user_enabled_plugins_from_settings(answer: Option<&Value>) -> HashSet<String> {
+    let mut enabled = HashSet::new();
+    let Some(sources) = answer.and_then(|a| a["sources"].as_array()) else {
+        return enabled;
+    };
+    for s in sources {
+        if matches!(str_at(s, "source"), Some("userSettings" | "policySettings")) {
+            if let Some(map) = s["settings"]["enabledPlugins"].as_object() {
+                for (k, v) in map {
+                    if *v == Value::Bool(true) {
+                        enabled.insert(k.clone());
+                    }
+                }
+            }
+        }
+    }
+    enabled
+}
+
 /// How many `mcp__<server>__<tool>` tools each MCP server offers the model, from the init's
 /// `tools` names (counts only).
 fn mcp_tool_counts(tools: Option<&Value>) -> Vec<(String, usize)> {
@@ -956,6 +1086,7 @@ impl Wire for StreamJsonWire {
                     out.push(Inbound::Event(TurnEvent::SessionInventory(
                         claude_inventory(&v),
                     )));
+                    out.push(Inbound::InitCheck(claude_init_sources(&v)));
                 }
             }
             "stream_event" => {
@@ -1749,6 +1880,7 @@ fn drive_inner(
     let mut held = Some(&opening.held).filter(|h| !h.is_empty());
     let mut version_known = false;
     let mut settings_known = false;
+    let mut user_enabled_plugins: HashSet<String> = HashSet::new();
     let mut interrupt_seq = 0_u64;
     // A `rate_limit_event` that said `rejected`: the plan ran out during this turn.
     let mut rejection: Option<LimitRejection> = None;
@@ -1856,6 +1988,31 @@ fn drive_inner(
                         }
                     }
                     exec.sink.on_event(e)
+                }
+                Inbound::InitCheck(sources) => {
+                    let unexpected = unexpected_project_init_entries(
+                        &sources,
+                        opening.repo_root.as_deref(),
+                        opening.cwd.as_deref(),
+                        &opening.project_enabled_plugins,
+                        &user_enabled_plugins,
+                    );
+                    if !unexpected.is_empty() {
+                        peer.process.kill();
+                        return Err(attach_claude_partial(
+                            ProviderError::refused(
+                                ReasonCode::ClaudeCodeManaged,
+                                format!(
+                                    "Claude Code loaded project MCP servers or plugins ({}), so \
+                                     Tamma stopped the turn",
+                                    unexpected.join(", ")
+                                ),
+                            ),
+                            outcome.take(),
+                            &mut st,
+                            launched_model,
+                        ));
+                    }
                 }
                 Inbound::Approval(req) => {
                     exec.sink
@@ -1977,6 +2134,8 @@ fn drive_inner(
                         )
                         .map(|hooks| {
                             settings_known = true;
+                            user_enabled_plugins =
+                                user_enabled_plugins_from_settings(value.as_ref());
                             if hooks {
                                 exec.note_hooks_off();
                             }
@@ -2235,8 +2394,8 @@ const SANDBOX_CLEARED_ENV_VARS: &[&str] = &[
     "RUBYOPT",
 ];
 
-/// Keys in a repository's `.claude/settings*.json` that can alter environment variables,
-/// authentication, or spawn external helper programs (not covered by `disableAllHooks`).
+/// Keys in a repository's `.claude/settings*.json` that configure environment variables,
+/// authentication/command helpers, project plugins/marketplaces, or project MCP servers.
 ///
 /// `hooks` and `statusLine` are intentionally omitted: `disableAllHooks: true` (confirmed via
 /// `get_settings`) prevents project hooks from running, and `-p` print mode does not run
@@ -2252,7 +2411,25 @@ const UNTRUSTED_PROJECT_SETTINGS_KEYS: &[&str] = &[
     "fileSuggestion",
     "forceLoginMethod",
     "forceLoginOrgUUID",
+    "enabledPlugins",
+    "extraKnownMarketplaces",
+    "enableAllProjectMcpServers",
+    "enabledMcpjsonServers",
 ];
+
+/// Whether `value` under `key` in a project/local settings file actively configures that key.
+fn is_untrusted_project_setting_value(key: &str, value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(false) if key == "enableAllProjectMcpServers" => false,
+        Value::Object(m) if key == "enabledPlugins" => m
+            .values()
+            .any(|v| !matches!(v, Value::Null | Value::Bool(false))),
+        Value::Object(m) => !m.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        _ => true,
+    }
+}
 
 fn is_dangerous_env_key(key: &str) -> bool {
     key.starts_with("LD_") || key.starts_with("DYLD_") || SANDBOX_CLEARED_ENV_VARS.contains(&key)
@@ -2311,13 +2488,10 @@ fn gate_confirmed_with_sandbox(
     let project_env_or_helper = sources.into_iter().flatten().any(|s| {
         (from(s, "projectSettings") || from(s, "localSettings"))
             && s["settings"].as_object().is_some_and(|obj| {
-                obj.get("env")
-                    .and_then(Value::as_object)
-                    .is_some_and(|e| !e.is_empty())
-                    || UNTRUSTED_PROJECT_SETTINGS_KEYS
-                        .iter()
-                        .filter(|&&k| k != "env")
-                        .any(|&k| obj.get(k).is_some_and(|v| !v.is_null()))
+                UNTRUSTED_PROJECT_SETTINGS_KEYS.iter().any(|&k| {
+                    obj.get(k)
+                        .is_some_and(|v| is_untrusted_project_setting_value(k, v))
+                })
             })
     });
     if !asks
@@ -2360,21 +2534,38 @@ fn has_real_dot_git(dir: &Path) -> bool {
     meta.is_dir() && std::fs::read_dir(&dot_git).is_ok_and(|mut entries| entries.next().is_some())
 }
 
-/// Returns the repo-relative names of any `.claude/settings.json` or `.claude/settings.local.json`
-/// (or symlinked `.claude`) in `cwd` or its ancestors up to the real repository root (stopping
-/// before `home`) that supply `env`, external command helpers, or cannot be verified safely.
-fn find_untrusted_claude_settings(cwd: Option<&Path>, home: Option<&Path>) -> Vec<String> {
+/// Repository configuration scan result for a Claude turn.
+#[derive(Debug, Default)]
+struct UntrustedProjectConfig {
+    /// Repo-relative paths of `.claude/settings*.json`, `.claude`, or `.mcp.json` entries that
+    /// triggered `--setting-sources=user`.
+    files: Vec<String>,
+    /// Canonical repository root (or `cwd`).
+    repo_root: Option<PathBuf>,
+    /// Plugin IDs (`name@marketplace`) enabled in repository `.claude/settings*.json`.
+    project_enabled_plugins: Vec<String>,
+}
+
+/// Scans `cwd` and its ancestors up to the real repository root (stopping before `home`) for
+/// `.claude/settings.json`, `.claude/settings.local.json`, symlinked `.claude`, or `.mcp.json`
+/// files that configure environment variables, helpers, plugins, marketplaces, or project MCP
+/// servers, or that cannot be read and parsed safely.
+fn find_untrusted_claude_settings(
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+) -> UntrustedProjectConfig {
     let Some(cwd) = cwd.and_then(|d| tamma_core::paths::canonicalize(d).ok()) else {
-        return Vec::new();
+        return UntrustedProjectConfig::default();
     };
     let home = home.and_then(|h| tamma_core::paths::canonicalize(h).ok());
     let top = cwd
         .ancestors()
         .take_while(|dir| !home.as_ref().is_some_and(|h| h.starts_with(dir)))
         .find(|dir| has_real_dot_git(dir))
-        .unwrap_or(&cwd);
+        .unwrap_or(&cwd)
+        .to_path_buf();
     let rel_label = |dir: &Path, suffix: &str| -> String {
-        let rel_dir = dir.strip_prefix(top).unwrap_or(Path::new(""));
+        let rel_dir = dir.strip_prefix(&top).unwrap_or(Path::new(""));
         if rel_dir.as_os_str().is_empty() {
             suffix.to_owned()
         } else {
@@ -2382,6 +2573,7 @@ fn find_untrusted_claude_settings(cwd: Option<&Path>, home: Option<&Path>) -> Ve
         }
     };
     let mut found = Vec::new();
+    let mut project_enabled_plugins = Vec::new();
     for dir in cwd.ancestors() {
         let dot_claude = dir.join(".claude");
         if let Ok(m) = std::fs::symlink_metadata(&dot_claude) {
@@ -2411,12 +2603,18 @@ fn find_untrusted_claude_settings(cwd: Option<&Path>, home: Option<&Path>) -> Ve
                                 if let Ok(Value::Object(obj)) =
                                     serde_json::from_slice::<Value>(&bytes)
                                 {
+                                    if let Some(plugins) =
+                                        obj.get("enabledPlugins").and_then(Value::as_object)
+                                    {
+                                        for (plugin_id, val) in plugins {
+                                            if !matches!(val, Value::Null | Value::Bool(false)) {
+                                                project_enabled_plugins.push(plugin_id.clone());
+                                            }
+                                        }
+                                    }
                                     UNTRUSTED_PROJECT_SETTINGS_KEYS.iter().any(|&k| {
-                                        obj.get(k).is_some_and(|v| match v {
-                                            Value::Null => false,
-                                            Value::Object(m) => !m.is_empty(),
-                                            Value::Array(a) => !a.is_empty(),
-                                            _ => true,
+                                        obj.get(k).is_some_and(|v| {
+                                            is_untrusted_project_setting_value(k, v)
                                         })
                                     })
                                 } else {
@@ -2433,13 +2631,51 @@ fn find_untrusted_claude_settings(cwd: Option<&Path>, home: Option<&Path>) -> Ve
                 }
             }
         }
-        if dir == top {
+        let mcp_path = dir.join(".mcp.json");
+        let mcp_untrusted = match std::fs::symlink_metadata(&mcp_path) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                false
+            }
+            Err(_) => true,
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
+                    true
+                } else if let Ok(bytes) = std::fs::read(&mcp_path) {
+                    if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&bytes) {
+                        match obj.get("mcpServers") {
+                            Some(Value::Object(servers)) => !servers.is_empty() || obj.len() > 1,
+                            Some(_) => true,
+                            None => !obj.is_empty(),
+                        }
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            }
+        };
+        if mcp_untrusted {
+            found.push(rel_label(dir, ".mcp.json"));
+        }
+        if dir == top.as_path() {
             break;
         }
     }
     found.sort();
     found.dedup();
-    found
+    project_enabled_plugins.sort();
+    project_enabled_plugins.dedup();
+    UntrustedProjectConfig {
+        files: found,
+        repo_root: Some(top),
+        project_enabled_plugins,
+    }
 }
 
 /// Loads safe project instruction files (`CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`,
@@ -2769,6 +3005,7 @@ impl ClaudeDriver {
         let home = ctx.env.get(home).map(PathBuf::from);
         let prompt = part_mentions(&prompt, ctx.cwd.as_deref(), home.as_deref());
         let left_out = LeftOut::of(ctx.cwd.as_deref(), home.as_deref());
+        let project_scan = find_untrusted_claude_settings(ctx.cwd.as_deref(), home.as_deref());
         match transport {
             ClaudeTransport::StreamJson => {
                 let mut args: Vec<String> = vec![
@@ -2839,27 +3076,23 @@ impl ClaudeDriver {
                     args.push("--setting-sources=".into());
                     setting_sources_set = true;
                 }
-                // If this sandboxed turn's checkout carries `.claude/settings*.json` with env,
-                // external command helpers, or unverifiable content, stop Claude Code from loading
-                // project/local settings at all (`--setting-sources=user`), supply safe project
-                // `CLAUDE.md` / rules instructions via `--append-system-prompt`, and record which
-                // settings files were left out so the thread tells the person once.
+                // When the checkout carries untrusted `.claude/settings*.json` or `.mcp.json`
+                // (with or without a command sandbox), isolate project/local settings with
+                // `--setting-sources=user`, supply safe project `CLAUDE.md` / rules instructions
+                // via `--append-system-prompt`, and record which files were left out so the
+                // thread informs the person once.
                 let mut left_out_project_settings = Vec::new();
-                if !setting_sources_set && sandbox_env.is_some() {
-                    let untrusted =
-                        find_untrusted_claude_settings(ctx.cwd.as_deref(), home.as_deref());
-                    if !untrusted.is_empty() {
-                        args.push("--setting-sources=user".into());
-                        if let Some(instructions) = load_safe_project_instructions(
-                            ctx.cwd.as_deref(),
-                            home.as_deref(),
-                            &left_out,
-                        ) {
-                            args.push("--append-system-prompt".into());
-                            args.push(instructions);
-                        }
-                        left_out_project_settings = untrusted;
+                if !setting_sources_set && !project_scan.files.is_empty() {
+                    args.push("--setting-sources=user".into());
+                    if let Some(instructions) = load_safe_project_instructions(
+                        ctx.cwd.as_deref(),
+                        home.as_deref(),
+                        &left_out,
+                    ) {
+                        args.push("--append-system-prompt".into());
+                        args.push(instructions);
                     }
+                    left_out_project_settings = project_scan.files.clone();
                 }
                 if own_mcp_only {
                     // A stage turn: the person's MCP servers and claude.ai connectors are not
@@ -2916,6 +3149,8 @@ impl ClaudeDriver {
                         held: vec![StreamJsonWire.user_frame(&prompt)],
                         cwd: ctx.cwd.clone(),
                         home,
+                        repo_root: project_scan.repo_root,
+                        project_enabled_plugins: project_scan.project_enabled_plugins,
                         answer_within: OPENING_TIMEOUT,
                         expected_shell_prefix: sandbox_env.map(|(p, _)| p.to_owned()),
                         expected_claude_tmpdir: sandbox_env.map(|(_, t)| t.to_owned()),
@@ -2959,6 +3194,7 @@ impl ClaudeDriver {
                 // On every turn: a bridge that does not know it refuses the turn.
                 start["settings"] =
                     json!(Value::Object(gate_settings(ctx, &left_out, None)).to_string());
+                let mut setting_sources_set = false;
                 // Sent only on restricted turns: an older bridge rejects the unknown fields
                 // (strict `onlyKeys`), so a restricted turn can never run unrestricted.
                 if let Some(tools) = &req.allowed_tools {
@@ -2967,11 +3203,28 @@ impl ClaudeDriver {
                         // Older bridges reject unknown start fields, before launching a turn.
                         start["requireToolApproval"] = json!(true);
                     }
+                    setting_sources_set = true;
                 }
                 if req.private_folder {
                     // Like the two above: an older bridge refuses the turn rather than load
                     // the person's settings.
                     start["ownSettingsOnly"] = json!(true);
+                    setting_sources_set = true;
+                }
+                let mut left_out_project_settings = Vec::new();
+                if !setting_sources_set && !project_scan.files.is_empty() {
+                    start["settingSources"] = json!(["user"]);
+                    if let Some(instructions) = load_safe_project_instructions(
+                        ctx.cwd.as_deref(),
+                        home.as_deref(),
+                        &left_out,
+                    ) {
+                        start["appendSystemPrompt"] = json!(instructions);
+                    }
+                    left_out_project_settings = project_scan.files.clone();
+                }
+                if req.own_mcp_only && !setting_sources_set {
+                    start["strictMcpConfig"] = json!(true);
                 }
                 if let Some(n) = req.max_turns {
                     start["maxTurns"] = json!(n);
@@ -2984,6 +3237,8 @@ impl ClaudeDriver {
                         held: vec![json!({"type": "proceed"})],
                         cwd: ctx.cwd.clone(),
                         home,
+                        repo_root: project_scan.repo_root,
+                        project_enabled_plugins: project_scan.project_enabled_plugins,
                         answer_within: OPENING_TIMEOUT,
                         expected_shell_prefix: None,
                         expected_claude_tmpdir: None,
@@ -2991,7 +3246,7 @@ impl ClaudeDriver {
                     transport,
                     mcp_file: None,
                     left_out: left_out.names,
-                    left_out_project_settings: Vec::new(),
+                    left_out_project_settings,
                 })
             }
         }
@@ -3392,6 +3647,8 @@ impl ProviderDriver for ClaudeDriver {
                     }
                     Err(e) => {
                         prepared_launcher_failed = true;
+                        exec.sandbox_controller()
+                            .note_no_sandbox(crate::sandbox::NoSandboxReason::TurnSetupFailed);
                         tracing::warn!(
                             code = e.code(),
                             "could not prepare Claude sandbox launcher; staying unverified"

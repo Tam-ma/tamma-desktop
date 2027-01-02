@@ -348,6 +348,9 @@ struct PendingApproval {
     /// card can name it in plain words.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason_code: Option<AskReason>,
+    /// Present on shell approvals from turns running without Tamma's command sandbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    no_sandbox_reason: Option<crate::sandbox::NoSandboxReason>,
 }
 
 /// What a pending card offers to remember: the shape in words only.
@@ -2095,8 +2098,9 @@ impl LiveTurn {
         } else {
             Vec::new()
         };
-        let elevated =
-            crate::orchestrator_route::is_shell(req) && crate::orchestrator_route::elevates(req);
+        let is_shell = crate::orchestrator_route::is_shell(req);
+        let elevated = is_shell && crate::orchestrator_route::elevates(req);
+        let no_sandbox_reason = is_shell.then(|| self.sandbox.no_sandbox_reason()).flatten();
         let mut state = self.lock();
         if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
             return Disposition::Refuse;
@@ -2160,6 +2164,7 @@ impl LiveTurn {
                         memory_key: meta.memory_key.clone(),
                         routing: routing.cloned(),
                         reason_code: *ask_reason,
+                        no_sandbox_reason,
                     },
                     tx,
                 ),
@@ -2194,6 +2199,9 @@ impl LiveTurn {
             }
             if let Some(reason) = ask_reason {
                 event["reason_code"] = json!(reason);
+            }
+            if let Some(reason) = no_sandbox_reason {
+                event["no_sandbox_reason"] = json!(reason);
             }
             self.push(event);
         }
@@ -6041,6 +6049,102 @@ mod tests {
             !exec.decide(&req).is_allow(),
             "inactive sandbox controller must override incoming sandbox_verified=true to false"
         );
+    }
+
+    #[test]
+    fn shell_pending_approval_carries_no_sandbox_reason_only_for_shell_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let registry = ActiveTurnRegistry::new(Arc::new(|_| {}));
+        let mut spec = serde_json::from_value::<TurnStartSpec>(
+            json!({"workflow_id": "wf-nosb-card", "input": "run"}),
+        )
+        .unwrap()
+        .turn_spec();
+        spec.cwd = Some(root.clone());
+        spec.approval_policy = crate::approvals::ReadPolicy {
+            dial: 0,
+            worktree_edits: true,
+            ..Default::default()
+        };
+        let (turn, exec) = registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec,
+                None,
+                true,
+                Duration::from_secs(5),
+                None,
+                None,
+            )
+            .unwrap();
+        exec.sandbox_controller()
+            .note_no_sandbox(crate::sandbox::NoSandboxReason::ToolUnsupported);
+
+        let bash_req = ApprovalRequest {
+            request_id: "req-bash".into(),
+            tool_name: "Bash".into(),
+            input: json!({"command": "frobnicate --all"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        };
+        exec.sink
+            .on_event(TurnEvent::ApprovalRequested(bash_req.clone()));
+        let page = registry
+            .events(&turn.turn_id, 0, 50, Duration::ZERO)
+            .unwrap();
+        let bash_card = page["pending_approvals"]
+            .as_array()
+            .and_then(|a| a.iter().find(|x| x["request"]["request_id"] == "req-bash"))
+            .expect("Bash approval must be pending");
+        assert_eq!(bash_card["no_sandbox_reason"], "tool_unsupported");
+
+        let file_path = root.join("a.txt").to_string_lossy().into_owned();
+        let write_req = ApprovalRequest {
+            request_id: "req-write".into(),
+            tool_name: "Write".into(),
+            input: json!({"file_path": file_path, "content": "x"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        };
+        exec.sink
+            .on_event(TurnEvent::ApprovalRequested(write_req.clone()));
+        let page = registry
+            .events(&turn.turn_id, 0, 50, Duration::ZERO)
+            .unwrap();
+        let write_card = page["pending_approvals"]
+            .as_array()
+            .and_then(|a| a.iter().find(|x| x["request"]["request_id"] == "req-write"))
+            .expect("Write approval must be pending");
+        assert!(write_card.get("no_sandbox_reason").is_none());
+
+        // A turn without a recorded no-sandbox reason omits the field on Bash too.
+        let mut clean_spec = spec.clone();
+        clean_spec.workflow_id = "wf-nosb-card-clean".into();
+        let (clean_turn, clean_exec) = registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &clean_spec,
+                None,
+                true,
+                Duration::from_secs(5),
+                None,
+                None,
+            )
+            .unwrap();
+        clean_exec
+            .sink
+            .on_event(TurnEvent::ApprovalRequested(bash_req));
+        let clean_page = registry
+            .events(&clean_turn.turn_id, 0, 50, Duration::ZERO)
+            .unwrap();
+        let clean_card = clean_page["pending_approvals"]
+            .as_array()
+            .and_then(|a| a.iter().find(|x| x["request"]["request_id"] == "req-bash"))
+            .expect("clean Bash approval must be pending");
+        assert!(clean_card.get("no_sandbox_reason").is_none());
     }
 
     /// H6: an in-memory project host store (no database, no keychain).

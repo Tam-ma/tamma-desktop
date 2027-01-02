@@ -604,4 +604,61 @@ describe("runBridge", () => {
     expect(await s.done).toBe(1);
     expect((await s.waitFor("error")).message).toContain("only be sent once");
   });
+
+  it("forwards settingSources, strictMcpConfig, and appendSystemPrompt and validates them", async () => {
+    const isolated = mockSdk(async function* () {
+      yield result("ok");
+    });
+    const s = session(isolated.sdk);
+    s.lines.push(
+      startFrame({
+        settingSources: ["user"],
+        appendSystemPrompt: "Project rules from CLAUDE.md",
+      }),
+    );
+    expect(await s.done).toBe(0);
+    expect(isolated.calls[0]?.options).toMatchObject({
+      settingSources: ["user"],
+      extraArgs: { "append-system-prompt": "Project rules from CLAUDE.md" },
+    });
+    expect(isolated.calls[0]?.options).not.toHaveProperty("strictMcpConfig");
+    s.lines.close();
+
+    const strict = mockSdk(async function* () {
+      yield result("ok");
+    });
+    const s2 = session(strict.sdk);
+    s2.lines.push(
+      startFrame({
+        settingSources: ["user"],
+        strictMcpConfig: true,
+        settings: '{"disableAllHooks":true}',
+        appendSystemPrompt: "Rules",
+      }),
+    );
+    await s2.waitFor("settings");
+    s2.lines.push('{"type":"proceed"}');
+    expect(await s2.done).toBe(0);
+    expect(strict.calls[0]?.options).toMatchObject({
+      settingSources: ["user"],
+      strictMcpConfig: true,
+      extraArgs: {
+        settings: '{"disableAllHooks":true}',
+        "append-system-prompt": "Rules",
+      },
+    });
+    s2.lines.close();
+
+    const bad = session(mockSdk(async function* () {}).sdk);
+    bad.lines.push(startFrame({ settingSources: ["bogus"] }));
+    expect(await bad.done).toBe(1);
+    expect((await bad.waitFor("error")).message).toContain("settingSources");
+    bad.lines.close();
+
+    const badStrict = session(mockSdk(async function* () {}).sdk);
+    badStrict.lines.push(startFrame({ strictMcpConfig: false }));
+    expect(await badStrict.done).toBe(1);
+    expect((await badStrict.waitFor("error")).message).toContain("strictMcpConfig");
+    badStrict.lines.close();
+  });
 });

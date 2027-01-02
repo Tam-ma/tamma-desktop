@@ -67,6 +67,16 @@ export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortContr
       { type: "stdio" as const, command: s.command, args: [...s.args], env: { ...s.env }, ...(s.timeout === undefined ? {} : { timeout: s.timeout }) },
     ]),
   );
+  const extraArgs: Record<string, string | null> = {};
+  if (start.settings !== null) extraArgs["settings"] = start.settings;
+  if (start.appendSystemPrompt !== null) extraArgs["append-system-prompt"] = start.appendSystemPrompt;
+  const restrictedSources = start.allowedTools !== null || start.ownSettingsOnly;
+  const settingSources = restrictedSources
+    ? []
+    : start.settingSources !== null
+      ? [...start.settingSources]
+      : undefined;
+  const strictMcpConfig = restrictedSources || start.strictMcpConfig;
   return {
     ...(start.model ? { model: start.model } : {}),
     includePartialMessages: start.includePartialMessages,
@@ -83,14 +93,11 @@ export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortContr
           tools: [...start.allowedTools],
           allowedTools: start.requireToolApproval ? [] : [...start.allowedTools],
         }),
-    // No user/project/local settings (their allow rules or permissive modes could
-    // approve tools past `canUseTool`), no foreign MCP servers, prompting mode.
-    ...(start.allowedTools === null && !start.ownSettingsOnly
-      ? {}
-      : { settingSources: [], strictMcpConfig: true, permissionMode: "default" as const }),
-    ...(start.settings === null
-      ? {}
-      : { extraArgs: { settings: start.settings }, allowedTools: [], permissionMode: "default" as const }),
+    ...(settingSources === undefined ? {} : { settingSources }),
+    ...(strictMcpConfig ? { strictMcpConfig: true } : {}),
+    ...(restrictedSources ? { permissionMode: "default" as const } : {}),
+    ...(Object.keys(extraArgs).length > 0 ? { extraArgs } : {}),
+    ...(start.settings === null ? {} : { allowedTools: [], permissionMode: "default" as const }),
     ...(start.maxTurns === null ? {} : { maxTurns: start.maxTurns }),
   };
 }

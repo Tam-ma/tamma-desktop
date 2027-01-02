@@ -4832,6 +4832,9 @@ pub struct ProviderHub {
     /// Startup-verified OS command sandbox (macOS Seatbelt when `tammad`'s self-test passed).
     /// `None` on unsupported OSes or when verification failed (strict fail-closed).
     sandbox: std::sync::RwLock<Option<Arc<crate::sandbox::CommandSandbox>>>,
+    /// Why `sandbox` is `None` when no host command sandbox is active (`unsupported_os` or
+    /// `startup_failed`).
+    sandbox_unavailable_reason: std::sync::RwLock<Option<crate::sandbox::NoSandboxReason>>,
     /// Set by [`ProviderHub::close`] once the daemon drains: nothing is written to
     /// `state.json` after it, so a thread still running (a model refresh past the drain's
     /// timeout, a sign-in) can't overwrite what the next daemon on this folder opens and saves.
@@ -4885,6 +4888,9 @@ struct Dispatch {
     /// verified sandbox and the selected driver supports command wrapping. Verified outside the
     /// hub lock right before dispatch.
     sandbox_candidate: Option<(Arc<crate::sandbox::CommandSandbox>, PathBuf, PathBuf)>,
+    /// Reason this attempt runs without Tamma's command sandbox when tools are enabled and
+    /// `sandbox_candidate` is `None`.
+    no_sandbox_reason: Option<crate::sandbox::NoSandboxReason>,
     /// The folder of a [`TurnSpec::private_folder`] attempt, removed when the attempt's
     /// dispatch is dropped.
     _own_folder: Option<tamma_core::private_dir::PrivateDirGuard>,
@@ -5008,6 +5014,7 @@ impl ProviderHub {
             sign_in_keychain: config.sign_in_keychain,
             unattended: std::sync::atomic::AtomicBool::new(false),
             sandbox: std::sync::RwLock::new(None),
+            sandbox_unavailable_reason: std::sync::RwLock::new(None),
             closed: std::sync::atomic::AtomicBool::new(false),
             background_refreshes: Mutex::new(Vec::new()),
             local_test_server_off,
@@ -8677,7 +8684,35 @@ impl ProviderHub {
     /// Attaches (or clears) the startup-verified OS command sandbox (`#316`). Only a verified
     /// [`crate::sandbox::CommandSandbox`] enables per-turn confinement and `sandbox_verified`.
     pub fn set_sandbox(&self, sandbox: Option<Arc<crate::sandbox::CommandSandbox>>) {
+        if sandbox.is_some() {
+            *self
+                .sandbox_unavailable_reason
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+        }
         *self.sandbox.write().unwrap_or_else(|p| p.into_inner()) = sandbox;
+    }
+
+    /// Records why the daemon has no startup-verified OS command sandbox (`unsupported_os` or
+    /// `startup_failed`).
+    pub fn set_sandbox_unavailable(&self, reason: Option<crate::sandbox::NoSandboxReason>) {
+        *self
+            .sandbox_unavailable_reason
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = reason;
+    }
+
+    fn sandbox_unavailable_reason(&self) -> crate::sandbox::NoSandboxReason {
+        self.sandbox_unavailable_reason
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(|| {
+                if cfg!(unix) {
+                    crate::sandbox::NoSandboxReason::StartupFailed
+                } else {
+                    crate::sandbox::NoSandboxReason::UnsupportedOs
+                }
+            })
     }
 
     /// `provider.sandbox.local_server`: whether agent commands may run local servers and reach
@@ -10027,6 +10062,15 @@ impl ProviderHub {
                 let local_server =
                     self.local_test_server_enabled() && !private && !sandbox_read_only;
                 let tools_enabled = spec.allowed_tools.as_deref() != Some(&[]);
+                let no_sandbox_reason = if !tools_enabled || sandbox_candidate.is_some() {
+                    None
+                } else if !caps.supports_command_sandbox {
+                    Some(crate::sandbox::NoSandboxReason::ToolUnsupported)
+                } else if self.sandbox().is_none() {
+                    Some(self.sandbox_unavailable_reason())
+                } else {
+                    Some(crate::sandbox::NoSandboxReason::TurnSetupFailed)
+                };
                 let launched_model = inst
                     .effective_model(&selection.model)
                     .unwrap_or(&selection.model)
@@ -10190,6 +10234,7 @@ impl ProviderHub {
                     weak,
                     executed_role,
                     sandbox_candidate,
+                    no_sandbox_reason,
                     _own_folder: own_folder,
                 }
             };
@@ -10272,6 +10317,9 @@ impl ProviderHub {
                                     };
                                         return Err(HubError::internal(msg));
                                     }
+                                    e.sandbox_controller().note_no_sandbox(
+                                        crate::sandbox::NoSandboxReason::TurnSetupFailed,
+                                    );
                                     tracing::warn!(
                                         code = err.code(),
                                         "turn sandbox verification failed; staying unverified"
@@ -10293,12 +10341,16 @@ impl ProviderHub {
                                     "command sandbox policy could not be built for this turn; it did not start",
                                 ));
                             }
+                            e.sandbox_controller()
+                                .note_no_sandbox(crate::sandbox::NoSandboxReason::TurnSetupFailed);
                             tracing::warn!(
                                 code = err.code(),
                                 "turn sandbox policy rejected; staying unverified"
                             );
                         }
                     }
+                } else if let Some(reason) = dispatch.no_sandbox_reason {
+                    e.sandbox_controller().note_no_sandbox(reason);
                 }
             }
 

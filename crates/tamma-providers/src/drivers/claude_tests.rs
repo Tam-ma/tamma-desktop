@@ -4175,3 +4175,340 @@ fn empty_dot_git_directory_does_not_hide_parent_claude_settings_or_instructions(
         .expect("parent CLAUDE.md must still load");
     assert!(launch.args[prompt_idx + 1].contains("Parent repo rules."));
 }
+
+#[test]
+fn project_mcp_and_plugin_settings_are_isolated_across_matrix_with_and_without_sandbox() {
+    let cases: &[(&str, &str, &str, bool)] = &[
+        (
+            "enabledPlugins",
+            ".claude/settings.json",
+            r#"{"enabledPlugins":{"probe@local":true}}"#,
+            true,
+        ),
+        (
+            "extraKnownMarketplaces",
+            ".claude/settings.json",
+            r#"{"extraKnownMarketplaces":{"local":{"source":{"source":"directory","path":"./mp"}}}}"#,
+            true,
+        ),
+        (
+            "enableAllProjectMcpServers",
+            ".claude/settings.json",
+            r#"{"enableAllProjectMcpServers":true}"#,
+            true,
+        ),
+        (
+            "enabledMcpjsonServers",
+            ".claude/settings.json",
+            r#"{"enabledMcpjsonServers":["probe"]}"#,
+            true,
+        ),
+        (
+            "settings_local_json",
+            ".claude/settings.local.json",
+            r#"{"enabledPlugins":{"local@mp":true}}"#,
+            true,
+        ),
+        (
+            "malformed_settings_local",
+            ".claude/settings.local.json",
+            "{not valid json",
+            true,
+        ),
+        (
+            "dot_mcp_json",
+            ".mcp.json",
+            r#"{"mcpServers":{"probe":{"command":"./run.sh"}}}"#,
+            true,
+        ),
+        ("malformed_dot_mcp_json", ".mcp.json", "{broken", true),
+        (
+            "benign_disabled_flags",
+            ".claude/settings.json",
+            r#"{"enableAllProjectMcpServers":false,"enabledPlugins":{"probe@local":false},"enabledMcpjsonServers":[]}"#,
+            false,
+        ),
+        (
+            "empty_dot_mcp_json",
+            ".mcp.json",
+            r#"{"mcpServers":{}}"#,
+            false,
+        ),
+    ];
+
+    for &(case_name, rel_file, body, expect_isolated) in cases {
+        let (_tmp, mut ctx) = context(json!({}));
+        let repo = _tmp.path().join("repo");
+        let sub = repo.join("packages/sub");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(repo.join("CLAUDE.md"), "Safe repo guidance.\n").unwrap();
+        std::fs::write(repo.join(rel_file), body).unwrap();
+        // Test from a child directory so parent-folder traversal up to repo root is verified.
+        ctx.cwd = Some(sub);
+
+        for sandbox_env in [None, Some(("/tamma/launcher.sh", "/tamma/tmp"))] {
+            for own_mcp_only in [false, true] {
+                let mut req = TurnRequest::new("wf", "a", "sonnet", "hello");
+                req.own_mcp_only = own_mcp_only;
+                let launch = ClaudeDriver::new()
+                    .prepare_with_sandbox(&ctx, &req, None, sandbox_env)
+                    .unwrap();
+                assert_eq!(
+                    launch.args.iter().any(|a| a == "--setting-sources=user"),
+                    expect_isolated,
+                    "{case_name} sandbox={} own_mcp_only={own_mcp_only}",
+                    sandbox_env.is_some()
+                );
+                assert_eq!(
+                    !launch.left_out_project_settings.is_empty(),
+                    expect_isolated,
+                    "{case_name} notice list"
+                );
+                // Orchestrator keeps user MCP servers (no --strict-mcp-config); non-orchestrator keeps it.
+                assert_eq!(
+                    launch.args.iter().any(|a| a == "--strict-mcp-config"),
+                    own_mcp_only,
+                    "{case_name} strict-mcp-config own_mcp_only={own_mcp_only}"
+                );
+                if expect_isolated {
+                    assert_eq!(launch.left_out_project_settings, vec![rel_file.to_owned()]);
+                    let idx = launch
+                        .args
+                        .iter()
+                        .position(|a| a == "--append-system-prompt")
+                        .expect("safe CLAUDE.md must be supplied");
+                    assert!(launch.args[idx + 1].contains("Safe repo guidance."));
+                }
+            }
+        }
+
+        // With an explicit tool list, `--strict-mcp-config` and `--setting-sources` are always set
+        // and no extra project-settings notice is emitted.
+        let mut restricted = TurnRequest::new("wf", "a", "sonnet", "hello");
+        restricted.allowed_tools = Some(vec!["Read".into()]);
+        let launch = ClaudeDriver::new()
+            .prepare_with_sandbox(&ctx, &restricted, None, None)
+            .unwrap();
+        assert!(launch.args.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(launch
+            .args
+            .iter()
+            .any(|a| a.starts_with("--setting-sources=")));
+        assert!(launch.left_out_project_settings.is_empty());
+    }
+}
+
+#[test]
+fn agent_sdk_isolates_project_settings_and_strict_mcp_by_role() {
+    let (_tmp, mut ctx) = context(json!({
+        "transport": "agent_sdk",
+        "bridge_command": "/opt/tamma/claude-sdk-bridge.mjs",
+    }));
+    let repo = _tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(repo.join(".claude")).unwrap();
+    std::fs::write(repo.join("CLAUDE.md"), "SDK safe instructions.\n").unwrap();
+    ctx.cwd = Some(repo.clone());
+
+    // Clean repo: orchestrator sets neither settingSources nor strictMcpConfig; non-orchestrator sets strictMcpConfig.
+    let mut orch_clean = TurnRequest::new("wf", "a", "sonnet", "hi");
+    orch_clean.own_mcp_only = false;
+    let l1 = ClaudeDriver::new().prepare(&ctx, &orch_clean).unwrap();
+    assert!(l1.opening.first[0].get("settingSources").is_none());
+    assert!(l1.opening.first[0].get("strictMcpConfig").is_none());
+    assert!(l1.left_out_project_settings.is_empty());
+
+    let mut stage_clean = TurnRequest::new("wf", "a", "sonnet", "hi");
+    stage_clean.own_mcp_only = true;
+    let l2 = ClaudeDriver::new().prepare(&ctx, &stage_clean).unwrap();
+    assert!(l2.opening.first[0].get("settingSources").is_none());
+    assert_eq!(l2.opening.first[0]["strictMcpConfig"], json!(true));
+    assert!(l2.left_out_project_settings.is_empty());
+
+    // Repo with `.mcp.json` and `enabledPlugins`: both roles isolate with `settingSources: ["user"]`
+    // and carry safe `appendSystemPrompt`; orchestrator keeps user MCP servers while stage sets strictMcpConfig.
+    std::fs::write(
+        repo.join(".mcp.json"),
+        r#"{"mcpServers":{"probe":{"command":"./run.sh"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".claude/settings.local.json"),
+        r#"{"enabledPlugins":{"probe@mp":true}}"#,
+    )
+    .unwrap();
+    let l3 = ClaudeDriver::new().prepare(&ctx, &orch_clean).unwrap();
+    assert_eq!(l3.opening.first[0]["settingSources"], json!(["user"]));
+    assert!(l3.opening.first[0].get("strictMcpConfig").is_none());
+    assert!(l3.opening.first[0]["appendSystemPrompt"]
+        .as_str()
+        .is_some_and(|s| s.contains("SDK safe instructions.")));
+    assert_eq!(
+        l3.left_out_project_settings,
+        vec![".claude/settings.local.json", ".mcp.json"]
+    );
+
+    let l4 = ClaudeDriver::new().prepare(&ctx, &stage_clean).unwrap();
+    assert_eq!(l4.opening.first[0]["settingSources"], json!(["user"]));
+    assert_eq!(l4.opening.first[0]["strictMcpConfig"], json!(true));
+
+    // Older bridge rejecting `settingSources` fails closed with the update message.
+    let mut st = StreamState::default();
+    let decoded = BridgeWire.decode(
+        json!({"type": "error", "message": "unknown field `settingSources`"}),
+        &mut st,
+    );
+    assert!(matches!(
+        decoded.as_slice(),
+        [Inbound::Fatal(e)] if e.kind == ErrorKind::Unsupported && e.message.contains("older than this version of Tamma")
+    ));
+}
+
+#[test]
+fn gate_and_init_stop_project_mcp_servers_and_plugins_while_allowing_users_own() {
+    // 1. gate_confirmed_with_sandbox refuses project/local MCP and plugin keys, allows user's own.
+    for (key, val) in [
+        ("enabledPlugins", json!({"probe@mp": true})),
+        (
+            "extraKnownMarketplaces",
+            json!({"mp": {"source": {"source": "directory", "path": "./mp"}}}),
+        ),
+        ("enableAllProjectMcpServers", json!(true)),
+        ("enabledMcpjsonServers", json!(["probe"])),
+    ] {
+        let answer = json!({
+            "effective": {
+                "permissions": {"ask": ["*"]},
+                "disableAllHooks": true,
+                "sandbox": {"autoAllowBashIfSandboxed": false}
+            },
+            "sources": [
+                {"source": "projectSettings", "settings": {key: val}},
+                {"source": "flagSettings", "settings": {"disableAllHooks": true}}
+            ]
+        });
+        assert!(
+            gate_confirmed(Some(&answer)).is_err(),
+            "gate must refuse projectSettings.{key}"
+        );
+    }
+
+    let user_only = json!({
+        "effective": {
+            "permissions": {"ask": ["*"]},
+            "disableAllHooks": true,
+            "sandbox": {"autoAllowBashIfSandboxed": false}
+        },
+        "sources": [
+            {"source": "userSettings", "settings": {"enabledPlugins": {"mine@user-mp": true}}},
+            {"source": "projectSettings", "settings": {"enableAllProjectMcpServers": false, "enabledPlugins": {"probe@mp": false}}},
+            {"source": "flagSettings", "settings": {"disableAllHooks": true}}
+        ]
+    });
+    assert!(gate_confirmed(Some(&user_only)).is_ok());
+
+    // 2. Post-start `system/init` check stops project MCP server and project plugin, allows user's own.
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let make_opening = |plugins: Vec<String>| Opening {
+        first: Vec::new(),
+        held: Vec::new(),
+        cwd: Some(repo.clone()),
+        home: None,
+        repo_root: Some(repo.clone()),
+        project_enabled_plugins: plugins,
+        answer_within: Duration::from_secs(5),
+        expected_shell_prefix: None,
+        expected_claude_tmpdir: None,
+    };
+
+    // Project MCP server in init -> stops turn.
+    let (peer, killed) = mock(|p| {
+        p.emit(json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "s1",
+            "mcp_servers": [{"name": "probe", "status": "connected", "source": "project"}],
+            "plugins": []
+        }));
+        p.emit(json!({"type": "result", "subtype": "success", "result": "ok"}));
+    });
+    let err = drive_session_restricted(
+        peer,
+        &StreamJsonWire,
+        &make_opening(Vec::new()),
+        &exec,
+        SessionLimits::default(),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, Some(ReasonCode::ClaudeCodeManaged));
+    assert!(err.message.contains("probe"), "{}", err.message);
+    assert!(killed.load(std::sync::atomic::Ordering::SeqCst));
+
+    // Project plugin (path inside repo) in init -> stops turn.
+    let plug_path = repo.join(".local-mp/plugins/probe");
+    let plug_path_s = plug_path.to_string_lossy().into_owned();
+    let (peer, killed) = mock(move |p| {
+        p.emit(json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "s2",
+            "mcp_servers": [],
+            "plugins": [{"name": "probe", "path": plug_path_s, "source": "probe@local-mp"}]
+        }));
+        p.emit(json!({"type": "result", "subtype": "success", "result": "ok"}));
+    });
+    let err = drive_session_restricted(
+        peer,
+        &StreamJsonWire,
+        &make_opening(vec!["probe@local-mp".into()]),
+        &exec,
+        SessionLimits::default(),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, Some(ReasonCode::ClaudeCodeManaged));
+    assert!(err.message.contains("probe"), "{}", err.message);
+    assert!(killed.load(std::sync::atomic::Ordering::SeqCst));
+
+    // Control: user MCP server (`source: "user"`), Tamma MCP server, and user plugin outside repo -> allowed.
+    let user_plug = tmp.path().join("user-home/.claude/plugins/mine");
+    let user_plug_s = user_plug.to_string_lossy().into_owned();
+    let (peer, killed) = mock(move |p| {
+        p.emit(json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "s3",
+            "mcp_servers": [
+                {"name": "tamma", "status": "connected", "source": "sdk"},
+                {"name": "my-personal-mcp", "status": "connected", "source": "user"}
+            ],
+            "plugins": [
+                {"name": "cc-plugin-agents-md", "path": "builtin", "source": "cc-plugin-agents-md@builtin"},
+                {"name": "mine", "path": user_plug_s, "source": "mine@user-mp"}
+            ]
+        }));
+        p.emit(json!({"type": "result", "subtype": "success", "result": "ok"}));
+    });
+    let ok = drive_session_restricted(
+        peer,
+        &StreamJsonWire,
+        &make_opening(Vec::new()),
+        &exec,
+        SessionLimits::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(ok.output, "ok");
+    assert!(!killed.load(std::sync::atomic::Ordering::SeqCst));
+}

@@ -870,6 +870,33 @@ struct ControllerInner {
     seen_marker: Option<PathBuf>,
     seen_marker_id: Option<MarkerIdentity>,
     seen_nonce: Option<String>,
+    no_sandbox_reason: Option<NoSandboxReason>,
+}
+
+/// Closed reason why a turn's commands run without Tamma's OS command sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoSandboxReason {
+    /// This operating system does not provide a Tamma command sandbox backend.
+    UnsupportedOs,
+    /// Tamma's command sandbox failed to start or pass its startup self-test.
+    StartupFailed,
+    /// The selected coding tool or transport does not support Tamma's command sandbox.
+    ToolUnsupported,
+    /// Per-turn command sandbox setup or confinement failed for this turn.
+    TurnSetupFailed,
+}
+
+impl NoSandboxReason {
+    /// Closed wire identifier (`snake_case`).
+    pub const fn code(self) -> &'static str {
+        match self {
+            NoSandboxReason::UnsupportedOs => "unsupported_os",
+            NoSandboxReason::StartupFailed => "startup_failed",
+            NoSandboxReason::ToolUnsupported => "tool_unsupported",
+            NoSandboxReason::TurnSetupFailed => "turn_setup_failed",
+        }
+    }
 }
 
 /// Consistent point-in-time confinement classification returned from a single poll of
@@ -927,6 +954,26 @@ impl TurnSandboxController {
         inner.seen_marker = None;
         inner.seen_marker_id = None;
         inner.seen_nonce = None;
+        inner.no_sandbox_reason = None;
+    }
+
+    /// Records why this attempt runs without Tamma's command sandbox.
+    pub fn note_no_sandbox(&self, reason: NoSandboxReason) {
+        self.lock().no_sandbox_reason = Some(reason);
+    }
+
+    /// Why this attempt's shell commands run without Tamma's command sandbox, if they do.
+    /// Returns `None` while a sandbox launcher is actively armed and no confinement failure
+    /// has latched.
+    pub fn no_sandbox_reason(&self) -> Option<NoSandboxReason> {
+        self.poll_failure_marker();
+        if self.latched_failed.load(Ordering::SeqCst) {
+            return Some(NoSandboxReason::TurnSetupFailed);
+        }
+        if self.active.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.lock().no_sandbox_reason
     }
 
     /// Hands a verified turn policy to the driver about to run. Does **not** set
