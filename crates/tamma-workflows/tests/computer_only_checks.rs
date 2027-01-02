@@ -1238,3 +1238,171 @@ fn async_recovery_does_not_retire_live_inline_card_from_same_daemon_start() {
         "live inline card from same daemon start must stay open across recover() and return Allowed"
     );
 }
+
+/// Regression: daemon shutdown (`close_load_gate`) must unblock any thread waiting on an
+/// unanswered inline card promptly EVEN WHEN no machine-load gate is configured (`load_gate == None`).
+#[test]
+fn shutdown_without_load_gate_unblocks_waiting_inline_card_promptly() {
+    use std::time::Duration;
+
+    let (h, repo) = Harness::new().with_git();
+    // Note: intentionally NO `set_load_gate` call — matches tests and daemons with no load gate.
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+        .unwrap();
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wid = started["workflow_id"].as_str().unwrap().to_owned();
+    let row = wf.workflow_row(&wid).unwrap();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let wf_waiter = wf.clone();
+    let waiter = std::thread::spawn(move || {
+        let msg = "This check is not locked to the project copy on this computer.";
+        let res = wf_waiter.authorize_cloud_action_computer_only_answer(
+            Some(&row),
+            "shell.run.local",
+            "Run this project check without the sandbox lock?",
+            CardSummary {
+                shared: msg,
+                local: msg,
+                command_shared: Some("cargo test"),
+                command_shared_truncated: 0,
+                command_local: Some("cargo test"),
+                command_local_truncated: 0,
+            },
+            || false,
+        );
+        let _ = done_tx.send(res);
+    });
+
+    // Wait until the inline card is open and unanswered.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "inline card never opened"
+        );
+        let inbox = wf
+            .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+            .unwrap();
+        if inbox["tasks"]
+            .as_array()
+            .is_some_and(|t| t.iter().any(|c| c["subject"]["inline_wait"] == true))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Trigger shutdown (what `daemon.shutdown()` calls).
+    wf.close_load_gate();
+
+    let ans = done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("waiting thread must end promptly on shutdown even without a load gate")
+        .unwrap();
+    waiter.join().unwrap();
+    assert_eq!(
+        ans,
+        tamma_workflows::engine::CloudAnswer::NotAsked,
+        "shutdown with an unanswered inline card must return NotAsked"
+    );
+}
+
+/// Regression: answering a wait-in-place (`inline_wait`) card with default `wait: true` must
+/// return promptly even while the workflow is actively driven and immediately opens a second
+/// inline card (never deadlocking for `DRIVE_WAIT`).
+#[test]
+fn task_respond_default_wait_does_not_deadlock_on_sequential_inline_cards() {
+    use std::time::Duration;
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+        .unwrap();
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wid = started["workflow_id"].as_str().unwrap().to_owned();
+    let row = wf.workflow_row(&wid).unwrap();
+
+    let wf_driver = wf.clone();
+    let driver = std::thread::spawn(move || {
+        for cmd in ["node verify.js", "git diff --check"] {
+            let msg = format!("Check {cmd}");
+            let ans = wf_driver
+                .authorize_cloud_action_computer_only_answer(
+                    Some(&row),
+                    "shell.run.local",
+                    "Run this project check without the sandbox lock?",
+                    CardSummary {
+                        shared: &msg,
+                        local: &msg,
+                        command_shared: Some(cmd),
+                        command_shared_truncated: 0,
+                        command_local: Some(cmd),
+                        command_local_truncated: 0,
+                    },
+                    || false,
+                )
+                .unwrap();
+            assert_eq!(ans, tamma_workflows::engine::CloudAnswer::Allowed);
+        }
+    });
+
+    for seq in 1..=2 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let task = loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "inline card #{seq} never opened"
+            );
+            let inbox = wf
+                .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+                .unwrap();
+            if let Some(t) = inbox["tasks"].as_array().and_then(|a| a.first()) {
+                break t.clone();
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        let (resp_tx, resp_rx) = std::sync::mpsc::channel();
+        let wf_resp = wf.clone();
+        std::thread::spawn(move || {
+            // Deliberately omit `wait` (defaults to true) as `feature_e2e` and CLI clients do.
+            let res = wf_resp.task_respond(
+                json!({
+                    "task_id": task["task_id"],
+                    "expected_revision": task["revision"],
+                    "command_id": format!("inline-seq-{seq}"),
+                    "response": "accept",
+                }),
+                "local:test",
+            );
+            let _ = resp_tx.send(res);
+        });
+        let resp = resp_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("task.respond on inline_wait card must not deadlock waiting for drive")
+            .unwrap();
+        assert_eq!(resp["resumed"], true);
+    }
+    driver.join().unwrap();
+}

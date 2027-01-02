@@ -16,7 +16,11 @@ use tamma_workflows::ports::ImplementPhase;
 use tamma_workflows::visual_verify::ACTION_PREVIEW_COMMAND;
 
 fn wait_for_computer_only_preview(wf: &tamma_workflows::Workflows, id: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Loaded Windows CI runners regularly take 11–18 s to reach `visual_verify` through
+    // `adl.issue-to-pr` (`plan` + `implement` git worktree + `VisualPreviewWorktree::create`),
+    // so allow up to 60 s while the workflow is actively running, and fail immediately if the
+    // workflow leaves `"running"` without opening the card.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         let inbox = wf
             .task_inbox(json!({"workflow_id": id, "state": "pending"}))
@@ -28,9 +32,25 @@ fn wait_for_computer_only_preview(wf: &tamma_workflows::Workflows, id: &str) -> 
         }) {
             return t.clone();
         }
+        let st = status(wf, id);
+        if st["status"] != "running" {
+            let all = wf
+                .task_inbox(json!({"workflow_id": id, "state": "all"}))
+                .unwrap();
+            panic!(
+                "workflow {id} stopped before opening computer_only preview card: status={st} tasks={all}"
+            );
+        }
         std::thread::sleep(Duration::from_millis(15));
     }
-    panic!("expected pending computer_only preview card for {id}");
+    let st = status(wf, id);
+    let all = wf
+        .task_inbox(json!({"workflow_id": id, "state": "all"}))
+        .unwrap();
+    wf.close_load_gate();
+    panic!(
+        "expected pending computer_only preview card for {id} within 60s: status={st} tasks={all}"
+    );
 }
 
 fn fake_native_runtime(root: &Path, fake: FakeBrowserBackend) -> Arc<NativeRuntime> {

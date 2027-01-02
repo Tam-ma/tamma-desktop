@@ -1535,9 +1535,12 @@ impl Workflows {
         }
         if let Some(wf) = workflow {
             if p.wait.unwrap_or(true) {
-                // A cloud turn waits for each approval inside its active drive. Joining that
-                // drive here would prevent this client from answering its next approval.
-                let cloud_action = response["task"]["kind"] == "action"
+                // Any wait-in-place action card (`inline_wait`: cloud turns, unconfined project
+                // checks, unconfined previews) is already polled by an active drive/step. Joining
+                // that drive here would deadlock a client trying to answer the next inline card.
+                let inline_wait = response["task"]["subject"]["inline_wait"] == true;
+                let cloud_action = !inline_wait
+                    && response["task"]["kind"] == "action"
                     && self.read(|db| {
                         let row = crate::engine::load_workflow(db, &wf)?;
                         Ok(row.status == "running"
@@ -1546,7 +1549,11 @@ impl Workflows {
                                 Some(crate::engine::StageDef::Cloud { .. })
                             ))
                     })?;
-                let status = if cloud_action {
+                let status = if inline_wait {
+                    self.read(|db| crate::engine::load_workflow(db, &wf))
+                        .map(|row| row.status)
+                        .unwrap_or_else(|_| "running".into())
+                } else if cloud_action {
                     "running".into()
                 } else {
                     self.drive(&wf)?

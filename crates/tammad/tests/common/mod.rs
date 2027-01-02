@@ -144,12 +144,19 @@ impl Home {
         config
     }
 
+    /// Test-only switch (`TAMMA_TEST_SIMULATE_NO_SANDBOX=1`) that reports the OS sandbox as
+    /// unavailable on Unix (including macOS) so unsandboxed Linux/Windows paths can be exercised
+    /// locally. Never set in production.
+    ///
     /// Like [`Self::config`], with the real OS sandbox probe enabled on Unix (matching
     /// production `tammad`, since `default_sandbox_probe()` disables itself in Rust test
     /// binaries). Put the fixture repo in [`Self::tools`] (beside `state_root`) so
     /// `worktree_git_read_roots` covers `repo/.git`.
     pub fn config_with_sandbox(&self) -> DaemonConfig {
         let config = self.config();
+        if std::env::var(SIMULATE_NO_SANDBOX_ENV).as_deref() == Ok("1") {
+            return config;
+        }
         #[cfg(unix)]
         {
             let probe = option_env!("CARGO_BIN_EXE_tammad")
@@ -209,6 +216,10 @@ impl Drop for UnconfinedCheckApprover {
     }
 }
 
+/// Test-only environment variable (`"1"`) that makes `Home::config_with_sandbox` omit the OS
+/// sandbox probe and allows `approve_unconfined_checks_when_no_sandbox` to run on macOS.
+pub const SIMULATE_NO_SANDBOX_ENV: &str = "TAMMA_TEST_SIMULATE_NO_SANDBOX";
+
 pub async fn approve_unconfined_checks_when_no_sandbox(
     daemon: &RunningDaemon,
 ) -> UnconfinedCheckApprover {
@@ -222,56 +233,55 @@ pub async fn approve_unconfined_checks_when_no_sandbox(
             sandbox_verified: true,
         };
     }
+    let simulated_no_sandbox = std::env::var(SIMULATE_NO_SANDBOX_ENV).as_deref() == Ok("1");
     #[cfg(target_os = "macos")]
-    {
+    if !simulated_no_sandbox {
         panic!("macOS test fixture expected a verified OS sandbox");
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let mut bg = client(daemon).await;
-        let counter = approved.clone();
-        let h = tokio::spawn(async move {
-            let mut seen = std::collections::HashSet::new();
-            loop {
-                if let Ok(tasks) = bg.call("task.inbox", json!({"state": "pending"})).await {
-                    if let Some(arr) = tasks["tasks"].as_array() {
-                        for task in arr {
-                            // Strictly accept only expected unconfined project checks; never
-                            // silently approve previews, installs, or other computer-only cards.
-                            if task["subject"]["computer_only"] == true
-                                && task["action_key"] == "shell.run.local"
+    let _ = simulated_no_sandbox;
+    let mut bg = client(daemon).await;
+    let counter = approved.clone();
+    let h = tokio::spawn(async move {
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if let Ok(tasks) = bg.call("task.inbox", json!({"state": "pending"})).await {
+                if let Some(arr) = tasks["tasks"].as_array() {
+                    for task in arr {
+                        // Strictly accept only expected unconfined project checks; never
+                        // silently approve previews, installs, or other computer-only cards.
+                        if task["subject"]["computer_only"] == true
+                            && task["action_key"] == "shell.run.local"
+                        {
+                            let tid = task["task_id"].as_str().unwrap_or_default().to_owned();
+                            if bg
+                                .call(
+                                    "task.respond",
+                                    json!({
+                                        "task_id": tid,
+                                        "expected_revision": task["revision"],
+                                        "command_id": format!("accept-unconfined-check-{tid}"),
+                                        "response": "accept",
+                                        "wait": false,
+                                    }),
+                                )
+                                .await
+                                .is_ok()
+                                && !tid.is_empty()
+                                && seen.insert(tid)
                             {
-                                let tid = task["task_id"].as_str().unwrap_or_default().to_owned();
-                                if bg
-                                    .call(
-                                        "task.respond",
-                                        json!({
-                                            "task_id": tid,
-                                            "expected_revision": task["revision"],
-                                            "command_id": format!("accept-unconfined-check-{tid}"),
-                                            "response": "accept",
-                                            "wait": false,
-                                        }),
-                                    )
-                                    .await
-                                    .is_ok()
-                                    && !tid.is_empty()
-                                    && seen.insert(tid)
-                                {
-                                    counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                                }
+                                counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                             }
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-        });
-        UnconfinedCheckApprover {
-            handle: Some(h),
-            approved,
-            sandbox_verified: false,
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
+    });
+    UnconfinedCheckApprover {
+        handle: Some(h),
+        approved,
+        sandbox_verified: false,
     }
 }
 

@@ -4415,7 +4415,7 @@ impl Workflows {
             // caller observes the outcome of its own command, not a mid-drive snapshot.
             let deadline = std::time::Instant::now() + DRIVE_WAIT;
             let mut driving = lock(&self.driving);
-            while driving.contains_key(workflow_id) {
+            while driving.contains_key(workflow_id) && self.unless_shutting_down().is_ok() {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
                     break;

@@ -3216,7 +3216,7 @@ impl Workflows {
                 "run cancelled",
             ));
         }
-        let out = self.heavy_step(
+        let out = match self.heavy_step(
             work.map(|w| w.workflow_id.as_str()),
             crate::machine::HeavyStep::Check(family),
             || {
@@ -3230,7 +3230,18 @@ impl Workflows {
                     &is_cancelled,
                 ))
             },
-        )?;
+        ) {
+            Ok(out) => out,
+            Err(e) if self.unless_shutting_down().is_err() => return Err(e),
+            Err(e) if e.stable_code() == Some("MACHINE.LOAD.CANCELLED") || is_cancelled() => {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    DEVRUN_CANCELLED,
+                    "run cancelled",
+                ));
+            }
+            Err(e) => return Err(e),
+        };
         self.unless_shutting_down()?;
         let Some(out) = out else {
             return Err(WorkflowError::coded(
@@ -3308,7 +3319,7 @@ impl Workflows {
                 "run cancelled",
             ));
         }
-        let out = self.heavy_step(
+        let out = match self.heavy_step(
             work.map(|w| w.workflow_id.as_str()),
             crate::machine::HeavyStep::Check("tests"),
             || {
@@ -3323,7 +3334,18 @@ impl Workflows {
                     &is_cancelled,
                 ))
             },
-        )?;
+        ) {
+            Ok(out) => out,
+            Err(e) if self.unless_shutting_down().is_err() => return Err(e),
+            Err(e) if e.stable_code() == Some("MACHINE.LOAD.CANCELLED") || is_cancelled() => {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    DEVRUN_CANCELLED,
+                    "run cancelled",
+                ));
+            }
+            Err(e) => return Err(e),
+        };
         self.unless_shutting_down()?;
         let Some(out) = out else {
             return Err(WorkflowError::coded(
@@ -4884,7 +4906,7 @@ impl Workflows {
                                 if is_cancelled() {
                                     return Ok(None);
                                 }
-                                let out = self.heavy_step(
+                                let out = match self.heavy_step(
                                     work.as_ref().map(|w| w.workflow_id.as_str()),
                                     crate::machine::HeavyStep::Check("lint"),
                                     || {
@@ -4898,7 +4920,19 @@ impl Workflows {
                                             &is_cancelled,
                                         ))
                                     },
-                                )?;
+                                ) {
+                                    Ok(out) => out,
+                                    Err(e) if self.unless_shutting_down().is_err() => {
+                                        return Err(e);
+                                    }
+                                    Err(e)
+                                        if e.stable_code() == Some("MACHINE.LOAD.CANCELLED")
+                                            || is_cancelled() =>
+                                    {
+                                        return Ok(None);
+                                    }
+                                    Err(e) => return Err(e),
+                                };
                                 self.unless_shutting_down()?;
                                 let Some(out) = out else {
                                     return Ok(None);
@@ -4948,7 +4982,7 @@ impl Workflows {
                                 if is_cancelled() {
                                     return Ok(None);
                                 }
-                                let out = self.heavy_step(
+                                let out = match self.heavy_step(
                                     work.as_ref().map(|w| w.workflow_id.as_str()),
                                     crate::machine::HeavyStep::Check("build"),
                                     || {
@@ -4962,7 +4996,19 @@ impl Workflows {
                                             &is_cancelled,
                                         ))
                                     },
-                                )?;
+                                ) {
+                                    Ok(out) => out,
+                                    Err(e) if self.unless_shutting_down().is_err() => {
+                                        return Err(e);
+                                    }
+                                    Err(e)
+                                        if e.stable_code() == Some("MACHINE.LOAD.CANCELLED")
+                                            || is_cancelled() =>
+                                    {
+                                        return Ok(None);
+                                    }
+                                    Err(e) => return Err(e),
+                                };
                                 self.unless_shutting_down()?;
                                 let Some(out) = out else {
                                     return Ok(None);
@@ -7281,13 +7327,15 @@ impl Workflows {
         })
     }
 
-    /// Whether the daemon is stopping (the dev agent's provider turns are being stopped).
+    /// Whether the daemon is stopping (shutdown closed the workflows or provider turns are stopping).
     fn devrun_stopping(&self) -> bool {
-        self.cfg
-            .ports
-            .dev_agent
-            .as_ref()
-            .is_some_and(|a| a.is_stopping())
+        self.unless_shutting_down().is_err()
+            || self
+                .cfg
+                .ports
+                .dev_agent
+                .as_ref()
+                .is_some_and(|a| a.is_stopping())
     }
 
     /// Counts a stopped turn of the row's step. `true`: the step may run again uncounted (a
@@ -17382,7 +17430,7 @@ diff --git a/src/greet.rs b/src/greet.rs
                     kind: Kind::Coding.as_str(),
                     workflow_id: "desktop-coding",
                     engine: "local",
-                    parent_run_id: None,
+                    parent_run_id: Some("parent-devrun"),
                     work_workflow_id: Some(&parent_id),
                     work_stage: Some("implement"),
                     project_id: "proj-1",
@@ -17473,6 +17521,183 @@ diff --git a/src/greet.rs b/src/greet.rs
         assert!(
             !spy.0.load(Ordering::Acquire),
             "runner must NEVER be called after the child was cancelled while waiting for a permit"
+        );
+    }
+
+    /// Regression: devrun `devrun_verify_gate_step` waiting on an unanswered computer-only card
+    /// with NO load gate configured must exit promptly on `close_load_gate()` (daemon shutdown)
+    /// instead of hanging forever.
+    #[test]
+    fn devrun_shutdown_without_load_gate_unblocks_waiting_check_card() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        #[derive(Debug)]
+        struct SpyRunner(AtomicBool);
+        impl crate::ports::CommandRunner for SpyRunner {
+            fn is_confined(&self) -> bool {
+                false
+            }
+            fn run(
+                &self,
+                _cwd: &Path,
+                _argv: &[String],
+                _timeout: Duration,
+            ) -> crate::ports::CommandOutcome {
+                self.0.store(true, Ordering::Release);
+                crate::ports::CommandOutcome {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    output_tail: "ok".into(),
+                    full_output: None,
+                    report: None,
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let workspace = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(temp.path().join("ws")))
+                .unwrap(),
+        );
+        let git = workspace.git();
+        let run_git = |args: &[&str]| git.cmd(&repo).args(args.iter().copied()).run().unwrap();
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(repo.join("lib.rs"), "pub fn a() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "init",
+        ]);
+        let head = run_git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+
+        let spy = Arc::new(SpyRunner(AtomicBool::new(false)));
+        let wf_dir = temp.path().join("wf-devrun-shutdown");
+        let mut cfg = crate::WorkflowsConfig::new(
+            wf_dir.clone(),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        cfg.requirements.gate_work = false;
+        cfg.fast_path = false;
+        cfg.ports.runner = spy.clone();
+        cfg.ports.workspace = Some(workspace.clone());
+        // Deliberately NO `set_load_gate` call!
+        let wf = Arc::new(crate::Workflows::open(cfg, crate::events::null_sink()).unwrap());
+        crate::tutorial::testing::seed_finished(&wf_dir).unwrap();
+        wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+            .unwrap();
+
+        let started = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.plan",
+                    "project_id": "proj-1",
+                    "repo_path": repo.to_string_lossy(),
+                    "wait": false,
+                }),
+                "local:test",
+            )
+            .unwrap();
+        let parent_id = started["workflow_id"].as_str().unwrap().to_owned();
+        wf.tx(|tx| {
+            tx.execute(
+                "UPDATE workflows SET status = 'waiting' WHERE workflow_id = ?1",
+                rusqlite::params![parent_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let run_id = "devrun-shutdown-no-gate";
+        let repo_str = repo.to_string_lossy().into_owned();
+        let facts = store::Facts {
+            base_oid: Some(head),
+            test_command: Some(vec!["cargo".into(), "test".into()]),
+            ..Default::default()
+        };
+        wf.tx(|tx| {
+            store::insert(
+                tx,
+                &store::NewRun {
+                    run_id,
+                    kind: Kind::Coding.as_str(),
+                    workflow_id: "desktop-coding",
+                    engine: "local",
+                    parent_run_id: Some("parent-devrun"),
+                    work_workflow_id: Some(&parent_id),
+                    work_stage: Some("implement"),
+                    project_id: "proj-1",
+                    thread_id: "orc:proj-1",
+                    wire_thread_id: "t-1",
+                    wire_project_id: None,
+                    request_id: None,
+                    origin: "workflow",
+                    request: "fix",
+                    labels: &[],
+                    worktree: Some(&repo_str),
+                    facts: &facts,
+                    now_ms: 1,
+                },
+            )?;
+            let mut r = store::load(tx, run_id)?;
+            r.stage = "verify".into();
+            r.step_seq = 1;
+            r.phase = phase::STEP.into();
+            r.status = status::ACTIVE.into();
+            store::save(tx, &r)?;
+            Ok(())
+        })
+        .unwrap();
+        let row = wf.read(|c| store::load(c, run_id)).unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let wf_worker = wf.clone();
+        let worker = std::thread::spawn(move || {
+            let res = wf_worker.devrun_verify_gate_step(&row, &["tests".to_owned()]);
+            let _ = done_tx.send(res);
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "devrun computer_only card never opened"
+            );
+            let inbox = wf
+                .task_inbox(json!({"workflow_id": parent_id, "state": "pending"}))
+                .unwrap();
+            if inbox["tasks"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|t| t["subject"]["computer_only"] == true))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Shutdown with card left unanswered and NO load gate configured.
+        wf.close_load_gate();
+
+        let res = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("devrun waiting on unanswered inline card must exit promptly on shutdown");
+        worker.join().unwrap();
+        assert!(
+            matches!(res, Err(ref e) if e.stable_code() == Some("WORKFLOW.DAEMON_STOPPING")),
+            "expected WORKFLOW.DAEMON_STOPPING on shutdown, got {res:?}"
+        );
+        assert!(
+            !spy.0.load(Ordering::Acquire),
+            "unapproved check must never run on shutdown"
         );
     }
 }

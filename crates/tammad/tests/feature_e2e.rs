@@ -621,10 +621,12 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
                     assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
                 }
                 #[cfg(target_os = "macos")]
-                assert!(
-                    daemon.sandbox_verified(),
-                    "macOS test fixture expected a verified OS sandbox"
-                );
+                if std::env::var(common::SIMULATE_NO_SANDBOX_ENV).as_deref() != Ok("1") {
+                    assert!(
+                        daemon.sandbox_verified(),
+                        "macOS test fixture expected a verified OS sandbox"
+                    );
+                }
                 if daemon.sandbox_verified() {
                     assert!(
                         task["subject"]["computer_only"] != true,

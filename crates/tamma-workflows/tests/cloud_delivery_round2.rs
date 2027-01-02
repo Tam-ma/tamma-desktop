@@ -517,11 +517,31 @@ fn a_cloud_command_is_gated_and_recorded_at_its_classified_level() {
         .authorize_cloud_action_at_level(Some(&row), "shell.run.local", 85, "Run?", || asked(&wf))
         .unwrap());
     assert!(!asked(&wf));
-    // One above the dial: a card for the person (the call stops waiting once it is open).
+    // One above the dial: a card for the person (the call stops waiting once it is open,
+    // which retires the cancelled card so no stale pending card is left behind).
+    let saw_card = std::cell::Cell::new(false);
     assert!(!wf
-        .authorize_cloud_action_at_level(Some(&row), "shell.run.local", 86, "Run?", || asked(&wf))
+        .authorize_cloud_action_at_level(Some(&row), "shell.run.local", 86, "Run?", || {
+            if asked(&wf) {
+                saw_card.set(true);
+                true
+            } else {
+                false
+            }
+        })
         .unwrap());
-    assert!(asked(&wf));
+    assert!(saw_card.get(), "level 86 above dial 85 must open a card");
+    let all_tasks = wf
+        .task_inbox(json!({"workflow_id": row.workflow_id, "state": "all"}))
+        .unwrap();
+    assert!(
+        all_tasks["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["action_key"] == "shell.run.local" && t["state"] == "cancelled"),
+        "cancelled card must be recorded and retired cleanly: {all_tasks}"
+    );
 
     // Recorded at the gated level, never the catalog's 40: the 85 that ran within the dial,
     // and the 86 that went to the person.

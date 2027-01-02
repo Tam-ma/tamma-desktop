@@ -414,6 +414,9 @@ pub struct WorkflowState {
     pub(crate) driving: Mutex<HashMap<String, bool>>,
     /// Signalled whenever a driver releases its claim (synchronous callers wait on it).
     pub(crate) drive_done: Condvar,
+    /// Set unconditionally by [`Workflows::close_load_gate`] on daemon shutdown so
+    /// [`Workflows::unless_shutting_down`] trips even when no machine-load gate is configured.
+    pub(crate) shutting_down: std::sync::atomic::AtomicBool,
     /// Cancelled debug and coding runs whose waiter wakes once the run's driver stops: the
     /// driver's run id → (the work run, the coding run) to wake. Changed only under `driving`.
     pub(crate) devrun_wake_on_exit: Mutex<HashMap<String, WakeTargets>>,
@@ -620,6 +623,7 @@ impl Workflows {
             cfg,
             driving: Mutex::new(HashMap::new()),
             drive_done: Condvar::new(),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
             devrun_wake_on_exit: Mutex::new(HashMap::new()),
             dev_briefs: Mutex::new(HashMap::new()),
             dev_brain_roles: Mutex::new(HashMap::new()),
