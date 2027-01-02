@@ -281,7 +281,9 @@ export interface DaemonBlocksV1EndReport {
   checks?: {
     check_step_id?: string;
     checker_label?: string;
+    checked_by?: string;
     version_shown?: number;
+    checked_version?: number;
     check_text_id?: string;
     status?: string;
   }[];
@@ -317,18 +319,29 @@ function mapDaemonEndReport(
         w.status === "passed" || w.status === "not_good" || w.status === "not_done"
           ? w.status
           : "not_done";
+      const checkStepId = String(
+        ("checkStepId" in w ? w.checkStepId : undefined) ?? w.check_step_id ?? "",
+      );
+      const versionShown = Number(
+        ("versionShown" in w ? w.versionShown : undefined) ??
+          w.version_shown ??
+          ("checked_version" in w ? w.checked_version : undefined) ??
+          1,
+      );
+      const checkerLabel = String(
+        ("checkerLabel" in w ? w.checkerLabel : undefined) ??
+          w.checker_label ??
+          ("checked_by" in w ? w.checked_by : undefined) ??
+          "Checker",
+      );
       return {
-        checkStepId: String(
-          ("checkStepId" in w ? w.checkStepId : undefined) ?? w.check_step_id ?? "",
-        ),
-        checkerLabel: String(
-          ("checkerLabel" in w ? w.checkerLabel : undefined) ?? w.checker_label ?? "Checker",
-        ),
-        versionShown: Number(
-          ("versionShown" in w ? w.versionShown : undefined) ?? w.version_shown ?? 1,
-        ),
+        checkStepId,
+        checkerLabel,
+        versionShown,
         checkTextId: String(
-          ("checkTextId" in w ? w.checkTextId : undefined) ?? w.check_text_id ?? "",
+          ("checkTextId" in w ? w.checkTextId : undefined) ??
+            w.check_text_id ??
+            `${checkStepId}:v${versionShown}`,
         ),
         status,
       };

@@ -4,7 +4,7 @@
  * happened, among the messages, so the thread reads in order and every card stays answerable
  * where it is. There is no separate box of cards under the thread.
  */
-import type { BlocksV1CardItem, OrcItem } from "../ipc/types";
+import type { BlocksV1CardItem, BlocksV1EndReportItem, OrcItem } from "../ipc/types";
 import { waitsForBrainRun, type BrainWait } from "../brain/tamma-ai";
 import { itemAwaitsPerson } from "./completion";
 
@@ -126,7 +126,7 @@ export function chatCardRows(cards: LiveCards, now = Date.now()): ChatCardRow[] 
  */
 export function placeCards(
   base: readonly OrcItem[],
-  cards: readonly (ChatCardRow | BlocksV1CardItem)[],
+  cards: readonly (ChatCardRow | BlocksV1CardItem | BlocksV1EndReportItem)[],
 ): ChatRow[] {
   if (cards.length === 0) return [...base];
   const sorted = cards

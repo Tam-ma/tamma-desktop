@@ -76,6 +76,7 @@ describe("blocks.v1 window list projection (CC8)", () => {
     expect(projAItems).toHaveLength(1);
     const cardItem = projAItems[0]!;
     expect(cardItem.kind).toBe("blocks_v1_card");
+    if (cardItem.kind !== "blocks_v1_card") throw new Error("expected blocks_v1_card");
     expect(cardItem.runId).toBe("run-list-1");
     expect(cardItem.card.cardId).toBe("app:run-list-1:who_checks:1");
     expect(itemAwaitsPerson(cardItem)).toBe(true);
@@ -132,6 +133,8 @@ describe("blocks.v1 window list projection (CC8)", () => {
     const items = blocksV1Cards.inProject("proj-a");
     expect(items).toHaveLength(1);
     const waitItem = items[0]!;
+    expect(waitItem.kind).toBe("blocks_v1_card");
+    if (waitItem.kind !== "blocks_v1_card") throw new Error("expected blocks_v1_card");
     expect(waitItem.runId).toBe("run-waiting-1");
     expect(waitItem.card.kind).toBe("waiting_for_provider");
     expect(waitItem.card.statusLine).toContain("signed out");

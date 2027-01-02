@@ -366,6 +366,34 @@ fn point5_daemon_and_tauri_blocks_v1_ops_stay_in_exact_parity() {
     let daemon_ops = extract_blocks_v1_ops(&daemon_src, "pub fn handles(method: &str)", "}\n");
     let tauri_ops =
         extract_blocks_v1_ops(&tauri_src, "DaemonOp::BlocksV1", "DaemonOp::WorkflowResume");
+    let cases_src =
+        std::fs::read_to_string(repo_root.join("apps/desktop/src-tauri/src/daemon_op_cases.rs"))
+            .unwrap();
+    let cases_ops = extract_blocks_v1_ops(&cases_src, "BlocksV1Status", "WorkflowResume");
+    let ts_src =
+        std::fs::read_to_string(repo_root.join("apps/desktop/src/lib/ipc/daemon-ops.ts")).unwrap();
+    let ts_ops: BTreeSet<String> = {
+        let mut set = BTreeSet::new();
+        let mut rest = ts_src.as_str();
+        while let Some(idx) = rest.find("\"blocks_v1_") {
+            let after = &rest[idx + 1..];
+            if let Some(close) = after.find('"') {
+                let raw = &after[..close];
+                if let Some(suffix) = raw.strip_prefix("blocks_v1_") {
+                    if suffix
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        set.insert(format!("blocks_v1.{suffix}"));
+                    }
+                }
+                rest = &after[close + 1..];
+            } else {
+                break;
+            }
+        }
+        set
+    };
     assert!(
         !daemon_ops.is_empty(),
         "failed to extract daemon blocks_v1.* ops"
@@ -381,6 +409,14 @@ fn point5_daemon_and_tauri_blocks_v1_ops_stay_in_exact_parity() {
     assert_eq!(
         daemon_ops, tauri_ops,
         "Tauri daemon_ops.rs and daemon ipc/blocks_v1.rs must expose the exact same blocks_v1.* operations"
+    );
+    assert_eq!(
+        daemon_ops, cases_ops,
+        "Tauri daemon_op_cases.rs and daemon ipc/blocks_v1.rs must expose the exact same blocks_v1.* operations"
+    );
+    assert_eq!(
+        daemon_ops, ts_ops,
+        "TypeScript daemon-ops.ts and daemon ipc/blocks_v1.rs must expose the exact same blocks_v1.* operations"
     );
 }
 

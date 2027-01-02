@@ -1973,7 +1973,7 @@ fn persist_open_card_on_conn_inner(
     let card_shows_work_files = matches!(
         spec.card_kind.as_str(),
         "flow_question" | "points_card" | "late_no"
-    ) || !spec.tracked_files.is_empty();
+    );
     let live_snap = if card_shows_work_files {
         compute_live_work_and_changed_files_snapshot(
             conn,
@@ -5281,6 +5281,9 @@ impl Workflows {
                 || -> Result<std::result::Result<Option<PersistedDriverState>, DriverOutcome>> {
                     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                     if ended {
+                        let was_stopped = one_move::load_state(&tx, &exp.run_id)
+                            .map(|m| m.stopped_by_person || m.late_no_stop_pressed)
+                            .unwrap_or(false);
                         if clear_accepted_report {
                             one_move::clear_accepted_report_in_tx(&tx, &exp.run_id, &now)?;
                         }
@@ -5301,12 +5304,7 @@ impl Workflows {
                             LocalRunState::Ended,
                             &now,
                         )?;
-                        let end_outcome =
-                            if move_st.stopped_by_person || move_st.late_no_stop_pressed {
-                                "stopped"
-                            } else {
-                                "done"
-                            };
+                        let end_outcome = if was_stopped { "stopped" } else { "done" };
                         upsert_unseen_end_report_in_tx(&tx, &exp.run_id, end_outcome, None, &now)?;
                         restart_recovery::clear_sent_start_by_run_id_in_tx(&tx, &exp.run_id, &now)?;
                         save_run_expectation_in_tx(&tx, exp, &now)?;
@@ -5459,6 +5457,69 @@ impl Workflows {
                 tx.commit()?;
                 Ok(())
             })
+        })
+    }
+
+    /// Persists a `run_refused` card specifically for a refused `POST /v1/runs/end` (BB5) using a
+    /// plain sentence in `status_line` and placing the raw server `code` under `more` (Details).
+    pub fn blocks_v1_record_end_refused_card_for_code(
+        &self,
+        run_id: &str,
+        computer: &str,
+        flow: &str,
+        version: &str,
+        code: &str,
+        block_json: Option<String>,
+    ) -> Result<String> {
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| {
+            let reason =
+                "The server refused to end this run. The server may not know the run ended here.";
+            if restart_recovery::get_local_run_state(conn, run_id)?.is_none() {
+                restart_recovery::upsert_local_run(conn, run_id, LocalRunState::Open, &now)?;
+            }
+            let card_id = format!("app:{run_id}:run_refused:{}", uuid::Uuid::new_v4());
+            let display = json!({
+                "card_kind": "run_refused",
+                "refusal_code": code,
+                "title": "Run end refused",
+                "status_line": reason,
+                "reason": reason,
+                "more": format!("Details: {code}"),
+                "end_refused": true,
+                "buttons": [{
+                    "id": "end_the_run",
+                    "label": "End the run",
+                    "app_word": "End the run",
+                    "is_yes": false,
+                    "is_no": true,
+                    "takes_words": "none"
+                }]
+            });
+            persist_open_card_on_conn(
+                conn,
+                OpenCardSpec {
+                    card_id: card_id.clone(),
+                    run_id: run_id.to_owned(),
+                    card_kind: "run_refused".to_owned(),
+                    question_id: "run_refused".to_owned(),
+                    step_id: "run".to_owned(),
+                    computer: computer.to_owned(),
+                    flow: flow.to_owned(),
+                    version: version.to_owned(),
+                    reads: Vec::new(),
+                    tracked_files: Vec::new(),
+                    work_showable: true,
+                    offers_tick: false,
+                    buttons: Vec::new(),
+                    block_json,
+                    card_display_json: Some(display.to_string()),
+                },
+                &privs,
+                &now,
+            )?;
+            Ok(card_id)
         })
     }
 
