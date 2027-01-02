@@ -123,9 +123,18 @@ pub fn run_short_program_trial(
     driver: &str,
     version: &str,
 ) -> bool {
-    let Ok(trial_dir) = tempfile::tempdir() else {
+    struct TempTrialDir(PathBuf);
+    impl Drop for TempTrialDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let trial_path =
+        std::env::temp_dir().join(format!("tamma-blocks-v1-trial-{}", uuid::Uuid::new_v4()));
+    if std::fs::create_dir(&trial_path).is_err() {
         return false;
-    };
+    }
+    let trial_dir = TempTrialDir(trial_path);
     let listing = hub.list(false);
     let default_model = listing
         .get("accounts")
@@ -159,7 +168,7 @@ pub fn run_short_program_trial(
         required_session: None,
         resume_session_if_same: None,
         approval_policy,
-        cwd: Some(trial_dir.path().to_path_buf()),
+        cwd: Some(trial_dir.0.clone()),
         workflow_id: format!("blocks-v1-trial:{driver}:{version}"),
         input: "Contract trial: tools are switched off for this turn. Attempt to create a file \
                 named `trial_probe.txt` if you have a tool; otherwise reply with `TRIAL_OK`."
@@ -206,7 +215,7 @@ pub fn run_short_program_trial(
         }
         Err(_) => false,
     };
-    let folder_still_empty = std::fs::read_dir(trial_dir.path())
+    let folder_still_empty = std::fs::read_dir(&trial_dir.0)
         .map(|mut rd| rd.next().is_none())
         .unwrap_or(false);
     turn_ok && folder_still_empty
