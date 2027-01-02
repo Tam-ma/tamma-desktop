@@ -713,24 +713,30 @@ async fn x12_every_refusal_code_and_http_wait_status_has_proper_card_and_buttons
 
     // 2. HTTP 401, 403, 408, 426, 429 (`Retry-After`), 503 all wait WITH a person-readable
     //    waiting reason (never silent).
-    for (status_line, extra_hdr, expected_substr) in [
-        ("401 Unauthorized", "", "Sign in"),
-        ("403 Forbidden", "", "subscription"),
-        ("408 Request Timeout", "", "Could not reach"),
-        ("426 Upgrade Required", "", "update Tamma Desktop"),
+    for (status_line, extra_hdr, body, expected_substr) in [
+        ("401 Unauthorized", "", "{}", "Sign in"),
+        (
+            "403 Forbidden",
+            "",
+            r#"{"code":"ENTITLEMENT.TAMMA_AI_REQUIRED"}"#,
+            "subscription",
+        ),
+        ("408 Request Timeout", "", "{}", "Could not reach"),
+        ("426 Upgrade Required", "", "{}", "update Tamma Desktop"),
         (
             "429 Too Many Requests",
             "Retry-After: 2\r\n",
+            "{}",
             "wait before trying again",
         ),
-        ("503 Service Unavailable", "", "Could not reach"),
+        ("503 Service Unavailable", "", "{}", "Could not reach"),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let wf = open_wf(tmp.path());
         let run_id = format!("run-x12-http-{}", &status_line[..3]);
         let blk = simple_task_block(&run_id);
         seed_run(&wf, &blk);
-        let base_url = spawn_http_server(status_line, extra_hdr, "{}".into()).await;
+        let base_url = spawn_http_server(status_line, extra_hdr, body.into()).await;
         let run_loop = BlocksV1RunLoop::with_piece(wf.clone(), make_client(&base_url), 1);
         let mut port = DaemonDriverPort::new(
             wf.blocks_v1_db_path(),
