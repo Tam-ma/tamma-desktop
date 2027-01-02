@@ -1072,13 +1072,6 @@ impl Workflows {
                     "Only a person on this computer can approve this action.",
                 ));
             }
-            if computer_only && !desktop {
-                return Err(WorkflowError::coded(
-                    tamma_core::ErrorCode::InvalidRequest,
-                    "GOVERNANCE.USER_SESSION_REQUIRED",
-                    "Approve this in Tamma Desktop on the computer where this run is running.",
-                ));
-            }
             if computer_only
                 && (crate::done_gates::is_paired_device_principal(principal)
                     || principal == LAWH_PRINCIPAL)
@@ -1087,6 +1080,16 @@ impl Workflows {
                     tamma_core::ErrorCode::InvalidRequest,
                     crate::done_gates::APPROVAL_COMPUTER_ONLY,
                     "Approve this in Tamma Desktop on the computer where this run is running. From your phone or browser you can decline, stop the run, or ask for a change.",
+                ));
+            }
+            let is_blocked_host_gate = bookmark
+                .as_ref()
+                .is_some_and(|bm| bm.gate == crate::deps::GATE_BLOCKED);
+            if is_blocked_host_gate && p.response == TaskResponse::Accept && !desktop {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    "GOVERNANCE.USER_SESSION_REQUIRED",
+                    "Approve blocked package sites in Tamma Desktop on the computer where this run is running.",
                 ));
             }
             if accept_as_is && !crate::done_gates::is_person_override_principal(principal) {
@@ -1314,9 +1317,6 @@ impl Workflows {
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
                 return Ok((response, None, false));
             }
-            let is_blocked_host_gate = bookmark
-                .as_ref()
-                .is_some_and(|bm| bm.gate == crate::deps::GATE_BLOCKED);
             if !is_blocked_host_gate
                 && (p.allow_install_hosts.is_some() || p.run_unconfined.is_some())
             {
@@ -1334,7 +1334,9 @@ impl Workflows {
                     ));
                 }
                 if run_unconfined {
-                    blocked_host_action = Some("run_unconfined");
+                    // Never run unconfined directly from the blocked-host card: route to the
+                    // existing unconfined approval card with its files-and-tokens warning and tick box.
+                    blocked_host_action = Some("offer_unconfined");
                 } else if !chosen.is_empty() {
                     let offered = task.subject[LOCAL_BLOCKED_HOSTS]
                         .as_array()
@@ -1370,12 +1372,17 @@ impl Workflows {
                                 })?,
                             None => crate::install_hosts::DEFAULT_INSTALL_HOST_SCOPE,
                         };
+                        // Only set allow_private when this card blocked the host specifically for
+                        // resolving to a private/internal address; allowing an ordinary public
+                        // host keeps allow_private = false so LAN/RFC1918 stays blocked.
+                        let allow_private = entry["reason"].as_str() == Some("private_address");
                         crate::install_hosts::add_install_host_tx(
                             tx,
                             scope,
                             Some(&task.project_id),
                             &pick_host,
                             Some(pick_port),
+                            allow_private,
                             principal,
                             &now,
                         )?;

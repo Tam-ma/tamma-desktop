@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS install_proxy_hosts (
     project_id TEXT NOT NULL DEFAULT '',
     host TEXT NOT NULL,
     port INTEGER CHECK (port IS NULL OR (port BETWEEN 1 AND 65535)),
+    allow_private INTEGER NOT NULL DEFAULT 0 CHECK (allow_private IN (0, 1)),
     granted_at TEXT NOT NULL,
     granted_by TEXT NOT NULL,
     revoked_at TEXT,
@@ -95,9 +96,10 @@ pub(crate) fn add_install_host_tx(
     project_id: Option<&str>,
     raw_host: &str,
     explicit_port: Option<u16>,
+    allow_private: bool,
     principal: &str,
     now: &str,
-) -> Result<(String, String, u16)> {
+) -> Result<(String, String, u16, bool)> {
     let (host, parsed_port) =
         parse_user_host_input(raw_host).map_err(WorkflowError::invalid)?;
     if parsed_port.is_some() && explicit_port.is_some() && parsed_port != explicit_port {
@@ -136,27 +138,55 @@ pub(crate) fn add_install_host_tx(
         }
     };
 
-    let existing: Option<i64> = tx
+    let existing: Option<(i64, i64)> = tx
         .query_row(
-            "SELECT id FROM install_proxy_hosts
+            "SELECT id, allow_private FROM install_proxy_hosts
              WHERE scope = ?1 AND project_id = ?2 AND host = ?3
                AND IFNULL(port, 443) = ?4 AND revoked_at IS NULL",
             params![scope.as_str(), stored_project, host, i64::from(effective_port)],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if let Some(id) = existing {
-        return Ok((format!("{ENTRY_PREFIX}{id}"), host, effective_port));
+    if let Some((id, prev_allow_private)) = existing {
+        let effective_allow_private = (prev_allow_private != 0) || allow_private;
+        if allow_private && prev_allow_private == 0 {
+            tx.execute(
+                "UPDATE install_proxy_hosts SET allow_private = 1 WHERE id = ?1 AND revoked_at IS NULL",
+                [id],
+            )?;
+            let entry_id = format!("{ENTRY_PREFIX}{id}");
+            let mut builder = ev(
+                "NET.INSTALL_HOST.ADDED",
+                json!({
+                    "entry_id": entry_id,
+                    "scope": scope.as_str(),
+                    "project_id": if stored_project.is_empty() { Value::Null } else { json!(stored_project) },
+                    "port_set": port_opt.is_some(),
+                    "allow_private": true,
+                }),
+            );
+            if !stored_project.is_empty() {
+                builder = builder.tag("project_id", &stored_project);
+            }
+            builder.emit(tx)?;
+        }
+        return Ok((
+            format!("{ENTRY_PREFIX}{id}"),
+            host,
+            effective_port,
+            effective_allow_private,
+        ));
     }
 
     tx.execute(
-        "INSERT INTO install_proxy_hosts (scope, project_id, host, port, granted_at, granted_by)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO install_proxy_hosts (scope, project_id, host, port, allow_private, granted_at, granted_by)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             scope.as_str(),
             stored_project,
             host,
             port_opt.map(i64::from),
+            i64::from(allow_private),
             now,
             principal,
         ],
@@ -169,13 +199,14 @@ pub(crate) fn add_install_host_tx(
             "scope": scope.as_str(),
             "project_id": if stored_project.is_empty() { Value::Null } else { json!(stored_project) },
             "port_set": port_opt.is_some(),
+            "allow_private": allow_private,
         }),
     );
     if !stored_project.is_empty() {
         builder = builder.tag("project_id", &stored_project);
     }
     builder.emit(tx)?;
-    Ok((entry_id, host, effective_port))
+    Ok((entry_id, host, effective_port, allow_private))
 }
 
 impl Workflows {
@@ -185,7 +216,7 @@ impl Workflows {
         let project_id = project_id.unwrap_or("");
         self.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT host, port FROM install_proxy_hosts
+                "SELECT host, port, allow_private FROM install_proxy_hosts
                  WHERE revoked_at IS NULL
                    AND (scope = 'computer' OR (scope = 'project' AND project_id = ?1))
                  ORDER BY host, IFNULL(port, 443)",
@@ -196,10 +227,12 @@ impl Workflows {
                     let port = r
                         .get::<_, Option<i64>>(1)?
                         .and_then(|p| u16::try_from(p).ok());
+                    let allow_private: i64 = r.get(2)?;
                     Ok(AllowedInstallHost {
                         host,
                         port: Some(port.unwrap_or(443)),
                         user_added: true,
+                        allow_private: allow_private != 0,
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -224,7 +257,7 @@ impl Workflows {
         self.read(|c| {
             let hosts: Vec<Value> = if let Some(pid) = project_id.as_deref() {
                 let mut stmt = c.prepare(
-                    "SELECT id, scope, project_id, host, port, granted_at, granted_by
+                    "SELECT id, scope, project_id, host, port, allow_private, granted_at, granted_by
                      FROM install_proxy_hosts
                      WHERE revoked_at IS NULL
                        AND (scope = 'computer' OR (scope = 'project' AND project_id = ?1))
@@ -234,7 +267,7 @@ impl Workflows {
                 rows.collect::<std::result::Result<Vec<_>, _>>()?
             } else {
                 let mut stmt = c.prepare(
-                    "SELECT id, scope, project_id, host, port, granted_at, granted_by
+                    "SELECT id, scope, project_id, host, port, allow_private, granted_at, granted_by
                      FROM install_proxy_hosts
                      WHERE revoked_at IS NULL
                      ORDER BY scope, project_id, host, IFNULL(port, 443)",
@@ -250,7 +283,8 @@ impl Workflows {
         })
     }
 
-    /// `governance.install_hosts.add {host, port?, scope?, project_id?}`: Desktop-session only.
+    /// `governance.install_hosts.add {host, port?, scope?, project_id?, allow_private?}`:
+    /// Desktop-session only.
     pub fn governance_install_hosts_add(&self, raw: Value, principal: &str) -> Result<Value> {
         let raw_host = raw["host"]
             .as_str()
@@ -269,10 +303,24 @@ impl Workflows {
                     .ok_or_else(|| WorkflowError::invalid("port must be 1-65535"))?,
             ),
         };
+        let allow_private = match &raw["allow_private"] {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            _ => return Err(WorkflowError::invalid("allow_private must be a boolean")),
+        };
         let project_id = raw["project_id"].as_str();
         let now = self.now();
-        let (entry_id, host, effective_port) = self.tx(|tx| {
-            add_install_host_tx(tx, scope, project_id, raw_host, port, principal, &now)
+        let (entry_id, host, effective_port, effective_allow_private) = self.tx(|tx| {
+            add_install_host_tx(
+                tx,
+                scope,
+                project_id,
+                raw_host,
+                port,
+                allow_private,
+                principal,
+                &now,
+            )
         })?;
         Ok(json!({
             "entry_id": entry_id,
@@ -280,6 +328,7 @@ impl Workflows {
             "project_id": if scope == InstallHostScope::Project { project_id } else { None },
             "host": host,
             "port": effective_port,
+            "allow_private": effective_allow_private,
         }))
     }
 
@@ -339,14 +388,16 @@ fn row_to_host_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let project_id: String = r.get(2)?;
     let host: String = r.get(3)?;
     let port: Option<i64> = r.get(4)?;
-    let granted_at: String = r.get(5)?;
-    let granted_by: String = r.get(6)?;
+    let allow_private: i64 = r.get(5)?;
+    let granted_at: String = r.get(6)?;
+    let granted_by: String = r.get(7)?;
     Ok(json!({
         "entry_id": format!("{ENTRY_PREFIX}{id}"),
         "scope": scope,
         "project_id": if project_id.is_empty() { Value::Null } else { json!(project_id) },
         "host": host,
         "port": port.unwrap_or(443),
+        "allow_private": allow_private != 0,
         "granted_at": granted_at,
         "granted_by": granted_by,
     }))

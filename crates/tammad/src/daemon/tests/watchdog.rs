@@ -413,6 +413,104 @@ fn setup_events_for_legacy_worktrees_without_a_dependency_record_have_closed_val
         payload,
         serde_json::json!({"worktree_id":"old-tree","status":"no-script","deps":"none","ecosystem":"none","outcome":"not_needed"})
     );
+
+    // Optional blocked hosts report only a count in events, never hostnames.
+    let mut rec = tamma_git::DepsRecord::not_needed(tamma_git::Ecosystem::Npm);
+    rec.outcome = tamma_git::DepsOutcome::Ready;
+    rec.blocked_hosts.push(tamma_git::install_proxy::BlockedInstallHost {
+        host: "optional-secret.corp.internal".into(),
+        port: 443,
+        reason: tamma_git::install_proxy::BlockedReason::HostNotAllowed,
+        requester: Some("npm".into()),
+    });
+    let with_blocked = setup_payload("wt-opt", tamma_git::SetupStatus::NoScript, Some(&rec));
+    assert_eq!(with_blocked["blocked_hosts_count"], 1);
+    assert!(!with_blocked.to_string().contains("optional-secret"));
+}
+
+#[tokio::test]
+async fn resolve_install_project_id_uses_workflow_project_not_parent_folder() {
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = StateRoot::open(temp.path()).unwrap();
+    let mut cfg = DaemonConfig::new(root);
+    cfg.schedule_tick = None;
+    cfg.workflow_ports_injected = true;
+    let daemon = crate::start(cfg).await.unwrap();
+    let wf = daemon.state.workflows.as_ref().unwrap();
+    let threads = daemon.state.threads.as_ref().unwrap();
+
+    // Create nested plain folders in a neutral temp root so `project.add` accepts both.
+    let neutral = tamma_core::tool_path::neutral_temp_root().unwrap();
+    let nested_tmp = tempfile::tempdir_in(neutral).unwrap();
+    let parent_dir = nested_tmp.path().join("workspace-parent");
+    let child_dir = parent_dir.join("service-child");
+    std::fs::create_dir_all(&child_dir).unwrap();
+
+    let parent_res = threads
+        .call(
+            "project.add",
+            "local-uid:1",
+            json!({"path": parent_dir.to_string_lossy()}),
+        )
+        .unwrap();
+    let parent_id = parent_res["project_id"].as_str().unwrap().to_owned();
+
+    let child_res = threads
+        .call(
+            "project.add",
+            "local-uid:1",
+            json!({"path": child_dir.to_string_lossy()}),
+        )
+        .unwrap();
+    let child_id = child_res["project_id"].as_str().unwrap().to_owned();
+
+    // Add distinct hosts to parent vs child projects.
+    wf.governance_install_hosts_add(
+        json!({"host": "parent-only.example", "project_id": parent_id}),
+        "local-uid:1",
+    )
+    .unwrap();
+    wf.governance_install_hosts_add(
+        json!({"host": "child-only.example", "project_id": child_id}),
+        "local-uid:1",
+    )
+    .unwrap();
+
+    // Start a workflow explicitly owned by `child_id` even if its folder sits inside `parent_dir`.
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISS-NESTED",
+                "project_id": child_id,
+                "repo_path": parent_dir.to_string_lossy(),
+                "dry_run": true,
+            }),
+            "local-uid:1",
+        )
+        .unwrap();
+    let workflow_id = started["workflow_id"].as_str().unwrap();
+
+    // 1. Workflow's own project_id wins over folder matching!
+    let resolved = resolve_install_project_id(
+        wf,
+        Some(threads),
+        "wt-nested",
+        workflow_id,
+        &parent_dir,
+    );
+    assert_eq!(resolved.as_deref(), Some(child_id.as_str()));
+    let hosts = wf.install_hosts_for_project(resolved.as_deref());
+    assert!(hosts.iter().any(|h| h.host == "child-only.example"));
+    assert!(!hosts.iter().any(|h| h.host == "parent-only.example"));
+
+    // 2. Even without a workflow id, nested folder fallback picks the longest match (`child_id`).
+    let fallback = resolve_install_project_id(wf, Some(threads), "wt-none", "", &child_dir);
+    assert_eq!(fallback.as_deref(), Some(child_id.as_str()));
+
+    daemon.shutdown().await;
 }
 
 #[tokio::test]

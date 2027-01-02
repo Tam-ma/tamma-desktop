@@ -297,6 +297,7 @@ impl Workflows {
                     &action_id,
                     level,
                     &plan_digest,
+                    true,
                 );
             }
 
@@ -336,11 +337,6 @@ impl Workflows {
                         DepsInstallRun::Completed(done) => {
                             if done.outcome == DepsOutcome::Failed {
                                 if !done.blocked_hosts.is_empty() {
-                                    let _ = ws.mark_deps_awaiting_blocked_host_approval(
-                                        worktree_id,
-                                        done.blocked_hosts.clone(),
-                                        done.upstream_proxy_detected,
-                                    );
                                     return self.gate_blocked_hosts_deps_install(
                                         wf,
                                         ws,
@@ -349,6 +345,7 @@ impl Workflows {
                                         &action_id,
                                         level,
                                         &plan_digest,
+                                        false,
                                     );
                                 }
                                 let _ = ws.mark_deps_awaiting_unconfined_approval(worktree_id);
@@ -449,11 +446,6 @@ impl Workflows {
                         DepsInstallRun::Completed(done) => {
                             if done.outcome == DepsOutcome::Failed {
                                 if !done.blocked_hosts.is_empty() {
-                                    let _ = ws.mark_deps_awaiting_blocked_host_approval(
-                                        worktree_id,
-                                        done.blocked_hosts.clone(),
-                                        done.upstream_proxy_detected,
-                                    );
                                     return self.gate_blocked_hosts_deps_install(
                                         wf,
                                         ws,
@@ -462,6 +454,7 @@ impl Workflows {
                                         &action_id,
                                         level,
                                         &plan_digest,
+                                        false,
                                     );
                                 }
                                 let _ = ws.mark_deps_awaiting_unconfined_approval(worktree_id);
@@ -506,8 +499,11 @@ impl Workflows {
 
     /// Computer-only approval gate when Tamma's per-install proxy blocked one or more hosts.
     ///
-    /// - Primary action on Desktop: allow one or more blocked host(s) and retry inside the sandbox.
-    /// - Secondary (less prominent) action: run this one install without sandbox protection.
+    /// - Primary action on Desktop: allow one or more blocked host(s) and retry once inside the
+    ///   sandbox (`allow_consume_retry = true` only when resuming from a pending blocked-host wait;
+    ///   one answer covers at most one retry, never an endless loop).
+    /// - Secondary (less prominent) action: route to the existing unconfined approval card
+    ///   (`GATE_UNCONFINED`) with its files-and-tokens warning and confirmation tick box.
     /// - Hostnames stay strictly local (`LOCAL_SUMMARY` + `LOCAL_BLOCKED_HOSTS`, stripped from
     ///   events and remote/phone inbox reads).
     /// - Never auto-approved by dial, agent, Lawh, or paired phone (`computer_only: true`,
@@ -522,12 +518,17 @@ impl Workflows {
         action_id: &str,
         level: u8,
         plan_digest: &str,
+        allow_consume_retry: bool,
     ) -> Result<DepsGate> {
         let git_err = |e| WorkflowError::from_git_step("IMPLEMENT.DEPS.FAILED", e);
         let subject_rev = blocked_hosts_revision(plan_digest, &deps.blocked_hosts);
         let now = self.now();
         let count = deps.blocked_hosts.len();
         let any_allowable = deps.blocked_hosts.iter().any(|b| b.reason.can_user_allow());
+        let any_tamma_port = deps
+            .blocked_hosts
+            .iter()
+            .any(|b| b.reason == BlockedReason::TammaPort);
         let title = if any_allowable {
             if count == 1 {
                 "Package install blocked from contacting an unapproved site".to_owned()
@@ -543,8 +544,11 @@ impl Workflows {
             deps.ecosystem.as_str(),
             count
         );
-        let local_summary =
-            format_blocked_hosts_local_summary(deps.ecosystem.as_str(), &deps.blocked_hosts, deps.upstream_proxy_detected);
+        let local_summary = format_blocked_hosts_local_summary(
+            deps.ecosystem.as_str(),
+            &deps.blocked_hosts,
+            deps.upstream_proxy_detected,
+        );
         let blocked_json: Vec<serde_json::Value> = deps
             .blocked_hosts
             .iter()
@@ -561,8 +565,10 @@ impl Workflows {
         let reason = if any_allowable {
             "Package install tried to contact a site not on the approved package sites list."
                 .to_owned()
-        } else {
+        } else if any_tamma_port {
             "Package install tried to contact one of Tamma's own local ports.".to_owned()
+        } else {
+            "Package install tried to contact a local, link-local, metadata, or reserved address that cannot be allowed.".to_owned()
         };
 
         let gate_state = self.tx(|tx| {
@@ -623,43 +629,51 @@ impl Workflows {
 
         match gate_state {
             (Some((decision, action)), _, _) if decision == "accept" => {
-                if action.as_deref() == Some("run_unconfined") {
-                    match ws
-                        .run_deps_install_for_plan_unconfined(worktree_id, Some(plan_digest))
-                        .map_err(git_err)?
-                    {
-                        DepsInstallRun::Completed(done) => Ok(gate_after_install(done.outcome)),
-                        DepsInstallRun::PlanChanged(_) => Ok(DepsGate::Failed(
-                            "Worktree dependency inputs changed before unconfined install; aborting."
-                                .into(),
-                        )),
-                    }
-                } else {
-                    // Person allowed one or more blocked host(s): retry inside the sandbox!
-                    match ws
-                        .run_deps_install_for_plan(worktree_id, Some(plan_digest))
-                        .map_err(git_err)?
-                    {
-                        DepsInstallRun::Completed(done) => {
-                            if done.outcome == DepsOutcome::Failed {
-                                if !done.blocked_hosts.is_empty() {
-                                    let _ = ws.mark_deps_awaiting_blocked_host_approval(
-                                        worktree_id,
-                                        done.blocked_hosts.clone(),
-                                        done.upstream_proxy_detected,
-                                    );
-                                    return self.gate_blocked_hosts_deps_install(
-                                        wf,
-                                        ws,
-                                        worktree_id,
-                                        &done,
-                                        action_id,
-                                        level,
-                                        plan_digest,
-                                    );
+                if !allow_consume_retry {
+                    // Never automatically re-run on a previously consumed accept (e.g., if a
+                    // retry oscillates back to an already-answered blocked set).
+                    return Ok(DepsGate::Failed(format_still_blocked_message(
+                        &deps.blocked_hosts,
+                    )));
+                }
+                if matches!(
+                    action.as_deref(),
+                    Some("offer_unconfined" | "run_unconfined")
+                ) {
+                    // Always route through the existing unconfined card (files-and-tokens warning
+                    // + explicit confirmation checkbox) rather than running unconfined directly.
+                    let _ = ws.mark_deps_awaiting_unconfined_approval(worktree_id);
+                    return self.gate_unconfined_deps_install(
+                        wf,
+                        ws,
+                        worktree_id,
+                        deps,
+                        action_id,
+                        level,
+                        plan_digest,
+                        true,
+                    );
+                }
+                // Person allowed one or more blocked host(s): retry ONCE inside the sandbox.
+                match ws
+                    .run_deps_install_for_plan(worktree_id, Some(plan_digest))
+                    .map_err(git_err)?
+                {
+                    DepsInstallRun::Completed(done) => {
+                        if done.outcome == DepsOutcome::Failed {
+                            if !done.blocked_hosts.is_empty() {
+                                let new_rev =
+                                    blocked_hosts_revision(plan_digest, &done.blocked_hosts);
+                                if new_rev == subject_rev {
+                                    // Same blocked set after retry: stop with a clear message and
+                                    // no automatic loop.
+                                    return Ok(DepsGate::Failed(format_still_blocked_message(
+                                        &done.blocked_hosts,
+                                    )));
                                 }
-                                let _ = ws.mark_deps_awaiting_unconfined_approval(worktree_id);
-                                return self.gate_unconfined_deps_install(
+                                // A different blocked set appeared: open a fresh card (but never
+                                // auto-consume an already-answered bookmark).
+                                return self.gate_blocked_hosts_deps_install(
                                     wf,
                                     ws,
                                     worktree_id,
@@ -667,26 +681,44 @@ impl Workflows {
                                     action_id,
                                     level,
                                     plan_digest,
-                                    true,
+                                    false,
                                 );
                             }
-                            Ok(gate_after_install(done.outcome))
+                            let _ = ws.mark_deps_awaiting_unconfined_approval(worktree_id);
+                            return self.gate_unconfined_deps_install(
+                                wf,
+                                ws,
+                                worktree_id,
+                                &done,
+                                action_id,
+                                level,
+                                plan_digest,
+                                true,
+                            );
                         }
-                        DepsInstallRun::PlanChanged(_) => Ok(DepsGate::Failed(
-                            "Worktree dependency inputs changed before retrying install; aborting."
-                                .into(),
-                        )),
+                        Ok(gate_after_install(done.outcome))
                     }
+                    DepsInstallRun::PlanChanged(_) => Ok(DepsGate::Failed(
+                        "Worktree dependency inputs changed before retrying install; aborting."
+                            .into(),
+                    )),
                 }
             }
             (Some(_), _, _) => {
                 let _ = ws.mark_deps_skipped(worktree_id);
                 Ok(DepsGate::Declined)
             }
-            (None, bookmark_id, task_id) => Ok(DepsGate::Wait {
-                task_id,
-                bookmark_id,
-            }),
+            (None, bookmark_id, task_id) => {
+                let _ = ws.mark_deps_awaiting_blocked_host_approval(
+                    worktree_id,
+                    deps.blocked_hosts.clone(),
+                    deps.upstream_proxy_detected,
+                );
+                Ok(DepsGate::Wait {
+                    task_id,
+                    bookmark_id,
+                })
+            }
         }
     }
 
@@ -1029,6 +1061,21 @@ fn blocked_hosts_revision(plan_digest: &str, blocked: &[BlockedInstallHost]) -> 
     hex.chars().take(32).collect()
 }
 
+fn format_still_blocked_message(blocked: &[BlockedInstallHost]) -> String {
+    let details: Vec<String> = blocked
+        .iter()
+        .map(|b| format!("{}:{} ({})", b.host, b.port, b.reason.plain_reason()))
+        .collect();
+    if details.is_empty() {
+        "Dependency install is still blocked after retry.".to_owned()
+    } else {
+        format!(
+            "Dependency install is still blocked from contacting {} after retry.",
+            details.join(", ")
+        )
+    }
+}
+
 fn format_blocked_hosts_local_summary(
     ecosystem: &str,
     blocked: &[BlockedInstallHost],
@@ -1050,7 +1097,10 @@ fn format_blocked_hosts_local_summary(
                 "plain HTTP is not allowed for default package sites"
             }
             BlockedReason::PrivateAddress => {
-                "resolved to a private or local address (you can explicitly allow a private registry if you trust it)"
+                "resolved to a private or internal network address (allowing it permits reaching that private address)"
+            }
+            BlockedReason::UnallowableAddress => {
+                "resolved to an address that cannot be allowed (link-local, cloud metadata, reserved, or loopback through an ordinary name)"
             }
             BlockedReason::TammaPort => {
                 "points to one of Tamma's own local ports (can never be allowed)"
