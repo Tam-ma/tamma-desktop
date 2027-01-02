@@ -658,14 +658,27 @@ pub const LOCAL_COMMAND: &str = "local_command";
 /// How many trailing characters were omitted from [`LOCAL_COMMAND`] (desktop-local only).
 pub const LOCAL_COMMAND_TRUNCATED: &str = "local_command_truncated";
 
+/// Blocked hosts for a `deps_install_blocked` card (desktop-local only; never in events or remote reads).
+pub const LOCAL_BLOCKED_HOSTS: &str = "local_blocked_hosts";
+
+/// Default install host scope (`"project"` | `"computer"`) for a `deps_install_blocked` card (desktop-local only).
+pub const LOCAL_DEFAULT_HOST_SCOPE: &str = "local_default_host_scope";
+
+/// Whether a corporate outbound proxy was detected on this computer during the failed install (desktop-local only).
+pub const LOCAL_UPSTREAM_PROXY_DETECTED: &str = "local_upstream_proxy_detected";
+
 /// A task's subject without its local-only fields ([`LOCAL_SUMMARY`], [`LOCAL_COMMAND`],
-/// [`LOCAL_COMMAND_TRUNCATED`]).
+/// [`LOCAL_COMMAND_TRUNCATED`], [`LOCAL_BLOCKED_HOSTS`], [`LOCAL_DEFAULT_HOST_SCOPE`],
+/// [`LOCAL_UPSTREAM_PROXY_DETECTED`]).
 fn without_local_summary(subject: &Value) -> Value {
     let mut out = subject.clone();
     if let Some(o) = out.as_object_mut() {
         o.remove(LOCAL_SUMMARY);
         o.remove(LOCAL_COMMAND);
         o.remove(LOCAL_COMMAND_TRUNCATED);
+        o.remove(LOCAL_BLOCKED_HOSTS);
+        o.remove(LOCAL_DEFAULT_HOST_SCOPE);
+        o.remove(LOCAL_UPSTREAM_PROXY_DETECTED);
     }
     out
 }
@@ -787,6 +800,17 @@ struct InboxParams {
     limit: Option<usize>,
 }
 
+/// One blocked host the person chose to allow on a `deps_install_blocked` card.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AllowInstallHostChoice {
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RespondParams {
@@ -828,6 +852,14 @@ pub(crate) struct RespondParams {
     /// tick clears only the exact item on this card, never the run-scoped action-kind lock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decide_by_settings_again: Option<bool>,
+    /// Blocked-host card (`deps_install_blocked`): the blocked host(s) the person chose to
+    /// allow before retrying the sandboxed install.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_install_hosts: Option<Vec<AllowInstallHostChoice>>,
+    /// Blocked-host card (`deps_install_blocked`): explicit less-prominent choice to run this
+    /// one install without sandbox protection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_unconfined: Option<bool>,
 }
 
 /// The principal Lawh answers gates as (`tammad`'s own Lawh bridge). Transport-derived
@@ -1038,6 +1070,13 @@ impl Workflows {
                     tamma_core::ErrorCode::InvalidRequest,
                     crate::done_gates::OVERRIDE_PERSON_ONLY,
                     "Only a person on this computer can approve this action.",
+                ));
+            }
+            if computer_only && !desktop {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    "GOVERNANCE.USER_SESSION_REQUIRED",
+                    "Approve this in Tamma Desktop on the computer where this run is running.",
                 ));
             }
             if computer_only
@@ -1275,6 +1314,79 @@ impl Workflows {
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
                 return Ok((response, None, false));
             }
+            let is_blocked_host_gate = bookmark
+                .as_ref()
+                .is_some_and(|bm| bm.gate == crate::deps::GATE_BLOCKED);
+            if !is_blocked_host_gate
+                && (p.allow_install_hosts.is_some() || p.run_unconfined.is_some())
+            {
+                return Err(WorkflowError::invalid(
+                    "allow_install_hosts and run_unconfined apply only to a blocked package site card",
+                ));
+            }
+            let mut blocked_host_action: Option<&'static str> = None;
+            if is_blocked_host_gate && p.response == TaskResponse::Accept {
+                let run_unconfined = p.run_unconfined == Some(true);
+                let chosen = p.allow_install_hosts.as_deref().unwrap_or(&[]);
+                if run_unconfined && !chosen.is_empty() {
+                    return Err(WorkflowError::invalid(
+                        "choose either sites to allow or run without protection, not both",
+                    ));
+                }
+                if run_unconfined {
+                    blocked_host_action = Some("run_unconfined");
+                } else if !chosen.is_empty() {
+                    let offered = task.subject[LOCAL_BLOCKED_HOSTS]
+                        .as_array()
+                        .ok_or_else(|| {
+                            WorkflowError::invalid("no blocked sites are listed on this card")
+                        })?;
+                    for pick in chosen {
+                        let pick_host =
+                            tamma_git::install_proxy::normalize_host(&pick.host).ok_or_else(
+                                || WorkflowError::invalid("invalid host in allow_install_hosts"),
+                            )?;
+                        let pick_port = pick.port.unwrap_or(443);
+                        let matched = offered.iter().find(|entry| {
+                            entry["host"].as_str() == Some(pick_host.as_str())
+                                && entry["port"].as_u64() == Some(u64::from(pick_port))
+                        });
+                        let Some(entry) = matched else {
+                            return Err(WorkflowError::invalid(
+                                "every chosen site must match a blocked site shown on this card",
+                            ));
+                        };
+                        if entry["can_allow"] != true {
+                            return Err(WorkflowError::invalid(
+                                "that site cannot be added to the approved package sites list",
+                            ));
+                        }
+                        let scope = match pick.scope.as_deref() {
+                            Some(s) => crate::install_hosts::InstallHostScope::parse(s)
+                                .ok_or_else(|| {
+                                    WorkflowError::invalid(
+                                        "scope must be 'project' or 'computer'",
+                                    )
+                                })?,
+                            None => crate::install_hosts::DEFAULT_INSTALL_HOST_SCOPE,
+                        };
+                        crate::install_hosts::add_install_host_tx(
+                            tx,
+                            scope,
+                            Some(&task.project_id),
+                            &pick_host,
+                            Some(pick_port),
+                            principal,
+                            &now,
+                        )?;
+                    }
+                    blocked_host_action = Some("allow_hosts_and_retry");
+                } else {
+                    return Err(WorkflowError::invalid(
+                        "select at least one blocked site to allow, or explicitly choose run_unconfined",
+                    ));
+                }
+            }
             let mut decision = json!({
                 "decision": p.response.as_str(),
                 "feedback": p.feedback,
@@ -1284,6 +1396,9 @@ impl Workflows {
                 "by": principal,
                 "task_revision": task.revision,
             });
+            if let Some(action) = blocked_host_action {
+                decision["action"] = json!(action);
+            }
             // An answer given in Lawh carries no text, so any `feedback` or `reason` on it is
             // Tamma's wording. Marked from the principal, never the payload, so no caller can
             // hide a person's own words as Tamma's.

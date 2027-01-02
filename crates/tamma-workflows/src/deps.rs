@@ -11,16 +11,26 @@
 use std::path::Path;
 
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use tamma_git::install_proxy::{BlockedInstallHost, BlockedReason};
 use tamma_git::{DepsAction, DepsInstallRun, DepsMode, DepsOutcome, DepsRecord};
 
 use crate::engine::{Step, WorkflowRow};
 use crate::error::{Result, WorkflowError};
 use crate::governance::Decision;
+use crate::install_hosts::DEFAULT_INSTALL_HOST_SCOPE;
 use crate::service::Workflows;
-use crate::tasks::{create_task, get_bookmark, open_bookmark, Gate, NewTask};
+use crate::tasks::{
+    create_task, get_bookmark, open_bookmark, Gate, NewTask, LOCAL_BLOCKED_HOSTS,
+    LOCAL_DEFAULT_HOST_SCOPE, LOCAL_SUMMARY, LOCAL_UPSTREAM_PROXY_DETECTED,
+};
 
 /// Durable bookmark gate name for worktree dependency install approvals.
 pub const GATE: &str = "deps_install";
+/// Durable bookmark gate name when a sandboxed dependency install was blocked from reaching one
+/// or more hosts by Tamma's per-install proxy (computer-only approval to allow specific host(s)
+/// and retry inside the sandbox, or as a secondary option run without protection).
+pub const GATE_BLOCKED: &str = "deps_install_blocked";
 /// Durable bookmark gate name when a locked dependency install fails and offers a computer-only unconfined retry.
 pub const GATE_UNCONFINED: &str = "deps_install_unconfined";
 
@@ -149,7 +159,7 @@ pub(crate) fn check_human_answer(
     let Some(bm) = get_bookmark(conn, bookmark_id)? else {
         return Ok(());
     };
-    if bm.gate != GATE && bm.gate != GATE_UNCONFINED {
+    if bm.gate != GATE && bm.gate != GATE_UNCONFINED && bm.gate != GATE_BLOCKED {
         return Ok(());
     }
     if crate::requirements::driver::is_agent_principal(principal) {
@@ -220,8 +230,11 @@ impl Workflows {
             DepsOutcome::Skipped => return Ok(DepsGate::Declined),
             DepsOutcome::Failed => {
                 // If a locked install failed and we are awaiting/resuming a computer-only
-                // unconfined fallback decision, handle it below; otherwise fail closed.
-                if deps.pending_reason.as_deref() != Some("awaiting_unconfined_approval") {
+                // blocked-host or unconfined fallback decision, handle it below; otherwise fail closed.
+                if !matches!(
+                    deps.pending_reason.as_deref(),
+                    Some("awaiting_unconfined_approval" | "awaiting_blocked_host_approval")
+                ) {
                     return Ok(DepsGate::Failed(
                         "Worktree dependency install failed.".into(),
                     ));
@@ -269,8 +282,23 @@ impl Workflows {
             };
 
             let sandbox_available = ws.deps_install_sandbox_available();
+            let resuming_blocked_hosts = deps.outcome == DepsOutcome::Failed
+                && deps.pending_reason.as_deref() == Some("awaiting_blocked_host_approval")
+                && !deps.blocked_hosts.is_empty();
             let resuming_unconfined_fallback = deps.outcome == DepsOutcome::Failed
                 && deps.pending_reason.as_deref() == Some("awaiting_unconfined_approval");
+
+            if resuming_blocked_hosts {
+                return self.gate_blocked_hosts_deps_install(
+                    wf,
+                    ws,
+                    worktree_id,
+                    &deps,
+                    &action_id,
+                    level,
+                    &plan_digest,
+                );
+            }
 
             if resuming_unconfined_fallback {
                 return self.gate_unconfined_deps_install(
@@ -307,6 +335,22 @@ impl Workflows {
                     {
                         DepsInstallRun::Completed(done) => {
                             if done.outcome == DepsOutcome::Failed {
+                                if !done.blocked_hosts.is_empty() {
+                                    let _ = ws.mark_deps_awaiting_blocked_host_approval(
+                                        worktree_id,
+                                        done.blocked_hosts.clone(),
+                                        done.upstream_proxy_detected,
+                                    );
+                                    return self.gate_blocked_hosts_deps_install(
+                                        wf,
+                                        ws,
+                                        worktree_id,
+                                        &done,
+                                        &action_id,
+                                        level,
+                                        &plan_digest,
+                                    );
+                                }
                                 let _ = ws.mark_deps_awaiting_unconfined_approval(worktree_id);
                                 return self.gate_unconfined_deps_install(
                                     wf,
@@ -364,12 +408,9 @@ impl Workflows {
                 }
                 let (title, mut summary, reason) = install_card_copy(&deps);
                 if ws.deps_install_sandbox_available() {
-                    let net_note = if ws.deps_install_blocks_loopback() {
-                        " Runs in a sandbox: writes stay in this copy and its scratch folder; personal files, tokens, Docker, and localhost are blocked (LAN is not blocked)."
-                    } else {
-                        " Runs in a sandbox: writes stay in this copy and its scratch folder; personal files, tokens, and Docker are blocked (localhost and LAN are not blocked)."
-                    };
-                    summary.push_str(net_note);
+                    summary.push_str(
+                        " Runs in a sandbox: writes stay in this copy and its scratch folder; personal files, tokens, Docker, localhost, local network, and unapproved sites are blocked (only approved package sites are reachable through Tamma's proxy).",
+                    );
                 }
                 let task = create_task(
                     tx,
@@ -407,6 +448,22 @@ impl Workflows {
                     {
                         DepsInstallRun::Completed(done) => {
                             if done.outcome == DepsOutcome::Failed {
+                                if !done.blocked_hosts.is_empty() {
+                                    let _ = ws.mark_deps_awaiting_blocked_host_approval(
+                                        worktree_id,
+                                        done.blocked_hosts.clone(),
+                                        done.upstream_proxy_detected,
+                                    );
+                                    return self.gate_blocked_hosts_deps_install(
+                                        wf,
+                                        ws,
+                                        worktree_id,
+                                        &done,
+                                        &action_id,
+                                        level,
+                                        &plan_digest,
+                                    );
+                                }
                                 let _ = ws.mark_deps_awaiting_unconfined_approval(worktree_id);
                                 return self.gate_unconfined_deps_install(
                                     wf,
@@ -447,6 +504,192 @@ impl Workflows {
         ))
     }
 
+    /// Computer-only approval gate when Tamma's per-install proxy blocked one or more hosts.
+    ///
+    /// - Primary action on Desktop: allow one or more blocked host(s) and retry inside the sandbox.
+    /// - Secondary (less prominent) action: run this one install without sandbox protection.
+    /// - Hostnames stay strictly local (`LOCAL_SUMMARY` + `LOCAL_BLOCKED_HOSTS`, stripped from
+    ///   events and remote/phone inbox reads).
+    /// - Never auto-approved by dial, agent, Lawh, or paired phone (`computer_only: true`,
+    ///   `always_escalate: true`).
+    #[allow(clippy::too_many_arguments)]
+    fn gate_blocked_hosts_deps_install(
+        &self,
+        wf: &WorkflowRow,
+        ws: &tamma_git::Workspace,
+        worktree_id: &str,
+        deps: &DepsRecord,
+        action_id: &str,
+        level: u8,
+        plan_digest: &str,
+    ) -> Result<DepsGate> {
+        let git_err = |e| WorkflowError::from_git_step("IMPLEMENT.DEPS.FAILED", e);
+        let subject_rev = blocked_hosts_revision(plan_digest, &deps.blocked_hosts);
+        let now = self.now();
+        let count = deps.blocked_hosts.len();
+        let any_allowable = deps.blocked_hosts.iter().any(|b| b.reason.can_user_allow());
+        let title = if any_allowable {
+            if count == 1 {
+                "Package install blocked from contacting an unapproved site".to_owned()
+            } else {
+                format!("Package install blocked from contacting {count} sites")
+            }
+        } else {
+            "Package install tried to reach a blocked local address".to_owned()
+        };
+        // Privacy-safe remote summary: never names hosts or paths.
+        let summary = format!(
+            "The sandboxed {} dependency install stopped because it tried to contact {} unapproved site(s). Review the site(s) in Tamma Desktop on this computer before allowing or retrying.",
+            deps.ecosystem.as_str(),
+            count
+        );
+        let local_summary =
+            format_blocked_hosts_local_summary(deps.ecosystem.as_str(), &deps.blocked_hosts, deps.upstream_proxy_detected);
+        let blocked_json: Vec<serde_json::Value> = deps
+            .blocked_hosts
+            .iter()
+            .map(|b| {
+                json!({
+                    "host": b.host,
+                    "port": b.port,
+                    "reason": b.reason.code(),
+                    "can_allow": b.reason.can_user_allow(),
+                    "requester": b.requester,
+                })
+            })
+            .collect();
+        let reason = if any_allowable {
+            "Package install tried to contact a site not on the approved package sites list."
+                .to_owned()
+        } else {
+            "Package install tried to contact one of Tamma's own local ports.".to_owned()
+        };
+
+        let gate_state = self.tx(|tx| {
+            let gate = Gate {
+                workflow_id: &wf.workflow_id,
+                generation: wf.generation,
+                gate: GATE_BLOCKED,
+                subject_id: worktree_id,
+                subject_revision: &subject_rev,
+                attempt: 1,
+            };
+            let request = json!({
+                "kind": GATE_BLOCKED,
+                "ecosystem": deps.ecosystem,
+                "action_id": action_id,
+                "action_level": level,
+                "plan_digest": plan_digest,
+                "blocked_count": count,
+                "computer_only": true,
+            });
+            let (bm, _) = open_bookmark(tx, &gate, &request, "deps-install-blocked/v1", &now)?;
+            if let Some(resp) = &bm.response {
+                let decision = resp["decision"].as_str().unwrap_or("reject").to_owned();
+                let action = resp["action"].as_str().map(str::to_owned);
+                return Ok((Some((decision, action)), bm.bookmark_id, String::new()));
+            }
+            let task = create_task(
+                tx,
+                &bm.bookmark_id,
+                &NewTask {
+                    kind: "action",
+                    workflow_id: wf.workflow_id.clone(),
+                    issue_id: wf.issue_id.clone(),
+                    project_id: wf.project_id.clone(),
+                    title,
+                    summary,
+                    subject: json!({
+                        "kind": GATE_BLOCKED,
+                        "ecosystem": deps.ecosystem,
+                        "action_id": action_id,
+                        "action_level": level,
+                        "plan_digest": plan_digest,
+                        "blocked_count": count,
+                        "computer_only": true,
+                        LOCAL_SUMMARY: local_summary,
+                        LOCAL_BLOCKED_HOSTS: blocked_json,
+                        LOCAL_DEFAULT_HOST_SCOPE: DEFAULT_INSTALL_HOST_SCOPE.as_str(),
+                        LOCAL_UPSTREAM_PROXY_DETECTED: deps.upstream_proxy_detected,
+                    }),
+                    action_key: action_id.to_owned(),
+                    reason,
+                    always_escalate: true,
+                },
+                &now,
+            )?;
+            Ok((None, bm.bookmark_id, task.task_id))
+        })?;
+
+        match gate_state {
+            (Some((decision, action)), _, _) if decision == "accept" => {
+                if action.as_deref() == Some("run_unconfined") {
+                    match ws
+                        .run_deps_install_for_plan_unconfined(worktree_id, Some(plan_digest))
+                        .map_err(git_err)?
+                    {
+                        DepsInstallRun::Completed(done) => Ok(gate_after_install(done.outcome)),
+                        DepsInstallRun::PlanChanged(_) => Ok(DepsGate::Failed(
+                            "Worktree dependency inputs changed before unconfined install; aborting."
+                                .into(),
+                        )),
+                    }
+                } else {
+                    // Person allowed one or more blocked host(s): retry inside the sandbox!
+                    match ws
+                        .run_deps_install_for_plan(worktree_id, Some(plan_digest))
+                        .map_err(git_err)?
+                    {
+                        DepsInstallRun::Completed(done) => {
+                            if done.outcome == DepsOutcome::Failed {
+                                if !done.blocked_hosts.is_empty() {
+                                    let _ = ws.mark_deps_awaiting_blocked_host_approval(
+                                        worktree_id,
+                                        done.blocked_hosts.clone(),
+                                        done.upstream_proxy_detected,
+                                    );
+                                    return self.gate_blocked_hosts_deps_install(
+                                        wf,
+                                        ws,
+                                        worktree_id,
+                                        &done,
+                                        action_id,
+                                        level,
+                                        plan_digest,
+                                    );
+                                }
+                                let _ = ws.mark_deps_awaiting_unconfined_approval(worktree_id);
+                                return self.gate_unconfined_deps_install(
+                                    wf,
+                                    ws,
+                                    worktree_id,
+                                    &done,
+                                    action_id,
+                                    level,
+                                    plan_digest,
+                                    true,
+                                );
+                            }
+                            Ok(gate_after_install(done.outcome))
+                        }
+                        DepsInstallRun::PlanChanged(_) => Ok(DepsGate::Failed(
+                            "Worktree dependency inputs changed before retrying install; aborting."
+                                .into(),
+                        )),
+                    }
+                }
+            }
+            (Some(_), _, _) => {
+                let _ = ws.mark_deps_skipped(worktree_id);
+                Ok(DepsGate::Declined)
+            }
+            (None, bookmark_id, task_id) => Ok(DepsGate::Wait {
+                task_id,
+                bookmark_id,
+            }),
+        }
+    }
+
     /// Non-blocking computer-only approval gate for running one dependency install without the
     /// sandbox lock (either because no install sandbox is available on this host, or because a
     /// locked install failed and may need a private registry token or personal setting).
@@ -480,12 +723,17 @@ impl Workflows {
             .map(|r| r.worktree_path.display().to_string())
             .unwrap_or_else(|_| worktree_id.to_owned());
         let (base_title, base_summary, base_reason) = install_card_copy(deps);
+        let upstream_note = if deps.upstream_proxy_detected {
+            "\nNote: Your computer has an outbound proxy configured (HTTPS_PROXY/HTTP_PROXY), and direct connections from Tamma's install proxy failed. Tamma's install proxy does not chain through a company outbound proxy yet."
+        } else {
+            ""
+        };
         let (title, summary, local_summary, reason) = if failed_locked {
             (
                 "Allow this dependency install without the sandbox lock?".to_owned(),
                 "The locked dependency install failed (for example, it may need a private registry token or personal setting). Approve on the computer to run this one install without the sandbox lock; install scripts will be able to read your files and tokens.".to_owned(),
                 format!(
-                    "The locked dependency install failed (for example, it may need a private registry token or personal setting). Allow this one install to run without the sandbox lock on this computer? Install scripts will be able to read your files and tokens.\nCommand: {cmd_text}\nFolder: {folder}"
+                    "The locked dependency install failed (for example, it may need a private registry token or personal setting). Allow this one install to run without the sandbox lock on this computer? Install scripts will be able to read your files and tokens.{upstream_note}\nCommand: {cmd_text}\nFolder: {folder}"
                 ),
                 "Locked dependency install failed; computer-only approval required to retry without the sandbox lock.".to_owned(),
             )
@@ -761,6 +1009,66 @@ impl Workflows {
         }
         self.ensure_deps_ready_for_exec(worktree_id)
     }
+}
+
+fn blocked_hosts_revision(plan_digest: &str, blocked: &[BlockedInstallHost]) -> String {
+    let mut h = Sha256::new();
+    h.update(plan_digest.as_bytes());
+    h.update(b"\0");
+    let mut keys: Vec<String> = blocked
+        .iter()
+        .map(|b| format!("{}:{}:{}", b.host, b.port, b.reason.code()))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    for k in keys {
+        h.update(k.as_bytes());
+        h.update(b"\n");
+    }
+    let hex = hex::encode(h.finalize());
+    hex.chars().take(32).collect()
+}
+
+fn format_blocked_hosts_local_summary(
+    ecosystem: &str,
+    blocked: &[BlockedInstallHost],
+    upstream_proxy_detected: bool,
+) -> String {
+    let mut lines = vec![format!(
+        "The sandboxed {ecosystem} dependency install stopped because Tamma's install proxy blocked these site(s):"
+    )];
+    for b in blocked {
+        let requester = b
+            .requester
+            .as_deref()
+            .map(|r| format!(" (requested by {r})"))
+            .unwrap_or_default();
+        let why = match b.reason {
+            BlockedReason::HostNotAllowed => "not on the approved package sites list",
+            BlockedReason::PortNotAllowed => "port is not allowed for this site",
+            BlockedReason::PlainHttpNotAllowed => {
+                "plain HTTP is not allowed for default package sites"
+            }
+            BlockedReason::PrivateAddress => {
+                "resolved to a private or local address (you can explicitly allow a private registry if you trust it)"
+            }
+            BlockedReason::TammaPort => {
+                "points to one of Tamma's own local ports (can never be allowed)"
+            }
+        };
+        lines.push(format!("• {}:{}{requester} — {why}", b.host, b.port));
+    }
+    lines.push(
+        "Warning: allowing a site lets install scripts send data to it over HTTPS. You can manage added sites later in Settings → Automation → Sites and secrets."
+            .to_owned(),
+    );
+    if upstream_proxy_detected {
+        lines.push(
+            "Note: Your computer has an outbound proxy configured (HTTPS_PROXY/HTTP_PROXY) and direct connections failed. Tamma's install proxy does not chain through a company outbound proxy yet."
+                .to_owned(),
+        );
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]

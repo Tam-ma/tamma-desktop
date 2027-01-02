@@ -1348,6 +1348,28 @@ fn install_worktree_setup(
         install_sandbox: sandbox.map(|s| Arc::new(s.raw_sandbox())),
         ..tamma_git::DepsHooks::default()
     });
+    if let Some(wf) = workflows {
+        let wf = Arc::downgrade(wf);
+        let threads_for_hosts = Arc::downgrade(threads);
+        ws.set_install_hosts_provider(Some(Arc::new(move |project_root: &std::path::Path| {
+            let Some(wf) = wf.upgrade() else {
+                return Vec::new();
+            };
+            let canonical_root = tamma_core::paths::canonicalize(project_root)
+                .unwrap_or_else(|_| project_root.to_path_buf());
+            let project_id = threads_for_hosts
+                .upgrade()
+                .and_then(|t| t.project_folders().ok())
+                .and_then(|folders| {
+                    folders.into_iter().find_map(|(id, _name, folder)| {
+                        let p = PathBuf::from(&folder);
+                        let canon = tamma_core::paths::canonicalize(&p).unwrap_or(p);
+                        (canonical_root == canon || canonical_root.starts_with(&canon)).then_some(id)
+                    })
+                });
+            wf.install_hosts_for_project(project_id.as_deref())
+        })));
+    }
     let threads = Arc::downgrade(threads);
     let store = store.clone();
     ws.set_setup_hooks(

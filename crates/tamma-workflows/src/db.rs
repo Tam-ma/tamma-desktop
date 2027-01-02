@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 25;
+pub const SCHEMA_VERSION: i64 = 26;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -884,6 +884,12 @@ fn held_flow_starts(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Schema 26: person-added package install proxy hosts (`install_proxy_hosts`).
+fn migrate_26(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(crate::install_hosts::SCHEMA)?;
+    Ok(())
+}
+
 /// Tracks the lowered autonomy dial for runs that were open when the dial decreased,
 /// persisted in SQLite so the state survives between turns and across restarts.
 fn run_dial_floors_table(conn: &Connection) -> Result<()> {
@@ -923,6 +929,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (23, migrate_23),
     (24, migrate_24),
     (25, migrate_25),
+    (26, migrate_26),
 ];
 
 /// Opens (creating if needed) and migrates the database.
@@ -1529,6 +1536,27 @@ mod tests {
         ] {
             assert!(has(&conn, name), "missing migrated object {name}");
         }
+    }
+
+    #[test]
+    fn schema_25_gains_install_proxy_hosts_table() {
+        let now = "2027-01-01T00:00:00Z";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            for (target, migrate) in MIGRATIONS.iter().filter(|(v, _)| *v <= 25) {
+                let tx = conn.transaction().unwrap();
+                migrate(&tx, now).unwrap();
+                set_version(&tx, *target).unwrap();
+                tx.commit().unwrap();
+            }
+            assert!(!has(&conn, "install_proxy_hosts"));
+        }
+        let conn = open(&path, now).unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert!(has(&conn, "install_proxy_hosts"));
+        assert!(has(&conn, "install_proxy_hosts_active"));
     }
 
     #[test]
