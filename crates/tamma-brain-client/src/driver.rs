@@ -1681,18 +1681,8 @@ impl RemoteRunDriver {
                 g.remove(&run_id);
             }
             // Stopped with Tamma, the run did not end: taking it up again needs its locks.
-            // Because each run's `cancel` token is a child of `shutdown`, a daemon shutdown cancels
-            // both; normalize `Cancelled` to `Stopping` whenever shutdown is active so closing the
-            // app is always recorded as `interrupted` / `BRAIN.STOPPING`, never as a person's cancel.
-            let shutting_down = self.shutdown.as_ref().is_some_and(|s| s.is_cancelled());
-            let result = match result {
-                Err(BrainClientError::Cancelled) if shutting_down => {
-                    Err(BrainClientError::Stopping)
-                }
-                other => other,
-            };
             let left = matches!(result, Err(BrainClientError::Stopping))
-                || (result.is_err() && shutting_down);
+                || (result.is_err() && self.shutdown.as_ref().is_some_and(|s| s.is_cancelled()));
             if !left {
                 self.exec.drop_hash_locks(&run_id);
             }
@@ -1991,28 +1981,17 @@ impl RemoteRunDriver {
                         .await
                         .map_err(|_| BrainClientError::Protocol("the child run stopped".into()))?;
                 // The child ended with the cancel token (it may have stopped before it had a
-                // row of its own): record `interrupted` on daemon shutdown, `cancelled` on a
-                // person's cancel, never still running.
+                // row of its own): its record says cancelled, never still running.
                 let ran = match ran {
                     Err(BrainClientError::Cancelled) => {
-                        let is_shutdown = self.shutdown.as_ref().is_some_and(|s| s.is_cancelled());
-                        let child_status = if is_shutdown {
-                            status::INTERRUPTED
-                        } else {
-                            status::CANCELLED
-                        };
                         let _ = self.store.update_run(
                             &child_id,
                             &RunUpdate {
-                                status: Some(child_status),
+                                status: Some(status::CANCELLED),
                                 ..Default::default()
                             },
                         );
-                        return Err(if is_shutdown {
-                            BrainClientError::Stopping
-                        } else {
-                            BrainClientError::Cancelled
-                        });
+                        return Err(BrainClientError::Cancelled);
                     }
                     other => other?,
                 };
@@ -2478,13 +2457,12 @@ impl RemoteRunDriver {
         let (receipt, unsupported, no_workspace, cancelled, stopping) = task
             .await
             .map_err(|_| BrainClientError::Local("step executor task failed".into()))?;
-        // Check `stopping` before `cancelled`: `BrainService::shutdown` cancels both `shutdown`
-        // and every run's child `cancel` token, and shutdown must leave the run `interrupted`.
-        if stopping || (cancelled && self.shutdown.as_ref().is_some_and(|s| s.is_cancelled())) {
-            return Err(BrainClientError::Stopping);
-        }
         if cancelled {
             return Err(BrainClientError::Cancelled);
+        }
+        // No receipt, as at a cancel; but the run is left as a hard stop leaves it.
+        if stopping {
+            return Err(BrainClientError::Stopping);
         }
         Ok((receipt, unsupported, no_workspace))
     }
@@ -2715,11 +2693,11 @@ impl RemoteRunDriver {
         let (receipt, unsupported, no_workspace, cancelled, stopping) = task
             .await
             .map_err(|_| BrainClientError::Local("seat step executor task failed".into()))?;
-        if stopping || (cancelled && self.shutdown.as_ref().is_some_and(|s| s.is_cancelled())) {
-            return Err(BrainClientError::Stopping);
-        }
         if cancelled {
             return Err(BrainClientError::Cancelled);
+        }
+        if stopping {
+            return Err(BrainClientError::Stopping);
         }
         Ok((receipt, unsupported, no_workspace))
     }
@@ -3106,11 +3084,11 @@ impl RemoteRunDriver {
                 }
             }
         }
-        if stopping || (cancelled && self.shutdown.as_ref().is_some_and(|s| s.is_cancelled())) {
-            return Err(BrainClientError::Stopping);
-        }
         if cancelled {
             return Err(BrainClientError::Cancelled);
+        }
+        if stopping {
+            return Err(BrainClientError::Stopping);
         }
         Ok((receipt, unsupported, no_workspace))
     }

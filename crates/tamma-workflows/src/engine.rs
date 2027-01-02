@@ -8790,7 +8790,6 @@ impl Workflows {
         // one attempt per run per drive, so a long wait never polls the store for it.
         let mut noted_waiting_for: Option<String> = None;
         loop {
-            self.unless_shutting_down()?;
             let active = self.read(|c| {
                 Ok(matches!(
                     load_workflow(c, &wf.workflow_id)?.status.as_str(),
@@ -8841,9 +8840,6 @@ impl Workflows {
                     });
                 }
                 _ => {
-                    // Never start a continuation cycle while the daemon itself is shutting down;
-                    // exit cleanly with `DAEMON_STOPPING` so startup recovery continues the run.
-                    self.unless_shutting_down()?;
                     // Unfinished or retention-expired cloud run: continue automatically in a
                     // fresh cycle on the existing local workflow state and worktree, applying
                     // bounded exponential backoff if repeated restarts fail immediately.
@@ -10459,13 +10455,9 @@ impl Workflows {
                         Some(b) => {
                             let answer = b.response.as_ref().and_then(|r| r["decision"].as_str());
                             return Ok(match answer {
-                                // Closed without an answer, superseded by cancel/recovery, or
-                                // escalated to a `user_escalation` card: never treat as the
-                                // person's refusal so the current driver exits cleanly via
-                                // `Step::Stale` without overwriting `escalated` with `failed`.
-                                None | Some("superseded") | Some("escalate") => {
-                                    CloudAnswer::NotAsked
-                                }
+                                // Closed without an answer or superseded by cancel/recovery:
+                                // never treat as the person's refusal.
+                                None | Some("superseded") => CloudAnswer::NotAsked,
                                 Some("accept")
                                     if self.read(|c| {
                                         Ok(decide(c)?.decision != Decision::Denied)
@@ -11703,11 +11695,6 @@ impl Workflows {
                     }
                     Ok(())
                 })
-            }
-            "interrupted" => {
-                // Closing the app interrupted the Brain run without ending it: keep the workflow
-                // row in `running`/`waiting` so startup recovery continues it after reopening.
-                Ok(())
             }
             other => {
                 self.tx(|tx| {

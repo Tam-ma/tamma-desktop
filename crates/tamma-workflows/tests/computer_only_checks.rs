@@ -1454,186 +1454,205 @@ fn task_respond_default_wait_does_not_deadlock_on_sequential_inline_cards() {
     );
 }
 
-/// Review #2 regression: escalating an inline (`inline_wait`) computer-only card must:
-/// 1. Strip `inline_wait` and `daemon_start_id` from the cloned `user_escalation` task while
-///    keeping `computer_only: true` (so paired phones remain blocked).
-/// 2. Let the original inline waiter exit cleanly with `status = "escalated"` (never `"failed"`).
-/// 3. Resume the workflow explicitly in the background when the escalation is answered with the
-///    default `wait` (both immediately and after a daemon restart + `recover()` in between, where
-///    startup cleanup must NOT retire the escalation task as a dead inline wait).
+/// Escalating a `computer_only` inline card is refused (the card is already waiting for the
+/// person on this computer): the card stays open at the same revision, the run stays running,
+/// and the person can still accept it normally afterward.
 #[test]
-fn escalated_inline_card_strips_inline_markers_keeps_computer_only_and_resumes_with_and_without_restart(
-) {
-    use std::path::Path;
-    use std::sync::atomic::AtomicUsize;
+fn escalate_on_computer_only_card_is_refused_and_card_stays_answerable() {
     use std::time::Duration;
-    use tamma_workflows::ports::{CommandOutcome, CommandRunner, ImplementPhase};
 
-    #[derive(Debug)]
-    struct FailOnceThenPass(Arc<AtomicUsize>);
-    impl CommandRunner for FailOnceThenPass {
-        fn run(&self, _cwd: &Path, _argv: &[String], _timeout: Duration) -> CommandOutcome {
-            let n = self.0.fetch_add(1, Ordering::SeqCst);
-            CommandOutcome {
-                exit_code: Some(if n == 0 { 1 } else { 0 }),
-                timed_out: false,
-                output_tail: if n == 0 {
-                    "test result: FAILED. 0 passed; 1 failed".into()
-                } else {
-                    "test result: ok. 1 passed; 0 failed".into()
-                },
-                full_output: None,
-                report: None,
-            }
+    let (h, repo) = Harness::new().with_git();
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+        .unwrap();
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wid = started["workflow_id"].as_str().unwrap().to_owned();
+    let row = wf.workflow_row(&wid).unwrap();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let wf_waiter = wf.clone();
+    let waiter = std::thread::spawn(move || {
+        let msg = "Check without sandbox";
+        let res = wf_waiter.authorize_cloud_action_computer_only_answer(
+            Some(&row),
+            "shell.run.local",
+            "Run this project check without the sandbox lock?",
+            CardSummary {
+                shared: msg,
+                local: msg,
+                command_shared: Some("cargo test"),
+                command_shared_truncated: 0,
+                command_local: Some("cargo test"),
+                command_local_truncated: 0,
+            },
+            || false,
+        );
+        let _ = done_tx.send(res);
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let card = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "computer_only inline card never opened"
+        );
+        let inbox = wf
+            .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+            .unwrap();
+        if let Some(t) = inbox["tasks"]
+            .as_array()
+            .and_then(|a| a.iter().find(|t| t["subject"]["computer_only"] == true))
+        {
+            break t.clone();
         }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    let tid = card["task_id"].as_str().unwrap();
+    let rev = card["revision"].as_i64().unwrap();
+
+    // Refused from both the computer and a paired phone.
+    for (principal, cmd_id) in [
+        ("local:test", "esc-co-local"),
+        ("device:phone-1", "esc-co-phone"),
+    ] {
+        let err = wf
+            .task_respond(
+                json!({
+                    "task_id": tid,
+                    "expected_revision": rev,
+                    "command_id": cmd_id,
+                    "response": "escalate",
+                    "reason": "try escalating",
+                }),
+                principal,
+            )
+            .expect_err("escalate on computer_only card must be refused");
+        assert!(
+            err.message.contains("cannot be escalated"),
+            "unexpected error for {principal}: {err}"
+        );
     }
 
-    let wire_kicker = |wf: &Arc<tamma_workflows::Workflows>,
-                       kicks: &Arc<AtomicUsize>,
-                       active_drivers: &Arc<AtomicUsize>| {
-        let weak = Arc::downgrade(wf);
-        let kicks = kicks.clone();
-        let active = active_drivers.clone();
-        wf.set_kicker(Arc::new(move |workflow_id| {
-            kicks.fetch_add(1, Ordering::SeqCst);
-            let weak = weak.clone();
-            let active = active.clone();
-            active.fetch_add(1, Ordering::SeqCst);
-            std::thread::spawn(move || {
-                struct Guard(Arc<AtomicUsize>);
-                impl Drop for Guard {
-                    fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::SeqCst);
-                    }
-                }
-                let _g = Guard(active);
-                if let Some(wf) = weak.upgrade() {
-                    let _ = wf.drive(&workflow_id);
-                }
-            });
-        }));
-    };
+    // Card stays pending at the same revision, no escalation task was created, run stays running.
+    let inbox_after = wf
+        .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+        .unwrap();
+    let tasks = inbox_after["tasks"].as_array().unwrap();
+    assert_eq!(
+        tasks.len(),
+        1,
+        "no escalation task should exist: {inbox_after}"
+    );
+    assert_eq!(tasks[0]["task_id"], tid);
+    assert_eq!(tasks[0]["revision"], rev);
+    assert_eq!(
+        wf.workflow_status(json!({"workflow_id": wid})).unwrap()["status"],
+        "running"
+    );
 
-    let wait_pending_inline = |wf: &tamma_workflows::Workflows, wid: &str| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "inline computer_only card never opened"
-            );
-            let inbox = wf
-                .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
-                .unwrap();
-            if let Some(t) = inbox["tasks"]
-                .as_array()
-                .and_then(|a| a.iter().find(|t| t["subject"]["computer_only"] == true))
-            {
-                return t.clone();
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    };
+    // The same card at the same revision can still be answered normally.
+    let accepted = wf
+        .task_respond(
+            json!({
+                "task_id": tid,
+                "expected_revision": rev,
+                "command_id": "accept-co-after-refused-escalate",
+                "response": "accept",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(accepted["resumed"], true);
 
-    let drive_resumed_to_progress = |wf: &Arc<tamma_workflows::Workflows>,
-                                     wid: &str,
-                                     runner_calls: &Arc<AtomicUsize>,
-                                     prefix: &str| {
-        let mut answered = Vec::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while std::time::Instant::now() < deadline {
-            let st = wf.workflow_status(json!({"workflow_id": wid})).unwrap();
-            if st["status"] != "running" && runner_calls.load(Ordering::SeqCst) >= 2 {
-                assert_ne!(st["status"], "failed", "{prefix}: run failed: {st}");
-                assert_ne!(st["status"], "escalated", "{prefix}: stuck escalated: {st}");
-                return;
-            }
-            let inbox = wf
-                .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
-                .unwrap();
-            if let Some(tasks) = inbox["tasks"].as_array() {
-                for t in tasks {
-                    if t["subject"]["computer_only"] == true {
-                        let tid = t["task_id"].as_str().unwrap().to_owned();
-                        if !answered.contains(&tid) {
-                            answered.push(tid.clone());
-                            let wf_r = wf.clone();
-                            let t_clone = t.clone();
-                            let cmd_id = format!("{prefix}-accept-{tid}");
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            std::thread::spawn(move || {
-                                let _ = tx.send(wf_r.task_respond(
-                                    json!({
-                                        "task_id": t_clone["task_id"],
-                                        "expected_revision": t_clone["revision"],
-                                        "command_id": cmd_id,
-                                        "response": "accept",
-                                    }),
-                                    "local:test",
-                                ));
-                            });
-                            rx.recv_timeout(Duration::from_secs(3))
-                                .expect("answering fresh inline card with default wait must not deadlock")
-                                .unwrap();
-                        }
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        panic!(
-            "{prefix}: resumed run never progressed (calls={}, status={})",
-            runner_calls.load(Ordering::SeqCst),
-            wf.workflow_status(json!({"workflow_id": wid})).unwrap()
-        );
-    };
+    let ans = done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("waiting thread must receive Allowed once card is accepted")
+        .unwrap();
+    waiter.join().unwrap();
+    assert_eq!(ans, tamma_workflows::engine::CloudAnswer::Allowed);
+}
 
-    // --- Part A: same process (escalate -> original driver exits -> answer with default wait) ---
-    {
-        let runner_calls = Arc::new(AtomicUsize::new(0));
-        let (mut h, repo) = Harness::new().with_git();
-        h.test_runner = Some(Arc::new(FailOnceThenPass(runner_calls.clone())));
-        h.implementer
-            .on(ImplementPhase::Red, &[("src/lib.rs", "// red\n")]);
-        h.implementer
-            .on(ImplementPhase::Green, &[("src/lib.rs", "// green\n")]);
-        let wf = Arc::new(h.open());
-        wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+/// Escalating a non-`computer_only` inline card preserves main's refusal semantics for the inline
+/// waiter while stripping `inline_wait` and `daemon_start_id` from the cloned `user_escalation`
+/// task so:
+/// 1. Startup `recover()` never retires the escalation as a dead inline wait.
+/// 2. Answering the escalation with default `wait` drives the workflow forward (never skipped
+///    by `tasks.rs`'s `inline_wait` guard).
+#[test]
+fn escalated_non_computer_only_inline_card_strips_markers_and_default_wait_answer_drives_run() {
+    use std::time::Duration;
+
+    let run_case = |with_restart: bool, tag: &str| {
+        let (h, repo) = Harness::new().with_git();
+        let wf1 = Arc::new(h.open());
+        // Dial 0 so `ask_cloud_action` opens a non-`computer_only` inline card.
+        wf1.governance_dial_set(json!({"value": 0, "surface": "settings"}), "local:test")
             .unwrap();
-        let started = wf
+        let started = wf1
             .workflow_start(
                 json!({
-                    "definition_id": "adl.issue-to-pr",
-                    "issue_id": "ESC-INLINE-A",
+                    "definition_id": "adl.plan",
                     "project_id": "proj",
                     "repo_path": repo.to_string_lossy(),
-                    "test_command": ["cargo", "test"],
-                    "visual_verify": "disabled",
                     "wait": false,
                 }),
                 "local:test",
             )
             .unwrap();
         let wid = started["workflow_id"].as_str().unwrap().to_owned();
+        let row = wf1.workflow_row(&wid).unwrap();
 
-        let (drive_tx, drive_rx) = std::sync::mpsc::channel();
-        let wf_d = wf.clone();
-        let wid_d = wid.clone();
-        let orig_driver = std::thread::spawn(move || {
-            let _ = drive_tx.send(wf_d.drive(&wid_d));
+        let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+        let wf_waiter = wf1.clone();
+        let waiter = std::thread::spawn(move || {
+            let res = wf_waiter.ask_cloud_action(
+                Some(&row),
+                "shell.run.local",
+                "Run shell command?",
+                None,
+                || false,
+            );
+            let _ = wait_tx.send(res);
         });
 
-        let orig_card = wait_pending_inline(&wf, &wid);
-        assert_eq!(orig_card["subject"]["inline_wait"], true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let orig_card = loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{tag}: non-computer_only inline card never opened"
+            );
+            let inbox = wf1
+                .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+                .unwrap();
+            if let Some(t) = inbox["tasks"]
+                .as_array()
+                .and_then(|a| a.iter().find(|t| t["subject"]["inline_wait"] == true))
+            {
+                break t.clone();
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        assert_ne!(orig_card["subject"]["computer_only"], true);
         assert!(orig_card["subject"]["daemon_start_id"].is_string());
 
-        let escalated = wf
+        let escalated = wf1
             .task_respond(
                 json!({
                     "task_id": orig_card["task_id"],
                     "expected_revision": orig_card["revision"],
-                    "command_id": "esc-a-1",
+                    "command_id": format!("{tag}-escalate"),
                     "response": "escalate",
-                    "reason": "person to review on computer",
+                    "reason": "person to review",
                 }),
                 "local:test",
             )
@@ -1641,191 +1660,76 @@ fn escalated_inline_card_strips_inline_markers_keeps_computer_only_and_resumes_w
         let esc_task = &escalated["escalation_task"];
         assert!(
             esc_task["subject"].get("inline_wait").is_none(),
-            "user_escalation must strip inline_wait: {esc_task}"
+            "{tag}: user_escalation must strip inline_wait: {esc_task}"
         );
         assert!(
             esc_task["subject"].get("daemon_start_id").is_none(),
-            "user_escalation must strip daemon_start_id: {esc_task}"
+            "{tag}: user_escalation must strip daemon_start_id: {esc_task}"
         );
-        assert_eq!(
-            esc_task["subject"]["computer_only"], true,
-            "user_escalation must keep computer_only: {esc_task}"
-        );
+        assert_eq!(esc_task["subject"]["escalated_from"], orig_card["task_id"]);
 
-        // Paired phone must still be blocked on the escalated computer-only card.
-        let phone_err = wf
-            .task_respond(
-                json!({
-                    "task_id": esc_task["task_id"],
-                    "expected_revision": esc_task["revision"],
-                    "command_id": "esc-a-phone",
-                    "response": "accept",
-                }),
-                "device:phone-1",
-            )
-            .expect_err("phone must not approve escalated computer_only card");
-        assert_eq!(phone_err.stable_code(), Some("APPROVAL.COMPUTER_ONLY"));
-
-        // Original driver must exit cleanly with status == "escalated" (never "failed").
-        let orig_status = drive_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("original driver must exit promptly after escalation")
-            .unwrap();
-        orig_driver.join().unwrap();
-        assert_eq!(orig_status, "escalated");
-        assert_eq!(
-            wf.workflow_status(json!({"workflow_id": wid})).unwrap()["status"],
-            "escalated"
-        );
-
-        // Wire kicker, then answer escalation with default `wait` omitted: must kick in background.
-        let kicks = Arc::new(AtomicUsize::new(0));
-        let active = Arc::new(AtomicUsize::new(0));
-        wire_kicker(&wf, &kicks, &active);
-
-        let (resp_tx, resp_rx) = std::sync::mpsc::channel();
-        let wf_r = wf.clone();
-        let esc_clone = esc_task.clone();
-        std::thread::spawn(move || {
-            let _ = resp_tx.send(wf_r.task_respond(
-                json!({
-                    "task_id": esc_clone["task_id"],
-                    "expected_revision": esc_clone["revision"],
-                    "command_id": "esc-a-accept",
-                    "response": "accept",
-                }),
-                "local:test",
-            ));
-        });
-        let resp = resp_rx
+        // Exact main behavior: the original inline waiter reads "escalate" as Refused.
+        let waiter_ans = wait_rx
             .recv_timeout(Duration::from_secs(3))
-            .expect("answering escalated card with default wait must return promptly")
+            .expect("inline waiter must exit after escalation")
             .unwrap();
-        assert_eq!(resp["resumed"], true);
-        assert!(
-            kicks.load(Ordering::SeqCst) >= 1,
-            "answering escalation must explicitly resume the workflow in the background"
-        );
-
-        drive_resumed_to_progress(&wf, &wid, &runner_calls, "esc-a");
-    }
-
-    // --- Part B: restart in between (escalate -> driver exits -> reopen + recover -> answer) ---
-    {
-        let runner_calls = Arc::new(AtomicUsize::new(0));
-        let (mut h, repo) = Harness::new().with_git();
-        h.test_runner = Some(Arc::new(FailOnceThenPass(runner_calls.clone())));
-        h.implementer
-            .on(ImplementPhase::Red, &[("src/lib.rs", "// red\n")]);
-        h.implementer
-            .on(ImplementPhase::Green, &[("src/lib.rs", "// green\n")]);
-        let wf1 = Arc::new(h.open());
-        wf1.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
-            .unwrap();
-        let started = wf1
-            .workflow_start(
-                json!({
-                    "definition_id": "adl.issue-to-pr",
-                    "issue_id": "ESC-INLINE-B",
-                    "project_id": "proj",
-                    "repo_path": repo.to_string_lossy(),
-                    "test_command": ["cargo", "test"],
-                    "visual_verify": "disabled",
-                    "wait": false,
-                }),
-                "local:test",
-            )
-            .unwrap();
-        let wid = started["workflow_id"].as_str().unwrap().to_owned();
-
-        let (drive_tx, drive_rx) = std::sync::mpsc::channel();
-        let wf_d = wf1.clone();
-        let wid_d = wid.clone();
-        let orig_driver = std::thread::spawn(move || {
-            let _ = drive_tx.send(wf_d.drive(&wid_d));
-        });
-
-        let orig_card = wait_pending_inline(&wf1, &wid);
-        let escalated = wf1
-            .task_respond(
-                json!({
-                    "task_id": orig_card["task_id"],
-                    "expected_revision": orig_card["revision"],
-                    "command_id": "esc-b-1",
-                    "response": "escalate",
-                    "reason": "review after restart",
-                }),
-                "local:test",
-            )
-            .unwrap();
-        let esc_task_id = escalated["escalation_task"]["task_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let esc_rev = escalated["escalation_task"]["revision"].as_i64().unwrap();
-
-        let orig_status = drive_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("original driver must exit promptly after escalation")
-            .unwrap();
-        orig_driver.join().unwrap();
-        assert_eq!(orig_status, "escalated");
-        drop(wf1);
-
-        // Restart on the same DB directory and run startup `recover()`.
-        let wf2 = Arc::new(h.open());
-        let kicks = Arc::new(AtomicUsize::new(0));
-        let active = Arc::new(AtomicUsize::new(0));
-        wire_kicker(&wf2, &kicks, &active);
-        wf2.recover().unwrap();
-
-        // Wait for any kick from `recover()` to settle (it sees the open escalation and exits).
-        let settle_deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while active.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < settle_deadline {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-
-        // Startup cleanup must NOT have retired the escalation task as a dead inline wait.
-        let pending_after_recover = wf2
-            .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
-            .unwrap();
-        assert!(
-            pending_after_recover["tasks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["task_id"].as_str() == Some(esc_task_id.as_str())),
-            "recover() must NOT retire escalated task {esc_task_id}: {pending_after_recover}"
-        );
+        waiter.join().unwrap();
+        assert_eq!(waiter_ans, tamma_workflows::engine::CloudAnswer::Refused);
         assert_eq!(
-            wf2.workflow_status(json!({"workflow_id": wid})).unwrap()["status"],
+            wf1.workflow_status(json!({"workflow_id": wid})).unwrap()["status"],
             "escalated"
         );
 
-        let kicks_before = kicks.load(Ordering::SeqCst);
-        let (resp_tx, resp_rx) = std::sync::mpsc::channel();
-        let wf_r = wf2.clone();
-        std::thread::spawn(move || {
-            let _ = resp_tx.send(wf_r.task_respond(
+        let esc_task_id = esc_task["task_id"].as_str().unwrap().to_owned();
+        let esc_rev = esc_task["revision"].as_i64().unwrap();
+
+        let wf = if with_restart {
+            drop(wf1);
+            let wf2 = Arc::new(h.open());
+            wf2.recover().unwrap();
+            let pending = wf2
+                .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+                .unwrap();
+            assert!(
+                pending["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["task_id"].as_str() == Some(esc_task_id.as_str())),
+                "{tag}: recover() must NOT retire escalated task {esc_task_id}: {pending}"
+            );
+            wf2
+        } else {
+            wf1
+        };
+
+        // Raise dial to 100 so driving `adl.plan` completes cleanly once the escalation is answered.
+        wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+            .unwrap();
+
+        // Answer escalation with default `wait` omitted: must drive the workflow forward as on main.
+        let answered = wf
+            .task_respond(
                 json!({
                     "task_id": esc_task_id,
                     "expected_revision": esc_rev,
-                    "command_id": "esc-b-accept",
+                    "command_id": format!("{tag}-accept"),
                     "response": "accept",
                 }),
                 "local:test",
-            ));
-        });
-        let resp = resp_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("answering escalated card after restart with default wait must return promptly")
+            )
             .unwrap();
-        assert_eq!(resp["resumed"], true);
-        assert!(
-            kicks.load(Ordering::SeqCst) > kicks_before,
-            "answering escalation after restart must kick background driver"
+        assert_eq!(answered["resumed"], true);
+        assert_eq!(
+            answered["workflow"]["status"], "completed",
+            "{tag}: default-wait answer on escalation must drive workflow forward, not leave it running: {answered}"
         );
+        assert_eq!(
+            wf.workflow_status(json!({"workflow_id": wid})).unwrap()["status"],
+            "completed"
+        );
+    };
 
-        drive_resumed_to_progress(&wf2, &wid, &runner_calls, "esc-b");
-    }
+    run_case(false, "same-process");
+    run_case(true, "across-restart");
 }

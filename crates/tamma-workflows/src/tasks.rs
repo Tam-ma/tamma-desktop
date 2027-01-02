@@ -457,7 +457,10 @@ fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str, reas
     ];
     Value::Array(
         all.iter()
-            .filter(|(id, _)| !((kind == "escalation" || escalated) && *id == "escalate"))
+            .filter(|(id, _)| {
+                !((kind == "escalation" || escalated || subject["computer_only"] == true)
+                    && *id == "escalate")
+            })
             .filter(|(id, _)| can_accept || *id != "accept")
             .map(|(id, label)| {
                 json!({"id": id, "label": label, "votes": 0, "recommended": *id == recommended})
@@ -1027,12 +1030,12 @@ impl Workflows {
                     "Approve changed commands in Tamma Desktop on the computer where this run is running. From your phone you can decline, stop the run, or ask for a change.",
                 ));
             }
-            let computer_only = p.response == TaskResponse::Accept
-                && (task.subject["computer_only"] == true
-                    || bookmark.as_ref().is_some_and(|bm| {
-                        bm.request["computer_only"] == true
-                            || bm.request["subject"]["computer_only"] == true
-                    }));
+            let is_computer_only = task.subject["computer_only"] == true
+                || bookmark.as_ref().is_some_and(|bm| {
+                    bm.request["computer_only"] == true
+                        || bm.request["subject"]["computer_only"] == true
+                });
+            let computer_only = p.response == TaskResponse::Accept && is_computer_only;
             if computer_only && !crate::done_gates::is_person_override_principal(principal) {
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::InvalidRequest,
@@ -1074,6 +1077,11 @@ impl Workflows {
                 }
                 TaskResponse::Accept if task.kind == "clarification" && p.answers.as_ref().and_then(Value::as_array).is_none_or(Vec::is_empty) => {
                     return Err(WorkflowError::invalid("clarification answers are required"));
+                }
+                TaskResponse::Escalate if is_computer_only => {
+                    return Err(WorkflowError::invalid(
+                        "this action is already waiting for your decision on this computer and cannot be escalated",
+                    ));
                 }
                 TaskResponse::Escalate if task.kind == "escalation" || task.subject.get("escalated_from").is_some() => {
                     return Err(WorkflowError::invalid("this task is already escalated and waiting for your decision"));
@@ -1547,7 +1555,11 @@ impl Workflows {
                 // Any wait-in-place action card (`inline_wait`: cloud turns, unconfined project
                 // checks, unconfined previews) is already polled by an active drive/step. Joining
                 // that drive here would deadlock a client trying to answer the next inline card.
-                let inline_wait = response["task"]["subject"]["inline_wait"] == true;
+                // Never apply this skip to a resumed `user_escalation`, so answering an escalation
+                // drives the run as on main.
+                let inline_wait = !resumed_escalation
+                    && response["task"]["subject"].get("escalated_from").is_none()
+                    && response["task"]["subject"]["inline_wait"] == true;
                 let cloud_action = !inline_wait
                     && !resumed_escalation
                     && response["task"]["kind"] == "action"
@@ -1559,13 +1571,7 @@ impl Workflows {
                                 Some(crate::engine::StageDef::Cloud { .. })
                             ))
                     })?;
-                let status = if resumed_escalation && self.has_kicker() {
-                    // Answering a `user_escalation` transitions the workflow back to `running`
-                    // with no active driver waiting on it; resume explicitly in the background so
-                    // it progresses without blocking this RPC on any subsequent inline card.
-                    self.kick(&wf);
-                    "running".into()
-                } else if inline_wait {
+                let status = if inline_wait {
                     self.read(|db| crate::engine::load_workflow(db, &wf))
                         .map(|row| row.status)
                         .unwrap_or_else(|_| "running".into())
