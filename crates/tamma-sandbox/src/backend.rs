@@ -87,12 +87,19 @@ pub enum Unavailable {
     /// The sandbox folder under the state root could not be prepared.
     #[error("sandbox.state_dir")]
     StateDir,
+    /// The Linux sandbox mount-point lock could not be acquired.
+    #[error("sandbox.mount_lock")]
+    MountLock,
     /// The policy is invalid.
     #[error("sandbox.policy_invalid")]
     PolicyInvalid,
     /// The backend cannot express a rule of this policy.
     #[error("sandbox.policy_not_expressible")]
     PolicyNotExpressible,
+    /// A protected checkout entry (`.claude`, `.mcp.json`, or `.tamma`) inside a writable folder
+    /// is a symbolic link, which Linux mount namespaces cannot protect from removal or replacement.
+    #[error("sandbox.protected_symlink")]
+    ProtectedSymlink(&'static str),
     /// A write root contains the sandbox probe binary.
     #[error("sandbox.probe_in_write_root")]
     ProbeInWriteRoot,
@@ -129,8 +136,10 @@ impl Unavailable {
             Unavailable::ToolMissing => "sandbox.tool_missing",
             Unavailable::ProbeUntrusted => "sandbox.probe_untrusted",
             Unavailable::StateDir => "sandbox.state_dir",
+            Unavailable::MountLock => "sandbox.mount_lock",
             Unavailable::PolicyInvalid => "sandbox.policy_invalid",
             Unavailable::PolicyNotExpressible => "sandbox.policy_not_expressible",
+            Unavailable::ProtectedSymlink(_) => "sandbox.protected_symlink",
             Unavailable::ProbeInWriteRoot => "sandbox.probe_in_write_root",
             Unavailable::ProgramRejected => "sandbox.program_rejected",
             Unavailable::EnvRejected => "sandbox.env_rejected",
@@ -140,6 +149,16 @@ impl Unavailable {
             Unavailable::BadReport => "sandbox.bad_report",
             Unavailable::CheckFailed(c) => c.code(),
             Unavailable::SelfTestFailed => "sandbox.self_test_failed",
+        }
+    }
+
+    /// When a command was refused on Linux because a protected checkout entry inside a writable
+    /// folder is a symbolic link, returns that fixed entry name (`.claude`, `.mcp.json`, or
+    /// `.tamma`) for user-facing messages.
+    pub fn protected_symlink_name(self) -> Option<&'static str> {
+        match self {
+            Unavailable::ProtectedSymlink(name) => Some(name),
+            _ => None,
         }
     }
 }

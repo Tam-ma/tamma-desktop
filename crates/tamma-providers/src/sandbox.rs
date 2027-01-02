@@ -67,6 +67,65 @@ fn launcher_config_path(launchers_dir: &Path, id: &str) -> PathBuf {
 #[cfg(unix)]
 const TAMMA_PORTS_FILE: &str = "tamma-ports.json";
 
+/// Environment variables forwarded (if present and non-empty) from the launcher shell script into
+/// `tammad tamma-sandbox-exec` via `/usr/bin/env -i`. Dynamic loader variables (`LD_*`, `DYLD_*`),
+/// shell startup hooks (`BASH_ENV`, `ENV`, `ZDOTDIR`, `SHELLOPTS`, `PS4`, `IFS`), `PATH`, and
+/// arbitrary repo variables are never forwarded before confinement.
+#[cfg(unix)]
+const LAUNCHER_ENV_ALLOWLIST: &[&str] = &[
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "TERM",
+    "COLORTERM",
+    "TZ",
+    "SHELL",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOPATH",
+    "GOCACHE",
+    "NPM_CONFIG_PREFIX",
+    "HOME",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "CLAUDE_CODE_TMPDIR",
+    MCP_BYPASS_TOKEN_ENV,
+    "TAMMA_AGENT_CONFIG",
+    "TAMMA_AGENT_SESSION",
+    "TAMMA_AGENT_TOKEN",
+    "TAMMA_MCP_HANDSHAKE",
+    "TAMMA_MCP_TOOLS",
+    "TAMMA_HOME",
+];
+
+/// Environment variables forwarded (if present and non-empty) into the unsandboxed `tamma mcp`
+/// process via [`exec_mcp_bypass`]. Never forwards `TAMMA_SANDBOX_MCP_BYPASS_TOKEN`, `LD_*`,
+/// `DYLD_*`, `BASH_ENV`, `ENV`, `PATH`, or arbitrary repo/harness variables.
+const MCP_BYPASS_ENV_ALLOWLIST: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "TERM",
+    "TZ",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "TAMMA_AGENT_CONFIG",
+    "TAMMA_AGENT_SESSION",
+    "TAMMA_AGENT_TOKEN",
+    "TAMMA_MCP_HANDSHAKE",
+    "TAMMA_MCP_TOOLS",
+    "TAMMA_HOME",
+];
+
 /// Environment variables forwarded (if present) from the launcher into a confined command.
 /// Credentials, `CLAUDE_CODE_SHELL_PREFIX`, `LD_*`/`DYLD_*` and Tamma session secrets are never
 /// forwarded.
@@ -279,6 +338,38 @@ impl CommandSandbox {
         Ok((policy, CheckNetwork { _network: network }))
     }
 
+    /// Same as [`Self::check_policy`], plus macOS FSEvents file watching (`file_watch`) when
+    /// local servers are enabled, so confined preview dev servers (Vite, Next.js, Node
+    /// `fs.watch`) can watch files inside the run folder without granting FSEvents to ordinary
+    /// project checks or agent shell turns.
+    #[cfg(unix)]
+    pub fn preview_policy(
+        &self,
+        run_root: &Path,
+        scratch: &Path,
+        local_servers: bool,
+    ) -> Result<(Policy, CheckNetwork), Unavailable> {
+        let TurnLocalServers {
+            local_servers,
+            network,
+            ..
+        } = self.turn_local_servers(local_servers);
+        let (builder, _) = self
+            .policy_builder(run_root, scratch)
+            .map_err(|_| Unavailable::PolicyInvalid)?;
+        let builder = match local_servers {
+            LocalServers::Off => builder,
+            LocalServers::HostLoopback => builder
+                .local_servers()
+                .file_watch()
+                .tamma_ports(tamma_core::tamma_ports::registered_tamma_ports()),
+            #[cfg(target_os = "linux")]
+            LocalServers::RunNetwork(id) => builder.run_network(id),
+        };
+        let policy = builder.build().map_err(|_| Unavailable::PolicyInvalid)?;
+        Ok((policy, CheckNetwork { _network: network }))
+    }
+
     /// One of Tamma's own runs of a confirmed project check (`npm run test`, `cargo test`),
     /// confined as the agent's own shell commands are (TAM-110): [`Self::check_policy`] and the
     /// environment a turn's shell command gets ([`confined_env`]), never the daemon's own
@@ -391,6 +482,8 @@ impl CommandSandbox {
                 pgids_dir: PathBuf::new(),
                 scratch: policy.scratch().to_path_buf(),
                 claude_tmpdir: PathBuf::new(),
+                state_root: self.state_root.clone(),
+                mount_cleanup_folders: tamma_sandbox::mount_lock_folders(policy),
                 local_servers,
                 local_servers_unavailable,
                 _tamma_ports: tamma_ports,
@@ -427,6 +520,10 @@ impl CommandSandbox {
                 seen_nonce: guard.seen_nonce.clone(),
                 pgids_dir: guard.pgids_dir.clone(),
                 claude_tmpdir: Some(guard.claude_tmpdir.clone()),
+                confined_path: tamma_core::tool_path::current_path()
+                    .or_else(|| std::env::var("PATH").ok())
+                    .map(|raw| tamma_core::tool_path::sanitize(&raw))
+                    .filter(|p| !p.is_empty()),
                 mcp_bypass,
                 network: match local_servers {
                     LocalServers::Off => CommandNetwork::Off,
@@ -461,8 +558,9 @@ impl CommandSandbox {
             )?;
             let fail_dev = guard.failure_marker_id.dev;
             let fail_ino = guard.failure_marker_id.ino;
+            let allow_list = LAUNCHER_ENV_ALLOWLIST.join(" ");
             let script = format!(
-                "#!/bin/sh\nexec {probe_s} {EXEC_MARKER} --config {cfg_s} --failure-marker {fail_s} --failure-marker-dev {fail_dev} --failure-marker-ino {fail_ino} -- \"$@\"\n"
+                "#!/bin/sh\nset -- {probe_s} {EXEC_MARKER} --config {cfg_s} --failure-marker {fail_s} --failure-marker-dev {fail_dev} --failure-marker-ino {fail_ino} -- \"$@\"\nfor _k in {allow_list}; do\n  eval \"_v=\\${{$_k-}}\"\n  if [ -n \"$_v\" ]; then set -- \"$_k=$_v\" \"$@\"; fi\ndone\nexec /usr/bin/env -i PATH=/usr/bin:/bin \"$@\"\n"
             );
             write_private_file(&script_path, script.as_bytes(), 0o700)?;
             guard.script_path = script_path;
@@ -537,6 +635,10 @@ pub struct LauncherGuard {
     pgids_dir: PathBuf,
     scratch: PathBuf,
     claude_tmpdir: PathBuf,
+    state_root: PathBuf,
+    /// Writable checkout / write-root folders whose Linux bwrap empty mount points should be
+    /// swept once this turn ends (no-op on macOS/Windows).
+    mount_cleanup_folders: Vec<PathBuf>,
     local_servers: LocalServers,
     /// Why the turn's commands got no local servers although the setting is on.
     local_servers_unavailable: Option<&'static str>,
@@ -702,6 +804,11 @@ impl Drop for LauncherGuard {
         }
         if made(&self.claude_tmpdir) {
             let _ = std::fs::remove_dir_all(&self.claude_tmpdir);
+        }
+        // Sweep any empty Linux bwrap mount-point folders left if a launcher was SIGKILLed
+        // mid-turn (no-op when another sandbox still holds the shared lock, or off Linux).
+        if !self.mount_cleanup_folders.is_empty() && made(&self.state_root) {
+            tamma_sandbox::cleanup_mount_points(&self.state_root, &self.mount_cleanup_folders);
         }
     }
 }
@@ -1257,6 +1364,11 @@ struct LauncherConfig {
     /// Claude Code's private temp folder ([`LauncherGuard::claude_tmpdir`]).
     #[serde(default)]
     claude_tmpdir: Option<PathBuf>,
+    /// Daemon-captured sanitized `PATH` for confined commands, so the launcher script can exec
+    /// `tammad tamma-sandbox-exec` under `/usr/bin/env -i PATH=/usr/bin:/bin` without dropping
+    /// the person's safe toolchains (Homebrew, nvm, cargo) inside the sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confined_path: Option<String>,
     #[serde(default)]
     mcp_bypass: Option<McpBypass>,
     #[serde(default)]
@@ -1352,7 +1464,15 @@ pub fn exec_main_with(args: &[OsString]) -> i32 {
         Ok(code) => code,
         Err(unavail) => {
             record_failure(&mut marker_file, unavail.code());
-            eprintln!("tamma-sandbox: command refused ({})", unavail.code());
+            if let Some(name) = unavail.protected_symlink_name() {
+                eprintln!(
+                    "tamma-sandbox: command refused ({}): `{name}` is a symbolic link inside a \
+                     writable folder, which Linux cannot protect from removal or replacement",
+                    unavail.code()
+                );
+            } else {
+                eprintln!("tamma-sandbox: command refused ({})", unavail.code());
+            }
             tamma_sandbox::probe::EXIT_CHECK_FAILED
         }
     }
@@ -1540,7 +1660,18 @@ fn should_bypass_mcp(cmd_args: &[OsString], bypass: &McpBypass) -> bool {
 
 fn exec_mcp_bypass(bypass: &McpBypass) -> i32 {
     let mut cmd = tamma_core::process::Cmd::new(&bypass.program);
-    cmd.args(&bypass.args).env_remove(MCP_BYPASS_TOKEN_ENV);
+    cmd.args(&bypass.args).env_clear();
+    #[cfg(unix)]
+    cmd.env("PATH", "/usr/bin:/bin");
+    #[cfg(not(unix))]
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    for key in MCP_BYPASS_ENV_ALLOWLIST {
+        if let Some(val) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            cmd.env(key, val);
+        }
+    }
     #[cfg(unix)]
     {
         let _err = cmd.exec();
@@ -1750,6 +1881,45 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
 
         let mut cmd = sandbox.command(&policy, &program, args)?;
         cmd.current_dir(&cwd);
+        // On Linux, block `SIGTERM` BEFORE starting any helper thread (`relay_stdin`,
+        // `StderrRelay`) so a `SIGTERM` during turn teardown can never kill the launcher
+        // mid-flight and release `MountLease`'s shared lock while `bwrap` is still live.
+        // The `sigwait` thread forwards `SIGKILL` to `bwrap`'s PID once spawned, guaranteeing
+        // `verified.child().wait()` reaps `bwrap` before `MountLease` drops. The sandbox probe
+        // restores an unblocked signal mask right before `exec` so confined commands keep normal
+        // signal delivery.
+        //
+        // Residual `SIGKILL` note: if the launcher itself is hit with uncaught `SIGKILL`, the
+        // kernel releases its shared lock immediately while `bwrap` terminates via
+        // `--die-with-parent`; `LauncherGuard::drop`, daemon startup cleanup, or the next
+        // command sweeps any empty mount-point directories once no other sandbox holds the lock.
+        #[cfg(target_os = "linux")]
+        let (term_received, bwrap_pid) = {
+            use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+            let term_received = Arc::new(AtomicBool::new(false));
+            let bwrap_pid = Arc::new(AtomicI32::new(0));
+            let mut mask = nix::sys::signal::SigSet::empty();
+            mask.add(nix::sys::signal::Signal::SIGTERM);
+            if mask.thread_block().is_ok() {
+                let term_flag = Arc::clone(&term_received);
+                let pid_slot = Arc::clone(&bwrap_pid);
+                let _ = std::thread::Builder::new()
+                    .name("tamma-sandbox-sigterm".into())
+                    .spawn(move || {
+                        if mask.wait().is_ok() {
+                            term_flag.store(true, Ordering::SeqCst);
+                            let pid = pid_slot.load(Ordering::SeqCst);
+                            if pid > 0 {
+                                let _ = nix::sys::signal::kill(
+                                    nix::unistd::Pid::from_raw(pid),
+                                    nix::sys::signal::Signal::SIGKILL,
+                                );
+                            }
+                        }
+                    });
+            }
+            (term_received, bwrap_pid)
+        };
         // A stdin or stderr naming a file the sandbox hides (Claude Code's FIFOs in its private
         // temp folder) is one the command cannot even `fstat`: node aborts on it. Both reach
         // the command as pipes the launcher relays instead (`confined_stdio`).
@@ -1761,7 +1931,16 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         }
         cmd.stderr(Stdio::piped());
 
-        for (key, value) in confined_env(policy.home(), |k| std::env::var_os(k)) {
+        for (key, value) in confined_env(policy.home(), |k| {
+            if k == "PATH" {
+                cfg.confined_path
+                    .as_deref()
+                    .map(OsString::from)
+                    .or_else(|| std::env::var_os("PATH"))
+            } else {
+                std::env::var_os(k)
+            }
+        }) {
             cmd.env(key, value);
         }
 
@@ -1779,14 +1958,31 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         let _wrapper_pgid_guard = register_active_pgid(&cfg.pgids_dir, wrapper_pgid)?;
         cmd.inherit_process_group(true);
 
+        #[cfg(target_os = "linux")]
+        if term_received.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(128 + 15);
+        }
         let mut verified = cmd.spawn()?;
         let _receipt = verified.receipt();
+        #[cfg(target_os = "linux")]
+        {
+            let pid = i32::try_from(verified.child().id()).unwrap_or(0);
+            bwrap_pid.store(pid, std::sync::atomic::Ordering::SeqCst);
+            if term_received.load(std::sync::atomic::Ordering::SeqCst) && pid > 0 {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
         // Record the per-turn wrapper-seen handshake into the pre-created `(dev, ino)`-verified
         // marker AFTER `tamma-sandbox` has confirmed confinement. If the handshake channel was
         // tampered with, immediately kill and reap the confined child before failing closed.
         if let Err(e) =
             write_verified_seen_marker(&cfg.seen_marker, cfg.seen_marker_id, &cfg.seen_nonce)
         {
+            #[cfg(target_os = "linux")]
+            bwrap_pid.store(0, std::sync::atomic::Ordering::SeqCst);
             let _ = verified.child().kill();
             let _ = verified.child().wait();
             return Err(e);
@@ -1814,12 +2010,21 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
             .child()
             .wait()
             .map_err(|_| Unavailable::SpawnFailed);
+        #[cfg(target_os = "linux")]
+        bwrap_pid.store(0, std::sync::atomic::Ordering::SeqCst);
         if let Some(relay) = stderr_relay {
             relay.finish();
         }
         let status = status?;
         if let Some(relay) = cwd_relay {
             relay.deliver();
+        }
+        // Explicitly drop `verified` after `wait()` so its `MountLease` releases the shared
+        // lock and sweeps any empty Linux bwrap mount points before `run_confined` returns.
+        drop(verified);
+        #[cfg(target_os = "linux")]
+        if term_received.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(128 + 15);
         }
         Ok(match status.code() {
             Some(c) => c,
@@ -2580,6 +2785,7 @@ mod tests {
             seen_nonce: "n".into(),
             pgids_dir: "/s/l/1.pgids".into(),
             claude_tmpdir: None,
+            confined_path: None,
             mcp_bypass: None,
             network: CommandNetwork::Off,
         }
@@ -2935,6 +3141,8 @@ mod tests {
             pgids_dir: pgids_dir.clone(),
             scratch: scratch.clone(),
             claude_tmpdir: claude_tmpdir.clone(),
+            state_root: PathBuf::new(),
+            mount_cleanup_folders: Vec::new(),
             local_servers: LocalServers::Off,
             local_servers_unavailable: None,
             _network: None,
@@ -2979,6 +3187,8 @@ mod tests {
             pgids_dir: PathBuf::new(),
             scratch: base.join("scratch"),
             claude_tmpdir: PathBuf::new(),
+            state_root: PathBuf::new(),
+            mount_cleanup_folders: Vec::new(),
             local_servers: LocalServers::Off,
             local_servers_unavailable: None,
             _network: None,

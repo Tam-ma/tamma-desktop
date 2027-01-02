@@ -121,48 +121,27 @@ fn seed_run(wf: &Arc<Workflows>, blk: &ServerBlock) {
 #[test]
 fn y5_proven_versions_list_accepts_only_audited_versions() {
     assert_eq!(SUPPORTED_BLOCKS_V1_PIECE, 0);
-    assert!(is_proven_blocks_v1_program_version(
-        "claudeAgent",
-        "2.1.358 (Claude Code)"
-    ));
-    assert!(is_proven_blocks_v1_program_version(
-        "claudeAgent",
-        "claude 2.1.358"
-    ));
-    assert!(!is_proven_blocks_v1_program_version(
-        "claudeAgent",
-        "2.1.359 (Claude Code)"
-    ));
-    assert!(!is_proven_blocks_v1_program_version(
-        "claudeAgent",
-        "claude 9.9.9"
-    ));
-    assert!(!is_proven_blocks_v1_program_version(
-        "claudeAgent",
-        "unknown"
-    ));
-
-    assert!(is_proven_blocks_v1_program_version(
-        "codex",
-        "codex-cli 0.180.0"
-    ));
-    assert!(!is_proven_blocks_v1_program_version(
-        "codex",
-        "codex-cli 0.161.0"
-    ));
-    assert!(!is_proven_blocks_v1_program_version(
-        "codex",
-        "codex-cli 0.180.9"
-    ));
-    assert!(!is_proven_blocks_v1_program_version(
-        "codex",
-        "codex-cli 0.180.1-alpha.2"
-    ));
-    assert!(!is_proven_blocks_v1_program_version(
-        "codex",
-        "codex-cli 0.181.0"
-    ));
-    assert!(!is_proven_blocks_v1_program_version("otherCli", "2.1.358"));
+    // Until real installed binaries pass the hardened short trial in the live run and are
+    // recorded with date and start-record evidence, NO version is pre-proven (including
+    // stand-in test versions like 2.1.358 and 0.180.0).
+    for (driver, version) in [
+        ("claudeAgent", "2.1.358 (Claude Code)"),
+        ("claudeAgent", "claude 2.1.358"),
+        ("claudeAgent", "2.1.359 (Claude Code)"),
+        ("claudeAgent", "claude 9.9.9"),
+        ("claudeAgent", "unknown"),
+        ("codex", "codex-cli 0.180.0"),
+        ("codex", "codex-cli 0.161.0"),
+        ("codex", "codex-cli 0.180.9"),
+        ("codex", "codex-cli 0.180.1-alpha.2"),
+        ("codex", "codex-cli 0.181.0"),
+        ("otherCli", "2.1.358"),
+    ] {
+        assert!(
+            !is_proven_blocks_v1_program_version(driver, version),
+            "version {version} for {driver} must not be pre-proven without a real-binary trial"
+        );
+    }
 }
 
 #[cfg(unix)]

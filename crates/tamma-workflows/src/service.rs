@@ -414,6 +414,9 @@ pub struct WorkflowState {
     pub(crate) driving: Mutex<HashMap<String, bool>>,
     /// Signalled whenever a driver releases its claim (synchronous callers wait on it).
     pub(crate) drive_done: Condvar,
+    /// Set unconditionally by [`Workflows::close_load_gate`] on daemon shutdown so
+    /// [`Workflows::unless_shutting_down`] trips even when no machine-load gate is configured.
+    pub(crate) shutting_down: std::sync::atomic::AtomicBool,
     /// Cancelled debug and coding runs whose waiter wakes once the run's driver stops: the
     /// driver's run id → (the work run, the coding run) to wake. Changed only under `driving`.
     pub(crate) devrun_wake_on_exit: Mutex<HashMap<String, WakeTargets>>,
@@ -620,6 +623,7 @@ impl Workflows {
             cfg,
             driving: Mutex::new(HashMap::new()),
             drive_done: Condvar::new(),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
             devrun_wake_on_exit: Mutex::new(HashMap::new()),
             dev_briefs: Mutex::new(HashMap::new()),
             dev_brain_roles: Mutex::new(HashMap::new()),
@@ -1708,6 +1712,12 @@ impl Workflows {
         let side_quests_interrupted = self.side_quest_recover()?;
         let wakes = self.watch_recover()?;
         let chat_queues = self.chat_queue_tick()?;
+        // Retire any in-flight wait-in-place action cards (e.g. computer-only check/preview
+        // approvals) whose polling thread died when the daemon stopped, so no leftover card can
+        // block completion and the resumed step asks cleanly if still needed.
+        if let Err(e) = self.retire_interrupted_inline_cards() {
+            tracing::warn!(error = %e, "retiring interrupted inline approval cards failed");
+        }
         let mut resumed = Vec::new();
         if self.cfg.resume_on_recover {
             // Before runs resume: what an ended run left can hold a port or file they need.
@@ -1787,6 +1797,43 @@ impl Workflows {
             "requirements_open": requirements,
             "devruns_open": devruns,
         }))
+    }
+
+    /// Retires pending wait-in-place action cards (`subject.inline_wait == true`) left behind
+    /// by an earlier daemon start (`daemon_start_id != self.instance_id`). Live cards opened by
+    /// this daemon start are left untouched so async startup recovery never races with them.
+    fn retire_interrupted_inline_cards(&self) -> Result<usize> {
+        let now = self.now();
+        let instance_id = &self.instance_id;
+        self.tx(|tx| {
+            let ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT t.bookmark_id
+                     FROM tasks t
+                     JOIN bookmarks b ON b.bookmark_id = t.bookmark_id
+                     WHERE t.state = 'pending'
+                       AND b.closed_at IS NULL
+                       AND t.kind = 'action'
+                       AND json_extract(t.subject, '$.inline_wait') = 1
+                       AND COALESCE(json_extract(t.subject, '$.daemon_start_id'), '') <> ?1",
+                )?;
+                let rows =
+                    stmt.query_map(rusqlite::params![instance_id], |r| r.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            let count = ids.len();
+            for id in ids {
+                crate::tasks::consume_bookmark(
+                    tx,
+                    &id,
+                    "superseded",
+                    &serde_json::json!({"decision": "superseded"}),
+                    &now,
+                )?;
+                crate::tasks::cancel_task_for_bookmark(tx, &id, &now)?;
+            }
+            Ok(count)
+        })
     }
 }
 

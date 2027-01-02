@@ -248,6 +248,10 @@ for _ in range(2):
 prompt_line = sys.stdin.readline()
 if not prompt_line:
     sys.exit(2)
+if "Contract trial:" in prompt_line:
+    print(json.dumps({{"type": "system", "subtype": "init", "session_id": "sess-cc6-trial", "tools": []}}), flush=True)
+    print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "session_id": "sess-cc6-trial", "result": "TRIAL_OK"}}), flush=True)
+    sys.exit(0)
 with open({log_json}, "a", encoding="utf-8") as f:
     f.write("started\n")
 print(json.dumps({{

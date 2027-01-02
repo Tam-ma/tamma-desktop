@@ -1712,6 +1712,7 @@ while True:
             None,
             Duration::from_secs(5),
             &reg,
+            tamma_workflows::visual_verify::PreviewSandbox::Unconfined,
         )
         .expect("preview command should start");
         let preview_pid = match &guard {

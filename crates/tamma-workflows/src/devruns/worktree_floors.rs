@@ -168,6 +168,17 @@ pub fn normalize_check_names(checks: &[String]) -> BTreeSet<String> {
         .collect()
 }
 
+/// Why proving newly added tests on the base commit could not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaseProofError {
+    /// Tamma is shutting down; the step stays active and runs again after restart.
+    Stopping,
+    /// The workflow or run was cancelled before the proof could complete.
+    Cancelled,
+    /// The proof could not run safely (fail closed).
+    Unavailable(String),
+}
+
 /// Outcome of running the shared post-turn worktree safety floors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FloorOutcome {
@@ -183,6 +194,9 @@ pub enum FloorOutcome {
     ExistingTestsEdited { detail: String, files: Vec<String> },
     /// A step added new tests, and those new tests already pass on the base commit.
     NewTestsPassOnBase { files: Vec<String>, detail: String },
+    /// Baseline inspection was interrupted by daemon shutdown or run cancellation (never a
+    /// failed receipt).
+    Interrupted { stopping: bool },
     /// Baseline inspection could not run safely (fail closed).
     Unavailable { reason: String },
 }
@@ -280,7 +294,7 @@ pub fn enforce_post_turn_floors<F>(
     verify_new_tests_fail_on_base: Option<F>,
 ) -> FloorOutcome
 where
-    F: FnOnce(&[String]) -> std::result::Result<bool, String>,
+    F: FnOnce(&[String]) -> std::result::Result<bool, BaseProofError>,
 {
     let dirty_after = check
         .git
@@ -352,7 +366,15 @@ where
                         files: new_test_files,
                     };
                 }
-                Err(reason) => return FloorOutcome::Unavailable { reason },
+                Err(BaseProofError::Stopping) => {
+                    return FloorOutcome::Interrupted { stopping: true };
+                }
+                Err(BaseProofError::Cancelled) => {
+                    return FloorOutcome::Interrupted { stopping: false };
+                }
+                Err(BaseProofError::Unavailable(reason)) => {
+                    return FloorOutcome::Unavailable { reason };
+                }
             }
         }
     }
@@ -545,7 +567,7 @@ mod tests {
                 run_changes: &[],
                 base_tracked_snapshot_incomplete: false,
             },
-            None::<fn(&[String]) -> std::result::Result<bool, String>>,
+            None::<fn(&[String]) -> std::result::Result<bool, BaseProofError>>,
         );
         assert!(matches!(outcome, FloorOutcome::ReadOnlyMutated { .. }));
     }

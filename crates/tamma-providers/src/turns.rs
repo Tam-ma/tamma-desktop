@@ -214,6 +214,7 @@ impl TurnStartSpec {
             private_folder: false,
             require_approval_gate: false,
             require_builtin_web_disabled: false,
+            require_command_sandbox: false,
         }
     }
 

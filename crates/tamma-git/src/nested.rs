@@ -13,9 +13,10 @@
 //! * What changed inside is asked with the nested repository's own programs switched off
 //!   ([`changed`]), for a caller that must not lose or overlook it.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::{GitError, Result};
 use crate::runner::{rel_path, split_nul, Git};
@@ -117,6 +118,395 @@ pub fn stage(git: &Git, checkout: &Path, index: Option<&Path>, what: Stage) -> R
             .args(["update-index", "-z", "--remove", "--stdin"])
             .stdin(changed)
             .run()?;
+    }
+    Ok(())
+}
+
+/// Maximum number of paths accepted by [`stage_paths`] in a single commit request.
+pub const MAX_STAGE_PATHS: usize = 512;
+/// Maximum byte length of a single path accepted by [`stage_paths`].
+pub const MAX_STAGE_PATH_BYTES: usize = 4096;
+
+const MAX_DIR_SCAN_DEPTH: usize = 64;
+const MAX_DIR_SCAN_ENTRIES: usize = 10_000;
+
+fn is_dot_git_segment(seg: &str) -> bool {
+    seg.trim_end_matches(['.', ' '])
+        .eq_ignore_ascii_case(".git")
+}
+
+/// Validates that a symlink at `link_path` (inside canonical `canon_root`) does not point
+/// outside `canon_root` or into `.git`.
+fn validate_symlink_within(canon_root: &Path, link_path: &Path) -> Result<()> {
+    let target = std::fs::read_link(link_path)?;
+    if target.is_absolute() {
+        return Err(GitError::Conflict("symlink target escapes checkout".into()));
+    }
+    let parent = link_path
+        .parent()
+        .and_then(|p| p.strip_prefix(canon_root).ok())
+        .ok_or_else(|| GitError::Conflict("symlink parent outside checkout".into()))?;
+    let mut parts: Vec<OsString> = parent
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return Err(GitError::Conflict("symlink target escapes checkout".into()));
+                }
+            }
+            Component::Normal(seg) => {
+                if seg.to_str().is_none_or(is_dot_git_segment) {
+                    return Err(GitError::Conflict("symlink target references .git".into()));
+                }
+                parts.push(seg.to_os_string());
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(GitError::Conflict("symlink target escapes checkout".into()));
+            }
+        }
+    }
+    let mut resolved = canon_root.to_path_buf();
+    for p in &parts {
+        resolved.push(p);
+    }
+    // If the destination exists, canonicalize it too so chained symlinks cannot escape.
+    if let Ok(canon_target) = std::fs::canonicalize(&resolved) {
+        if !canon_target.starts_with(canon_root) {
+            return Err(GitError::Conflict("symlink target escapes checkout".into()));
+        }
+        if let Ok(rel) = canon_target.strip_prefix(canon_root) {
+            if rel.components().any(|c| match c {
+                Component::Normal(s) => s.to_str().is_none_or(is_dot_git_segment),
+                _ => false,
+            }) {
+                return Err(GitError::Conflict("symlink target references .git".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Scans a directory inside `canon_root` without following symlinks, refusing nested `.git`
+/// repositories and symlinks that point outside `canon_root` or into `.git`.
+fn scan_dir_safe(
+    canon_root: &Path,
+    dir: &Path,
+    depth: usize,
+    entries_seen: &mut usize,
+) -> Result<()> {
+    if depth > MAX_DIR_SCAN_DEPTH {
+        return Err(GitError::Conflict(
+            "directory nesting depth exceeded".into(),
+        ));
+    }
+    let not_there = [ErrorKind::NotFound, ErrorKind::NotADirectory];
+    if !std::fs::symlink_metadata(dir.join(".git")).is_err_and(|e| not_there.contains(&e.kind())) {
+        return Err(GitError::Conflict(
+            "path contains a nested git repository".into(),
+        ));
+    }
+    for entry in std::fs::read_dir(dir)? {
+        *entries_seen += 1;
+        if *entries_seen > MAX_DIR_SCAN_ENTRIES {
+            return Err(GitError::Conflict("directory entry limit exceeded".into()));
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_str().is_some_and(is_dot_git_segment) {
+            return Err(GitError::Conflict(
+                "path contains a nested git repository".into(),
+            ));
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            validate_symlink_within(canon_root, &path)?;
+        } else if meta.is_dir() {
+            scan_dir_safe(canon_root, &path, depth + 1, entries_seen)?;
+        } else {
+            check_single_hard_link(&meta)?;
+        }
+    }
+    Ok(())
+}
+
+/// Defence in depth against staging a file hard-linked to another path (possibly outside the
+/// checkout): refuses regular files with link count > 1.
+fn check_single_hard_link(meta: &std::fs::Metadata) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.is_file() && meta.nlink() > 1 {
+            return Err(GitError::Conflict(
+                "cannot stage a file with multiple hard links".into(),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    Ok(())
+}
+
+/// Validates and normalizes checkout-relative paths for [`stage_paths`]:
+/// - non-empty list, bounded count and byte length;
+/// - relative POSIX paths only: no leading `/`, no `\`, no drive prefix, no `.` or `..`, no
+///   empty segments, no `.git` segment;
+/// - no symlink escape through any ancestor or target symlink;
+/// - no nested `.git` repository at any ancestor or inside a named directory.
+///
+/// Missing target paths are allowed so deletions and rename sources can be staged (git itself
+/// rejects untracked nonexistent pathspecs).
+pub fn validate_checkout_paths(checkout: &Path, raw_paths: &[String]) -> Result<Vec<String>> {
+    if raw_paths.is_empty() || raw_paths.len() > MAX_STAGE_PATHS {
+        return Err(GitError::Conflict(
+            "paths must contain between 1 and 512 entries".into(),
+        ));
+    }
+    let canon_root = std::fs::canonicalize(checkout)?;
+    let mut out = Vec::with_capacity(raw_paths.len());
+    let mut seen = HashSet::new();
+    let not_there = [ErrorKind::NotFound, ErrorKind::NotADirectory];
+
+    for raw in raw_paths {
+        if raw.is_empty()
+            || raw.len() > MAX_STAGE_PATH_BYTES
+            || raw.contains(['\0', '\r', '\n', '\\'])
+            || raw.starts_with('/')
+        {
+            return Err(GitError::Conflict("invalid checkout path".into()));
+        }
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err(GitError::Conflict("invalid checkout path".into()));
+        }
+        let segments: Vec<&str> = trimmed.split('/').collect();
+        if segments.is_empty() {
+            return Err(GitError::Conflict("invalid checkout path".into()));
+        }
+        if let Some(first) = segments.first() {
+            if first.len() >= 2
+                && first.as_bytes()[0].is_ascii_alphabetic()
+                && first.as_bytes()[1] == b':'
+            {
+                return Err(GitError::Conflict("invalid checkout path".into()));
+            }
+        }
+        for seg in &segments {
+            if seg.is_empty() || *seg == "." || *seg == ".." || is_dot_git_segment(seg) {
+                return Err(GitError::Conflict("invalid checkout path".into()));
+            }
+        }
+        let rel = Path::new(trimmed);
+        if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+            return Err(GitError::Conflict("invalid checkout path".into()));
+        }
+
+        // Walk existing ancestor directories without following symlinks.
+        let mut cur = canon_root.clone();
+        for seg in &segments[..segments.len() - 1] {
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(GitError::Conflict("path traverses a symbolic link".into()));
+                }
+                Ok(m) if m.is_dir() => {
+                    if !std::fs::symlink_metadata(cur.join(".git"))
+                        .is_err_and(|e| not_there.contains(&e.kind()))
+                    {
+                        return Err(GitError::Conflict(
+                            "path reaches inside a nested git repository".into(),
+                        ));
+                    }
+                }
+                Ok(_) => {
+                    return Err(GitError::Conflict("path parent is not a directory".into()));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        // Inspect the target path itself without following symlinks.
+        let target = canon_root.join(trimmed);
+        match std::fs::symlink_metadata(&target) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                // Allowed: deletion or rename source (git add verifies it is tracked).
+            }
+            Err(e) => return Err(e.into()),
+            Ok(m) if m.file_type().is_symlink() => {
+                validate_symlink_within(&canon_root, &target)?;
+            }
+            Ok(m) if m.is_dir() => {
+                let mut entries_seen = 0;
+                scan_dir_safe(&canon_root, &target, 0, &mut entries_seen)?;
+            }
+            Ok(m) => {
+                check_single_hard_link(&m)?;
+                let canon_target = std::fs::canonicalize(&target)?;
+                if !canon_target.starts_with(&canon_root) {
+                    return Err(GitError::Conflict("path escapes checkout".into()));
+                }
+            }
+        }
+
+        if seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+/// Stages exactly `raw_paths` (additions, modifications, deletions, and renames) into `index`
+/// (`None`: the checkout's own) using literal pathspecs, after verifying every path stays inside
+/// `checkout` with no `..`, symlink escape, hard-link escape, `.git`, sparse-cone escape,
+/// repo-only filter driver, or nested repository tricks.
+///
+/// Callers staging on behalf of an agent should pass the checkout's guarded git (keeping the
+/// person's global filters such as Git LFS while `repo_guard::refuse_repo_only_filters` and
+/// `programs::take_back` refuse repository-defined filter drivers).
+pub fn stage_paths(
+    git: &Git,
+    checkout: &Path,
+    index: Option<&Path>,
+    raw_paths: &[String],
+) -> Result<()> {
+    let paths = validate_checkout_paths(checkout, raw_paths)?;
+    crate::repo_guard::refuse_repo_only_filters(git, checkout, &paths)?;
+    let cmd = || match index {
+        Some(index) => git.cmd(checkout).index_file(index),
+        None => git.cmd(checkout),
+    };
+    refuse_outside_sparse_cone(&cmd, &paths)?;
+
+    let check_links_against = |links: &[Gitlink]| -> Result<()> {
+        for link in links {
+            let link_str = String::from_utf8_lossy(&link.path);
+            let link_s: &str = link_str.as_ref();
+            for p in &paths {
+                let touches = p.as_str() == link_s
+                    || p.strip_prefix(link_s)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                    || link_s
+                        .strip_prefix(p.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'));
+                if touches {
+                    return Err(GitError::Conflict(
+                        "cannot stage a nested git repository".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let mut links = gitlinks(
+        &cmd()
+            .args(["-c", "sparse.expectFilesOutsideOfPatterns=true"])
+            .args(LIST)
+            .run()?
+            .stdout,
+    )?;
+    check_links_against(&links)?;
+    links.retain(|l| !beyond_symlink(checkout, &l.path));
+
+    let positive: Vec<Vec<u8>> = paths
+        .iter()
+        .map(|p| [&b":(top,literal)"[..], p.as_bytes()].concat())
+        .collect();
+    let excluded: Vec<Vec<u8>> = links
+        .iter()
+        .map(|l| [&b":(top,exclude,literal)"[..], &l.path[..]].concat())
+        .collect();
+    let specs = positive.iter().chain(excluded.iter()).map(|s| s.as_slice());
+    cmd()
+        .args(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"])
+        .env("GIT_LITERAL_PATHSPECS", "0")
+        .stdin(nul_list(specs))
+        .run()?;
+
+    // Recheck after `git add` to close any check-then-use gap where a nested `.git` appeared
+    // between initial validation and staging.
+    let links_after = gitlinks(
+        &cmd()
+            .args(["-c", "sparse.expectFilesOutsideOfPatterns=true"])
+            .args(LIST)
+            .run()?
+            .stdout,
+    )?;
+    check_links_against(&links_after)?;
+    validate_checkout_paths(checkout, &paths)?;
+    Ok(())
+}
+
+/// Refuses any path outside a sparse checkout's cone (or carrying the `skip-worktree` bit in the
+/// index), so naming an unmaterialized sparse path can never stage a spurious deletion. Fails
+/// closed if any check command cannot run.
+fn refuse_outside_sparse_cone<'a>(
+    cmd: &impl Fn() -> crate::runner::GitCmd<'a>,
+    paths: &[String],
+) -> Result<()> {
+    let sparse_cfg = cmd()
+        .args(["config", "--bool", "--get", "core.sparseCheckout"])
+        .run_allow_fail()?;
+    let sparse_on = match sparse_cfg.code {
+        Some(0) => sparse_cfg.text().eq_ignore_ascii_case("true"),
+        Some(1) => false,
+        _ => {
+            return Err(GitError::Conflict(
+                "could not read sparse-checkout configuration".into(),
+            ));
+        }
+    };
+    if sparse_on {
+        let mut stdin = Vec::new();
+        for p in paths {
+            stdin.extend_from_slice(p.as_bytes());
+            stdin.push(0);
+        }
+        let check = cmd()
+            .args(["sparse-checkout", "check-rules", "-z"])
+            .stdin(stdin)
+            .run_allow_fail()?;
+        if !check.success() {
+            return Err(GitError::Conflict(
+                "could not verify sparse-checkout rules".into(),
+            ));
+        }
+        let allowed: HashSet<&[u8]> = split_nul(&check.stdout).filter(|b| !b.is_empty()).collect();
+        for p in paths {
+            if !allowed.contains(p.as_bytes()) {
+                return Err(GitError::Conflict(
+                    "path is outside sparse-checkout cone".into(),
+                ));
+            }
+        }
+    }
+    // Also inspect `skip-worktree` flags (`S `) directly in the index.
+    for chunk in crate::hygiene::argv_chunks(paths) {
+        let ls = cmd()
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .args(["ls-files", "-v", "-z", "--"])
+            .args(chunk)
+            .run_allow_fail()?;
+        if !ls.success() {
+            return Err(GitError::Conflict(
+                "could not inspect index skip-worktree flags".into(),
+            ));
+        }
+        for rec in split_nul(&ls.stdout) {
+            if rec.starts_with(b"S ") || rec.starts_with(b"s ") {
+                return Err(GitError::Conflict(
+                    "path is outside sparse-checkout cone".into(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -298,7 +688,7 @@ fn is_changed(git: &Git, nested: &Path, untracked: bool, depth: usize) -> Result
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::{gitlinks, has_changes, names, option_position, MAX_DEPTH};
     use crate::Git;
@@ -373,5 +763,348 @@ mod tests {
         }
         assert!(has_changes(&git, &at(0), true).unwrap());
         assert!(!has_changes(&git, &at(1), true).unwrap());
+    }
+
+    #[test]
+    fn stage_paths_handles_edits_deletions_renames_and_rejects_escapes() {
+        let git = Git::system().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside\n").unwrap();
+
+        let run = |dir: &Path, args: &[&str]| {
+            git.cmd(dir)
+                .checkpoint_identity()
+                .args(args)
+                .run()
+                .unwrap()
+                .text()
+        };
+        run(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("keep.txt"), "v1\n").unwrap();
+        std::fs::write(repo.join("drop.txt"), "bye\n").unwrap();
+        std::fs::write(repo.join("old.txt"), "move-me\n").unwrap();
+        std::fs::write(repo.join("other.txt"), "untouched\n").unwrap();
+        run(&repo, &["add", "-A"]);
+        run(&repo, &["commit", "-q", "-m", "base"]);
+
+        // Edit keep.txt, delete drop.txt, rename old.txt -> new.txt, edit other.txt (not staged).
+        std::fs::write(repo.join("keep.txt"), "v2\n").unwrap();
+        std::fs::remove_file(repo.join("drop.txt")).unwrap();
+        std::fs::rename(repo.join("old.txt"), repo.join("new.txt")).unwrap();
+        std::fs::write(repo.join("other.txt"), "changed-not-staged\n").unwrap();
+
+        let checks = crate::repo_guard::for_checks(&git, &repo, false).unwrap();
+        super::stage_paths(
+            &checks,
+            &repo,
+            None,
+            &[
+                "keep.txt".into(),
+                "drop.txt".into(),
+                "old.txt".into(),
+                "new.txt".into(),
+            ],
+        )
+        .unwrap();
+
+        let staged = crate::hygiene::staged(&checks, &repo).unwrap();
+        let names: Vec<&str> = staged.entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(names.contains(&"keep.txt"), "{names:?}");
+        assert!(names.contains(&"drop.txt"), "{names:?}");
+        assert!(names.contains(&"old.txt"), "{names:?}");
+        assert!(names.contains(&"new.txt"), "{names:?}");
+        assert!(
+            !names.contains(&"other.txt"),
+            "unrequested file must not be staged: {names:?}"
+        );
+        assert!(
+            staged
+                .entries
+                .iter()
+                .any(|e| e.path == "drop.txt" && e.deleted),
+            "deletion must be staged"
+        );
+
+        // Reject lexical escapes, .git, absolute, backslash, drive prefixes.
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../outside/secret.txt",
+            "a/../keep.txt",
+            "/etc/passwd",
+            ".git",
+            ".git/config",
+            ".GIT/HEAD",
+            "sub/.git/hooks",
+            "a\\b",
+            "C:/Windows/win.ini",
+        ] {
+            assert!(
+                super::stage_paths(&checks, &repo, None, &[bad.to_owned()]).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+
+        // Reject nested repository (untracked and tracked gitlink).
+        let sub = repo.join("subrepo");
+        std::fs::create_dir_all(&sub).unwrap();
+        run(&sub, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub.join("f.txt"), "nested\n").unwrap();
+        run(&sub, &["add", "-A"]);
+        run(&sub, &["commit", "-q", "-m", "nested"]);
+        assert!(super::stage_paths(&checks, &repo, None, &["subrepo".into()]).is_err());
+        assert!(super::stage_paths(&checks, &repo, None, &["subrepo/f.txt".into()]).is_err());
+
+        // Reject symlink escapes (ancestor symlink and file symlink pointing outside).
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, repo.join("escape_dir")).unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.txt"), repo.join("escape_file"))
+                .unwrap();
+            assert!(
+                super::stage_paths(&checks, &repo, None, &["escape_dir/secret.txt".into()])
+                    .is_err()
+            );
+            assert!(super::stage_paths(&checks, &repo, None, &["escape_file".into()]).is_err());
+
+            // Reject hard-linked file (link count > 1).
+            std::fs::hard_link(outside.join("secret.txt"), repo.join("hardlinked.txt")).unwrap();
+            assert!(
+                super::stage_paths(&checks, &repo, None, &["hardlinked.txt".into()]).is_err(),
+                "must refuse file with link count > 1"
+            );
+        }
+    }
+
+    #[test]
+    fn stage_paths_refuses_paths_outside_sparse_checkout_cone() {
+        let git = Git::system().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("in_cone")).unwrap();
+        std::fs::create_dir_all(repo.join("out_cone")).unwrap();
+        let run = |args: &[&str]| {
+            git.cmd(&repo)
+                .checkpoint_identity()
+                .args(args)
+                .run()
+                .unwrap()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("in_cone/a.txt"), "in\n").unwrap();
+        std::fs::write(repo.join("out_cone/b.txt"), "out\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "base"]);
+        run(&["sparse-checkout", "init", "--cone"]);
+        run(&["sparse-checkout", "set", "in_cone"]);
+        assert!(!repo.join("out_cone/b.txt").exists());
+
+        let tmp_idx = root.join("tmp.idx");
+        crate::hygiene::seed_temp_index(&git, &repo, &tmp_idx).unwrap();
+        assert!(
+            super::stage_paths(&git, &repo, Some(&tmp_idx), &["out_cone/b.txt".into()]).is_err(),
+            "path outside sparse cone must be refused rather than staged as a deletion"
+        );
+        std::fs::write(repo.join("in_cone/a.txt"), "in-v2\n").unwrap();
+        super::stage_paths(&git, &repo, Some(&tmp_idx), &["in_cone/a.txt".into()]).unwrap();
+        let staged = crate::hygiene::staged_in(&git, &repo, Some(&tmp_idx)).unwrap();
+        assert_eq!(staged.entries.len(), 1);
+        assert_eq!(staged.entries[0].path, "in_cone/a.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_paths_applies_global_clean_filter_and_refuses_repo_only_and_git_crypt_filters() {
+        let git = Git::system().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let markers = root.join("markers");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&markers).unwrap();
+
+        let global_cfg = root.join("global.gitconfig");
+        std::fs::write(
+            &global_cfg,
+            "[filter \"myglobal\"]\n\tclean = sed 's/RAW_DATA/FILTERED_DATA/g'\n",
+        )
+        .unwrap();
+
+        let guarded_git = git.with_env("GIT_CONFIG_GLOBAL", &global_cfg);
+        let run = |args: &[&str]| {
+            guarded_git
+                .cmd(&repo)
+                .checkpoint_identity()
+                .args(args)
+                .run()
+                .unwrap()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "*.flt filter=myglobal\n*.crypt filter=git-crypt\n*.evil filter=evil\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("doc.flt"), "base\n").unwrap();
+        run(&["add", ".gitattributes", "doc.flt"]);
+        run(&["commit", "-q", "-m", "base"]);
+
+        // 1. Global clean filter IS applied when staging via guarded git.
+        std::fs::write(repo.join("doc.flt"), "RAW_DATA\n").unwrap();
+        let tmp_idx = root.join("global.idx");
+        crate::hygiene::seed_temp_index(&guarded_git, &repo, &tmp_idx).unwrap();
+        super::stage_paths(&guarded_git, &repo, Some(&tmp_idx), &["doc.flt".into()]).unwrap();
+        let staged_blob = guarded_git
+            .cmd(&repo)
+            .index_file(&tmp_idx)
+            .args(["show", ":doc.flt"])
+            .run()
+            .unwrap()
+            .text();
+        assert_eq!(
+            staged_blob, "FILTERED_DATA",
+            "person's global clean filter must be applied when staging"
+        );
+
+        // 2. Repo-only filter (`git-crypt` shape + generic repo-local filter) MUST be refused
+        //    and NEVER executed.
+        run(&[
+            "config",
+            "filter.git-crypt.clean",
+            &format!("touch '{}/git-crypt-clean'; cat", markers.display()),
+        ]);
+        run(&[
+            "config",
+            "filter.git-crypt.smudge",
+            &format!("touch '{}/git-crypt-smudge'; cat", markers.display()),
+        ]);
+        run(&["config", "filter.git-crypt.required", "true"]);
+        run(&[
+            "config",
+            "filter.evil.clean",
+            &format!("touch '{}/evil-clean'; cat", markers.display()),
+        ]);
+
+        std::fs::write(repo.join("secret.crypt"), "plaintext\n").unwrap();
+        std::fs::write(repo.join("bad.evil"), "payload\n").unwrap();
+        for name in ["secret.crypt", "bad.evil"] {
+            let idx = root.join(format!("{name}.idx"));
+            crate::hygiene::seed_temp_index(&guarded_git, &repo, &idx).unwrap();
+            let err = super::stage_paths(&guarded_git, &repo, Some(&idx), &[name.to_owned()])
+                .unwrap_err();
+            assert!(
+                matches!(err, crate::GitError::RepositoryPrograms(_)),
+                "{name}: expected RepositoryPrograms, got {err:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(&markers).unwrap().count(),
+            0,
+            "repo-only / git-crypt filters must never execute"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_paths_with_for_checks_runs_no_repo_filter_hook_or_fsmonitor() {
+        use std::os::unix::fs::PermissionsExt;
+        let git = Git::system().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let markers = root.join("markers");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&markers).unwrap();
+
+        let run = |args: &[&str]| {
+            git.cmd(&repo)
+                .checkpoint_identity()
+                .args(args)
+                .run()
+                .unwrap()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "base"]);
+
+        // Plant repo-local clean filter, process filter, fsmonitor, .gitattributes, and hook.
+        std::fs::write(repo.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        run(&[
+            "config",
+            "filter.evil.clean",
+            &format!("touch '{}/clean'; cat", markers.display()),
+        ]);
+        run(&[
+            "config",
+            "filter.evil.process",
+            &format!("touch '{}/process'; cat", markers.display()),
+        ]);
+        run(&[
+            "config",
+            "core.fsmonitor",
+            &format!("touch '{}/fsmonitor'", markers.display()),
+        ]);
+        let hook = repo.join(".git/hooks/post-index-change");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch '{}/hook'\n", markers.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(repo.join("a.txt"), "edited\n").unwrap();
+        let checks = crate::repo_guard::for_checks(&git, &repo, false).unwrap();
+        // Either staging succeeds with all filters disabled or programs::take_back stops it;
+        // in neither case may any repository program execute.
+        let _ = super::stage_paths(&checks, &repo, None, &["a.txt".into()]);
+        assert_eq!(
+            std::fs::read_dir(&markers).unwrap().count(),
+            0,
+            "staging must never run repo filters, fsmonitor, or hooks"
+        );
+    }
+
+    #[test]
+    fn stage_paths_refuses_skip_worktree_path_even_without_sparse_checkout_config() {
+        let git = Git::system().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            git.cmd(&repo)
+                .checkpoint_identity()
+                .args(args)
+                .run()
+                .unwrap()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("keep.txt"), "base\n").unwrap();
+        std::fs::write(repo.join("skipped.txt"), "base\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "base"]);
+        // Mark `skipped.txt` with `skip-worktree` without setting `core.sparseCheckout=true`.
+        run(&["update-index", "--skip-worktree", "skipped.txt"]);
+        std::fs::remove_file(repo.join("skipped.txt")).unwrap();
+
+        let idx = root.join("stage.idx");
+        crate::hygiene::seed_temp_index(&git, &repo, &idx).unwrap();
+        let err = super::stage_paths(&git, &repo, Some(&idx), &["skipped.txt".into()]).unwrap_err();
+        assert!(
+            matches!(err, crate::GitError::Conflict(_)),
+            "skip-worktree path must be refused: {err:?}"
+        );
+
+        // Normal tracked file still stages cleanly.
+        std::fs::write(repo.join("keep.txt"), "updated\n").unwrap();
+        super::stage_paths(&git, &repo, Some(&idx), &["keep.txt".into()]).unwrap();
     }
 }

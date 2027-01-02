@@ -331,6 +331,14 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
         p.push_str(")\n");
     }
     if policy.network().local_server {
+        if policy.network().file_watch {
+            // Preview dev servers (Vite, Next.js, chokidar, Node `fs.watch(..., { recursive: true })`)
+            // require macOS FSEvents; without it, `fs.watch` fails at startup with EMFILE.
+            // Scoped strictly to preview launches (never ordinary checks/turns), and live
+            // CoreServices FSEvents tests confirm `fseventsd` enforces Seatbelt's `file-read*`
+            // rules so file names outside readable roots do not leak.
+            p.push_str("(allow mach-lookup (global-name \"com.apple.FSEvents\"))\n");
+        }
         // Local servers: bind and accept on any port (the kernel picks it for `listen(0)`),
         // connect to any port on this computer's loopback, over TCP and UDP. Unix sockets only
         // inside the writable folders (the run and scratch folders, or the write roots and
@@ -449,6 +457,21 @@ mod tests {
         let probe = Path::new("/usr/bin/true");
         let plain = render(&builder().build().unwrap(), probe).unwrap();
         let open = render(&builder().local_servers().build().unwrap(), probe).unwrap();
+        let preview = render(
+            &builder().local_servers().file_watch().build().unwrap(),
+            probe,
+        )
+        .unwrap();
+        let fsevents = "(allow mach-lookup (global-name \"com.apple.FSEvents\"))";
+        assert!(!plain.contains(fsevents), "plain must not allow FSEvents");
+        assert!(
+            !open.contains(fsevents),
+            "ordinary local_servers policy must not allow FSEvents"
+        );
+        assert!(
+            preview.contains(fsevents),
+            "preview file_watch policy must allow FSEvents"
+        );
         let unix = |dir: &Path| format!("(local unix-socket (subpath \"{}\"))", dir.display());
         for rule in [
             "network-bind".to_owned(),
@@ -461,6 +484,7 @@ mod tests {
         ] {
             assert!(!plain.contains(&rule), "{rule}");
             assert!(open.contains(&rule), "{rule}");
+            assert!(preview.contains(&rule), "{rule}");
         }
         // Every outbound rule names localhost or a Unix socket in the run or scratch folder.
         for line in open.lines().filter(|l| l.contains("network-outbound")) {

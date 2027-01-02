@@ -43,6 +43,10 @@ impl CommandRunner for QueueRunner {
             report: None,
         }
     }
+
+    fn is_confined(&self) -> bool {
+        true
+    }
 }
 
 /// The base suite: the 23 tests the tracked files hold pass.

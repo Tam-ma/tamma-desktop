@@ -434,6 +434,10 @@ impl CommandRunner for ScriptedRunner {
                 timed_out: false,
             })
     }
+
+    fn is_confined(&self) -> bool {
+        true
+    }
 }
 
 type TurnHandler = Box<dyn Fn(&DevTurn) -> std::result::Result<DevReply, PortError> + Send + Sync>;
@@ -1262,6 +1266,10 @@ fn mutating_verify_gate_and_added_tests_without_test_command_both_fail_closed() 
                 report: None,
                 timed_out: false,
             }
+        }
+
+        fn is_confined(&self) -> bool {
+            true
         }
     }
 

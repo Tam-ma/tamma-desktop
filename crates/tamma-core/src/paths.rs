@@ -246,9 +246,10 @@ impl StateRoot {
     /// Deterministic Named Pipe name: `\\.\pipe\tamma-<digest of canonical root>`. Pipe names
     /// are per-machine, so the owner-SID DACL (not the name) is the access boundary.
     pub fn pipe_name(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(self.root.to_string_lossy().as_bytes());
-        format!(r"\\.\pipe\tamma-{}", &hex::encode(digest)[..16])
+        format!(
+            r"\\.\pipe\tamma-{}",
+            &sha256_hex(self.root.to_string_lossy().as_bytes())[..16]
+        )
     }
 
     /// Validates the Unix socket path fits `sun_path`.
@@ -262,6 +263,12 @@ impl StateRoot {
         }
         Ok(())
     }
+}
+
+/// Lowercase hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
 }
 
 pub(crate) fn default_root() -> Result<PathBuf, CoreError> {

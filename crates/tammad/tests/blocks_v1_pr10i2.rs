@@ -487,6 +487,11 @@ prompt_line = first_prompt()
 if not prompt_line:
     sys.exit(2)
 
+if "Contract trial:" in prompt_line:
+    print(json.dumps({{"type": "system", "subtype": "init", "session_id": "sess-10i2-trial", "tools": []}}), flush=True)
+    print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "session_id": "sess-10i2-trial", "result": "TRIAL_OK"}}), flush=True)
+    sys.exit(0)
+
 if "REVIEW_STEP" in prompt_line:
     count = 0
     if os.path.exists(state_file):
@@ -647,7 +652,18 @@ async fn real_text_flow_omitted_reads_review_and_failed_reply_end_to_end() {
     .unwrap();
 
     let run_id = "run-10i2-e2e";
-    tammad::blocks_v1_executor::ensure_verified_program_trials_recorded(&wf, &hub);
+    let trial_acct = hub.list(false)["accounts"][0]["instance_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(tammad::blocks_v1_executor::run_short_program_trial(
+        &hub,
+        &trial_acct,
+        "claudeAgent",
+        "claude 2.1.358",
+    ));
+    wf.blocks_v1_record_real_program_trial("claudeAgent", "claude 2.1.358", true)
+        .unwrap();
     {
         let conn = Connection::open(wf.blocks_v1_db_path()).unwrap();
         pre_start::grant_local_reads(

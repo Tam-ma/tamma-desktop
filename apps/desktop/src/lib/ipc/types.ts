@@ -731,6 +731,8 @@ export interface LawhDecision {
   stepTitles?: Record<string, string>;
   /** True when this decision card represents an escalated ("Needs you") workflow gate. */
   escalated?: boolean;
+  /** True when this decision card can only be approved on this computer (never escalated further). */
+  computerOnly?: boolean;
   /** Context supplied by the task, including evidence available only through the local inbox. */
   escalation?: import("../lawh/escalation").EscalationContext;
   /**

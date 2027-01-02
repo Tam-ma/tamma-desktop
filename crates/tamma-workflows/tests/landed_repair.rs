@@ -69,6 +69,10 @@ impl tamma_workflows::ports::CommandRunner for ReadyRunner {
             ..scripted
         }
     }
+
+    fn is_confined(&self) -> bool {
+        self.0.is_confined()
+    }
 }
 
 fn readiness_project() -> (Harness, std::path::PathBuf) {

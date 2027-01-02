@@ -57,6 +57,10 @@ impl CommandRunner for Fixture {
             report: None,
         }
     }
+
+    fn is_confined(&self) -> bool {
+        true
+    }
 }
 
 fn argv(a: &[&str]) -> Vec<String> {

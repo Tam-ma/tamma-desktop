@@ -2020,6 +2020,10 @@ impl tamma_workflows::ports::CommandRunner for SortRunner {
         }
         result
     }
+
+    fn is_confined(&self) -> bool {
+        self.0.is_confined()
+    }
 }
 
 fn sort_run() -> (Harness, std::path::PathBuf) {

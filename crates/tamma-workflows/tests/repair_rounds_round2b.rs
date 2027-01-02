@@ -76,6 +76,10 @@ impl CommandRunner for CancelDuringCheck {
         }
         self.inner.run(cwd, argv, timeout)
     }
+
+    fn is_confined(&self) -> bool {
+        self.inner.is_confined()
+    }
 }
 
 fn open_delivering(h: &Harness) -> Workflows {

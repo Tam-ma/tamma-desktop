@@ -175,17 +175,26 @@ fn a_preview_start_failure_leaves_no_registered_child_or_artifact() {
         (vec![], "preview_command is empty"),
         (vec![missing.clone()], "failed to start preview_command"),
     ] {
-        let failure = vv::start_preview_command(&h.base, &argv, None, &pids)
-            .err()
-            .unwrap();
+        let failure =
+            vv::start_preview_command(&h.base, &argv, None, &pids, vv::PreviewSandbox::Unconfined)
+                .err()
+                .unwrap()
+                .to_string();
         assert!(failure.contains(reason), "{failure}");
         assert!(pids.snapshot().is_empty());
     }
     let pids = tamma_core::agent_pids::AgentPidRegistry::new();
     pids.set_seal_hook(|| Err(std::io::Error::other("fixture store is read-only")));
-    let failure = vv::start_preview_command(&h.base, &[missing], None, &pids)
-        .err()
-        .unwrap();
+    let failure = vv::start_preview_command(
+        &h.base,
+        &[missing],
+        None,
+        &pids,
+        vv::PreviewSandbox::Unconfined,
+    )
+    .err()
+    .unwrap()
+    .to_string();
     assert!(failure.contains("fixture store is read-only"), "{failure}");
     assert!(pids.snapshot().is_empty());
 

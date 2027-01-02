@@ -2504,22 +2504,6 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-git/src/checkpoint.rs",
-      "function": "copy_index",
-      "kind": "fs_write",
-      "site": "let f = std::fs::OpenOptions::new().write(true).open(tmp)?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/checkpoint.rs",
-      "function": "copy_index",
-      "kind": "fs_write",
-      "site": "std::fs::write(tmp, bytes)?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-git/src/checkpoint.rs",
       "function": "snapshot_with_git",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(&tmp_index);"
@@ -2667,6 +2651,50 @@
       "function": "apply",
       "kind": "fs_write",
       "site": "std::fs::write(&tmp, text.as_bytes())?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-git/src/hygiene.rs",
+      "function": "copy_index_preserving_mtime",
+      "kind": "fs_write",
+      "site": "let mut dst_file = std::fs::OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-git/src/hygiene.rs",
+      "function": "drop",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&self.lock_path);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-git/src/hygiene.rs",
+      "function": "drop",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::set_permissions(&self.lock_path, p);"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-git/src/hygiene.rs",
+      "function": "sync_index_paths",
+      "kind": "fs_write",
+      "site": "let renamed = std::fs::rename(&lock_path, &real_index);"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-git/src/hygiene.rs",
+      "function": "sync_index_paths",
+      "kind": "fs_write",
+      "site": "match std::fs::OpenOptions::new()"
     },
     {
       "count": 1,
@@ -5341,6 +5369,22 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-sandbox/src/mounts.rs",
+      "function": "open_lock_file",
+      "kind": "fs_write",
+      "site": "let file = std::fs::OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-sandbox/src/mounts.rs",
+      "function": "remove_empty_mount_points",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_dir(&p);"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-sandbox/src/probe.rs",
       "function": "can_connect",
       "kind": "network",
@@ -6767,6 +6811,16 @@
       "site": "tx.execute("
     },
     {
+      "count": 1,
+      "events": [
+        "THREAD.CANCEL.SETTLED"
+      ],
+      "file": "crates/tamma-threads/src/tree.rs",
+      "function": "finish_deferred_worktree_removal",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
       "count": 4,
       "events": [
         "THREAD.ATTEMPT.SUPERSEDED"
@@ -6823,6 +6877,16 @@
       "events": [],
       "file": "crates/tamma-threads/src/tree.rs",
       "function": "record_outputs",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "THREAD.NOTICE"
+      ],
+      "file": "crates/tamma-threads/src/tree.rs",
+      "function": "record_project_settings_notice",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7887,6 +7951,14 @@
       "function": "backup_once",
       "kind": "durable_state",
       "site": "conn.execute(\"VACUUM INTO ?1\", [backup.to_string_lossy().as_ref()])?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
+      "function": "git_commit_push_paths_column",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
     },
     {
       "count": 1,
@@ -11798,7 +11870,7 @@
       "file": "crates/tammad/src/blocks_v1_executor.rs",
       "function": "run_short_program_trial",
       "kind": "fs_write",
-      "site": "if std::fs::create_dir(&trial_path).is_err() {"
+      "site": "if std::fs::create_dir_all(&trial_work).is_err() {"
     },
     {
       "count": 1,

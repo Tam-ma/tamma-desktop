@@ -102,6 +102,7 @@ fn every_advertised_tool_routes_its_arguments_and_rejects_invalid_inputs() {
                 "string" => json!(format!("fixture-{key}")),
                 "boolean" => json!(false),
                 "integer" => spec["maximum"].clone(),
+                "array" if spec["items"]["type"] == "string" => json!(["src/lib.rs"]),
                 "array" => json!([{"text":"Proceed","recommended":true}]),
                 "object" => json!({"text": "fixture"}),
                 other => panic!("unhandled schema type {other}"),

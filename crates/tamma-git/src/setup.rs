@@ -27,19 +27,68 @@ use crate::install_proxy::{
 use crate::registry::WorktreeRecord;
 use crate::Workspace;
 
-/// A running background dependency install and its per-install proxy (stopped when dropped).
+/// A running background dependency install paired with its per-install proxy and Linux bwrap
+/// mount-point lease. Terminating via [`Self::terminate_and_release`] guarantees the process tree
+/// is killed and reaped BEFORE stopping/dropping the proxy and releasing the mount lease.
 #[derive(Debug)]
 pub(crate) struct RunningDepsInstall {
     pub(crate) gen_id: u64,
     pub(crate) child: Child,
     pub(crate) proxy: Option<InstallProxy>,
+    _mount_lease: Option<tamma_sandbox::MountLease>,
 }
 
-/// Result of spawning one dependency install process plus its per-install proxy.
+impl RunningDepsInstall {
+    fn terminate_and_release(mut self) -> (Vec<BlockedInstallHost>, bool) {
+        kill_tree(&mut self.child);
+        let result = if let Some(proxy) = self.proxy.take() {
+            proxy.stop();
+            let blocked = proxy.blocked_hosts();
+            let upstream = proxy.suspected_upstream_proxy();
+            drop(proxy);
+            (blocked, upstream)
+        } else {
+            (Vec::new(), false)
+        };
+        // `_mount_lease` drops when `self` ends here, AFTER `kill_tree` has killed and reaped
+        // `child` and `proxy` has stopped.
+        result
+    }
+}
+
+/// Result of spawning one dependency install process plus its per-install proxy and mount lease.
 #[derive(Debug)]
 struct SpawnedDepsInstall {
     child: Child,
     proxy: Option<InstallProxy>,
+    mount_lease: Option<tamma_sandbox::MountLease>,
+}
+
+impl SpawnedDepsInstall {
+    fn into_running(self, gen_id: u64) -> RunningDepsInstall {
+        RunningDepsInstall {
+            gen_id,
+            child: self.child,
+            proxy: self.proxy,
+            _mount_lease: self.mount_lease,
+        }
+    }
+
+    fn terminate_and_release(mut self) -> (Vec<BlockedInstallHost>, bool) {
+        kill_tree(&mut self.child);
+        let result = if let Some(proxy) = self.proxy.take() {
+            proxy.stop();
+            let blocked = proxy.blocked_hosts();
+            let upstream = proxy.suspected_upstream_proxy();
+            drop(proxy);
+            (blocked, upstream)
+        } else {
+            (Vec::new(), false)
+        };
+        // `mount_lease` drops when `self` ends here, AFTER `kill_tree` has killed and reaped
+        // `child` and `proxy` has stopped.
+        result
+    }
 }
 
 /// A reserved, pre-checked dependency install retry produced by
@@ -741,10 +790,9 @@ impl Workspace {
                 // `running_deps_installs` registration under the `running_deps_installs` lock
                 // (lock order: `running_deps_installs` -> `manifest`), so a slower older
                 // registration can NEVER overwrite a newer `install_gen` and strand `"installing"`.
-                let Some(gen_id) = self.register_deps_install_with_proxy(
+                let Some(gen_id) = self.register_deps_install_with_spawned(
                     &rec.worktree_id,
-                    spawned_install.child,
-                    spawned_install.proxy,
+                    spawned_install,
                     &mut record,
                 )?
                 else {
@@ -783,9 +831,8 @@ impl Workspace {
                             None
                         }
                     };
-                    if let Some(mut entry) = removed {
-                        kill_tree(&mut entry.child);
-                        drop(entry.proxy);
+                    if let Some(entry) = removed {
+                        let _ = entry.terminate_and_release();
                     }
                     self.notify_deps_done();
                 }
@@ -808,7 +855,8 @@ impl Workspace {
     /// Atomically allocates the next monotonic `install_gen` (floored above any persisted
     /// `install_gen` on disk so daemon restarts always advance monotonically), persists `record`
     /// to the manifest, and inserts the running install into `running_deps_installs` while holding
-    /// `running_deps_installs`. Kills any superseded child and drops its proxy after releasing the lock.
+    /// `running_deps_installs`. Kills any superseded child, stops its proxy, and releases its
+    /// mount lease after releasing the lock.
     #[cfg(test)]
     fn register_deps_install(
         &self,
@@ -816,14 +864,21 @@ impl Workspace {
         child: Child,
         record: &mut DepsRecord,
     ) -> Result<Option<u64>> {
-        self.register_deps_install_with_proxy(worktree_id, child, None, record)
+        self.register_deps_install_with_spawned(
+            worktree_id,
+            SpawnedDepsInstall {
+                child,
+                proxy: None,
+                mount_lease: None,
+            },
+            record,
+        )
     }
 
-    fn register_deps_install_with_proxy(
+    fn register_deps_install_with_spawned(
         &self,
         worktree_id: &str,
-        mut child: Child,
-        proxy: Option<InstallProxy>,
+        spawned: SpawnedDepsInstall,
         record: &mut DepsRecord,
     ) -> Result<Option<u64>> {
         let mut running = self.running_deps_installs();
@@ -831,32 +886,22 @@ impl Workspace {
         record.pending_reason = Some("installing".into());
         match allocate_and_persist_deps_install_gen(self, worktree_id, counter_gen, record) {
             Ok(Some(gen_id)) => {
-                let prev = running.insert(
-                    worktree_id.to_owned(),
-                    RunningDepsInstall {
-                        gen_id,
-                        child,
-                        proxy,
-                    },
-                );
+                let prev = running.insert(worktree_id.to_owned(), spawned.into_running(gen_id));
                 drop(running);
-                if let Some(mut prev_entry) = prev {
-                    kill_tree(&mut prev_entry.child);
-                    drop(prev_entry.proxy);
+                if let Some(prev_entry) = prev {
+                    let _ = prev_entry.terminate_and_release();
                 }
                 Ok(Some(gen_id))
             }
             Ok(None) => {
                 drop(running);
-                kill_tree(&mut child);
-                drop(proxy);
+                let _ = spawned.terminate_and_release();
                 self.notify_deps_done();
                 Ok(None)
             }
             Err(err) => {
                 drop(running);
-                kill_tree(&mut child);
-                drop(proxy);
+                let _ = spawned.terminate_and_release();
                 self.notify_deps_done();
                 Err(err)
             }
@@ -903,12 +948,11 @@ impl Workspace {
             return Ok(DepsRecheck::Unchanged(prev));
         }
 
-        // Stop any in-flight install (and its proxy) for the stale inputs. Drop the mutex guard
-        // BEFORE killing the child or joining the proxy listener thread!
+        // Stop any in-flight install (child, proxy, then mount lease) for the stale inputs.
+        // Drop the mutex guard BEFORE terminating or notifying!
         let stale_install = self.running_deps_installs().remove(worktree_id);
-        if let Some(mut entry) = stale_install {
-            kill_tree(&mut entry.child);
-            drop(entry.proxy);
+        if let Some(entry) = stale_install {
+            let _ = entry.terminate_and_release();
             self.notify_deps_done();
         }
 
@@ -1196,41 +1240,32 @@ impl Workspace {
         };
 
         match self.spawn_deps_install(&rec, &project_root, &plan, allow_unconfined) {
-            Ok(SpawnedDepsInstall { mut child, proxy }) => {
+            Ok(mut spawned) => {
                 let deadline = Instant::now() + SETUP_TIMEOUT;
                 let mut was_cancelled = false;
                 let ok = loop {
                     if cancel() {
                         was_cancelled = true;
-                        kill_tree(&mut child);
+                        kill_tree(&mut spawned.child);
                         break false;
                     }
-                    match child.try_wait() {
+                    match spawned.child.try_wait() {
                         Ok(Some(status)) => break status.success(),
                         Ok(None) if Instant::now() >= deadline => {
-                            kill_tree(&mut child);
+                            kill_tree(&mut spawned.child);
                             break false;
                         }
                         Ok(None) => std::thread::sleep(Duration::from_millis(50)),
                         Err(_) => {
-                            kill_tree(&mut child);
+                            kill_tree(&mut spawned.child);
                             break false;
                         }
                     }
                 };
-                // Always kill the process group after exit so any background process spawned by an
-                // install script cannot survive after the install finishes, then immediately stop
-                // the per-install proxy so its one-time credential stops working.
-                kill_tree(&mut child);
-                let (blocked_hosts, upstream_proxy_detected) = if let Some(proxy) = proxy {
-                    proxy.stop();
-                    let blocked = proxy.blocked_hosts();
-                    let upstream = proxy.suspected_upstream_proxy();
-                    drop(proxy);
-                    (blocked, upstream)
-                } else {
-                    (Vec::new(), false)
-                };
+                // Always kill and reap the process group first, then immediately stop the
+                // per-install proxy so its one-time credential stops working, then release the
+                // Linux bwrap mount lease last (on normal exit, timeout, error, AND cancel).
+                let (blocked_hosts, upstream_proxy_detected) = spawned.terminate_and_release();
                 if was_cancelled {
                     return Err(crate::GitError::Conflict(
                         "dependency install was cancelled".into(),
@@ -1656,7 +1691,7 @@ impl Workspace {
                     format!("dependency install sandbox failed to start: {e}"),
                 )
             })?;
-            let (mut child, mut stdout, _receipt) = verified.into_parts();
+            let (mut child, mut stdout, _receipt, mount_lease) = verified.into_parts();
             // Drain both stderr and stdout pipes until EOF so the installer never blocks on a
             // full pipe buffer or hits EPIPE. Note: if a background descendant outlives the
             // install and keeps a pipe FD open, its drain thread stays alive until that child
@@ -1677,7 +1712,9 @@ impl Workspace {
                     });
                 if spawned.is_err() {
                     kill_tree(&mut child);
+                    proxy.stop();
                     drop(proxy);
+                    drop(mount_lease);
                     return Err(std::io::Error::other(
                         "could not start stderr drain thread for dependency install",
                     ));
@@ -1693,7 +1730,9 @@ impl Workspace {
                 });
             if stdout_spawned.is_err() {
                 kill_tree(&mut child);
+                proxy.stop();
                 drop(proxy);
+                drop(mount_lease);
                 return Err(std::io::Error::other(
                     "could not start stdout drain thread for dependency install",
                 ));
@@ -1701,6 +1740,7 @@ impl Workspace {
             return Ok(SpawnedDepsInstall {
                 child,
                 proxy: Some(proxy),
+                mount_lease: Some(mount_lease),
             });
         }
 
@@ -1724,7 +1764,11 @@ impl Workspace {
         }
         // The package manager may have just been installed or updated.
         let child = cmd.spawn_retrying()?;
-        Ok(SpawnedDepsInstall { child, proxy: None })
+        Ok(SpawnedDepsInstall {
+            child,
+            proxy: None,
+            mount_lease: None,
+        })
     }
 
     /// Records a status and notifies, only while the worktree still exists.
@@ -1750,9 +1794,8 @@ impl Workspace {
             kill_tree(&mut child);
         }
         let deps_entry = self.running_deps_installs().remove(worktree_id);
-        if let Some(mut entry) = deps_entry {
-            kill_tree(&mut entry.child);
-            drop(entry.proxy);
+        if let Some(entry) = deps_entry {
+            let _ = entry.terminate_and_release();
             self.notify_deps_done();
         }
     }
@@ -1902,7 +1945,11 @@ fn watch(ws: Weak<Workspace>, id: String, timeout: Duration) {
 
 enum WatchDepsStep {
     Aborted,
-    Done(Outcome, Option<RunningDepsInstall>, FinalizingDepsGuard),
+    Done(
+        Outcome,
+        Option<Box<RunningDepsInstall>>,
+        FinalizingDepsGuard,
+    ),
     Continue,
 }
 
@@ -1945,7 +1992,7 @@ fn watch_deps_install(
                                 ws: Arc::clone(&ws),
                                 id: id.clone(),
                             };
-                            WatchDepsStep::Done(outcome, running.remove(&id), guard)
+                            WatchDepsStep::Done(outcome, running.remove(&id).map(Box::new), guard)
                         }
                         None => WatchDepsStep::Continue,
                     }
@@ -1958,21 +2005,11 @@ fn watch_deps_install(
                 return;
             }
             WatchDepsStep::Done(outcome, entry, finalizing_guard) => {
-                // Always kill the process group after exit so background processes spawned by
-                // install scripts cannot outlive the install, then stop the per-install proxy.
-                let (blocked, upstream) = if let Some(mut entry) = entry {
-                    kill_tree(&mut entry.child);
-                    if let Some(proxy) = entry.proxy {
-                        proxy.stop();
-                        let b = proxy.blocked_hosts();
-                        let u = proxy.suspected_upstream_proxy();
-                        drop(proxy);
-                        (b, u)
-                    } else {
-                        (Vec::new(), false)
-                    }
-                } else {
-                    (Vec::new(), false)
+                // Always kill and reap the process group first, then stop the per-install proxy,
+                // then release any Linux bwrap mount lease once bwrap has been reaped.
+                let (blocked, upstream) = match entry {
+                    Some(entry) => entry.terminate_and_release(),
+                    None => (Vec::new(), false),
                 };
                 break (ws, outcome, blocked, upstream, finalizing_guard);
             }

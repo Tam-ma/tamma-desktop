@@ -16,6 +16,7 @@ tamma-decide.workspace = true
 tamma-core.workspace = true
 tamma-git.workspace = true
 tamma-providers.workspace = true
+tamma-sandbox.workspace = true
 tamma-store.workspace = true
 hex.workspace = true
 regex.workspace = true
@@ -71,3 +72,8 @@ jsonschema = { version = "0.30", default-features = false }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "preview_sandbox_macos"
+path = "tests/preview_sandbox_macos.rs"
+harness = false

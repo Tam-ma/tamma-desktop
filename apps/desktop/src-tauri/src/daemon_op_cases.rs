@@ -319,7 +319,8 @@ cases! {
     DocumentList "document_list" => "document.list", r#"{"document_type":"plan"}"#;
     DocumentLineage "document_lineage" => "document.lineage", r#"{"document_id":"doc-1"}"#;
     TaskInbox "task_inbox" => "task.inbox", r#"{"state":"pending","limit":5}"#;
-    TaskRespond "task_respond" => "task.respond", r#"{"task_id":"task-123","expected_revision":1,"response":"accept","command_id":"task-response"}"#;
+    TaskRespond "task_respond" => "task.respond", r#"{"task_id":"task-123","expected_revision":1,"response":"accept","command_id":"task-response"}"#
+        => r#"{"task_id":"task-123","expected_revision":1,"response":"accept","command_id":"task-response","wait":false}"#;
     ConnectorAccountList "connector_account_list" => "connector.account.list", "{}";
     ConnectorAccountBind "connector_account_bind" => "connector.account.bind", r#"{"account_id":"gh-test","kind":"github","secret":"fixture","label":"Work","host":"github.example","scopes":["repo"]}"#
         => r#"{"account_id":"gh-test","kind":"github","label":"Work","host":"github.example","scopes":["repo"],"credential":{"kind":"pat","secret":"fixture"}}"#;

@@ -203,6 +203,70 @@ pub fn own_filters(git: &Git, checkout: &Path) -> Result<bool> {
         .any(|k| k.starts_with("filter.")))
 }
 
+/// Refuses staging any path in `paths` whose `.gitattributes` `filter=<driver>` names a filter
+/// driver defined in the repository's own config (`local` or `worktree`, e.g., `git-crypt` or a
+/// repo-planted clean/process filter), while allowing filter drivers configured solely in the
+/// person's own `global` / `system` config (such as Git LFS or a global clean filter).
+pub fn refuse_repo_only_filters(git: &Git, checkout: &Path, paths: &[String]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut stdin = Vec::new();
+    for p in paths {
+        stdin.extend_from_slice(p.as_bytes());
+        stdin.push(0);
+    }
+    let out = git
+        .cmd(checkout)
+        .args(["check-attr", "-z", "--stdin", "filter"])
+        .stdin(stdin)
+        .run()?;
+    let mut drivers = Vec::new();
+    let mut parts = split_nul(&out.stdout);
+    while let Some(path) = parts.next() {
+        if path.is_empty() {
+            continue;
+        }
+        let (Some(attr), Some(val)) = (parts.next(), parts.next()) else {
+            break;
+        };
+        if attr != b"filter" {
+            continue;
+        }
+        let val = std::str::from_utf8(val)
+            .map_err(|_| GitError::Conflict("non-UTF-8 filter attribute".into()))?
+            .trim();
+        if !val.is_empty() && !matches!(val, "unspecified" | "unset" | "set") {
+            drivers.push(val.to_owned());
+        }
+    }
+    if drivers.is_empty() {
+        return Ok(());
+    }
+    drivers.sort();
+    drivers.dedup();
+
+    let repo_settings = own_settings(git, checkout)?;
+    let mut blocked = Vec::new();
+    for driver in drivers {
+        let prefix = format!("filter.{driver}.");
+        if repo_settings.keys().any(|k| {
+            k.strip_prefix(&prefix).is_some_and(|var| {
+                matches!(
+                    var.to_ascii_lowercase().as_str(),
+                    "clean" | "smudge" | "process" | "required"
+                )
+            })
+        }) {
+            blocked.push(format!("filter.{driver}"));
+        }
+    }
+    if !blocked.is_empty() {
+        return Err(GitError::RepositoryPrograms(blocked));
+    }
+    Ok(())
+}
+
 /// Whether the repository's or the worktree's own settings name a program `git status` starts
 /// (filter drivers, fsmonitor, or a partial-clone promisor that could lazy-fetch).
 pub(crate) fn own_status_programs(git: &Git, checkout: &Path) -> Result<bool> {

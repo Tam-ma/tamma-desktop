@@ -821,6 +821,8 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             &store,
         );
     }
+    #[cfg(target_os = "linux")]
+    spawn_linux_mount_point_cleanup(config.state_root.path().to_path_buf());
     let consent = match (&server_state.decisions, &server_state.threads) {
         (Some(service), Some(catalog)) => {
             service.attach_catalog(catalog);
@@ -1221,6 +1223,17 @@ async fn close_act_sink(act_sink: Option<tamma_core::act_own::SinkGuard>) {
             "act events still queued when the store closed were lost"
         );
     }
+}
+
+/// Sweeps any empty Linux bwrap mount-point folders (`.git`, `.claude`, `.mcp.json`, `.tamma`)
+/// left behind after a crash, ONLY in folders that already have a verified lock file under
+/// `<state_root>/sandbox-mounts/`. Runs off the startup path so it never delays daemon readiness,
+/// the approval journal writer, or shutdown.
+#[cfg(target_os = "linux")]
+fn spawn_linux_mount_point_cleanup(state_root: PathBuf) {
+    tokio::task::spawn_blocking(move || {
+        tamma_sandbox::cleanup_recorded_mount_points(&state_root);
+    });
 }
 
 /// Runs `tamma-sandbox`'s startup self-test on this host (`Sandbox::start`). Fails closed
