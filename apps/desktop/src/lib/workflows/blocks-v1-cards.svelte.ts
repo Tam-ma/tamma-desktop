@@ -6,7 +6,7 @@
  * immediately after a window reload or daemon restart.
  */
 import { daemon } from "../stores/daemon.svelte";
-import type { BlocksV1CardItem } from "../ipc/types";
+import type { BlocksV1CardItem, BlocksV1EndReportItem } from "../ipc/types";
 import {
   mapBlocksV1ListToCardItems,
   type DaemonBlocksV1ListRun,
@@ -62,7 +62,12 @@ class BlocksV1CardsStore {
     this.runs = next;
   }
 
-  inProject(projectId: string | null | undefined): BlocksV1CardItem[] {
+  async markReportSeen(runId: string): Promise<void> {
+    await daemon.call({ op: "blocks_v1_report_seen", run_id: runId });
+    await this.refresh();
+  }
+
+  inProject(projectId: string | null | undefined): (BlocksV1CardItem | BlocksV1EndReportItem)[] {
     return mapBlocksV1ListToCardItems(this.runs, projectId);
   }
 }

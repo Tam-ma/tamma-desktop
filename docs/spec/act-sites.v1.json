@@ -7514,6 +7514,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_computer_id",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "blocks_v1_consume_card_action",
       "kind": "durable_state",
       "site": "conn.execute("
@@ -7549,6 +7557,22 @@
       "function": "blocks_v1_on_end_accepted",
       "kind": "durable_state",
       "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_record_file_baseline_for_test",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "blocks_v1_report_seen",
+      "kind": "durable_state",
+      "site": "conn.execute("
     },
     {
       "count": 1,
@@ -7723,6 +7747,14 @@
       "events": [],
       "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
       "function": "save_run_expectation_in_tx",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/blocks_v1/service_ipc.rs",
+      "function": "upsert_unseen_end_report_in_tx",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -11872,7 +11904,7 @@
       "count": 1,
       "events": [],
       "file": "crates/tammad/src/blocks_v1_executor.rs",
-      "function": "run_short_program_trial",
+      "function": "run_short_program_trial_in_base_dir",
       "kind": "fs_write",
       "site": "if std::fs::create_dir_all(&trial_work).is_err() {"
     },

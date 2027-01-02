@@ -4,13 +4,18 @@
   interface Props {
     report: BlocksV1EndReportModel;
     onOpenCheckText?: (link: WhoCheckedLink) => void;
+    onDismiss?: () => void;
   }
 
-  let { report, onOpenCheckText }: Props = $props();
+  let { report, onOpenCheckText, onDismiss }: Props = $props();
+
+  let outcomeLabel = $derived(
+    report.outcome === 'broken_off' ? 'stopped early' : report.outcome.replaceAll('_', ' '),
+  );
 </script>
 
 <section class="blocks-v1-end-report" data-testid="blocks-v1-end-report">
-  <h3 data-testid="blocks-v1-end-outcome">Run {report.outcome}</h3>
+  <h3 data-testid="blocks-v1-end-outcome">Run {outcomeLabel}</h3>
 
   {#if report.partialSteps.length > 0}
     <div data-testid="blocks-v1-report-partials">
@@ -63,6 +68,17 @@
           </li>
         {/each}
       </ul>
+    </div>
+  {/if}
+  {#if onDismiss}
+    <div class="blocks-v1-end-report-actions">
+      <button
+        type="button"
+        onclick={onDismiss}
+        data-testid="blocks-v1-end-report-dismiss"
+      >
+        Done
+      </button>
     </div>
   {/if}
 </section>
