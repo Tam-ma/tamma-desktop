@@ -380,7 +380,9 @@ pub fn check_resolved_ip(
 }
 
 /// Decodes IPv4 addresses embedded inside IPv6 transition mechanisms:
-/// - NAT64 well-known prefix (`64:ff9b::/96`) and local-use (`64:ff9b:1::/48`)
+/// - NAT64 well-known prefix (`64:ff9b::/96`) and `/96` form of local-use (`64:ff9b:1::w.x.y.z`;
+///   any other `64:ff9b:1::/48` address falls through to [`is_private_or_internal_ip`])
+/// - SIIT IPv4-translated (`::ffff:0:a.b.c.d`)
 /// - 6to4 (`2002::/16`)
 /// - IPv4-compatible (`::a.b.c.d`, excluding `::` and `::1`)
 /// - Teredo (`2001:0000::/32`, XORing the last 32 bits with `0xffff_ffff`)
@@ -391,10 +393,24 @@ fn extract_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
         let b = lo.to_be_bytes();
         Ipv4Addr::new(a[0], a[1], b[0], b[1])
     };
-    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    // NAT64 well-known (64:ff9b::/96) and unambiguous /96 local-use (64:ff9b:1::w.x.y.z).
+    // Non-/96 64:ff9b:1::/48 forms are NOT decoded from the tail alone and are treated as private.
     if seg[0] == 0x0064
         && seg[1] == 0xff9b
-        && ((seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0) || seg[2] == 0x0001)
+        && (seg[2] == 0 || seg[2] == 0x0001)
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0
+    {
+        return Some(v4_from(seg[6], seg[7]));
+    }
+    // RFC 2765 SIIT IPv4-translated (::ffff:0:a.b.c.d)
+    if seg[0] == 0
+        && seg[1] == 0
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0xffff
+        && seg[5] == 0
     {
         return Some(v4_from(seg[6], seg[7]));
     }
@@ -459,8 +475,10 @@ fn is_private_or_internal_ip(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v6) => {
             let seg = v6.segments();
-            // fc00::/7 unique local addresses (ULA)
+            // fc00::/7 unique local addresses (ULA), plus any non-/96 RFC 8215 local-use NAT64
+            // (64:ff9b:1::/48) that did not safely decode above.
             (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
         }
     }
 }

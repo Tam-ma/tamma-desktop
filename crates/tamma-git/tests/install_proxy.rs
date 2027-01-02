@@ -546,10 +546,43 @@ fn ipv6_embedded_ipv4_and_192_0_0_0_24_are_classified_accurately() {
         ),
         Err(BlockedReason::PrivateAddress)
     );
-    // NAT64 local-use prefix (64:ff9b:1::/48) carrying 169.254.169.254 -> UnallowableAddress.
+    // NAT64 local-use prefix (64:ff9b:1::/48) in unambiguous /96 form carrying 169.254.169.254 -> UnallowableAddress.
     assert_eq!(
         check_resolved_ip(
             IpAddr::V6("64:ff9b:1::a9fe:a9fe".parse().unwrap()),
+            443,
+            &default_entry,
+            &[],
+            None
+        ),
+        Err(BlockedReason::UnallowableAddress)
+    );
+    // Non-/96 64:ff9b:1::/48 with a public tail must still be treated as PrivateAddress (never
+    // decoded from the last 32 bits alone).
+    assert_eq!(
+        check_resolved_ip(
+            IpAddr::V6("64:ff9b:1:a00:1::8efa:480e".parse().unwrap()),
+            443,
+            &default_entry,
+            &[],
+            None
+        ),
+        Err(BlockedReason::PrivateAddress)
+    );
+    // SIIT IPv4-translated (::ffff:0:10.0.0.1 and ::ffff:0:169.254.169.254) decoded properly.
+    assert_eq!(
+        check_resolved_ip(
+            IpAddr::V6("::ffff:0:10.0.0.1".parse().unwrap()),
+            443,
+            &default_entry,
+            &[],
+            None
+        ),
+        Err(BlockedReason::PrivateAddress)
+    );
+    assert_eq!(
+        check_resolved_ip(
+            IpAddr::V6("::ffff:0:169.254.169.254".parse().unwrap()),
             443,
             &default_entry,
             &[],
