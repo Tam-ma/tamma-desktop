@@ -5278,7 +5278,8 @@ fn visual_verify_records_tamma_executor_with_no_model_role_across_events_and_pro
 }
 
 #[test]
-fn fake_broker_auto_detected_preview_script_runs_at_default_dial_75_and_gates_at_dial_40() {
+fn fake_broker_auto_detected_preview_script_without_sandbox_asks_computer_only_and_falls_back_to_static(
+) {
     // TAM-122: On a no-sandbox test harness (`ports.hub == None`), an auto-detected preview
     // script added by the agent (modified worktree) must NOT run silently at default dial 75:
     // it asks on this computer only (`computer_only == true`), and declining falls back to

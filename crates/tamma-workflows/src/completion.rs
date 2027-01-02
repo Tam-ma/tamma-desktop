@@ -9933,12 +9933,18 @@ impl Workflows {
         for (key, argv) in commands {
             self.ensure_deps_ready_for_path(folder)
                 .map_err(|e| e.to_string())?;
-            if !self.authorize_unconfined_check(wf_opt.as_ref(), &argv, || false) {
-                return Err(format!(
-                    "The project's {key} was not approved on this computer."
-                ));
-            }
             let cancelled = self.workflow_cancel_poll(workflow_id);
+            match self.authorize_unconfined_check(wf_opt.as_ref(), &argv, &cancelled) {
+                crate::engine::CheckAuth::Allowed => {}
+                crate::engine::CheckAuth::NotAsked => {
+                    return Err(format!("The project's {key} was cancelled."));
+                }
+                crate::engine::CheckAuth::Declined => {
+                    return Err(format!(
+                        "The project's {key} was not approved on this computer."
+                    ));
+                }
+            }
             let outcome = self.cfg.ports.runner.run_cancellable_with(
                 folder,
                 &argv,
@@ -10024,14 +10030,26 @@ impl Workflows {
                     report: None,
                 };
             }
-            if !self.authorize_unconfined_check(Some(wf), test, &cancelled) {
-                return crate::ports::CommandOutcome {
-                    exit_code: None,
-                    timed_out: false,
-                    output_tail: "Check was not approved on this computer.".into(),
-                    full_output: None,
-                    report: None,
-                };
+            match self.authorize_unconfined_check(Some(wf), test, &cancelled) {
+                crate::engine::CheckAuth::Allowed => {}
+                crate::engine::CheckAuth::NotAsked => {
+                    return crate::ports::CommandOutcome {
+                        exit_code: None,
+                        timed_out: true,
+                        output_tail: "Check was cancelled.".into(),
+                        full_output: None,
+                        report: None,
+                    };
+                }
+                crate::engine::CheckAuth::Declined => {
+                    return crate::ports::CommandOutcome {
+                        exit_code: None,
+                        timed_out: false,
+                        output_tail: "Check was not approved on this computer.".into(),
+                        full_output: None,
+                        report: None,
+                    };
+                }
             }
             self.cfg
                 .ports
@@ -10213,8 +10231,14 @@ impl Workflows {
         for (i, argv) in cmds.iter().enumerate() {
             self.ensure_deps_ready_for_path(dir)
                 .map_err(|e| e.to_string())?;
-            if !self.authorize_unconfined_check(Some(wf), argv, || false) {
-                return Err("Project check was not approved on this computer.".into());
+            match self.authorize_unconfined_check(Some(wf), argv, || false) {
+                crate::engine::CheckAuth::Allowed => {}
+                crate::engine::CheckAuth::NotAsked => {
+                    return Err("Project check was cancelled.".into());
+                }
+                crate::engine::CheckAuth::Declined => {
+                    return Err("Project check was not approved on this computer.".into());
+                }
             }
             let kind = if i == 0 { "test" } else { "lint" };
             let r = self
@@ -10254,8 +10278,14 @@ impl Workflows {
             clean()?;
             self.ensure_deps_ready_for_path(dir)
                 .map_err(|e| e.to_string())?;
-            if !self.authorize_unconfined_check(Some(wf), &run.argv, || false) {
-                return Err("Project check was not approved on this computer.".into());
+            match self.authorize_unconfined_check(Some(wf), &run.argv, || false) {
+                crate::engine::CheckAuth::Allowed => {}
+                crate::engine::CheckAuth::NotAsked => {
+                    return Err("Project check was cancelled.".into());
+                }
+                crate::engine::CheckAuth::Declined => {
+                    return Err("Project check was not approved on this computer.".into());
+                }
             }
             let r = self
                 .cfg

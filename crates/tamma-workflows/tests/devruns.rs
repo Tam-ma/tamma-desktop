@@ -7439,6 +7439,10 @@ impl CommandRunner for FixingLint {
         }
         self.inner.run(cwd, argv, timeout)
     }
+
+    fn is_confined(&self) -> bool {
+        self.inner.is_confined()
+    }
 }
 
 /// Tamma's own lint run after verify reformatted the red test: that is not the agent's edit, so

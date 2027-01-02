@@ -106,10 +106,19 @@ fn no_sandbox_modified_worktree_preview_asks_computer_only() {
         assert_eq!(err.stable_code(), Some(expected_code));
     }
 
-    // Declining on the computer stops without ever executing the preview command.
+    // Declining on the computer skips screen checks on every OS without rejecting the run or
+    // ever executing the preview command.
     let declined = respond(&wf, &task, "reject", json!({}));
-    assert_eq!(declined["workflow"]["status"], "rejected", "{declined}");
+    assert_ne!(
+        declined["workflow"]["status"], "rejected",
+        "declining an unconfined preview must skip screen checks, not reject the run: {declined}"
+    );
     assert!(!marker.exists(), "declined preview must never execute");
+    let after = status(&wf, &id);
+    assert_eq!(
+        after["visual_verify"]["skipped"], true,
+        "declining no-sandbox preview must record skipped visual_verify: {after}"
+    );
 }
 
 /// TAM-122: Auto-detected `package.json` preview scripts must obey the exact same no-sandbox
@@ -179,77 +188,23 @@ fn no_sandbox_auto_detected_preview_asks_computer_only() {
     assert_eq!(task["subject"]["auto_detected"], true);
 }
 
-/// TAM-122: On a host with NO sandbox, if the preview checkout is verified clean at the run's
-/// base commit (zero modifications, zero untracked, zero ignored files), explicit `preview_command`
-/// stays under `preview.run` (level 35, unasked at dial 75) without an extra computer-only card.
-/// As soon as a file is modified or an ignored file exists, it flips to computer-only.
+/// TAM-122 (Blocking #3): On a host with NO sandbox, there is NO "clean at base" exception for
+/// previews: even when the checkout is identical to the base commit, explicit `preview_command`
+/// always asks on this computer only (never auto-runs at dial 100), and when `person == false`
+/// (nobody present) it skips cleanly without running the preview command.
 #[test]
-fn no_sandbox_clean_at_base_preview_runs_under_normal_policy() {
+fn no_sandbox_preview_always_asks_and_skips_when_person_absent() {
     let (h, repo) = Harness::new().with_git();
-    std::fs::write(repo.join(".gitignore"), "ignored.js\n").unwrap();
-    common::git(&repo, &["add", ".gitignore"]);
-    common::git(
-        &repo,
-        &[
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "add gitignore",
-        ],
-    );
-    let base_oid = common::git(&repo, &["rev-parse", "HEAD"]);
-
     let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
     fake.set_console(vec![]);
     let rt = fake_native_runtime(&h.base.join("native-clean"), fake);
     let h = h.with_native(rt);
     h.runner.outcomes(&[false, true]);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 75, "surface": "settings"}), "local:test")
+    wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
         .unwrap();
 
-    // Case 1: Clean worktree at base_oid (no edits, no ignored files).
-    let wt_clean = h
-        .workspace
-        .as_ref()
-        .unwrap()
-        .create(&tamma_git::CreateRequest {
-            repo_path: repo.clone(),
-            workflow_id: "wf-clean-check".to_owned(),
-            base_ref: "main".to_owned(),
-            mode: tamma_git::CheckoutMode::default(),
-            start_from_origin: false,
-        })
-        .unwrap();
-    assert_eq!(wt_clean.resolved_base_oid, base_oid);
-    let is_clean =
-        tamma_providers::project_checks::capture_clean_ignored_baseline_by_content_until(
-            &wt_clean.worktree_path,
-            &base_oid,
-            None,
-        )
-        .is_some_and(|ignored| ignored.is_empty());
-    assert!(is_clean, "fresh checkout at base_oid must verify clean");
-
-    // Case 2: Adding a gitignored file makes clean-at-base fail closed (`false`).
-    std::fs::write(wt_clean.worktree_path.join("ignored.js"), "// hidden\n").unwrap();
-    let is_clean_with_ignored =
-        tamma_providers::project_checks::capture_clean_ignored_baseline_by_content_until(
-            &wt_clean.worktree_path,
-            &base_oid,
-            None,
-        )
-        .is_some_and(|ignored| ignored.is_empty());
-    assert!(
-        !is_clean_with_ignored,
-        "gitignored file must cause clean-at-base check to fail closed"
-    );
-    std::fs::remove_file(wt_clean.worktree_path.join("ignored.js")).unwrap();
-
-    // Case 3: End-to-end workflow where `implement` made edits (new commit != base_oid):
-    // must ask computer-only even at dial 75/100 (tested in `no_sandbox_modified_worktree_preview_asks_computer_only`).
-    // Here verify that a workflow paused with an empty worktree still asks when `implement.head != base_oid`.
+    // 1. With a person present, no-sandbox preview always asks computer-only at dial 100.
     let marker = h.base.join("clean-base-preview-ran.txt");
     let cmd = vec![
         "/bin/sh".to_owned(),
@@ -260,7 +215,7 @@ fn no_sandbox_clean_at_base_preview_runs_under_normal_policy() {
         .workflow_start(
             json!({
                 "definition_id": "adl.issue-to-pr",
-                "issue_id": "PREV-CLEAN-BASE",
+                "issue_id": "PREV-NO-CLEAN-EX",
                 "project_id": "proj",
                 "repo_path": repo.to_string_lossy(),
                 "test_command": ["cargo", "test"],
@@ -272,9 +227,50 @@ fn no_sandbox_clean_at_base_preview_runs_under_normal_policy() {
         .unwrap();
     let id = started["workflow_id"].as_str().unwrap().to_owned();
     let st = status(&wf, &id);
-    // `implement` sealed a new commit (`head != base_oid`), so clean-at-base fails closed and asks computer-only.
     assert_eq!(st["status"], "waiting", "{st}");
     let task = pending_task(&wf, &id);
     assert_eq!(task["subject"]["computer_only"], true, "{task}");
     assert!(!marker.exists());
+
+    // 2. With `person == false` (nobody at the computer), no-sandbox preview skips cleanly and
+    //    never runs the command.
+    let marker_unattended = h.base.join("unattended-preview-ran.txt");
+    let cmd_unattended = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        format!("touch '{}'; exit 1", marker_unattended.display()),
+    ];
+    h.runner.outcomes(&[false, true]);
+    let started_unattended = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "PREV-UNATTENDED",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "person": false,
+                "test_command": ["cargo", "test"],
+                "preview_command": cmd_unattended,
+                "visual_verify": {"mode": "enabled", "preview_start_timeout_secs": 3},
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id_unattended = started_unattended["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let st_unattended = status(&wf, &id_unattended);
+    assert!(
+        !marker_unattended.exists(),
+        "unattended no-sandbox preview must NEVER execute"
+    );
+    assert_eq!(
+        st_unattended["visual_verify"]["skipped"], true,
+        "unattended no-sandbox preview must skip screen checks: {st_unattended}"
+    );
+    assert_eq!(
+        st_unattended["visual_verify"]["skip_reason"], "preview_sandbox_unavailable",
+        "{st_unattended}"
+    );
 }

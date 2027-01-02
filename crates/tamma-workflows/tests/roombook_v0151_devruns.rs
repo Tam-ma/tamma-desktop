@@ -102,6 +102,10 @@ impl CommandRunner for QueueRunner {
             report: None,
         }
     }
+
+    fn is_confined(&self) -> bool {
+        true
+    }
 }
 
 /// The run before red: the old tests pass.

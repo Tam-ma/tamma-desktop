@@ -621,9 +621,15 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
                 }
                 #[cfg(target_os = "macos")]
                 assert!(
-                    task["subject"]["computer_only"] != true,
-                    "macOS with working sandbox must not ask computer_only: {task}"
+                    daemon.sandbox_verified(),
+                    "macOS test fixture expected a verified OS sandbox"
                 );
+                if daemon.sandbox_verified() {
+                    assert!(
+                        task["subject"]["computer_only"] != true,
+                        "verified sandbox must not ask computer_only: {task}"
+                    );
+                }
                 approved_merge |= task["action_key"] == "effect:git.merge.base";
                 accept(
                     &mut c,

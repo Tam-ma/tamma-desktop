@@ -117,14 +117,20 @@ mod macos {
         std::fs::create_dir_all(&outside).unwrap();
         let outside_file = outside.join("escaped.txt");
         let inside_file = run_root.join("inside-ok.txt");
+        let child_pid_file = run_root.join("child.pid");
         let ssh_file = home.join(".ssh/id_preview_secret");
         let npmrc_file = home.join(".npmrc");
 
         // Server probes every sandbox boundary (denied secret read, outside write, non-loopback
-        // network connect, cleaned env) while serving its local page on injected `$PORT`.
+        // network connect, cleaned env) AND spawns a child process so we verify process-group
+        // cleanup kills descendants on drop while serving its local page on injected `$PORT`.
         let script = format!(
             r#"
-import errno, http.server, json, os, socket, socketserver
+import errno, http.server, json, os, socket, socketserver, subprocess
+
+child = subprocess.Popen(["/bin/sleep", "30"])
+with open({child_pid_file:?}, "w") as f:
+    f.write(str(child.pid))
 
 def probe_read(path):
     try:
@@ -181,6 +187,7 @@ with socketserver.TCPServer(("127.0.0.1", port), Handler) as httpd:
     httpd.serve_forever()
 "#,
             inside = inside_file.to_string_lossy(),
+            child_pid_file = child_pid_file.to_string_lossy(),
             ssh = ssh_file.to_string_lossy(),
             npmrc = npmrc_file.to_string_lossy(),
             outside = outside_file.to_string_lossy(),
@@ -253,12 +260,251 @@ with socketserver.TCPServer(("127.0.0.1", port), Handler) as httpd:
             "preview must still be able to write inside run folder"
         );
 
+        let child_pid: i32 = std::fs::read_to_string(&child_pid_file)
+            .expect("preview server must record spawned child PID")
+            .trim()
+            .parse()
+            .expect("valid child PID");
+        assert!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(child_pid), None).is_ok(),
+            "child process {child_pid} should be alive before drop"
+        );
+
         drop(guard);
         assert!(
             !pids.contains(preview_pid),
             "preview PID must be unregistered on drop"
         );
-        println!("preview_sandbox_macos: confined preview server + loopback page load: ok");
+        // Verify the preview's spawned child process was actually terminated by process-group kill.
+        let mut child_dead = false;
+        for _ in 0..40 {
+            if nix::sys::signal::kill(nix::unistd::Pid::from_raw(child_pid), None)
+                == Err(nix::errno::Errno::ESRCH)
+            {
+                child_dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            child_dead,
+            "preview child process {child_pid} must be terminated when AppUnderTest drops"
+        );
+        println!(
+            "preview_sandbox_macos: confined preview server + loopback page load + child kill: ok"
+        );
+    }
+
+    /// Live macOS Seatbelt file-watching test (Node `fs.watch(..., { recursive: true })` via
+    /// `com.apple.FSEvents`) + early-exit sandbox error message verification.
+    fn test_confined_preview_file_watching_and_early_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = fake_home(&root);
+        let (sandbox, _probe) = start_real_sandbox(&root, &home);
+        let run_root = root.join("run-watch");
+        std::fs::create_dir_all(&run_root).unwrap();
+        let watched = run_root.join("app.txt");
+        std::fs::write(&watched, "v1").unwrap();
+
+        let pids = AgentPidRegistry::new();
+        // 1. Early exit inside sandbox must state it ran in the OS sandbox.
+        let early_err = start_preview_command_with_timeout(
+            &run_root,
+            &["/bin/sh".to_owned(), "-c".to_owned(), "exit 1".to_owned()],
+            None,
+            Duration::from_secs(5),
+            &pids,
+            PreviewSandbox::Confined(&sandbox),
+        )
+        .expect_err("exiting preview command must fail");
+        match early_err {
+            PreviewStartError::CommandFailed(msg) => {
+                assert!(
+                    msg.contains("inside the OS sandbox") && msg.contains("sandbox limits"),
+                    "early-exit error inside sandbox must mention sandbox: {msg}"
+                );
+            }
+            other => panic!("expected CommandFailed, got {other:?}"),
+        }
+
+        // 2. Live Node `fs.watch(dir, { recursive: true })` dev server inside Seatbelt.
+        let node_script = r#"
+const fs = require("fs");
+const http = require("http");
+const path = require("path");
+const dir = process.cwd();
+let latest = fs.readFileSync(path.join(dir, "app.txt"), "utf8");
+let watchEvents = 0;
+const w = fs.watch(dir, { recursive: true }, (_ev, name) => {
+  if (name && name.includes("app.txt")) {
+    watchEvents += 1;
+    try { latest = fs.readFileSync(path.join(dir, "app.txt"), "utf8"); } catch {}
+  }
+});
+const srv = http.createServer((_req, res) => {
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ latest, watchEvents }));
+});
+srv.listen(Number(process.env.PORT), "127.0.0.1");
+process.on("SIGTERM", () => { w.close(); srv.close(); process.exit(0); });
+"#;
+        let argv = vec!["node".to_owned(), "-e".to_owned(), node_script.to_owned()];
+        let (url, guard) = start_preview_command_with_timeout(
+            &run_root,
+            &argv,
+            None,
+            Duration::from_secs(15),
+            &pids,
+            PreviewSandbox::Confined(&sandbox),
+        )
+        .expect("Node fs.watch dev server must start inside macOS Seatbelt");
+
+        let before: Value = serde_json::from_str(&http_get_body(&url)).unwrap();
+        assert_eq!(before["latest"], "v1");
+
+        // Edit the watched file from outside; Seatbelt's `com.apple.FSEvents` delivers the change.
+        std::fs::write(&watched, "v2-updated").unwrap();
+        let mut noticed = false;
+        for _ in 0..40 {
+            let after: Value = serde_json::from_str(&http_get_body(&url)).unwrap();
+            if after["latest"] == "v2-updated" && after["watchEvents"].as_u64().unwrap_or(0) > 0 {
+                noticed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(guard);
+        assert!(
+            noticed,
+            "confined macOS preview dev server must notice recursive fs.watch file change"
+        );
+        println!("preview_sandbox_macos: live fs.watch + sandbox early-exit message: ok");
+    }
+
+    /// End-to-end through `Workflows`: on macOS with a working sandbox, explicit `preview_command`
+    /// starts confined at default dial 75 with ZERO `computer_only` cards.
+    fn test_working_sandbox_preview_never_asks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = fake_home(&root);
+        let (sandbox, _probe) = start_real_sandbox(&root, &home);
+
+        let repo = root.join("repo-working");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "Tamma Test"],
+            &["config", "user.email", "tamma@example.invalid"],
+        ] {
+            git.cmd(&repo).args(args.iter().copied()).run().unwrap();
+        }
+        std::fs::write(repo.join("index.html"), "<html><body>base</body></html>").unwrap();
+        git.cmd(&repo).args(["add", "-A"]).run().unwrap();
+        git.cmd(&repo)
+            .args(["-c", "commit.gpgsign=false", "commit", "-qm", "init"])
+            .run()
+            .unwrap();
+
+        let providers_root = root.join("providers-working");
+        let mut pcfg = HubConfig::new(providers_root);
+        pcfg.ambient = AmbientEnv::Fixed(Vec::new());
+        pcfg.env_secrets = Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
+        pcfg.sign_in_keychain = Arc::new(tamma_providers::sign_ins::NoKeychainItems);
+        let hub = Arc::new(
+            ProviderHub::open(
+                pcfg,
+                tamma_providers::events::null_sink(),
+                AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        hub.set_sandbox(Some(sandbox));
+
+        let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+        fake.set_console(vec![]);
+        let mut ncfg = RuntimeConfig::new(root.join("native-working"));
+        let mut backends = Backends::platform_default();
+        backends.browser = vec![Arc::new(fake)];
+        ncfg.backends = backends;
+        ncfg.clock = Arc::new(ManualClock::new(0));
+        let native = Arc::new(NativeRuntime::open(ncfg, memory_sink().0).unwrap());
+
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
+                root.join("wf-working/worktrees"),
+            ))
+            .unwrap(),
+        );
+        let agent_pids = AgentPidRegistry::new();
+        let mut wcfg = tamma_workflows::WorkflowsConfig::new(
+            root.join("wf-working/workflows"),
+            agent_pids.clone(),
+        );
+        wcfg.state_root = Some(root.join("wf-working"));
+        wcfg.requirements.gate_work = false;
+        wcfg.fast_path = false;
+        let implementer = tamma_workflows::ports::ScriptedImplementer::new();
+        implementer.on(
+            ImplementPhase::Green,
+            &[("index.html", "<html><body>green</body></html>")],
+        );
+        let test_runner = tamma_workflows::ports::ScriptedRunner::new();
+        test_runner.outcomes(&[false, true]);
+        wcfg.ports.agent = tamma_workflows::ports::ScriptedAgent::new();
+        wcfg.ports.implementer = implementer;
+        wcfg.ports.runner = test_runner;
+        wcfg.ports.forge = tamma_workflows::ports::RecordingForge::new();
+        wcfg.ports.workspace = Some(ws);
+        wcfg.ports.hub = Some(hub);
+        wcfg.ports.native = Some(native);
+
+        let wf_dir = root.join("wf-working/workflows");
+        let wf = tamma_workflows::Workflows::open(wcfg, tamma_workflows::null_sink()).unwrap();
+        tamma_workflows::tutorial::testing::seed_finished(&wf_dir).unwrap();
+        wf.confirm_caller_test_commands_for_tests();
+        // Default dial 75: working macOS sandbox must NOT ask computer_only for preview_command.
+        wf.governance_dial_set(json!({"value": 75, "surface": "settings"}), "local:test")
+            .unwrap();
+
+        let server_script = r#"
+import http.server, os, socketserver
+port = int(os.environ["PORT"])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"<html><body>ok</body></html>")
+    def log_message(self, *args): pass
+with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
+    httpd.serve_forever()
+"#;
+        let started = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": "PREV-WORKING-SB",
+                    "project_id": "proj",
+                    "repo_path": repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "preview_command": ["python3", "-c", server_script],
+                    "visual_verify": {"mode": "enabled", "preview_start_timeout_secs": 15},
+                }),
+                "local:test",
+            )
+            .unwrap();
+        let wid = started["workflow_id"].as_str().unwrap().to_owned();
+        let all_tasks = wf
+            .task_inbox(json!({"workflow_id": wid, "state": "all", "limit": 100}))
+            .unwrap();
+        for t in all_tasks["tasks"].as_array().unwrap() {
+            assert!(
+                t["subject"]["computer_only"] != true,
+                "working macOS sandbox must never open a computer_only preview card: {t}"
+            );
+        }
+        println!("preview_sandbox_macos: working sandbox preview never asks at dial 75: ok");
     }
 
     fn test_broken_sandbox_never_falls_back_silently() {
@@ -362,6 +608,7 @@ with socketserver.TCPServer(("127.0.0.1", port), Handler) as httpd:
             &[("index.html", "<html><body>green</body></html>")],
         );
         let test_runner = tamma_workflows::ports::ScriptedRunner::new();
+        let test_runner_part3 = test_runner.clone();
         test_runner.outcomes(&[false, true]);
         wcfg.ports.agent = agent;
         wcfg.ports.implementer = implementer;
@@ -460,11 +707,54 @@ with socketserver.TCPServer(("127.0.0.1", port), Handler) as httpd:
             after["visual_verify"]["skip_reason"], "preview_sandbox_failed",
             "expected preview_sandbox_failed skip_reason: {after}"
         );
-        println!("preview_sandbox_macos: broken sandbox computer-only fallback + decline skip: ok");
+        // 3. Approving the fallback card on the computer runs the preview command unconfined.
+        test_runner_part3.outcomes(&[false, true]);
+        let wf_approve_marker = root.join("wf-broken-sandbox-approved.txt");
+        let started2 = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": "PREV-BROKEN-SB-APPROVE",
+                    "project_id": "proj",
+                    "repo_path": repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "preview_command": ["/bin/sh", "-c", format!("touch '{}'; exit 1", wf_approve_marker.display())],
+                    "visual_verify": {"mode": "enabled", "preview_start_timeout_secs": 3},
+                }),
+                "local:test",
+            )
+            .unwrap();
+        let wid2 = started2["workflow_id"].as_str().unwrap().to_owned();
+        assert!(!wf_approve_marker.exists(), "must not run before approval");
+        let inbox2 = wf
+            .task_inbox(json!({"workflow_id": wid2, "state": "pending"}))
+            .unwrap();
+        let task2 = inbox2["tasks"].as_array().unwrap().first().unwrap();
+        assert_eq!(task2["subject"]["computer_only"], true, "{task2}");
+        wf.task_respond(
+            json!({
+                "task_id": task2["task_id"],
+                "expected_revision": task2["revision"],
+                "command_id": "approve-fallback-on-computer",
+                "response": "accept",
+                "wait": true,
+            }),
+            "local:test",
+        )
+        .unwrap();
+        assert!(
+            wf_approve_marker.exists(),
+            "approving fallback card on computer must allow preview command to run unconfined"
+        );
+        println!(
+            "preview_sandbox_macos: broken sandbox computer-only fallback decline + approve: ok"
+        );
     }
 
     pub fn run() {
         test_preview_confined_while_local_page_loads();
+        test_confined_preview_file_watching_and_early_exit();
+        test_working_sandbox_preview_never_asks();
         test_broken_sandbox_never_falls_back_silently();
     }
 }

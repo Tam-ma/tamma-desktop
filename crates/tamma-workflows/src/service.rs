@@ -261,6 +261,10 @@ pub type ProjectRepos = Arc<dyn Fn(&str) -> Result<Vec<PathBuf>> + Send + Sync>;
 pub type ProjectConfig = Arc<dyn Fn(&std::path::Path) -> Result<Value> + Send + Sync>;
 
 pub type Kicker = Arc<dyn Fn(String) + Send + Sync>;
+/// Runs a workflow drive on a host background worker and flips the supplied `AtomicBool` to
+/// `true` (then calls [`Workflows::notify_drive_done`]) when that drive finishes. Used by
+/// `task.respond` so an approval returns promptly if the resumed drive opens another card.
+pub type BackgroundDriver = Arc<dyn Fn(String, Arc<std::sync::atomic::AtomicBool>) + Send + Sync>;
 /// Asks the host to wake a workflow or devrun after `delay_ms` milliseconds.
 pub type DelayedKicker = Arc<dyn Fn(String, u64) + Send + Sync>;
 /// Asks the host to wake a receiving project's Tamma for a peer message in the background.
@@ -509,6 +513,7 @@ pub struct WorkflowState {
     /// Runs and store flow starts waiting for the prompt store ([`crate::prompt_wait`]).
     pub(crate) prompt_waits: crate::prompt_wait::PromptWaits,
     kicker: Mutex<Option<Kicker>>,
+    background_driver: Mutex<Option<BackgroundDriver>>,
     delayed_kicker: Mutex<Option<DelayedKicker>>,
     peer_waker: Mutex<Option<PeerWaker>>,
     pub(crate) cloud: std::sync::OnceLock<Arc<dyn CloudPlanner>>,
@@ -663,6 +668,7 @@ impl Workflows {
             shared_flows_reported_off: Mutex::default(),
             project_host: Mutex::new(None),
             kicker: Mutex::new(None),
+            background_driver: Mutex::new(None),
             delayed_kicker: Mutex::new(None),
             peer_waker: Mutex::new(None),
             cloud: Default::default(),
@@ -908,6 +914,43 @@ impl Workflows {
     /// Installs the background driver used by non-waiting starts, responses and schedules.
     pub fn set_kicker(&self, kicker: Kicker) {
         *lock(&self.kicker) = Some(kicker);
+    }
+
+    /// Installs the completion-tracked background driver used by `task.respond` so an approval
+    /// returns as soon as either the resumed drive settles or a new approval card opens.
+    pub fn set_background_driver(&self, driver: BackgroundDriver) {
+        *lock(&self.background_driver) = Some(driver);
+    }
+
+    pub(crate) fn background_driver(&self) -> Option<BackgroundDriver> {
+        lock(&self.background_driver).clone()
+    }
+
+    /// Wakes callers waiting on an active workflow drive (e.g. `task.respond` waiting for a
+    /// background drive to settle or open another card).
+    pub fn notify_drive_done(&self) {
+        self.drive_done.notify_all();
+    }
+
+    pub(crate) fn is_driving(&self, workflow_id: &str) -> bool {
+        lock(&self.driving).contains_key(workflow_id)
+    }
+
+    pub(crate) fn has_other_pending_task(
+        &self,
+        workflow_id: &str,
+        answered_task_id: &str,
+    ) -> Result<bool> {
+        self.read(|c| {
+            let exists: Option<i64> = c
+                .query_row(
+                    "SELECT 1 FROM tasks WHERE workflow_id = ?1 AND state = 'pending' AND task_id != ?2 LIMIT 1",
+                    rusqlite::params![workflow_id, answered_task_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(exists.is_some())
+        })
     }
 
     /// Installs the Store B (`tamma-context`) read/search/recall port used by `context.search`,

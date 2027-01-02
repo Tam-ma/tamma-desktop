@@ -305,6 +305,10 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
         p.push_str(")\n");
     }
     if policy.network().local_server {
+        // Dev servers (Vite, Next.js, chokidar, Node `fs.watch(..., { recursive: true })`)
+        // require macOS FSEvents; without it, `fs.watch` fails at startup with EMFILE.
+        // Seatbelt's `file-read*` rules still deny watching folders outside readable roots.
+        p.push_str("(allow mach-lookup (global-name \"com.apple.FSEvents\"))\n");
         // Local servers: bind and accept on any port (the kernel picks it for `listen(0)`),
         // connect to any port on this computer's loopback, over TCP and UDP. Unix sockets only
         // inside the writable folders (the run and scratch folders, or the write roots and
@@ -425,6 +429,7 @@ mod tests {
         let open = render(&builder().local_servers().build().unwrap(), probe).unwrap();
         let unix = |dir: &Path| format!("(local unix-socket (subpath \"{}\"))", dir.display());
         for rule in [
+            "(allow mach-lookup (global-name \"com.apple.FSEvents\"))".to_owned(),
             "network-bind".to_owned(),
             "network-inbound".to_owned(),
             "(remote tcp \"localhost:*\")".to_owned(),

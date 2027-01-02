@@ -184,10 +184,14 @@ impl Drop for UnconfinedCheckApprover {
 pub async fn approve_unconfined_checks_when_no_sandbox(
     daemon: &RunningDaemon,
 ) -> UnconfinedCheckApprover {
+    // Whenever a working OS sandbox is active (macOS Seatbelt, or Linux with user namespaces),
+    // never spawn an auto-approver so any unexpected `computer_only` card fails the test!
+    if daemon.sandbox_verified() {
+        return UnconfinedCheckApprover(None);
+    }
     #[cfg(target_os = "macos")]
     {
-        let _ = daemon;
-        UnconfinedCheckApprover(None)
+        panic!("macOS test fixture expected a verified OS sandbox");
     }
     #[cfg(not(target_os = "macos"))]
     {

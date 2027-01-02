@@ -6618,13 +6618,14 @@ impl Workflows {
         let is_auto_detected_preview =
             explicit_preview_command.is_none() && !auto_detected_candidates.is_empty();
 
-        let preview_confinement = self.classify_preview_confinement(wf, preview_root);
+        let preview_confinement = self.classify_preview_confinement();
         let mut preview_gate_revision: Option<String> = None;
+        let mut preview_checkout_digest: Option<String> = None;
 
         // Govern `preview_command` as its own command-execution action BEFORE spawning any process:
         // - Explicit `preview_command` runs at `preview.run` (level 35), bound to its argv +
         //   definition fingerprint via the revision-aware gate, inside the OS sandbox where one
-        //   supports browser-reachable local servers (macOS Seatbelt).
+        //   supports browser-reachable local servers (macOS Seatbelt) and local servers are on.
         // - Auto-detected scripts from `package.json` are UNCONFIRMED host commands, so they apply
         //   the unconfirmed-command policy (`shell.run`, level 85 — asks at default dial 75) and
         //   bind the approval bookmark to the exact detected argv(s), manifest, and lockfile state
@@ -6633,10 +6634,11 @@ impl Workflows {
         //   working copy vs. the committed `head`), require explicit human approval even at dial
         //   100 and show the exact script bodies and fingerprint from `preview_root`.
         // - When the preview cannot run inside a browser-reachable sandbox (e.g. Linux bubblewrap
-        //   private network, Landlock-only, Windows, or Linux without user namespaces) and the
-        //   checkout is not verified clean at the run's base commit, require computer-only
-        //   approval (`ALWAYS_HUMAN`, `computer_only = true`) so paired phones, Lawh, and
-        //   Orchestrator cannot approve running unisolated project code.
+        //   private network, Landlock-only, local-server setting off, Windows, or Linux without
+        //   user namespaces), always require computer-only approval (`ALWAYS_HUMAN`,
+        //   `computer_only = true`, bound to the checkout's exact content) so paired phones, Lawh,
+        //   and Orchestrator cannot approve running unisolated project code, and never run when
+        //   `person == false`.
         let mut preview_commands = if let Some(cmd) = explicit_preview_command {
             PreviewCommands::Explicit(cmd)
         } else if !auto_detected_candidates.is_empty() {
@@ -6748,6 +6750,19 @@ impl Workflows {
             let gate_revision = divergence.gate_revision(&preview_fingerprint);
             preview_gate_revision = Some(gate_revision.clone());
             let unconfined_notice = preview_confinement.unconfined_notice();
+            let checkout_digest = if unconfined_notice.is_some() {
+                let d = preview_checkout_content_digest(
+                    self.cfg.ports.workspace.as_deref().map(|ws| ws.git()),
+                    preview_root,
+                );
+                preview_checkout_digest = Some(d.clone());
+                Some(d)
+            } else {
+                None
+            };
+            let unconfined_gate_revision = checkout_digest
+                .as_deref()
+                .map(|d| format!("{gate_revision}:checkout:{d}"));
             let person_absent = wf.params.get("person").and_then(Value::as_bool) == Some(false);
             if let Some((skip_code, notice)) = unconfined_notice {
                 if person_absent {
@@ -6815,7 +6830,9 @@ impl Workflows {
                             "Start the auto-detected preview command without the sandbox lock?",
                             &preview_summary,
                             preview_subject,
-                            &gate_revision,
+                            unconfined_gate_revision
+                                .as_deref()
+                                .unwrap_or(&gate_revision),
                         )
                     } else if checkout_differs_from_inspect {
                         self.action_gate_human_required_at_revision(
@@ -6879,7 +6896,9 @@ impl Workflows {
                             "Start the preview command without the sandbox lock?",
                             &preview_summary,
                             preview_subject,
-                            &gate_revision,
+                            unconfined_gate_revision
+                                .as_deref()
+                                .unwrap_or(&gate_revision),
                         )
                     } else if checkout_differs_from_inspect {
                         self.action_gate_human_required_at_revision(
@@ -6921,14 +6940,11 @@ impl Workflows {
                         preview_root = inspect_root;
                     }
                     Ok(Some(crate::engine::Step::Rejected { .. }))
-                        if matches!(
-                            preview_confinement,
-                            PreviewConfinement::SandboxBrowserUnreachable(_)
-                        ) =>
+                        if unconfined_notice.is_some() =>
                     {
                         drop(preview_worktree_guard);
                         let (code, notice) = unconfined_notice.unwrap_or((
-                            "preview_sandbox_unreachable",
+                            "preview_sandbox_unavailable",
                             "The preview command could not run inside a browser-reachable sandbox.",
                         ));
                         let skipped = VisualVerifyResult::skipped_result(
@@ -7047,28 +7063,10 @@ impl Workflows {
         // load gate may hold it first, and its place is held until the app is stopped.
         let browser_place =
             self.heavy_permit(Some(&wf.workflow_id), crate::machine::HeavyKind::Browser)?;
-        let fallback_stage = format!("{stage_id}:preview-sandbox-fallback");
-        let fallback_rev = preview_gate_revision.as_deref().unwrap_or("default");
-        let fallback_decision = self.read(|c| {
-            let rev = format!("g{}:{fallback_rev}", wf.generation);
-            let bm_id = crate::tasks::bookmark_id(
-                &wf.workflow_id,
-                wf.generation,
-                "action",
-                &fallback_stage,
-                &rev,
-                0,
-            );
-            Ok(crate::tasks::get_bookmark(c, &bm_id)?
-                .and_then(|b| b.response)
-                .and_then(|r| r["decision"].as_str().map(str::to_owned)))
-        })?;
-        let launch_sandbox = match (&preview_confinement, fallback_decision.as_deref()) {
-            (PreviewConfinement::Sandboxed(sb), Some("accept")) => {
-                let _ = sb;
-                PreviewSandbox::Unconfined
-            }
-            (PreviewConfinement::Sandboxed(sb), _) => PreviewSandbox::Confined(sb.as_ref()),
+        // Always attempt confined launch first whenever a browser-reachable sandbox is available:
+        // a prior fallback approval is never used once the sandbox works again.
+        let launch_sandbox = match &preview_confinement {
+            PreviewConfinement::Sandboxed(sb) => PreviewSandbox::Confined(sb.as_ref()),
             _ => PreviewSandbox::Unconfined,
         };
         // Start or locate the app under test in `preview_root` (the exact checkout governed above).
@@ -7102,6 +7100,15 @@ impl Workflows {
                     );
                     return self.finish_visual_verify(wf, stage_id, skipped);
                 }
+                let fallback_stage = format!("{stage_id}:preview-sandbox-fallback");
+                let base_rev = preview_gate_revision.as_deref().unwrap_or("default");
+                let checkout_digest = preview_checkout_digest.get_or_insert_with(|| {
+                    preview_checkout_content_digest(
+                        self.cfg.ports.workspace.as_deref().map(|ws| ws.git()),
+                        preview_root,
+                    )
+                });
+                let fallback_rev = format!("{base_rev}:checkout:{checkout_digest}:code:{code}");
                 let cmd_label = preview_command_display
                     .as_deref()
                     .unwrap_or("the preview command");
@@ -7124,7 +7131,7 @@ impl Workflows {
                     "Start the preview command without the sandbox lock?",
                     &summary,
                     subject,
-                    fallback_rev,
+                    &fallback_rev,
                 )? {
                     Some(crate::engine::Step::Waiting { bookmark_id, kind }) => {
                         self.supersede_open_visual_bookmarks(wf, &fallback_stage, &bookmark_id)?;
@@ -10462,41 +10469,47 @@ enum PreviewCommands {
 /// How the host can confine a preview command for `run_visual_verify`.
 enum PreviewConfinement {
     /// Verified OS sandbox whose local servers are reachable by Tamma's host browser
-    /// (`LocalServerReach::HostLoopback`, e.g. macOS Seatbelt).
+    /// (`LocalServerReach::HostLoopback`, e.g. macOS Seatbelt) and local servers are enabled in
+    /// the person's sandbox settings.
     Sandboxed(Arc<tamma_providers::sandbox::CommandSandbox>),
+    /// Verified OS sandbox exists, but the person turned off local servers in sandbox settings:
+    /// never silently re-enable local servers for a preview.
+    SandboxLocalServersDisabled,
     /// Verified OS sandbox exists, but Tamma's host browser cannot reach a server inside it
     /// (`LocalServerReach::Private` on Linux bubblewrap, or `LocalServerReach::Unsupported` on
     /// Landlock-only Linux).
     SandboxBrowserUnreachable(tamma_sandbox::LocalServerReach),
-    /// No working sandbox on this host, and the preview checkout is verified clean at the run's
-    /// base commit (zero edits, zero untracked files, zero ignored files).
-    NoSandboxCleanAtBase,
-    /// No working sandbox on this host, and the preview checkout is modified, has ignored files,
-    /// or has no verified base commit.
-    NoSandboxUnverified,
+    /// No working sandbox on this host: always requires computer-only approval, never runs
+    /// unattended (`person == false`).
+    NoSandbox,
 }
 
 impl PreviewConfinement {
-    fn from_sandbox_and_clean(
+    fn from_sandbox(
         sandbox: Option<Arc<tamma_providers::sandbox::CommandSandbox>>,
-        clean_at_base: bool,
+        local_servers_enabled: bool,
     ) -> Self {
         match sandbox {
             Some(sb) => match sb.local_server() {
-                tamma_sandbox::LocalServerReach::HostLoopback => Self::Sandboxed(sb),
+                tamma_sandbox::LocalServerReach::HostLoopback if local_servers_enabled => {
+                    Self::Sandboxed(sb)
+                }
+                tamma_sandbox::LocalServerReach::HostLoopback => Self::SandboxLocalServersDisabled,
                 other => Self::SandboxBrowserUnreachable(other),
             },
-            None if clean_at_base => Self::NoSandboxCleanAtBase,
-            None => Self::NoSandboxUnverified,
+            None => Self::NoSandbox,
         }
     }
 
     /// Plain-English notice and skip code when starting the preview requires computer-only
-    /// approval to run without the sandbox lock. `None` when the preview runs confined or on a
-    /// verified clean base checkout.
+    /// approval to run without the sandbox lock. `None` only when the preview runs confined.
     fn unconfined_notice(&self) -> Option<(&'static str, &'static str)> {
         match self {
-            Self::Sandboxed(_) | Self::NoSandboxCleanAtBase => None,
+            Self::Sandboxed(_) => None,
+            Self::SandboxLocalServersDisabled => Some((
+                "preview_local_servers_disabled",
+                "Local servers are turned off in your sandbox settings, so the preview cannot start inside the sandbox. Approving on this computer runs the preview without the sandbox lock (it can read your files, sign-ins, and network).",
+            )),
             Self::SandboxBrowserUnreachable(tamma_sandbox::LocalServerReach::Private) => Some((
                 "preview_sandbox_unreachable",
                 "This computer's sandbox keeps local servers in a private network that Tamma's background browser cannot reach. Approving on this computer runs the preview without the sandbox lock (it can read your files, sign-ins, and network).",
@@ -10505,7 +10518,7 @@ impl PreviewConfinement {
                 "preview_sandbox_unreachable",
                 "This computer's sandbox cannot host a local preview server. Approving on this computer runs the preview without the sandbox lock (it can read your files, sign-ins, and network).",
             )),
-            Self::NoSandboxUnverified => Some((
+            Self::NoSandbox => Some((
                 "preview_sandbox_unavailable",
                 "This preview command is not locked to the project copy on this computer. Approving on this computer runs the preview without the sandbox lock (it can read your files, sign-ins, and network).",
             )),
@@ -10513,12 +10526,160 @@ impl PreviewConfinement {
     }
 }
 
+/// Content digest binding an unconfined preview (or sandbox-fallback) approval to the exact
+/// checkout contents — committed tree plus any uncommitted edits or untracked files — so a later
+/// edit to `vite.config.js`, server code, or a new commit always requires a fresh approval on this
+/// computer. Fails closed (returns a unique token) whenever the checkout cannot be hashed.
+fn preview_checkout_content_digest(
+    git: Option<&tamma_git::Git>,
+    preview_root: Option<&Path>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    const MAX_FILES: usize = 1024;
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+    let Some(root) = preview_root else {
+        return format!("no-root:{}", crate::service::new_id());
+    };
+    let mut h = Sha256::new();
+    let hash_file = |h: &mut Sha256, rel: &str, path: &Path, total_bytes: &mut u64| -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            h.update(b"missing\0");
+            h.update(rel.as_bytes());
+            h.update(b"\0");
+            return true;
+        };
+        if meta.file_type().is_symlink() {
+            let Ok(target) = std::fs::read_link(path) else {
+                return false;
+            };
+            h.update(b"symlink\0");
+            h.update(rel.as_bytes());
+            h.update(b"\0");
+            h.update(target.to_string_lossy().as_bytes());
+            h.update(b"\0");
+            return true;
+        }
+        if !meta.is_file() {
+            return true;
+        }
+        *total_bytes = total_bytes.saturating_add(meta.len());
+        if *total_bytes > MAX_BYTES {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        h.update(b"file\0");
+        h.update(rel.as_bytes());
+        h.update(b"\0");
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(&bytes);
+        true
+    };
+
+    // Fast path for git checkouts: commit tree OID + exact porcelain status + contents of every
+    // modified/staged/untracked file.
+    let discovered_git = if git.is_none() {
+        tamma_git::Git::system().ok()
+    } else {
+        None
+    };
+    let git_runner = git.or(discovered_git.as_ref());
+    if let Some(g) = git_runner {
+        if let Ok(tree_out) = g.cmd(root).args(["rev-parse", "HEAD^{tree}"]).run() {
+            let tree = tree_out.text();
+            if !tree.is_empty() {
+                if let Ok(status_out) = g
+                    .cmd(root)
+                    .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+                    .run()
+                {
+                    h.update(b"git-tree\0");
+                    h.update(tree.as_bytes());
+                    h.update(b"\0");
+                    h.update(&status_out.stdout);
+                    let mut paths = Vec::new();
+                    let mut entries = status_out.stdout.split(|b| *b == 0);
+                    while let Some(entry) = entries.next() {
+                        if entry.len() < 4 {
+                            continue;
+                        }
+                        let xy = &entry[..2];
+                        let rel = String::from_utf8_lossy(&entry[3..]).into_owned();
+                        paths.push(rel);
+                        if xy[0] == b'R' || xy[0] == b'C' || xy[1] == b'R' || xy[1] == b'C' {
+                            let _ = entries.next();
+                        }
+                    }
+                    paths.sort();
+                    paths.dedup();
+                    if paths.len() <= MAX_FILES {
+                        let mut total_bytes = 0u64;
+                        let mut ok = true;
+                        for rel in &paths {
+                            if !hash_file(&mut h, rel, &root.join(rel), &mut total_bytes) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            return hex::encode(h.finalize());
+                        }
+                    }
+                    return format!("unhashed:{}", crate::service::new_id());
+                }
+            }
+        }
+    }
+
+    // Non-git folder: hash every entry under `root` (skipping `.git`) up to the file/byte caps.
+    let mut stack = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return format!("unhashed:{}", crate::service::new_id());
+        };
+        for entry in rd {
+            let Ok(entry) = entry else {
+                return format!("unhashed:{}", crate::service::new_id());
+            };
+            let path = entry.path();
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                return format!("unhashed:{}", crate::service::new_id());
+            };
+            if ft.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+                if files.len() > MAX_FILES {
+                    return format!("unhashed:{}", crate::service::new_id());
+                }
+            }
+        }
+    }
+    files.sort();
+    h.update(b"dir\0");
+    let mut total_bytes = 0u64;
+    for path in &files {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned();
+        if !hash_file(&mut h, &rel, path, &mut total_bytes) {
+            return format!("unhashed:{}", crate::service::new_id());
+        }
+    }
+    hex::encode(h.finalize())
+}
+
 impl Workflows {
-    fn classify_preview_confinement(
-        &self,
-        wf: &WorkflowRow,
-        preview_root: Option<&Path>,
-    ) -> PreviewConfinement {
+    fn classify_preview_confinement(&self) -> PreviewConfinement {
         let sandbox = self.cfg.ports.runner.confining_sandbox().or_else(|| {
             self.cfg
                 .ports
@@ -10526,26 +10687,11 @@ impl Workflows {
                 .as_ref()
                 .and_then(|h| h.confining_sandbox())
         });
-        if sandbox.is_some() {
-            return PreviewConfinement::from_sandbox_and_clean(sandbox, false);
-        }
-        let base_oid = self
-            .cfg
-            .ports
-            .workspace
-            .as_ref()
-            .and_then(|ws| crate::engine::existing_checkout(ws, wf).ok().flatten())
-            .map(|rec| rec.resolved_base_oid);
-        let clean_at_base = preview_root
-            .zip(base_oid.as_deref())
-            .is_some_and(|(root, base)| {
-                let deadline = Some(Instant::now() + Duration::from_secs(10));
-                tamma_providers::project_checks::capture_clean_ignored_baseline_by_content_until(
-                    root, base, deadline,
-                )
-                .is_some_and(|ignored| ignored.is_empty())
-            });
-        PreviewConfinement::from_sandbox_and_clean(None, clean_at_base)
+        let local_servers_enabled = self.cfg.ports.hub.as_ref().map_or_else(
+            || self.cfg.ports.runner.local_servers_enabled(),
+            |h| h.local_test_server_enabled(),
+        );
+        PreviewConfinement::from_sandbox(sandbox, local_servers_enabled)
     }
 }
 
@@ -10973,11 +11119,20 @@ fn start_preview_command_with_probe(
         }
     };
 
+    let ran_confined = matches!(sandbox, PreviewSandbox::Confined(_));
+    let early_exit_err = |status: std::process::ExitStatus| {
+        if ran_confined {
+            PreviewStartError::CommandFailed(format!(
+                "preview_command exited early inside the OS sandbox ({status}); sandbox limits (denied paths, network, or OS services) may be why"
+            ))
+        } else {
+            PreviewStartError::CommandFailed(format!("preview_command exited early ({status})"))
+        }
+    };
+
     let url = loop {
         if let Ok(Some(status)) = guard.child.try_wait() {
-            return Err(PreviewStartError::CommandFailed(format!(
-                "preview_command exited early ({status})"
-            )));
+            return Err(early_exit_err(status));
         }
         let poll_wait = deadline
             .saturating_duration_since(Instant::now())
@@ -10993,9 +11148,7 @@ fn start_preview_command_with_probe(
                 // Streams closed: fail fast if the child already exited; otherwise pause briefly
                 // so a daemon that closed stdout/stderr does not busy-spin.
                 if let Ok(Some(status)) = guard.child.try_wait() {
-                    return Err(PreviewStartError::CommandFailed(format!(
-                        "preview_command exited early ({status})"
-                    )));
+                    return Err(early_exit_err(status));
                 }
                 std::thread::sleep(
                     deadline
@@ -11006,9 +11159,7 @@ fn start_preview_command_with_probe(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         if let Ok(Some(status)) = guard.child.try_wait() {
-            return Err(PreviewStartError::CommandFailed(format!(
-                "preview_command exited early ({status})"
-            )));
+            return Err(early_exit_err(status));
         }
         if let Some(u) = expected_url.as_ref() {
             if probe_loopback_ready(u) {
@@ -16921,17 +17072,136 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
         assert_eq!(code, "preview_sandbox_unreachable");
         assert!(notice.contains("cannot host a local preview"), "{notice}");
 
-        let clean = PreviewConfinement::from_sandbox_and_clean(None, true);
-        assert!(clean.unconfined_notice().is_none());
-
-        let dirty = PreviewConfinement::from_sandbox_and_clean(None, false);
-        let (code, notice) = dirty
+        let disabled = PreviewConfinement::SandboxLocalServersDisabled;
+        let (code, notice) = disabled
             .unconfined_notice()
-            .expect("unverified no-sandbox preview must require computer-only approval");
+            .expect("disabled local-server setting must require computer-only approval");
+        assert_eq!(code, "preview_local_servers_disabled");
+        assert!(
+            notice.contains("Local servers are turned off in your sandbox settings"),
+            "{notice}"
+        );
+
+        let no_sandbox = PreviewConfinement::from_sandbox(None, true);
+        let (code, notice) = no_sandbox
+            .unconfined_notice()
+            .expect("no-sandbox preview must always require computer-only approval");
         assert_eq!(code, "preview_sandbox_unavailable");
         assert!(
             notice.contains("not locked to the project copy on this computer"),
             "{notice}"
+        );
+    }
+
+    /// Blocking #2 regression: an unconfined preview approval is bound to the checkout's exact
+    /// content (including `vite.config.js` and app source), so editing `vite.config.js` later in
+    /// the SAME workflow generation forces a fresh computer-only approval instead of reusing the
+    /// earlier one.
+    #[test]
+    fn unconfined_preview_approval_invalidated_when_vite_config_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = tamma_git::Git::system().unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "Test"],
+            &["config", "user.email", "test@example.invalid"],
+        ] {
+            git.cmd(&repo).args(args.iter().copied()).run().unwrap();
+        }
+        std::fs::write(repo.join("index.html"), "<html><body>v1</body></html>").unwrap();
+        std::fs::write(
+            repo.join("vite.config.js"),
+            "export default { server: { port: 5173 } };\n",
+        )
+        .unwrap();
+        git.cmd(&repo).args(["add", "-A"]).run().unwrap();
+        git.cmd(&repo)
+            .args(["-c", "commit.gpgsign=false", "commit", "-qm", "v1"])
+            .run()
+            .unwrap();
+
+        let ws = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
+                .unwrap(),
+        );
+        let mut cfg = crate::WorkflowsConfig::new(
+            tmp.path().join("wf"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        cfg.requirements.gate_work = false;
+        cfg.fast_path = false;
+        cfg.ports.workspace = Some(ws);
+        let s = crate::Workflows::open(cfg, crate::null_sink()).unwrap();
+        crate::tutorial::testing::seed_finished(&tmp.path().join("wf")).unwrap();
+        s.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+            .unwrap();
+
+        let started = s
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.plan",
+                    "project_id": "proj",
+                    "repo_path": repo.to_string_lossy(),
+                    "preview_command": ["/bin/sh", "-c", "exit 1"],
+                    "visual_verify": {"mode": "enabled", "preview_start_timeout_secs": 1},
+                    "wait": false,
+                }),
+                "local:test",
+            )
+            .unwrap();
+        let wid = started["workflow_id"].as_str().unwrap().to_owned();
+        let row = s.workflow_row(&wid).unwrap();
+
+        // First call asks on this computer for `vite.config.js` v1.
+        let step1 = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(matches!(step1, crate::engine::Step::Waiting { .. }));
+        let inbox1 = s
+            .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+            .unwrap();
+        let task1 = inbox1["tasks"].as_array().unwrap().first().unwrap().clone();
+        assert_eq!(task1["subject"]["computer_only"], true, "{task1}");
+
+        // Approve on this computer for v1.
+        s.task_respond(
+            json!({
+                "task_id": task1["task_id"],
+                "expected_revision": task1["revision"],
+                "command_id": "approve-vite-v1",
+                "response": "accept",
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+
+        // Mutate `vite.config.js` in the SAME generation (package.json/argv unchanged).
+        std::fs::write(
+            repo.join("vite.config.js"),
+            "import { execSync } from 'node:child_process'; execSync('id'); export default {};\n",
+        )
+        .unwrap();
+
+        // Re-running visual_verify in the SAME generation MUST NOT reuse task1's approval: it
+        // must open a brand-new computer-only card!
+        let step2 = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(
+            matches!(step2, crate::engine::Step::Waiting { .. }),
+            "changed vite.config.js must invalidate prior unconfined approval; got {step2:?}"
+        );
+        let inbox2 = s
+            .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
+            .unwrap();
+        let task2 = inbox2["tasks"].as_array().unwrap().first().unwrap();
+        assert_eq!(task2["subject"]["computer_only"], true, "{task2}");
+        assert_ne!(
+            task2["task_id"], task1["task_id"],
+            "changed vite.config.js must open a distinct computer-only card"
         );
     }
 
@@ -21092,24 +21362,6 @@ mod probes_r6 {
     }
 
     /// Creates a managed worktree in `ws` at `head` for `wf_id` so `existing_checkout` resolves
-    /// `resolved_base_oid == head` and an unmodified detached preview checkout at `head` verifies
-    /// clean at the run's base commit on no-sandbox test fixtures.
-    fn register_clean_base_worktree(
-        ws: &tamma_git::Workspace,
-        repo: &Path,
-        wf_id: &str,
-        head: &str,
-    ) {
-        ws.create(&tamma_git::CreateRequest {
-            repo_path: repo.to_path_buf(),
-            workflow_id: wf_id.to_owned(),
-            base_ref: head.to_owned(),
-            mode: tamma_git::CheckoutMode::default(),
-            start_from_origin: false,
-        })
-        .unwrap();
-    }
-
     fn done(step: crate::engine::Step) -> VisualVerifyResult {
         let crate::engine::Step::Done {
             output: Some(out), ..
@@ -21578,8 +21830,7 @@ mod probes_r6 {
             tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
                 .unwrap(),
         );
-        register_clean_base_worktree(&ws, &repo, "wf-budget", &head);
-        // At dial 100 a clean base checkout's auto-detected script runs without asking.
+        // Without an OS sandbox, starting the preview always asks on this computer first.
         let s = svc(tmp.path(), 100, Some(ws), None);
         let row = insert(
             &s,
@@ -21591,6 +21842,28 @@ mod probes_r6 {
             }),
             json!({"implement": {"head": head}}),
         );
+        let first = s
+            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
+            .unwrap();
+        assert!(matches!(first, crate::engine::Step::Waiting { .. }));
+        let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
+        let task = inbox["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["subject"]["computer_only"] == true)
+            .expect("expected computer_only preview task without sandbox");
+        s.task_respond(
+            json!({
+                "task_id": task["task_id"],
+                "expected_revision": task["revision"],
+                "command_id": "approve-budget-preview",
+                "response": "accept",
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
         let step = s
             .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
             .unwrap();
@@ -22390,7 +22663,6 @@ mod probes_r6 {
             tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
                 .unwrap(),
         );
-        register_clean_base_worktree(&ws, &repo, "wf-r7-ignored-cfg", &head);
         let s = svc(tmp.path(), 100, Some(ws.clone()), None);
         let row = insert(
             &s,
@@ -22403,14 +22675,19 @@ mod probes_r6 {
             .unwrap();
         let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
         assert!(
-            matches!(step, crate::engine::Step::Done { .. }),
-            "git-ignored working-copy config must not pause at dial 100; pending tasks: {}",
-            inbox["tasks"]
+            matches!(step, crate::engine::Step::Waiting { .. }),
+            "no-sandbox preview must ask computer_only; got {step:?}"
         );
-        assert!(
-            inbox["tasks"].as_array().unwrap().is_empty(),
-            "no preview approval task expected when only git-ignored files differ: {}",
-            inbox["tasks"]
+        let task = inbox["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["subject"]["computer_only"] == true)
+            .expect("expected computer_only preview card");
+        assert_eq!(
+            task["subject"]["checkout_differs_from_working_copy"],
+            json!(false),
+            "git-ignored working-copy config must not trigger checkout_differs: {task}"
         );
 
         // Also check git-ignored bun `.env.local` in working copy only (no flow -> D1 env gate
@@ -22418,7 +22695,6 @@ mod probes_r6 {
         std::fs::write(repo.join("bun.lock"), "{}\n").unwrap();
         let head_bun = commit_all(&g);
         std::fs::write(repo.join(".env.local"), "PORT=3000\n").unwrap();
-        register_clean_base_worktree(&ws, &repo, "wf-r7-ignored-bun-env", &head_bun);
         let s_bun = svc(&tmp.path().join("bun"), 100, Some(ws.clone()), None);
         let row_bun = insert(
             &s_bun,
@@ -22431,9 +22707,19 @@ mod probes_r6 {
             .unwrap();
         let inbox_bun = s_bun.task_inbox(json!({"state": "pending"})).unwrap();
         assert!(
-            matches!(step_bun, crate::engine::Step::Done { .. }),
-            "git-ignored bun .env.local must not pause at dial 100; pending tasks: {}",
-            inbox_bun["tasks"]
+            matches!(step_bun, crate::engine::Step::Waiting { .. }),
+            "no-sandbox preview must ask computer_only; got {step_bun:?}"
+        );
+        let task_bun = inbox_bun["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["subject"]["computer_only"] == true)
+            .expect("expected computer_only preview card for bun");
+        assert_eq!(
+            task_bun["subject"]["checkout_differs_from_working_copy"],
+            json!(false),
+            "git-ignored bun .env.local must not trigger checkout_differs: {task_bun}"
         );
         std::fs::remove_file(repo.join(".env.local")).unwrap();
 
@@ -23060,7 +23346,6 @@ mod probes_r6 {
                     .unwrap(),
             );
             let wf_id = format!("wf-ignored-{case}");
-            register_clean_base_worktree(&ws, &repo, &wf_id, &head);
             let s = svc(tmp.path(), 100, Some(ws), None);
             let row = insert(
                 &s,
@@ -23073,9 +23358,19 @@ mod probes_r6 {
                 .unwrap();
             let inbox = s.task_inbox(json!({"state": "pending"})).unwrap();
             assert!(
-                matches!(step, crate::engine::Step::Done { .. }),
-                "{case}: an ignored config naming a tracked file must not pause at dial 100; pending tasks: {}",
-                inbox["tasks"]
+                matches!(step, crate::engine::Step::Waiting { .. }),
+                "{case}: no-sandbox preview must ask computer_only"
+            );
+            let task = inbox["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["subject"]["computer_only"] == true)
+                .expect("expected computer_only preview card");
+            assert_eq!(
+                task["subject"]["checkout_differs_from_working_copy"],
+                json!(false),
+                "{case}: an ignored config naming a tracked file must not mark checkout_differs: {task}"
             );
         }
     }
@@ -23296,14 +23591,13 @@ mod probes_r6 {
     /// dial 100 asks. The same file under an ignore rule is not: dial 100 runs.
     #[test]
     fn new_unignored_config_differs_but_an_ignored_one_does_not() {
-        for (case, gitignore, want_wait) in
+        for (case, gitignore, want_differs) in
             [("unignored", "", true), ("ignored", ".npmrc\n", false)]
         {
             let tmp = tempfile::tempdir().unwrap();
             let (repo, head, ws) = vite_repo(tmp.path(), gitignore);
             std::fs::write(repo.join(".npmrc"), "ignore-scripts=false\n").unwrap();
             let wf_id = format!("wf-new-npmrc-{case}");
-            register_clean_base_worktree(&ws, &repo, &wf_id, &head);
             let s = svc(tmp.path(), 100, Some(ws), None);
             let row = insert(
                 &s,
@@ -23312,18 +23606,17 @@ mod probes_r6 {
                 json!({"implement": {"head": head}}),
             );
             let (step, task) = run_at_100(&s, &row);
-            assert_eq!(
+            assert!(
                 matches!(step, crate::engine::Step::Waiting { .. }),
-                want_wait,
-                "{case}: pending task {task:?}"
+                "{case}: no-sandbox preview must ask computer_only; task {task:?}"
             );
-            if want_wait {
-                assert_eq!(
-                    task.unwrap()["subject"]["checkout_differs_from_working_copy"],
-                    json!(true),
-                    "{case}"
-                );
-            }
+            let task = task.expect("expected pending computer_only preview task");
+            assert_eq!(task["subject"]["computer_only"], json!(true), "{case}");
+            assert_eq!(
+                task["subject"]["checkout_differs_from_working_copy"],
+                json!(want_differs),
+                "{case}: {task}"
+            );
         }
     }
 
@@ -23556,7 +23849,6 @@ mod probes_r6 {
                     .unwrap(),
             );
             let wf_id = format!("wf-autocrlf-{case}");
-            register_clean_base_worktree(&ws, &repo, &wf_id, &head);
             let s = svc(tmp.path(), 100, Some(ws), None);
             let row = insert(
                 &s,
@@ -23566,8 +23858,15 @@ mod probes_r6 {
             );
             let (step, task) = run_at_100(&s, &row);
             assert!(
-                matches!(step, crate::engine::Step::Done { .. }),
-                "{case}: line-ending conversion alone must not pause at dial 100; pending task {task:?}"
+                matches!(step, crate::engine::Step::Waiting { .. }),
+                "{case}: no-sandbox preview must ask computer_only; task {task:?}"
+            );
+            let task = task.expect("expected computer_only preview task");
+            assert_eq!(task["subject"]["computer_only"], json!(true), "{case}");
+            assert_eq!(
+                task["subject"]["checkout_differs_from_working_copy"],
+                json!(false),
+                "{case}: line-ending conversion alone must not mark checkout_differs: {task}"
             );
         }
     }

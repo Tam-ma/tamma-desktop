@@ -2235,17 +2235,22 @@ pub trait CommandRunner: Send + Sync + Debug {
         self.run(cwd, argv, timeout)
     }
 
-    /// Whether this runner confines commands inside an OS sandbox (`false` whenever no verified
-    /// OS sandbox confines the runner, e.g. Windows, old Linux kernels without user namespaces,
-    /// or a failed sandbox self-test).
+    /// Whether this runner confines commands inside an OS sandbox (`false` by default so
+    /// unknown/injected runners fail closed; `true` only when a verified OS sandbox confines the
+    /// runner, or in scripted unit-test fakes that never spawn OS commands).
     fn is_confined(&self) -> bool {
-        true
+        false
     }
 
     /// The verified OS sandbox confining this runner, if any (reused by preview commands so
     /// project code runs under the same confinement as project checks).
     fn confining_sandbox(&self) -> Option<Arc<tamma_providers::sandbox::CommandSandbox>> {
         None
+    }
+
+    /// Whether the person's local-server sandbox setting is enabled (`net.listen.local`).
+    fn local_servers_enabled(&self) -> bool {
+        true
     }
 }
 
@@ -2498,6 +2503,12 @@ impl CommandRunner for ProcessRunner {
         {
             None
         }
+    }
+
+    fn local_servers_enabled(&self) -> bool {
+        self.confine_with
+            .as_ref()
+            .is_none_or(|hub| hub.local_test_server_enabled())
     }
 }
 

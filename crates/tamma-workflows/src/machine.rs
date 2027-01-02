@@ -1431,7 +1431,7 @@ impl Workflows {
 
     /// Shutting down (the gate is closed): a step whose check could not run is left for the
     /// restart ([`shutting_down`]), never recorded as failed or skipped. `Ok` otherwise.
-    pub(crate) fn unless_shutting_down(&self) -> Result<()> {
+    pub fn unless_shutting_down(&self) -> Result<()> {
         let closed = crate::service::lock(&self.load_gate)
             .as_ref()
             .is_some_and(|gate| crate::service::lock(&gate.state).closed);
@@ -1448,6 +1448,7 @@ impl Workflows {
             crate::service::lock(&gate.state).closed = true;
             gate.wake();
         }
+        self.drive_done.notify_all();
     }
 
     /// Makes the gate's waiting steps look again now (a run was cancelled, the clock moved).

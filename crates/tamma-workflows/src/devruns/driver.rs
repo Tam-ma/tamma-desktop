@@ -3180,12 +3180,19 @@ impl Workflows {
             return Ok(None);
         };
         self.gate_devrun_deps(work, root)?;
-        if !self.authorize_unconfined_check(work, c, || false) {
-            return Err(WorkflowError::coded(
-                tamma_core::ErrorCode::Conflict,
-                "VERIFY.UNCONFINED_CHECK_DECLINED",
-                "Project check was not approved on this computer.",
-            ));
+        match self.authorize_unconfined_check(work, c, || false) {
+            crate::engine::CheckAuth::Allowed => {}
+            crate::engine::CheckAuth::NotAsked => {
+                self.unless_shutting_down()?;
+                return Ok(None);
+            }
+            crate::engine::CheckAuth::Declined => {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    "VERIFY.UNCONFINED_CHECK_DECLINED",
+                    "Project check was not approved on this computer.",
+                ));
+            }
         }
         Ok(Some(self.heavy_step(
             work.map(|w| w.workflow_id.as_str()),
@@ -3226,10 +3233,17 @@ impl Workflows {
             }
         }
         self.gate_devrun_deps(work, root)?;
-        if !self.authorize_unconfined_check(work, &c, || false) {
-            return Err(WorkflowError::invalid(
-                "Project check was not approved on this computer.",
-            ));
+        match self.authorize_unconfined_check(work, &c, || false) {
+            crate::engine::CheckAuth::Allowed => {}
+            crate::engine::CheckAuth::NotAsked => {
+                self.unless_shutting_down()?;
+                return Ok(None);
+            }
+            crate::engine::CheckAuth::Declined => {
+                return Err(WorkflowError::invalid(
+                    "Project check was not approved on this computer.",
+                ));
+            }
         }
         let out = self.heavy_step(
             work.map(|w| w.workflow_id.as_str()),
@@ -3536,13 +3550,22 @@ impl Workflows {
             let cancel_flag = self.devrun_test_cancel_flag(run_id);
             let wf_opt = self.devrun_workflow_row(run_id);
             let flag_gate = cancel_flag.clone();
-            if !self.authorize_unconfined_check(wf_opt.as_ref(), cmd, move || {
+            match self.authorize_unconfined_check(wf_opt.as_ref(), cmd, move || {
                 flag_gate.load(std::sync::atomic::Ordering::Acquire)
             }) {
-                return Err((
-                    "governance_denied",
-                    "Project check was not approved on this computer.".to_owned(),
-                ));
+                crate::engine::CheckAuth::Allowed => {}
+                crate::engine::CheckAuth::NotAsked => {
+                    if self.unless_shutting_down().is_err() {
+                        return Err((SHUTTING_DOWN, crate::machine::shutting_down().to_string()));
+                    }
+                    return Err(("cancelled", "run cancelled".to_owned()));
+                }
+                crate::engine::CheckAuth::Declined => {
+                    return Err((
+                        "governance_denied",
+                        "Project check was not approved on this computer.".to_owned(),
+                    ));
+                }
             }
             let out = self
                 .heavy_step(
@@ -3912,10 +3935,20 @@ impl Workflows {
                 let flag = cancel_flag.clone();
                 let wf_opt = self.devrun_workflow_row(run_id);
                 let flag_gate = cancel_flag.clone();
-                if !self.authorize_unconfined_check(wf_opt.as_ref(), cmd, move || {
+                match self.authorize_unconfined_check(wf_opt.as_ref(), cmd, move || {
                     flag_gate.load(std::sync::atomic::Ordering::Acquire)
                 }) {
-                    return Err("Project check was not approved on this computer.".into());
+                    crate::engine::CheckAuth::Allowed => {}
+                    crate::engine::CheckAuth::NotAsked => {
+                        if self.unless_shutting_down().is_err() {
+                            shutting_down.set(true);
+                            return Err(crate::machine::shutting_down().to_string());
+                        }
+                        return Err("run cancelled".into());
+                    }
+                    crate::engine::CheckAuth::Declined => {
+                        return Err("Project check was not approved on this computer.".into());
+                    }
                 }
                 let out = self
                     .heavy_step(
@@ -4666,35 +4699,42 @@ impl Workflows {
                             self.unless_shutting_down().is_err()
                                 || cancelled.as_ref().is_some_and(|f| f())
                         };
-                        if !self.authorize_unconfined_check(work.as_ref(), &cmd, is_cancelled) {
-                            lint_ok = Some(false);
-                            report.push_str(
-                                "lint: declined (project check was not approved on this computer)\n",
-                            );
-                        } else {
-                            let out = self.heavy_step(
-                                work.as_ref().map(|w| w.workflow_id.as_str()),
-                                crate::machine::HeavyStep::Check("lint"),
-                                || {
-                                    self.cfg.ports.runner.run_cancellable_with(
-                                        &root,
-                                        &cmd,
-                                        self.cfg.limits.test_timeout,
-                                        &is_cancelled,
-                                    )
-                                },
-                            )?;
-                            self.unless_shutting_down()?;
-                            if is_cancelled() {
+                        match self.authorize_unconfined_check(work.as_ref(), &cmd, is_cancelled) {
+                            crate::engine::CheckAuth::NotAsked => {
+                                self.unless_shutting_down()?;
                                 return Ok(None);
                             }
-                            let passed = out.passed();
-                            lint_ok = Some(lint_ok.unwrap_or(true) && passed);
-                            report.push_str(&format!(
-                                "lint: {}\n{}\n",
-                                if passed { "pass" } else { "fail" },
-                                out.full_text()
-                            ));
+                            crate::engine::CheckAuth::Declined => {
+                                lint_ok = Some(false);
+                                report.push_str(
+                                    "lint: declined (project check was not approved on this computer)\n",
+                                );
+                            }
+                            crate::engine::CheckAuth::Allowed => {
+                                let out = self.heavy_step(
+                                    work.as_ref().map(|w| w.workflow_id.as_str()),
+                                    crate::machine::HeavyStep::Check("lint"),
+                                    || {
+                                        self.cfg.ports.runner.run_cancellable_with(
+                                            &root,
+                                            &cmd,
+                                            self.cfg.limits.test_timeout,
+                                            &is_cancelled,
+                                        )
+                                    },
+                                )?;
+                                self.unless_shutting_down()?;
+                                if is_cancelled() {
+                                    return Ok(None);
+                                }
+                                let passed = out.passed();
+                                lint_ok = Some(lint_ok.unwrap_or(true) && passed);
+                                report.push_str(&format!(
+                                    "lint: {}\n{}\n",
+                                    if passed { "pass" } else { "fail" },
+                                    out.full_text()
+                                ));
+                            }
                         }
                     } else {
                         report.push_str("lint: not configured\n");
@@ -4711,35 +4751,42 @@ impl Workflows {
                             self.unless_shutting_down().is_err()
                                 || cancelled.as_ref().is_some_and(|f| f())
                         };
-                        if !self.authorize_unconfined_check(work.as_ref(), &cmd, is_cancelled) {
-                            build_ok = false;
-                            report.push_str(
-                                "build: declined (project check was not approved on this computer)\n",
-                            );
-                        } else {
-                            let out = self.heavy_step(
-                                work.as_ref().map(|w| w.workflow_id.as_str()),
-                                crate::machine::HeavyStep::Check("build"),
-                                || {
-                                    self.cfg.ports.runner.run_cancellable_with(
-                                        &root,
-                                        &cmd,
-                                        self.cfg.limits.test_timeout,
-                                        &is_cancelled,
-                                    )
-                                },
-                            )?;
-                            self.unless_shutting_down()?;
-                            if is_cancelled() {
+                        match self.authorize_unconfined_check(work.as_ref(), &cmd, is_cancelled) {
+                            crate::engine::CheckAuth::NotAsked => {
+                                self.unless_shutting_down()?;
                                 return Ok(None);
                             }
-                            let passed = out.passed();
-                            build_ok &= passed;
-                            report.push_str(&format!(
-                                "build: {}\n{}\n",
-                                if passed { "pass" } else { "fail" },
-                                out.full_text()
-                            ));
+                            crate::engine::CheckAuth::Declined => {
+                                build_ok = false;
+                                report.push_str(
+                                    "build: declined (project check was not approved on this computer)\n",
+                                );
+                            }
+                            crate::engine::CheckAuth::Allowed => {
+                                let out = self.heavy_step(
+                                    work.as_ref().map(|w| w.workflow_id.as_str()),
+                                    crate::machine::HeavyStep::Check("build"),
+                                    || {
+                                        self.cfg.ports.runner.run_cancellable_with(
+                                            &root,
+                                            &cmd,
+                                            self.cfg.limits.test_timeout,
+                                            &is_cancelled,
+                                        )
+                                    },
+                                )?;
+                                self.unless_shutting_down()?;
+                                if is_cancelled() {
+                                    return Ok(None);
+                                }
+                                let passed = out.passed();
+                                build_ok &= passed;
+                                report.push_str(&format!(
+                                    "build: {}\n{}\n",
+                                    if passed { "pass" } else { "fail" },
+                                    out.full_text()
+                                ));
+                            }
                         }
                     } else {
                         report.push_str("build: not configured\n");
@@ -14987,6 +15034,10 @@ mod tests {
                     full_output: None,
                     report: None,
                 }
+            }
+
+            fn is_confined(&self) -> bool {
+                true
             }
         }
 

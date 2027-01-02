@@ -262,9 +262,10 @@ fn a_missing_preview_folder_and_an_unwritable_screenshot_reach_the_saved_screen_
         )
         .unwrap();
         wf.drive(id).unwrap();
-        // On a no-sandbox test harness with no clean base checkout, `preview_command` pauses
-        // for computer-only approval before reaching the missing-directory check.
-        if missing_folder && common::status(&wf, id)["status"] == "waiting" {
+        // On a no-sandbox test harness, `preview_command` must pause for computer-only approval
+        // before reaching the missing-directory check.
+        if missing_folder {
+            assert_eq!(common::status(&wf, id)["status"], "waiting");
             let task = common::pending_task(&wf, id);
             assert_eq!(task["subject"]["computer_only"], true, "{task}");
             let _ = common::respond(&wf, &task, "accept", json!({}));

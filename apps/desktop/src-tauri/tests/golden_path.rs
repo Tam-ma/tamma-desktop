@@ -390,9 +390,10 @@ async fn verify_completion(
     }
     let daemon = tammad::start(config).await.unwrap();
     let mut c = client(&daemon).await;
-    // Explicit test-fixture opt-in for hosts without a working OS sandbox (Windows, Linux CI
-    // without user namespaces); on macOS Seatbelt no computer_only check cards are emitted.
-    let _unconfined_check_approver = {
+    // Explicit test-fixture opt-in ONLY when the daemon has no verified OS sandbox (Windows,
+    // Linux CI without user namespaces). When a working sandbox is active, never auto-approve so
+    // any unexpected `computer_only` card fails the test.
+    let _unconfined_check_approver = if !daemon.sandbox_verified() {
         let mut bg = client(&daemon).await;
         let h = tokio::spawn(async move {
             loop {
@@ -426,7 +427,9 @@ async fn verify_completion(
                 self.0.abort();
             }
         }
-        AbortOnDrop(h)
+        Some(AbortOnDrop(h))
+    } else {
+        None
     };
     let (desktop, _events) = DaemonClient::connect_with_user_session(
         &discover_endpoint(home.dir.path()).unwrap(),
@@ -719,9 +722,8 @@ async fn verify_completion(
         expected_cards.push(task["task_id"].clone());
     }
     let mut result = loop {
-        // Explicit test-fixture opt-in for hosts without a working OS sandbox (Windows, Linux CI
-        // without user namespaces).
-        {
+        // Explicit test-fixture opt-in ONLY when the daemon has no verified OS sandbox.
+        if !daemon.sandbox_verified() {
             let tasks = call(&mut c, "task.inbox", json!({"workflow_id": id})).await;
             if let Some(arr) = tasks["tasks"].as_array() {
                 for task in arr {

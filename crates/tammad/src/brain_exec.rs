@@ -457,57 +457,71 @@ impl DaemonExecutor {
     }
 
     /// [`Self::allowed`] for an action the rules classified, at the level they gave it; its
-    /// card, when it asks, says `summary`.
-    fn allowed_described(
+    /// card, when it asks, says `summary`. Preserves [`tamma_workflows::engine::CloudAnswer::NotAsked`]
+    /// so daemon shutdown or cancellation is never recorded as a refusal.
+    fn allowed_described_answer(
         &self,
         ctx: &StepContext<'_>,
         action: &str,
         level: u8,
         title: &str,
         card: &CardText,
-    ) -> bool {
-        self.workflows.upgrade().is_some_and(|w| {
-            let res = if action == TEST_RUN_UNSANDBOXED_MODIFIED {
-                w.authorize_cloud_action_by_policy_described(
-                    self.workflow.as_ref(),
-                    action,
-                    title,
-                    card.as_summary(),
-                    || ctx.cancel.is_cancelled(),
-                )
-            } else {
-                w.authorize_cloud_action_described(
-                    self.workflow.as_ref(),
-                    action,
-                    level,
-                    title,
-                    card.as_summary(),
-                    || ctx.cancel.is_cancelled(),
-                )
-            };
-            res.unwrap_or(false)
-        })
-    }
-
-    /// Asks the person on this computer only (`ALWAYS_HUMAN`, `computer_only = true`): no dial,
-    /// rule, Orchestrator, or paired phone can allow it.
-    fn allowed_computer_only(
-        &self,
-        ctx: &StepContext<'_>,
-        action: &str,
-        title: &str,
-        card: &CardText,
-    ) -> bool {
-        self.workflows.upgrade().is_some_and(|w| {
-            w.authorize_cloud_action_computer_only(
+    ) -> tamma_workflows::engine::CloudAnswer {
+        let Some(w) = self.workflows.upgrade() else {
+            return tamma_workflows::engine::CloudAnswer::NotAsked;
+        };
+        let res = if action == TEST_RUN_UNSANDBOXED_MODIFIED {
+            w.authorize_cloud_action_by_policy_described_answer(
                 self.workflow.as_ref(),
                 action,
                 title,
                 card.as_summary(),
                 || ctx.cancel.is_cancelled(),
             )
-            .unwrap_or(false)
-        })
+        } else {
+            w.authorize_cloud_action_described_answer(
+                self.workflow.as_ref(),
+                action,
+                level,
+                title,
+                card.as_summary(),
+                || ctx.cancel.is_cancelled(),
+            )
+        };
+        match res {
+            Ok(ans) => ans,
+            Err(_) if w.unless_shutting_down().is_err() || ctx.cancel.is_cancelled() => {
+                tamma_workflows::engine::CloudAnswer::NotAsked
+            }
+            Err(_) => tamma_workflows::engine::CloudAnswer::Refused,
+        }
+    }
+
+    /// Asks the person on this computer only (`ALWAYS_HUMAN`, `computer_only = true`): no dial,
+    /// rule, Orchestrator, or paired phone can allow it. Preserves `NotAsked` on shutdown/cancel.
+    fn allowed_computer_only_answer(
+        &self,
+        ctx: &StepContext<'_>,
+        action: &str,
+        title: &str,
+        card: &CardText,
+    ) -> tamma_workflows::engine::CloudAnswer {
+        let Some(w) = self.workflows.upgrade() else {
+            return tamma_workflows::engine::CloudAnswer::NotAsked;
+        };
+        match w.authorize_cloud_action_computer_only_answer(
+            self.workflow.as_ref(),
+            action,
+            title,
+            card.as_summary(),
+            || ctx.cancel.is_cancelled(),
+        ) {
+            Ok(ans) => ans,
+            Err(_) if w.unless_shutting_down().is_err() || ctx.cancel.is_cancelled() => {
+                tamma_workflows::engine::CloudAnswer::NotAsked
+            }
+            Err(_) => tamma_workflows::engine::CloudAnswer::Refused,
+        }
     }
 
     /// The project's checks pinned at this run's base commit (`None` without a checkout).
@@ -1860,7 +1874,7 @@ Return a JSON object with:
                             Some((command, gated))
                         })
                 else {
-                    return false;
+                    return tamma_workflows::engine::CloudAnswer::Refused;
                 };
                 let summary = shell_card_summary(&command, &action, &gate_policy.commands);
                 if !matches!(confinement, CheckConfinement::Sandboxed) {
@@ -1879,7 +1893,7 @@ Return a JSON object with:
                         let note = "This check is not locked to the project copy on this computer.";
                         unconfined_card.shared = format!("{note} {}", unconfined_card.shared);
                         unconfined_card.local = format!("{note} {}", unconfined_card.local);
-                        return self.allowed_computer_only(
+                        return self.allowed_computer_only_answer(
                             ctx,
                             &action,
                             "Run this project check without the sandbox lock?",
@@ -1887,7 +1901,13 @@ Return a JSON object with:
                         );
                     }
                 }
-                self.allowed_described(ctx, &action, level, "Run this project check?", &summary)
+                self.allowed_described_answer(
+                    ctx,
+                    &action,
+                    level,
+                    "Run this project check?",
+                    &summary,
+                )
             };
             let mut confinement = match (&sandbox, &scratch) {
                 (Some(_), Some(_)) => CheckConfinement::Sandboxed,
@@ -1897,8 +1917,25 @@ Return a JSON object with:
                 (None, _) => CheckConfinement::Unsandboxed,
             };
             let output = loop {
-                if !gate(confinement) {
-                    return CallOutcome::blocked("governance.denied");
+                match gate(confinement) {
+                    tamma_workflows::engine::CloudAnswer::Allowed => {}
+                    tamma_workflows::engine::CloudAnswer::Refused => {
+                        return CallOutcome::blocked("governance.denied");
+                    }
+                    tamma_workflows::engine::CloudAnswer::NotAsked => {
+                        if self
+                            .workflows
+                            .upgrade()
+                            .is_some_and(|w| w.unless_shutting_down().is_err())
+                            || self.shutdown.is_cancelled()
+                        {
+                            return CallOutcome::failed(tamma_brain_client::STOPPING);
+                        }
+                        if ctx.cancel.is_cancelled() {
+                            return CallOutcome::failed("verify_gate.cancelled");
+                        }
+                        return CallOutcome::blocked("governance.denied");
+                    }
                 }
                 ran = true;
                 match (confinement, &sandbox, &scratch) {
