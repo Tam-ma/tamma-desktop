@@ -78,13 +78,25 @@ pub enum Deny {
 }
 
 /// The proxy a confined command may use for the network.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Proxy {
-    /// Loopback port Tamma's proxy listens on.
+    /// Loopback port Tamma's proxy (or Linux in-namespace proxy bridge) listens on.
     pub port: u16,
     /// Host names the proxy lets through. The OS rules only allow the proxy port; the proxy
     /// enforces the hosts.
     pub hosts: Vec<String>,
+    /// Optional one-time `user:pass` credential embedded in the proxy URL. Redacted in `Debug`.
+    pub auth: Option<String>,
+}
+
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Proxy")
+            .field("port", &self.port)
+            .field("hosts", &self.hosts)
+            .field("has_auth", &self.auth.is_some())
+            .finish()
+    }
 }
 
 /// Network limits. With no ports and no proxy the command has no network at all.
@@ -115,6 +127,10 @@ pub struct Network {
     /// the next. Set with [`PolicyBuilder::run_network`].
     #[cfg(target_os = "linux")]
     pub run_network: Option<crate::linux::RunNetworkId>,
+    /// Private network namespace hosting the TCP-to-Unix proxy bridge for a sandboxed dependency
+    /// install (Linux bwrap full). Set with [`PolicyBuilder::proxy_network`].
+    #[cfg(target_os = "linux")]
+    pub proxy_network: Option<crate::linux::RunNetworkId>,
 }
 
 impl Network {
@@ -130,18 +146,32 @@ impl Network {
     }
 }
 
-/// Package registries a dependency install may reach through the proxy by default.
+/// Package registries a dependency install may reach through the proxy by default (HTTPS port
+/// 443 only, public IP addresses only).
+///
+/// Notes:
+/// - `crates.io` is omitted because Cargo's sparse index (`index.crates.io/config.json`) points
+///   crate downloads directly to `static.crates.io`, leaving `crates.io` only for publish/API.
+/// - `index.rubygems.org` is Bundler's read-only compact index CDN.
+/// - `nodejs.org` serves read-only official Node.js headers needed by `node-gyp` native builds.
+/// - `upload.pypi.org`, GitHub (`github.com`, `objects.githubusercontent.com`, etc.), and cloud
+///   storage / third-party binary CDNs are excluded because hosts where anyone can upload are a
+///   data-exfiltration path through an opaque HTTPS tunnel.
+/// - `registry.npmjs.org` and `rubygems.org` serve both downloads and publishing on the same host
+///   and the proxy tunnels HTTPS without opening it, so the allowlist greatly narrows exfiltration
+///   without completely closing it on those hosts.
 pub const REGISTRY_HOSTS: &[&str] = &[
     "registry.npmjs.org",
     "registry.yarnpkg.com",
+    "nodejs.org",
     "pypi.org",
     "files.pythonhosted.org",
     "index.crates.io",
     "static.crates.io",
-    "crates.io",
     "proxy.golang.org",
     "sum.golang.org",
     "rubygems.org",
+    "index.rubygems.org",
     "repo.maven.apache.org",
 ];
 
@@ -174,6 +204,9 @@ pub enum PolicyError {
     /// Port 0 in the loopback ports or the proxy.
     #[error("policy.bad_port")]
     BadPort,
+    /// Proxy credential contains characters unsafe for a proxy URL.
+    #[error("policy.invalid_proxy_auth")]
+    InvalidProxyAuth,
     /// Outbound internet was requested for a purpose other than `Purpose::DependencyInstall`.
     #[error("policy.outbound_internet_not_allowed")]
     OutboundInternetNotAllowed,
@@ -190,6 +223,7 @@ impl PolicyError {
             PolicyError::WriteFileRejected => "policy.write_file_rejected",
             PolicyError::NotADirectory => "policy.not_a_directory",
             PolicyError::BadPort => "policy.bad_port",
+            PolicyError::InvalidProxyAuth => "policy.invalid_proxy_auth",
             PolicyError::OutboundInternetNotAllowed => "policy.outbound_internet_not_allowed",
         }
     }
@@ -360,7 +394,30 @@ impl PolicyBuilder {
 
     /// Network through Tamma's proxy on `port`, to `hosts` only.
     pub fn proxy(mut self, port: u16, hosts: Vec<String>) -> Self {
-        self.network.proxy = Some(Proxy { port, hosts });
+        self.network.proxy = Some(Proxy {
+            port,
+            hosts,
+            auth: None,
+        });
+        self
+    }
+
+    /// Network through Tamma's proxy on `port`, to `hosts` only, using a one-time `user:pass`
+    /// credential embedded in the proxy URL.
+    pub fn proxy_with_auth(mut self, port: u16, hosts: Vec<String>, auth: String) -> Self {
+        self.network.proxy = Some(Proxy {
+            port,
+            hosts,
+            auth: Some(auth),
+        });
+        self
+    }
+
+    /// Joins the private network namespace hosting a dependency install's proxy bridge (Linux
+    /// bwrap full). Does not enable [`Network::local_server`].
+    #[cfg(target_os = "linux")]
+    pub fn proxy_network(mut self, network: crate::linux::RunNetworkId) -> Self {
+        self.network.proxy_network = Some(network);
         self
     }
 
@@ -422,6 +479,16 @@ impl PolicyBuilder {
         let state_root = canonical_dir(&self.paths.state_root)?;
         if self.network.allowed_ports().contains(&0) {
             return Err(PolicyError::BadPort);
+        }
+        if let Some(auth) = self.network.proxy.as_ref().and_then(|p| p.auth.as_deref()) {
+            let valid = !auth.is_empty()
+                && auth.len() <= 256
+                && auth
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-' || b == b'_');
+            if !valid {
+                return Err(PolicyError::InvalidProxyAuth);
+            }
         }
         if self.network.outbound_internet
             && (self.purpose != Purpose::DependencyInstall
@@ -679,7 +746,10 @@ fn default_env(scratch: &Path, network: &Network) -> Vec<(String, String)> {
         ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()),
     ];
     if let Some(proxy) = &network.proxy {
-        let url = format!("http://127.0.0.1:{}", proxy.port);
+        let url = match &proxy.auth {
+            Some(auth) => format!("http://{auth}@127.0.0.1:{}", proxy.port),
+            None => format!("http://127.0.0.1:{}", proxy.port),
+        };
         for k in [
             "HTTP_PROXY",
             "HTTPS_PROXY",
@@ -689,11 +759,17 @@ fn default_env(scratch: &Path, network: &Network) -> Vec<(String, String)> {
             "all_proxy",
             "npm_config_proxy",
             "npm_config_https_proxy",
+            "YARN_HTTP_PROXY",
+            "YARN_HTTPS_PROXY",
+            "PIP_PROXY",
+            "CARGO_HTTP_PROXY",
         ] {
             env.push((k.to_owned(), url.clone()));
         }
         env.push(("NO_PROXY".to_owned(), String::new()));
         env.push(("no_proxy".to_owned(), String::new()));
+        env.push(("npm_config_noproxy".to_owned(), String::new()));
+        env.push(("NODE_USE_ENV_PROXY".to_owned(), "1".to_owned()));
     }
     env
 }

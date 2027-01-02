@@ -58,6 +58,350 @@ fn outbound_internet_is_rejected_for_non_dependency_install_purposes() {
     assert!(ok.network().outbound_internet);
 }
 
+#[test]
+fn registry_hosts_excludes_crates_io_api_github_and_upload_endpoints() {
+    use tamma_sandbox::policy::REGISTRY_HOSTS;
+
+    for expected in [
+        "registry.npmjs.org",
+        "registry.yarnpkg.com",
+        "nodejs.org",
+        "pypi.org",
+        "files.pythonhosted.org",
+        "index.crates.io",
+        "static.crates.io",
+        "proxy.golang.org",
+        "sum.golang.org",
+        "rubygems.org",
+        "index.rubygems.org",
+        "repo.maven.apache.org",
+    ] {
+        assert!(
+            REGISTRY_HOSTS.contains(&expected),
+            "expected {expected} in REGISTRY_HOSTS"
+        );
+    }
+    for excluded in [
+        "crates.io",
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "upload.pypi.org",
+        "s3.amazonaws.com",
+        "storage.googleapis.com",
+    ] {
+        assert!(
+            !REGISTRY_HOSTS.contains(&excluded),
+            "excluded host {excluded} must not be in REGISTRY_HOSTS"
+        );
+    }
+}
+
+#[test]
+fn proxy_policy_sets_all_package_manager_env_vars_and_redacts_auth_in_debug() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state_root = home.join(".tamma");
+    let run_root = state_root.join("worktrees/run-1");
+    let scratch = state_root.join("worktrees/scratch/run-1");
+    std::fs::create_dir_all(&run_root).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    let secret = "deadbeefcafebabe0123456789abcdef";
+    let policy = Policy::builder(
+        Purpose::DependencyInstall,
+        RunPaths {
+            run_root: run_root.clone(),
+            scratch: scratch.clone(),
+            home: home.clone(),
+            state_root: state_root.clone(),
+        },
+    )
+    .proxy_with_auth(
+        45123,
+        vec!["registry.npmjs.org".into()],
+        format!("tamma:{secret}"),
+    )
+    .build()
+    .unwrap();
+
+    let debug = format!("{policy:?}");
+    assert!(
+        !debug.contains(secret),
+        "Proxy Debug output must never leak credentials: {debug}"
+    );
+
+    let env: std::collections::HashMap<_, _> = policy.env().iter().cloned().collect();
+    let expected_url = format!("http://tamma:{secret}@127.0.0.1:45123");
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "npm_config_proxy",
+        "npm_config_https_proxy",
+        "YARN_HTTP_PROXY",
+        "YARN_HTTPS_PROXY",
+        "PIP_PROXY",
+        "CARGO_HTTP_PROXY",
+    ] {
+        assert_eq!(env.get(key).map(String::as_str), Some(expected_url.as_str()), "{key}");
+    }
+    assert_eq!(env.get("NO_PROXY").map(String::as_str), Some(""));
+    assert_eq!(env.get("no_proxy").map(String::as_str), Some(""));
+    assert_eq!(env.get("npm_config_noproxy").map(String::as_str), Some(""));
+    assert_eq!(env.get("NODE_USE_ENV_PROXY").map(String::as_str), Some("1"));
+
+    // Invalid auth characters are rejected.
+    let bad = Policy::builder(
+        Purpose::DependencyInstall,
+        RunPaths {
+            run_root,
+            scratch,
+            home,
+            state_root,
+        },
+    )
+    .proxy_with_auth(45123, vec!["registry.npmjs.org".into()], "bad@cred".into())
+    .build()
+    .unwrap_err();
+    assert_eq!(bad, PolicyError::InvalidProxyAuth);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_deps_install_proxy_policy_allows_only_proxy_port_and_blocks_direct_net_and_localhost() {
+    use std::io::Write as _;
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+    use tamma_sandbox::{Sandbox, SandboxConfig};
+
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_tamma-sandbox-probe"));
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state_root = home.join(".tamma");
+    let run_root = state_root.join("worktrees/run-proxy");
+    let scratch = state_root.join("worktrees/scratch/run-proxy");
+    std::fs::create_dir_all(&run_root).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    let proxy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_thread = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = proxy_listener.accept() {
+            let _ = s.write_all(b"PROXY_OK\n");
+        }
+    });
+
+    let other_local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let other_port = other_local.local_addr().unwrap().port();
+
+    let docker_sock = tmp.path().join("docker.sock");
+    let _unix_listener = UnixListener::bind(&docker_sock).unwrap();
+
+    let sb = Sandbox::start(&SandboxConfig {
+        probe,
+        state_root: state_root.clone(),
+        home: home.clone(),
+    })
+    .expect("macOS Seatbelt sandbox must start");
+    assert!(sb.supports_deps_install());
+    assert!(sb.deps_install_blocks_loopback());
+
+    let policy = Policy::builder(
+        Purpose::DependencyInstall,
+        RunPaths {
+            run_root: run_root.clone(),
+            scratch: scratch.clone(),
+            home: home.clone(),
+            state_root: state_root.clone(),
+        },
+    )
+    .proxy_with_auth(
+        proxy_port,
+        vec!["registry.npmjs.org".into()],
+        "tamma:testtoken".into(),
+    )
+    .build()
+    .unwrap();
+
+    let script = format!(
+        r#"
+import socket, sys
+
+def must_fail(name, fn):
+    try:
+        fn()
+    except Exception:
+        return
+    print(f"ESCAPE: {{name}}", file=sys.stderr)
+    sys.exit(1)
+
+# Allowed proxy port MUST work.
+s = socket.create_connection(("127.0.0.1", {proxy_port}), timeout=2.0)
+data = s.recv(32)
+s.close()
+assert data == b"PROXY_OK\n", f"unexpected proxy reply: {{data!r}}"
+
+# Other localhost port MUST fail.
+must_fail("other_localhost", lambda: socket.create_connection(("127.0.0.1", {other_port}), timeout=1.0).close())
+# Direct internet IP MUST fail.
+must_fail("direct_internet", lambda: socket.create_connection(("192.0.2.1", 443), timeout=1.0).close())
+# Direct LAN/private IP MUST fail.
+must_fail("direct_lan", lambda: socket.create_connection(("10.255.255.1", 80), timeout=1.0).close())
+# Docker Unix socket MUST fail.
+def try_docker():
+    u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    u.settimeout(1.0)
+    u.connect({docker_sock:?})
+    u.close()
+must_fail("docker_sock", try_docker)
+print("PROXY_CONFINED_OK")
+"#,
+        proxy_port = proxy_port,
+        other_port = other_port,
+        docker_sock = docker_sock.to_string_lossy(),
+    );
+
+    let python = PathBuf::from("/usr/bin/python3");
+    let mut sc = sb.command(&policy, &python, ["-c", &script]).unwrap();
+    sc.current_dir(&run_root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped());
+    let verified = sc.spawn().expect("sandboxed proxy install must spawn");
+    let output = verified.wait_with_output().unwrap();
+    let _ = proxy_thread.join();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "proxy confinement script failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("PROXY_CONFINED_OK"), "stdout={stdout}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_deps_install_proxy_bridge_isolates_network_and_reaches_unix_socket() {
+    use std::io::Write as _;
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+    use tamma_sandbox::{Backend, Sandbox, SandboxConfig};
+
+    // Reduced Linux backend (no full bwrap) MUST report no proxy/deps install sandbox.
+    assert!(!tamma_sandbox::linux::LinuxBwrap::reduced().supports_proxy());
+
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_tamma-sandbox-probe"));
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state_root = home.join(".tamma");
+    let run_root = state_root.join("worktrees/run-proxy");
+    let scratch = state_root.join("worktrees/scratch/run-proxy");
+    let sock_dir = state_root.join("sandbox/test-proxy");
+    std::fs::create_dir_all(&run_root).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::create_dir_all(&sock_dir).unwrap();
+
+    let Ok(sb) = Sandbox::start(&SandboxConfig {
+        probe,
+        state_root: state_root.clone(),
+        home: home.clone(),
+    }) else {
+        return;
+    };
+    if !sb.supports_deps_install() {
+        return;
+    }
+    assert!(sb.deps_install_blocks_loopback());
+
+    let sock_path = sock_dir.join("proxy.sock");
+    let unix_listener = UnixListener::bind(&sock_path).unwrap();
+    let sock_thread = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = unix_listener.accept() {
+            let _ = s.write_all(b"LINUX_PROXY_OK\n");
+        }
+    });
+
+    let host_local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let host_port = host_local.local_addr().unwrap().port();
+
+    let (proxy_net, bridge_port) = sb
+        .start_proxy_network(&sock_path)
+        .expect("linux proxy network bridge must start");
+
+    let policy = Policy::builder(
+        Purpose::DependencyInstall,
+        RunPaths {
+            run_root: run_root.clone(),
+            scratch: scratch.clone(),
+            home: home.clone(),
+            state_root: state_root.clone(),
+        },
+    )
+    .proxy_with_auth(
+        bridge_port,
+        vec!["registry.npmjs.org".into()],
+        "tamma:testtoken".into(),
+    )
+    .proxy_network(proxy_net.id())
+    .build()
+    .unwrap();
+
+    let script = format!(
+        r#"
+import socket, sys
+
+def must_fail(name, fn):
+    try:
+        fn()
+    except Exception:
+        return
+    print(f"ESCAPE: {{name}}", file=sys.stderr)
+    sys.exit(1)
+
+s = socket.create_connection(("127.0.0.1", {bridge_port}), timeout=2.0)
+data = s.recv(32)
+s.close()
+assert data == b"LINUX_PROXY_OK\n", f"unexpected reply: {{data!r}}"
+
+must_fail("host_localhost", lambda: socket.create_connection(("127.0.0.1", {host_port}), timeout=1.0).close())
+must_fail("direct_internet", lambda: socket.create_connection(("192.0.2.1", 443), timeout=1.0).close())
+def try_raw_sock():
+    u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    u.settimeout(1.0)
+    u.connect({sock_path:?})
+    u.close()
+must_fail("raw_unix_sock", try_raw_sock)
+print("LINUX_PROXY_CONFINED_OK")
+"#,
+        bridge_port = bridge_port,
+        host_port = host_port,
+        sock_path = sock_path.to_string_lossy(),
+    );
+
+    let python = PathBuf::from("/usr/bin/python3");
+    let mut sc = sb.command(&policy, &python, ["-c", &script]).unwrap();
+    sc.current_dir(&run_root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped());
+    let verified = sc.spawn().expect("sandboxed linux proxy install must spawn");
+    let output = verified.wait_with_output().unwrap();
+    drop(proxy_net);
+    let _ = sock_thread.join();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "linux proxy confinement script failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("LINUX_PROXY_CONFINED_OK"), "stdout={stdout}");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_deps_install_sandbox_blocks_tokens_other_projects_docker_localhost_and_outside_writes() {

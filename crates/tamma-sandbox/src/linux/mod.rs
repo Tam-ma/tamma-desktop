@@ -163,6 +163,10 @@ impl Backend for LinuxBwrap {
         self.level == Level::Full
     }
 
+    fn supports_proxy(&self) -> bool {
+        self.level == Level::Full
+    }
+
     fn outbound_internet(&self) -> bool {
         self.level == Level::Full
     }
@@ -189,14 +193,29 @@ impl Backend for LinuxBwrap {
     }
 
     fn wrap(&self, policy: &Policy, mut probe: ProbeLaunch) -> Result<Cmd, Unavailable> {
-        // Loopback to the run's ports needs the proxy forwarded into the namespace; until
-        // then any port is a rule this backend can't keep.
-        if !policy.network().allowed_ports().is_empty() {
+        let run_network = policy.network().run_network;
+        let proxy_network = policy.network().proxy_network;
+        let proxy_mode = policy.network().proxy.is_some();
+        if proxy_mode {
+            // Proxy mode is only for dependency installs inside a private proxy-bridge network
+            // namespace at the full level (never sharing the host network or local servers).
+            if self.level != Level::Full
+                || policy.purpose() != crate::policy::Purpose::DependencyInstall
+                || !policy.network().loopback_ports.is_empty()
+                || policy.network().local_server
+                || policy.network().outbound_internet
+                || run_network.is_some()
+                || proxy_network.is_none()
+            {
+                return Err(Unavailable::PolicyNotExpressible);
+            }
+        } else if !policy.network().allowed_ports().is_empty() || proxy_network.is_some() {
+            // Loopback to the run's ports needs the proxy forwarded into the namespace; until
+            // then any non-proxy port is a rule this backend can't keep.
             return Err(Unavailable::PolicyNotExpressible);
         }
         // Local servers need the turn's own network (only the full level gets here with them:
         // `Sandbox::command` refuses them where this backend can't give them).
-        let run_network = policy.network().run_network;
         if policy.network().local_server && run_network.is_none() {
             return Err(Unavailable::PolicyNotExpressible);
         }
@@ -204,7 +223,8 @@ impl Backend for LinuxBwrap {
         if outbound_internet
             && (self.level != Level::Full
                 || policy.purpose() != crate::policy::Purpose::DependencyInstall
-                || run_network.is_some())
+                || run_network.is_some()
+                || proxy_network.is_some())
         {
             return Err(Unavailable::PolicyNotExpressible);
         }
@@ -228,16 +248,17 @@ impl Backend for LinuxBwrap {
         let config = plan.confine_config(self.level, policy, &probe_path);
         let json = serde_json::to_string(&config).map_err(|_| Unavailable::PolicyInvalid)?;
         probe.push_backend_arg(json);
+        let join_network = run_network.or(proxy_network);
         match self.level {
             Level::Full => {
                 let bwrap = trusted_bwrap(&self.bwrap)?;
                 let bwrap_args = plan.bwrap_args(
                     policy,
                     &probe_path,
-                    run_network.is_some() || outbound_internet,
+                    join_network.is_some() || outbound_internet,
                 )?;
-                let mut cmd = match run_network {
-                    // The probe joins the turn's network unconfined, then execs bwrap.
+                let mut cmd = match join_network {
+                    // The probe joins the private network namespace unconfined, then execs bwrap.
                     Some(id) => {
                         let mut cmd = Cmd::new(&probe_path);
                         cmd.args(run_net::join_args(id)).arg(bwrap);
