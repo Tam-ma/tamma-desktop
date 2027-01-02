@@ -6769,6 +6769,16 @@
       "site": "tx.execute("
     },
     {
+      "count": 1,
+      "events": [
+        "THREAD.NOTICE.RECORDED"
+      ],
+      "file": "crates/tamma-threads/src/tree.rs",
+      "function": "record_no_sandbox_notice",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
       "count": 3,
       "events": [],
       "file": "crates/tamma-threads/src/tree.rs",
@@ -6779,7 +6789,7 @@
     {
       "count": 1,
       "events": [
-        "THREAD.NOTICE"
+        "THREAD.NOTICE.RECORDED"
       ],
       "file": "crates/tamma-threads/src/tree.rs",
       "function": "record_project_settings_notice",

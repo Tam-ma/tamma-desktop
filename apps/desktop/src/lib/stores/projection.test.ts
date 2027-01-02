@@ -1481,9 +1481,25 @@ describe("review of #789 round 2: parity with open_questions in tamma-cli/src/ch
               messageId: "ps-1",
               kind: "project_settings_left_out",
               files: [".mcp.json", ".claude/settings.local.json"],
+              hasLocalClaudeMcp: false,
+              hasClaudeMdImports: false,
               text: "fallback",
             },
             "20",
+          ),
+          ev(
+            "THREAD.NOTICE.RECORDED",
+            {
+              threadId: "t-root",
+              projectId: "p1",
+              messageId: "ps-2",
+              kind: "project_settings_left_out",
+              files: [".mcp.json"],
+              hasLocalClaudeMcp: true,
+              hasClaudeMdImports: true,
+              text: "fallback",
+            },
+            "21",
           ),
         ],
         false,
@@ -1497,6 +1513,13 @@ describe("review of #789 round 2: parity with open_questions in tamma-cli/src/ch
       }
       expect(msgs.find((m) => m.id === "ps-1")?.text).toBe(
         i18n.t("threadNotice.projectSettingsLeftOut", { files: ".mcp.json, .claude/settings.local.json" }),
+      );
+      expect(msgs.find((m) => m.id === "ps-2")?.text).toBe(
+        [
+          i18n.t("threadNotice.projectSettingsLeftOut", { files: ".mcp.json" }),
+          i18n.t("threadNotice.projectSettingsLeftOut.localMcp"),
+          i18n.t("threadNotice.projectSettingsLeftOut.claudeMdImports"),
+        ].join(" "),
       );
     }
     i18n.setLocale("en");

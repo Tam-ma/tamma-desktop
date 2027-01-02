@@ -372,7 +372,16 @@ export function threadNoticeText(p: Payload): string | null {
     const files = Array.isArray(p["files"])
       ? p["files"].filter((f): f is string => typeof f === "string" && f.length > 0).join(", ")
       : "";
-    if (files) return i18n.t("threadNotice.projectSettingsLeftOut", { files });
+    if (files) {
+      const parts = [i18n.t("threadNotice.projectSettingsLeftOut", { files })];
+      if (p["hasLocalClaudeMcp"] === true) {
+        parts.push(i18n.t("threadNotice.projectSettingsLeftOut.localMcp"));
+      }
+      if (p["hasClaudeMdImports"] === true) {
+        parts.push(i18n.t("threadNotice.projectSettingsLeftOut.claudeMdImports"));
+      }
+      return parts.join(" ");
+    }
   }
   return str(p, "text");
 }

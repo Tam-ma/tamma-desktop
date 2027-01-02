@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 576 | 457 |
 | network | 130 | 117 |
-| durable_state | 992 | 508 |
-| **all** | **1701** | **1082** |
+| durable_state | 993 | 508 |
+| **all** | **1702** | **1082** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -300,7 +300,7 @@ acts **Tamma itself** performs outside a turn.
 | `projects.rs` | `project_change`: 4 durable_state | PROJECT.REGISTRATION.RECORDED, PROJECT.REGISTRATION.REMOVED [PROJECT.GIT.INITIALIZED, PROJECT.GIT.PROGRAMS_ANSWERED, PROJECT.JEV_REASONING.CHANGED] |
 | `prompts.rs` | `config_prompt_reset`: 1 fs_write; `config_prompt_set`: 2 fs_write; `write_atomic`: 4 fs_write | (event via helper) |
 | `service.rs` | `open`: 2 fs_write; `receipt_store`: 1 durable_state; `recover`: 4 durable_state | THREAD.ATTEMPT.INTERRUPTED |
-| `tree.rs` | `apply_steer`: 1 durable_state; `attach_orch`: 1 durable_state; `begin_attempt`: 6 durable_state; `cleanup_workspace`: 1 fs_write; `enqueue`: 1 durable_state; `fail`: 2 durable_state; `finish_attempt`: 8 durable_state; `finish_deferred_worktree_removal`: 1 durable_state; `interrupt`: 4 durable_state; `note_resume_blocked`: 1 durable_state; `notify_parent`: 2 durable_state; `process_wakes`: 3 durable_state; `record_completed_turn`: 3 durable_state; `record_outputs`: 3 durable_state; `record_project_settings_notice`: 1 durable_state; `set_state`: 1 durable_state; `settle_drained`: 1 durable_state; `thread_cancel`: 7 durable_state; `thread_create`: 1 durable_state; `thread_merge_back`: 2 durable_state; `thread_respond`: 2 durable_state | (event via helper), SUBTHREAD.OUTPUT.APPENDED, SUBTHREAD.STATUS.CHANGED, SUBTHREAD.STEER.REPLIED, SUBTHREAD.STEER.SUBMITTED, THREAD.APPROVAL.RESOLVED, THREAD.ATTEMPT.FENCED, THREAD.ATTEMPT.STARTED, THREAD.ATTEMPT.SUPERSEDED, THREAD.ATTEMPT.SUSPENDED, THREAD.CANCEL.REQUESTED, THREAD.CANCEL.SETTLED, THREAD.CHILD.SIGNALLED, THREAD.CREATE.COMMITTED, THREAD.INTERVENTION.MIRRORED, THREAD.MESSAGE.DELIVERED, THREAD.NOTICE, THREAD.PARENT.WOKEN, THREAD.RESUME.BLOCKED, THREAD.ROLE.UPDATED, THREAD.STATE.CHANGED, THREAD.STEER.APPLIED, THREAD.TRANSFER.COMMITTED, THREAD.TURN.COMPLETED [CHECKPOINT.CAPTURE.SUCCEEDED, THREAD.MESSAGE.QUEUED, THREAD.PROVIDER.SWITCHED] |
+| `tree.rs` | `apply_steer`: 1 durable_state; `attach_orch`: 1 durable_state; `begin_attempt`: 6 durable_state; `cleanup_workspace`: 1 fs_write; `enqueue`: 1 durable_state; `fail`: 2 durable_state; `finish_attempt`: 8 durable_state; `finish_deferred_worktree_removal`: 1 durable_state; `interrupt`: 4 durable_state; `note_resume_blocked`: 1 durable_state; `notify_parent`: 2 durable_state; `process_wakes`: 3 durable_state; `record_completed_turn`: 3 durable_state; `record_no_sandbox_notice`: 1 durable_state; `record_outputs`: 3 durable_state; `record_project_settings_notice`: 1 durable_state; `set_state`: 1 durable_state; `settle_drained`: 1 durable_state; `thread_cancel`: 7 durable_state; `thread_create`: 1 durable_state; `thread_merge_back`: 2 durable_state; `thread_respond`: 2 durable_state | (event via helper), SUBTHREAD.OUTPUT.APPENDED, SUBTHREAD.STATUS.CHANGED, SUBTHREAD.STEER.REPLIED, SUBTHREAD.STEER.SUBMITTED, THREAD.APPROVAL.RESOLVED, THREAD.ATTEMPT.FENCED, THREAD.ATTEMPT.STARTED, THREAD.ATTEMPT.SUPERSEDED, THREAD.ATTEMPT.SUSPENDED, THREAD.CANCEL.REQUESTED, THREAD.CANCEL.SETTLED, THREAD.CHILD.SIGNALLED, THREAD.CREATE.COMMITTED, THREAD.INTERVENTION.MIRRORED, THREAD.MESSAGE.DELIVERED, THREAD.NOTICE.RECORDED, THREAD.PARENT.WOKEN, THREAD.RESUME.BLOCKED, THREAD.ROLE.UPDATED, THREAD.STATE.CHANGED, THREAD.STEER.APPLIED, THREAD.TRANSFER.COMMITTED, THREAD.TURN.COMPLETED [CHECKPOINT.CAPTURE.SUCCEEDED, THREAD.MESSAGE.QUEUED, THREAD.PROVIDER.SWITCHED] |
 
 ## Connectors and plugins (forge, publish, vault, cache)
 

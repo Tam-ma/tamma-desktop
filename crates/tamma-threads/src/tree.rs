@@ -452,7 +452,7 @@ pub(crate) fn enqueue(
 fn record_project_settings_notice(
     tx: &Transaction<'_>,
     row: &ThreadRow,
-    files: &[String],
+    info: &tamma_providers::driver::ProjectSettingsLeftOut,
 ) -> Result<()> {
     let already: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND mode = 'notice' AND sender_kind = 'system' AND (body LIKE '%were left off for this thread%' OR body LIKE '%Claude settings were left out for this thread%'))",
@@ -462,13 +462,21 @@ fn record_project_settings_notice(
     if already {
         return Ok(());
     }
-    let list = files.join(", ");
-    let text = format!(
+    let list = info.files.join(", ");
+    let mut text = format!(
         "The project's Claude settings, MCP servers, and plugins were left off for this thread \
          (because of {list}), along with its skills, agents, and commands. Only CLAUDE.md in this \
          folder or above and top-level rules still apply. If you want to use an MCP server here, \
          add it in Tamma's MCP settings."
     );
+    if info.has_local_claude_mcp {
+        text.push_str(
+            " MCP servers you added to Claude Code only for this project were left off too.",
+        );
+    }
+    if info.has_claude_md_imports {
+        text.push_str(" Files imported into CLAUDE.md with @ are not loaded.");
+    }
     let id = Uuid::now_v7().to_string();
     let ordinal = next_ordinal(tx, &row.thread_id)?;
     tx.execute(
@@ -483,7 +491,9 @@ fn record_project_settings_notice(
             "projectId": row.project_id,
             "messageId": id,
             "kind": "project_settings_left_out",
-            "files": files,
+            "files": info.files,
+            "hasLocalClaudeMcp": info.has_local_claude_mcp,
+            "hasClaudeMdImports": info.has_claude_md_imports,
             "text": text,
         }),
     )
@@ -493,21 +503,13 @@ fn record_project_settings_notice(
     Ok(())
 }
 
-/// Records a plain-English notice once per thread when a turn runs without Tamma's command
-/// sandbox, naming why.
+/// Records a plain-English notice once per thread for each reason when a turn runs without
+/// Tamma's command sandbox, naming why.
 fn record_no_sandbox_notice(
     tx: &Transaction<'_>,
     row: &ThreadRow,
     reason: tamma_providers::sandbox::NoSandboxReason,
 ) -> Result<()> {
-    let already: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND mode = 'notice' AND sender_kind = 'system' AND body LIKE '%without Tamma''s command sandbox%')",
-        [&row.thread_id],
-        |r| Ok(r.get::<_, i64>(0)? != 0),
-    )?;
-    if already {
-        return Ok(());
-    }
     let text = match reason {
         tamma_providers::sandbox::NoSandboxReason::UnsupportedOs => {
             "Commands in this thread run without Tamma's command sandbox because this system does \
@@ -526,6 +528,14 @@ fn record_no_sandbox_notice(
              failed for this turn. Tamma still asks before running commands."
         }
     };
+    let already: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND mode = 'notice' AND sender_kind = 'system' AND body = ?2)",
+        params![&row.thread_id, text],
+        |r| Ok(r.get::<_, i64>(0)? != 0),
+    )?;
+    if already {
+        return Ok(());
+    }
     let id = Uuid::now_v7().to_string();
     let ordinal = next_ordinal(tx, &row.thread_id)?;
     tx.execute(

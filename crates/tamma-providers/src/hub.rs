@@ -10062,15 +10062,14 @@ impl ProviderHub {
                 let local_server =
                     self.local_test_server_enabled() && !private && !sandbox_read_only;
                 let tools_enabled = spec.allowed_tools.as_deref() != Some(&[]);
-                let no_sandbox_reason = if !tools_enabled || sandbox_candidate.is_some() {
-                    None
-                } else if !caps.supports_command_sandbox {
-                    Some(crate::sandbox::NoSandboxReason::ToolUnsupported)
-                } else if self.sandbox().is_none() {
-                    Some(self.sandbox_unavailable_reason())
-                } else {
-                    Some(crate::sandbox::NoSandboxReason::TurnSetupFailed)
-                };
+                let no_sandbox_reason = compute_no_sandbox_reason(
+                    spec.allowed_tools.as_deref(),
+                    sandbox_candidate.is_some(),
+                    caps.supports_command_sandbox,
+                    self.sandbox().is_some(),
+                    || self.sandbox_unavailable_reason(),
+                    turn_root.is_some(),
+                );
                 let launched_model = inst
                     .effective_model(&selection.model)
                     .unwrap_or(&selection.model)
@@ -15475,5 +15474,126 @@ mod r17_findings {
         assert_eq!(hub.author_vendor_accounts(&["removed-author".into()]), None);
         assert!(!hub.is_different_provider_from_authors("codex-work", &["removed-author".into()]));
         assert!(!hub.is_different_provider_from_authors("unknown-seat", &["claude-work".into()]));
+    }
+
+    #[test]
+    fn no_sandbox_reason_skips_non_shell_turns_and_folderless_turns() {
+        use crate::sandbox::NoSandboxReason;
+
+        let read_only = vec!["Read".to_owned(), "Grep".to_owned(), "Glob".to_owned()];
+        let with_shell = vec!["Read".to_owned(), "Bash".to_owned()];
+        let empty: Vec<String> = Vec::new();
+
+        // Turns that cannot run shell commands never report a no-sandbox reason.
+        assert_eq!(
+            compute_no_sandbox_reason(
+                Some(&empty),
+                false,
+                false,
+                false,
+                || NoSandboxReason::StartupFailed,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_no_sandbox_reason(
+                Some(&read_only),
+                false,
+                false,
+                false,
+                || NoSandboxReason::StartupFailed,
+                true,
+            ),
+            None
+        );
+
+        // Missing workspace folder (`has_turn_root = false`) with a working host sandbox and
+        // sandbox-capable tool must NOT be reported as `TurnSetupFailed`.
+        assert_eq!(
+            compute_no_sandbox_reason(
+                None,
+                false,
+                true,
+                true,
+                || NoSandboxReason::StartupFailed,
+                false,
+            ),
+            None
+        );
+
+        // Folder-backed turn where scratch setup was unavailable -> `TurnSetupFailed`.
+        assert_eq!(
+            compute_no_sandbox_reason(
+                None,
+                false,
+                true,
+                true,
+                || NoSandboxReason::StartupFailed,
+                true,
+            ),
+            Some(NoSandboxReason::TurnSetupFailed)
+        );
+
+        // Shell-capable turn with unsupported tool or unavailable host sandbox reports the reason.
+        assert_eq!(
+            compute_no_sandbox_reason(
+                Some(&with_shell),
+                false,
+                false,
+                true,
+                || NoSandboxReason::StartupFailed,
+                true,
+            ),
+            Some(NoSandboxReason::ToolUnsupported)
+        );
+        assert_eq!(
+            compute_no_sandbox_reason(
+                None,
+                false,
+                true,
+                false,
+                || NoSandboxReason::UnsupportedOs,
+                true,
+            ),
+            Some(NoSandboxReason::UnsupportedOs)
+        );
+        assert_eq!(
+            compute_no_sandbox_reason(
+                None,
+                true,
+                true,
+                true,
+                || NoSandboxReason::StartupFailed,
+                true,
+            ),
+            None
+        );
+    }
+}
+
+/// Computes the no-sandbox reason for an attempt before dispatch.
+/// Returns `None` when the turn cannot run shell commands, when a sandbox candidate is ready,
+/// or when the turn simply has no workspace folder (`has_turn_root == false`) while the host
+/// sandbox and tool both support sandboxing.
+fn compute_no_sandbox_reason(
+    allowed_tools: Option<&[String]>,
+    has_sandbox_candidate: bool,
+    supports_command_sandbox: bool,
+    has_host_sandbox: bool,
+    unavailable_reason: impl FnOnce() -> crate::sandbox::NoSandboxReason,
+    has_turn_root: bool,
+) -> Option<crate::sandbox::NoSandboxReason> {
+    let can_run_commands = allowed_tools.is_none_or(crate::tool_allowlist::allows_shell);
+    if !can_run_commands || has_sandbox_candidate {
+        None
+    } else if !supports_command_sandbox {
+        Some(crate::sandbox::NoSandboxReason::ToolUnsupported)
+    } else if !has_host_sandbox {
+        Some(unavailable_reason())
+    } else if has_turn_root {
+        Some(crate::sandbox::NoSandboxReason::TurnSetupFailed)
+    } else {
+        None
     }
 }

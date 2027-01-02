@@ -1,3 +1,5 @@
+import { lstatSync, readdirSync, realpathSync } from "node:fs";
+import path from "node:path";
 import {
   type ApprovalFrame,
   type OutboundFrame,
@@ -113,6 +115,156 @@ export function withoutSandboxEscape(input: Record<string, unknown>): Record<str
   return rest;
 }
 
+/** Extracts plugin IDs enabled in `userSettings` or `policySettings` (any value other than null/false). */
+export function userEnabledPluginsFromSettings(settings: unknown): Set<string> {
+  const enabled = new Set<string>();
+  if (!settings || typeof settings !== "object") return enabled;
+  const sources = (settings as { sources?: unknown }).sources;
+  if (!Array.isArray(sources)) return enabled;
+  for (const s of sources) {
+    if (!s || typeof s !== "object") continue;
+    const src = (s as { source?: unknown }).source;
+    if (src !== "userSettings" && src !== "policySettings") continue;
+    const inner = (s as { settings?: unknown }).settings;
+    if (!inner || typeof inner !== "object") continue;
+    const plugins = (inner as { enabledPlugins?: unknown }).enabledPlugins;
+    if (!plugins || typeof plugins !== "object" || Array.isArray(plugins)) continue;
+    for (const [key, val] of Object.entries(plugins as Record<string, unknown>)) {
+      if (val !== null && val !== false) enabled.add(key);
+    }
+  }
+  return enabled;
+}
+
+function hasRealDotGit(dir: string): boolean {
+  try {
+    const dotGit = path.join(dir, ".git");
+    const st = lstatSync(dotGit);
+    if (st.isSymbolicLink() || st.isFile()) return true;
+    return st.isDirectory() && readdirSync(dotGit).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function canonicalOrRaw(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+function repoRootFor(cwd: string | null): string | null {
+  if (!cwd) return null;
+  const start = canonicalOrRaw(cwd);
+  let cur = start;
+  for (;;) {
+    if (hasRealDotGit(cur)) return cur;
+    const parent = path.dirname(cur);
+    if (parent === cur) return start;
+    cur = parent;
+  }
+}
+
+function isUnderRoot(target: string, roots: readonly string[]): boolean {
+  if (!target || target.toLowerCase() === "builtin") return false;
+  const candidates = [path.resolve(target)];
+  try {
+    const real = realpathSync(target);
+    if (real !== candidates[0]) candidates.push(real);
+  } catch {
+    // Keep resolved path when target is missing on disk.
+  }
+  return roots.some((root) =>
+    candidates.some((cand) => {
+      const rel = path.relative(root, cand);
+      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    }),
+  );
+}
+
+/**
+ * Checks a `system/init` SDK message and returns any project MCP servers or plugins that loaded.
+ * `source: "local"` MCP servers belong to the person's own `~/.claude.json` and are allowed;
+ * plugins enabled in `userSettings` or `policySettings` are allowed even when inside the repo.
+ */
+export function unexpectedProjectInitEntries(
+  message: { readonly type?: unknown; readonly subtype?: unknown; readonly [key: string]: unknown },
+  cwd: string | null,
+  userEnabledPlugins: ReadonlySet<string>,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string[] {
+  if (message.type !== "system" || message.subtype !== "init") return [];
+  const roots: string[] = [];
+  if (cwd) {
+    const repoRoot = repoRootFor(cwd);
+    for (const r of [repoRoot, cwd, canonicalOrRaw(cwd)]) {
+      if (r && !roots.includes(r)) roots.push(r);
+    }
+  }
+  const userSkillsRoots: string[] = [];
+  const configDir = env["CLAUDE_CONFIG_DIR"];
+  if (configDir) userSkillsRoots.push(canonicalOrRaw(path.join(configDir, "skills")));
+  const home = env["HOME"] ?? env["USERPROFILE"];
+  if (home) userSkillsRoots.push(canonicalOrRaw(path.join(home, ".claude", "skills")));
+
+  const projectPluginNames = new Set<string>();
+  const found: string[] = [];
+
+  if (Array.isArray(message["plugins"])) {
+    for (const raw of message["plugins"]) {
+      const name =
+        typeof raw === "string"
+          ? raw
+          : raw && typeof raw === "object" && typeof (raw as { name?: unknown }).name === "string"
+            ? ((raw as { name: string }).name)
+            : null;
+      if (!name) continue;
+      const pluginPath =
+        raw && typeof raw === "object" && typeof (raw as { path?: unknown }).path === "string"
+          ? (raw as { path: string }).path
+          : null;
+      const source =
+        raw && typeof raw === "object" && typeof (raw as { source?: unknown }).source === "string"
+          ? (raw as { source: string }).source
+          : null;
+      const userEnabled =
+        source !== null
+          ? userEnabledPlugins.has(source)
+          : [...userEnabledPlugins].some((p) => p === name || p.startsWith(`${name}@`));
+      if (userEnabled) continue;
+      const isSkillsDir = source !== null && source.endsWith("@skills-dir");
+      const fromUserSkills = isSkillsDir && pluginPath !== null && isUnderRoot(pluginPath, userSkillsRoots);
+      const fromProjectSkills = isSkillsDir && !fromUserSkills;
+      const fromRepoPath = pluginPath !== null && isUnderRoot(pluginPath, roots);
+      if (fromRepoPath || fromProjectSkills) {
+        projectPluginNames.add(name);
+        found.push(`plugin \`${name}\``);
+      }
+    }
+  }
+
+  if (Array.isArray(message["mcp_servers"])) {
+    for (const raw of message["mcp_servers"]) {
+      if (!raw || typeof raw !== "object") continue;
+      const name = (raw as { name?: unknown }).name;
+      if (typeof name !== "string" || name.length === 0) continue;
+      const source = (raw as { source?: unknown }).source;
+      const isProjectMcp = source === "project";
+      const isProjectPluginMcp =
+        source === "plugin" &&
+        name.startsWith("plugin:") &&
+        projectPluginNames.has(name.slice("plugin:".length).split(":")[0] ?? "");
+      if (isProjectMcp || isProjectPluginMcp) {
+        found.push(`MCP server \`${name}\``);
+      }
+    }
+  }
+
+  return [...new Set(found)].sort();
+}
+
 interface Pending {
   readonly input: Record<string, unknown>;
   readonly resolve: (r: PermissionResult) => void;
@@ -162,6 +314,7 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
   if (!held) prompt.push(userMessage(start.prompt));
   const abortController = new AbortController();
   const pending = new Map<string, Pending>();
+  let userEnabledPlugins = new Set<string>();
   let nextRequest = 0;
   let resultSeen = false;
   let interrupted = false;
@@ -212,8 +365,9 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
     return 1;
   }
 
+  let settingsReady: Promise<void> = Promise.resolve();
   if (held) {
-    void (async () => {
+    settingsReady = (async () => {
       // The driver refuses a session that cannot say (`null`).
       const ask = async <T>(question: () => Promise<T> | undefined): Promise<T | null> => {
         try {
@@ -227,6 +381,7 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
         ask(() => query.getSettings?.()),
         binary === null ? (loaded.claudeVersion ?? null) : ask(() => (options.versionOf ?? versionOf)(binary)),
       ]);
+      userEnabledPlugins = userEnabledPluginsFromSettings(settings);
       io.write({ type: "settings", settings, claudeVersion });
     })();
   }
@@ -303,6 +458,17 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
   try {
     for await (const message of query) {
       io.write({ type: "sdk_message", message });
+      if (message.type === "system" && message["subtype"] === "init") {
+        await settingsReady;
+        const unexpected = unexpectedProjectInitEntries(message, start.cwd, userEnabledPlugins);
+        if (unexpected.length > 0) {
+          fail(
+            `Claude Code loaded project MCP servers or plugins (${unexpected.join(", ")}), so Tamma stopped the turn`,
+          );
+          abortController.abort();
+          break;
+        }
+      }
       if (message.type === "result") {
         resultSeen = true;
         // Mirror the Rust stream-json transport: no further input after the result.

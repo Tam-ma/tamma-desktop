@@ -1245,6 +1245,8 @@ export const en = {
   "threadNotice.noSandbox.tool_unsupported": "Commands in this thread run without Tamma's command sandbox because this tool does not support it. Tamma still asks before running commands.",
   "threadNotice.noSandbox.turn_setup_failed": "Commands in this thread run without Tamma's command sandbox because sandbox setup failed for this turn. Tamma still asks before running commands.",
   "threadNotice.projectSettingsLeftOut": "The project's Claude settings, MCP servers, and plugins were left off for this thread (because of {files}), along with its skills, agents, and commands. Only CLAUDE.md in this folder or above and top-level rules still apply. If you want to use an MCP server here, add it in Tamma's MCP settings.",
+  "threadNotice.projectSettingsLeftOut.localMcp": "MCP servers you added to Claude Code only for this project were left off too.",
+  "threadNotice.projectSettingsLeftOut.claudeMdImports": "Files imported into CLAUDE.md with @ are not loaded.",
   "approval.allowOnce": "Allow once",
   "localServer.title": "Local servers",
   "localServer.toggle": "Let agent commands run local servers and connect to them (dev servers, test servers, WebSockets, local sockets), so the app being built can run and be tested. Never asked.",
