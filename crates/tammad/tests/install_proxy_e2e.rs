@@ -247,21 +247,37 @@ fn run_e2e(root: &Path) {
     let home = root.join("h");
     let state = home.join(".tamma");
     std::fs::create_dir_all(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
     let probe_bin = PathBuf::from(env!("CARGO_BIN_EXE_tammad"));
-    let sb = Sandbox::probe(SandboxConfig {
+    let sb = match Sandbox::start(&SandboxConfig {
         probe: probe_bin,
         state_root: state.clone(),
         home: home.clone(),
-        ..SandboxConfig::default()
-    });
+    }) {
+        Ok(sb) => sb,
+        Err(err) => {
+            #[cfg(target_os = "linux")]
+            if linux_full_required() {
+                panic!(
+                    "TAMMA_SANDBOX_REQUIRE includes 'full' on Linux, so install sandbox MUST start; got {err:?}"
+                );
+            }
+            eprintln!("skipping install_proxy_e2e: sandbox unavailable ({err:?})");
+            return;
+        }
+    };
     if !sb.supports_deps_install() {
         #[cfg(target_os = "linux")]
         if linux_full_required() {
             panic!(
-                "TAMMA_SANDBOX_REQUIRE includes 'full' on Linux, so install sandbox MUST be available; got {:?}",
-                sb.support()
+                "TAMMA_SANDBOX_REQUIRE includes 'full' on Linux, so install sandbox MUST support deps install; kind={:?}",
+                sb.kind()
             );
         }
+        eprintln!(
+            "skipping install_proxy_e2e: sandbox kind {:?} does not support deps install proxy",
+            sb.kind()
+        );
         return;
     }
 
