@@ -1652,6 +1652,10 @@ pub struct SessionInventory {
     pub slash_commands: Vec<String>,
     #[serde(default)]
     pub agents: Vec<String>,
+    /// Whether the harness's session-start record included an explicit tool list (`tools` array).
+    /// `false` means no readable tool list was reported (distinct from an explicitly empty list).
+    #[serde(default)]
+    pub tools_reported: bool,
     /// How many tools the harness offers the model.
     #[serde(default)]
     pub tools: usize,

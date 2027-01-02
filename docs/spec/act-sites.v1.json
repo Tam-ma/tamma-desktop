@@ -11666,7 +11666,7 @@
       "file": "crates/tammad/src/blocks_v1_executor.rs",
       "function": "run_short_program_trial",
       "kind": "fs_write",
-      "site": "if std::fs::create_dir(&trial_path).is_err() {"
+      "site": "if std::fs::create_dir_all(&trial_work).is_err() {"
     },
     {
       "count": 1,

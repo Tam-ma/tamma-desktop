@@ -285,8 +285,9 @@ impl BlocksV1TestFrame {
         self.state = next;
     }
 
-    /// Registers a stand-in Claude (`stream_json`) account in the real `ProviderHub` and records
-    /// its passed program trial (`claudeAgent`, `"claude 2.1.358"`).
+    /// Registers a stand-in Claude (`stream_json`) account in the real `ProviderHub` and runs the
+    /// real short contract trial (`run_short_program_trial`) so the stand-in earns its trial row
+    /// through the real hub (never faked by hand).
     #[cfg(unix)]
     pub fn register_claude_account(&self, id: &str, binary: &Path, models: Vec<String>) {
         self.providers()
@@ -310,10 +311,26 @@ impl BlocksV1TestFrame {
                 credential: None,
             })
             .unwrap();
-        tammad::blocks_v1_executor::ensure_verified_program_trials_recorded(
-            &self.workflows(),
-            &self.providers(),
+        let ver = tammad::blocks_v1_executor::DaemonStepExecutor::probe_binary_version(
+            &binary.to_string_lossy(),
         );
+        if !ver.is_empty()
+            && ver != "unknown"
+            && !self
+                .workflows()
+                .blocks_v1_has_passed_program_trial("claudeAgent", &ver)
+                .unwrap_or(false)
+            && tammad::blocks_v1_executor::run_short_program_trial(
+                &self.providers(),
+                id,
+                "claudeAgent",
+                &ver,
+            )
+        {
+            let _ = self
+                .workflows()
+                .blocks_v1_record_real_program_trial("claudeAgent", &ver, true);
+        }
     }
 
     #[cfg(unix)]
@@ -560,6 +577,11 @@ def first_prompt():
 prompt_line = first_prompt()
 if not prompt_line:
     sys.exit(2)
+
+if "Contract trial:" in prompt_line:
+    print(json.dumps({{"type": "system", "subtype": "init", "session_id": "sess-frame-trial", "tools": []}}), flush=True)
+    print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "session_id": "sess-frame-trial", "result": "TRIAL_OK"}}), flush=True)
+    sys.exit(0)
 
 if "DRAFT_STEP" in prompt_line:
     print(json.dumps({{
