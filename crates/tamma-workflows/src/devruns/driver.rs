@@ -3169,9 +3169,11 @@ impl Workflows {
     }
 
     /// Runs `cmd` (a lint or build command) in `root` as a heavy step: a check of `family`
-    /// (`lint`, `build`).
+    /// (`lint`, `build`). Watches both the child devrun's cancel flag (`run_id`) and the parent
+    /// workflow's cancel state so cancelling a child unblocks and retires any pending card.
     fn run_tests(
         &self,
+        run_id: &str,
         work: Option<&crate::engine::WorkflowRow>,
         root: &Path,
         cmd: Option<&Vec<String>>,
@@ -3181,7 +3183,14 @@ impl Workflows {
             return Ok(None);
         };
         self.gate_devrun_deps(work, root)?;
-        match self.authorize_unconfined_check(work, c, || false) {
+        let child_cancel = self.devrun_test_cancel_flag(run_id);
+        let parent_cancel = work.map(|w| self.workflow_cancel_poll(&w.workflow_id));
+        let is_cancelled = || {
+            self.unless_shutting_down().is_err()
+                || child_cancel.load(std::sync::atomic::Ordering::Acquire)
+                || parent_cancel.as_ref().is_some_and(|f| f())
+        };
+        match self.authorize_unconfined_check(work, c, is_cancelled) {
             crate::engine::CheckAuth::Allowed => {}
             crate::engine::CheckAuth::NotAsked => {
                 self.unless_shutting_down()?;
@@ -3199,23 +3208,43 @@ impl Workflows {
                 ));
             }
         }
-        Ok(Some(self.heavy_step(
+        self.unless_shutting_down()?;
+        if is_cancelled() {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                DEVRUN_CANCELLED,
+                "run cancelled",
+            ));
+        }
+        let out = self.heavy_step(
             work.map(|w| w.workflow_id.as_str()),
             crate::machine::HeavyStep::Check(family),
             || {
-                self.cfg
-                    .ports
-                    .runner
-                    .run(root, c, self.cfg.limits.test_timeout)
+                self.cfg.ports.runner.run_cancellable_with(
+                    root,
+                    c,
+                    self.cfg.limits.test_timeout,
+                    &is_cancelled,
+                )
             },
-        )?))
+        )?;
+        self.unless_shutting_down()?;
+        if is_cancelled() {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                DEVRUN_CANCELLED,
+                "run cancelled",
+            ));
+        }
+        Ok(Some(out))
     }
 
     /// Runs the confirmed test command with its runner's machine-readable reporter where the
-    /// runner has one ([`runner_report::run_with_report`]), so the run's counts, names and
-    /// pass, fail and skip come from that report; `facts` records which source was read.
+    /// runner has one ([`runner_report::run_with_report_cancellable`]), so the run's counts,
+    /// names and pass, fail and skip come from that report; `facts` records which source was read.
     fn run_test_command(
         &self,
+        run_id: &str,
         work: Option<&crate::engine::WorkflowRow>,
         root: &Path,
         facts: &mut Facts,
@@ -3238,7 +3267,14 @@ impl Workflows {
             }
         }
         self.gate_devrun_deps(work, root)?;
-        match self.authorize_unconfined_check(work, &c, || false) {
+        let child_cancel = self.devrun_test_cancel_flag(run_id);
+        let parent_cancel = work.map(|w| self.workflow_cancel_poll(&w.workflow_id));
+        let is_cancelled = || {
+            self.unless_shutting_down().is_err()
+                || child_cancel.load(std::sync::atomic::Ordering::Acquire)
+                || parent_cancel.as_ref().is_some_and(|f| f())
+        };
+        match self.authorize_unconfined_check(work, &c, is_cancelled) {
             crate::engine::CheckAuth::Allowed => {}
             crate::engine::CheckAuth::NotAsked => {
                 self.unless_shutting_down()?;
@@ -3254,18 +3290,35 @@ impl Workflows {
                 ));
             }
         }
+        self.unless_shutting_down()?;
+        if is_cancelled() {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                DEVRUN_CANCELLED,
+                "run cancelled",
+            ));
+        }
         let out = self.heavy_step(
             work.map(|w| w.workflow_id.as_str()),
             crate::machine::HeavyStep::Check("tests"),
             || {
-                runner_report::run_with_report(
+                runner_report::run_with_report_cancellable(
                     self.cfg.ports.runner.as_ref(),
                     root,
                     &c,
                     self.cfg.limits.test_timeout,
+                    &is_cancelled,
                 )
             },
         )?;
+        self.unless_shutting_down()?;
+        if is_cancelled() {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                DEVRUN_CANCELLED,
+                "run cancelled",
+            ));
+        }
         let source = match runner_report::source_of(&out) {
             (source, Some(runner)) => format!("{source}:{runner}"),
             (source, None) => source.to_owned(),
@@ -3342,7 +3395,7 @@ impl Workflows {
         new_test_files: &[String],
         cmd: &[String],
     ) -> std::result::Result<bool, super::worktree_floors::BaseProofError> {
-        use super::worktree_floors::BaseProofError;
+        use crate::devruns::worktree_floors::BaseProofError;
         let cmd_vec = cmd.to_vec();
         match self.run_at(
             root,
@@ -3354,13 +3407,15 @@ impl Workflows {
             Some(&cmd_vec),
             |_, _| (),
         ) {
-            Ok((out, _, _)) if ran(&out) => Ok(!out.passed()),
+            // A real timeout on base is NOT proof that the new test failed (a hung or slow
+            // suite could time out on both base and head); require a real exit code.
+            Ok((out, _, _)) if !out.timed_out && out.exit_code.is_some() => Ok(!out.passed()),
             Ok((out, _, _)) => Err(BaseProofError::Unavailable(format!(
                 "base test command did not complete cleanly (timed_out={}, exit_code={:?})",
                 out.timed_out, out.exit_code
             ))),
-            Err((reason, _)) if reason == SHUTTING_DOWN => Err(BaseProofError::Stopping),
-            Err((reason, _)) if reason == "cancelled" => Err(BaseProofError::Cancelled),
+            Err((SHUTTING_DOWN, _)) => Err(BaseProofError::Stopping),
+            Err(("cancelled", _)) => Err(BaseProofError::Cancelled),
             Err((reason, detail)) => {
                 Err(BaseProofError::Unavailable(format!("{reason}: {detail}")))
             }
@@ -3454,7 +3509,7 @@ impl Workflows {
         base_ref: &str,
         facts: &Facts,
     ) -> Result<Option<(&'static str, String)>> {
-        use super::worktree_floors::BaseProofError;
+        use crate::devruns::worktree_floors::BaseProofError;
         let Some(changed) = run_changes_from_base(git, root, base_ref, &facts.dirty_before) else {
             return Ok(Some((
                 FLOOR_UNAVAILABLE,
@@ -3574,10 +3629,15 @@ impl Workflows {
             let inspected = inspect(scratch.path(), &overlaid);
             let cancel_flag = self.devrun_test_cancel_flag(run_id);
             let wf_opt = self.devrun_workflow_row(run_id);
-            let flag_gate = cancel_flag.clone();
-            match self.authorize_unconfined_check(wf_opt.as_ref(), cmd, move || {
-                flag_gate.load(std::sync::atomic::Ordering::Acquire)
-            }) {
+            let parent_cancel = wf_opt
+                .as_ref()
+                .map(|w| self.workflow_cancel_poll(&w.workflow_id));
+            let is_cancelled = || {
+                self.unless_shutting_down().is_err()
+                    || cancel_flag.load(std::sync::atomic::Ordering::Acquire)
+                    || parent_cancel.as_ref().is_some_and(|f| f())
+            };
+            match self.authorize_unconfined_check(wf_opt.as_ref(), cmd, is_cancelled) {
                 crate::engine::CheckAuth::Allowed => {}
                 crate::engine::CheckAuth::NotAsked => {
                     if self.unless_shutting_down().is_err() {
@@ -3592,6 +3652,12 @@ impl Workflows {
                     ));
                 }
             }
+            if self.unless_shutting_down().is_err() {
+                return Err((SHUTTING_DOWN, crate::machine::shutting_down().to_string()));
+            }
+            if is_cancelled() {
+                return Err(("cancelled", "run cancelled".to_owned()));
+            }
             let out = self
                 .heavy_step(
                     Some(run_id),
@@ -3602,11 +3668,27 @@ impl Workflows {
                             scratch.path(),
                             cmd,
                             self.cfg.limits.test_timeout,
-                            &move || cancel_flag.load(std::sync::atomic::Ordering::Acquire),
+                            &is_cancelled,
                         )
                     },
                 )
-                .map_err(|e| (gate_refusal(&e), e.to_string()))?;
+                .map_err(|e| {
+                    if self.unless_shutting_down().is_err() {
+                        (SHUTTING_DOWN, crate::machine::shutting_down().to_string())
+                    } else if is_cancelled() {
+                        ("cancelled", "run cancelled".to_owned())
+                    } else {
+                        (gate_refusal(&e), e.to_string())
+                    }
+                })?;
+            // Check shutdown/cancellation BEFORE inspecting command output so a killed process
+            // is never mistaken for a normal failure or timeout.
+            if self.unless_shutting_down().is_err() {
+                return Err((SHUTTING_DOWN, crate::machine::shutting_down().to_string()));
+            }
+            if is_cancelled() {
+                return Err(("cancelled", "run cancelled".to_owned()));
+            }
             if !ran(&out) {
                 return Err((
                     "did_not_start",
@@ -4695,7 +4777,12 @@ impl Workflows {
             let norm = check.trim().to_ascii_lowercase();
             match norm.as_str() {
                 "test" | "tests" => {
-                    let test_out = match self.run_test_command(work.as_ref(), &root, &mut facts) {
+                    let test_out = match self.run_test_command(
+                        &row.run_id,
+                        work.as_ref(),
+                        &root,
+                        &mut facts,
+                    ) {
                         Ok(out) => out,
                         Err(e) if e.stable_code() == Some(DEVRUN_CANCELLED) => return Ok(None),
                         Err(e) => return Err(e),
@@ -4726,11 +4813,13 @@ impl Workflows {
                     if let Some(cmd) = facts.lint_command.clone().filter(|c| !c.is_empty()) {
                         ran_any = true;
                         check_families.push("lint".into());
+                        let child_cancel = self.devrun_test_cancel_flag(&row.run_id);
                         let cancelled = work
                             .as_ref()
                             .map(|w| self.workflow_cancel_poll(&w.workflow_id));
                         let is_cancelled = || {
                             self.unless_shutting_down().is_err()
+                                || child_cancel.load(std::sync::atomic::Ordering::Acquire)
                                 || cancelled.as_ref().is_some_and(|f| f())
                         };
                         match self.authorize_unconfined_check(work.as_ref(), &cmd, is_cancelled) {
@@ -4745,6 +4834,10 @@ impl Workflows {
                                 );
                             }
                             crate::engine::CheckAuth::Allowed => {
+                                self.unless_shutting_down()?;
+                                if is_cancelled() {
+                                    return Ok(None);
+                                }
                                 let out = self.heavy_step(
                                     work.as_ref().map(|w| w.workflow_id.as_str()),
                                     crate::machine::HeavyStep::Check("lint"),
@@ -4778,11 +4871,13 @@ impl Workflows {
                     if let Some(cmd) = confirmed_build_command(work.as_ref(), &facts) {
                         ran_any = true;
                         check_families.push("build".into());
+                        let child_cancel = self.devrun_test_cancel_flag(&row.run_id);
                         let cancelled = work
                             .as_ref()
                             .map(|w| self.workflow_cancel_poll(&w.workflow_id));
                         let is_cancelled = || {
                             self.unless_shutting_down().is_err()
+                                || child_cancel.load(std::sync::atomic::Ordering::Acquire)
                                 || cancelled.as_ref().is_some_and(|f| f())
                         };
                         match self.authorize_unconfined_check(work.as_ref(), &cmd, is_cancelled) {
@@ -4797,6 +4892,10 @@ impl Workflows {
                                 );
                             }
                             crate::engine::CheckAuth::Allowed => {
+                                self.unless_shutting_down()?;
+                                if is_cancelled() {
+                                    return Ok(None);
+                                }
                                 let out = self.heavy_step(
                                     work.as_ref().map(|w| w.workflow_id.as_str()),
                                     crate::machine::HeavyStep::Check("build"),
@@ -5885,7 +5984,7 @@ impl Workflows {
                 || (stage == coding::SESSION && facts.direct_fix_reason.is_none()))
             && facts.baseline.is_none()
         {
-            let before = self.run_test_command(work.as_ref(), &root, &mut facts)?;
+            let before = self.run_test_command(&row.run_id, work.as_ref(), &root, &mut facts)?;
             facts.baseline = Some(
                 before
                     .as_ref()
@@ -7326,7 +7425,7 @@ impl Workflows {
                 )?;
             }
             coding::RED => {
-                let after = self.run_test_command(work, root, facts)?;
+                let after = self.run_test_command(run_id, work, root, facts)?;
                 let dirty = git
                     .map(|g| trusted::dirty_files(g, root))
                     .unwrap_or_default();
@@ -7753,7 +7852,7 @@ impl Workflows {
             | coding::REFACTOR
             | coding::VERIFY
             | coding::SELF_REVIEW => {
-                let run = self.run_test_command(work, root, facts)?;
+                let run = self.run_test_command(run_id, work, root, facts)?;
                 // A pass or a failure is claimed only for a test command Tamma ran and saw
                 // end. With no command the agent's own report drives the gate, and the card
                 // says the tests did not run.
@@ -8271,6 +8370,7 @@ impl Workflows {
                             }
                             _ => {
                                 let out = self.run_tests(
+                                    run_id,
                                     work,
                                     root,
                                     facts.lint_command.as_ref(),
@@ -8360,7 +8460,7 @@ impl Workflows {
                         if deterministic_verify {
                             if let Some(build_cmd) = confirmed_build_command(work, facts) {
                                 let build_run =
-                                    self.run_tests(work, root, Some(&build_cmd), "build")?;
+                                    self.run_tests(run_id, work, root, Some(&build_cmd), "build")?;
                                 if let Some(b) = build_run.as_ref().filter(|o| ran(o)) {
                                     let ok = b.passed();
                                     let ev = if b.full_text().trim().is_empty() {
@@ -8941,7 +9041,7 @@ impl Workflows {
         }
 
         // Red is accepted: now run the GREEN measurement on HEAD (`root`).
-        let run = self.run_test_command(work, root, facts)?;
+        let run = self.run_test_command(run_id, work, root, facts)?;
         facts.tests_ran = Some(run.as_ref().is_some_and(ran));
         receipt.tests_measured = facts.tests_ran == Some(true);
         let head_sha = {
@@ -9321,7 +9421,7 @@ impl Workflows {
         if !matches!(stage, debug::FIX | debug::VERIFY) {
             return Ok(());
         }
-        let run = self.run_test_command(work, root, facts)?;
+        let run = self.run_test_command(run_id, work, root, facts)?;
         facts.tests_ran = Some(run.as_ref().is_some_and(ran));
         match &run {
             Some(o) if ran(o) => {
@@ -9360,7 +9460,8 @@ impl Workflows {
                 docs.push((DocKind::Patch, diff));
             }
         } else {
-            let lint_run = self.run_tests(work, root, facts.lint_command.as_ref(), "lint")?;
+            let lint_run =
+                self.run_tests(run_id, work, root, facts.lint_command.as_ref(), "lint")?;
             facts.lint_ran = Some(lint_run.as_ref().is_some_and(ran));
             if let Some(lint) = lint_run.filter(ran) {
                 facts.lint_passed = Some(lint.passed());
@@ -12702,6 +12803,8 @@ const DEVRUN_CANCELLED: &str = "DEVRUN.CANCELLED";
 fn gate_refusal(e: &WorkflowError) -> &'static str {
     if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) {
         SHUTTING_DOWN
+    } else if e.stable_code() == Some("MACHINE.LOAD.CANCELLED") {
+        "cancelled"
     } else {
         "load_gate"
     }
@@ -16565,5 +16668,340 @@ diff --git a/src/greet.rs b/src/greet.rs
                 "shutdown during {check_kind} must leave pending_receipt empty so the step runs again after restart"
             );
         }
+    }
+
+    /// Re-check HIGH #1: when a coding child devrun is cancelled via `devruns.cancel` while
+    /// waiting on a parent's unconfined-check card (for `tests` or `lint`), the waiting step must
+    /// unblock promptly, retire the parent card, and NEVER run the check even if accepted.
+    #[test]
+    fn cancelled_child_unblocks_waiting_check_card_retires_it_and_never_runs_check() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        #[derive(Debug)]
+        struct SpyRunner(AtomicBool);
+        impl crate::ports::CommandRunner for SpyRunner {
+            fn run(
+                &self,
+                _cwd: &Path,
+                _argv: &[String],
+                _timeout: Duration,
+            ) -> crate::ports::CommandOutcome {
+                self.0.store(true, Ordering::Release);
+                crate::ports::CommandOutcome {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    output_tail: "ok".into(),
+                    full_output: None,
+                    report: None,
+                }
+            }
+        }
+
+        for check_kind in ["tests", "lint"] {
+            let temp = tempfile::tempdir().unwrap();
+            let repo = temp.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            let workspace = Arc::new(
+                tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(temp.path().join("ws")))
+                    .unwrap(),
+            );
+            let git = workspace.git();
+            let run_git = |args: &[&str]| git.cmd(&repo).args(args.iter().copied()).run().unwrap();
+            run_git(&["init", "-b", "main"]);
+            std::fs::write(repo.join("lib.rs"), "pub fn a() {}\n").unwrap();
+            run_git(&["add", "."]);
+            run_git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "init",
+            ]);
+            let head = run_git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+
+            let spy = Arc::new(SpyRunner(AtomicBool::new(false)));
+            let wf_dir = temp.path().join(format!("wf-cancel-child-{check_kind}"));
+            let mut cfg = crate::WorkflowsConfig::new(
+                wf_dir.clone(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            );
+            cfg.requirements.gate_work = false;
+            cfg.fast_path = false;
+            cfg.ports.runner = spy.clone();
+            cfg.ports.workspace = Some(workspace.clone());
+            let wf = Arc::new(crate::Workflows::open(cfg, crate::events::null_sink()).unwrap());
+            crate::tutorial::testing::seed_finished(&wf_dir).unwrap();
+            wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+                .unwrap();
+
+            // Parent workflow sits in `waiting` (as when awaiting a coding child devrun).
+            let started = wf
+                .workflow_start(
+                    json!({
+                        "definition_id": "adl.plan",
+                        "project_id": "proj-1",
+                        "repo_path": repo.to_string_lossy(),
+                        "wait": false,
+                    }),
+                    "local:test",
+                )
+                .unwrap();
+            let parent_id = started["workflow_id"].as_str().unwrap().to_owned();
+            wf.tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET status = 'waiting' WHERE workflow_id = ?1",
+                    rusqlite::params![parent_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+            let run_id = format!("devrun-cancel-{check_kind}");
+            let repo_str = repo.to_string_lossy().into_owned();
+            let facts = store::Facts {
+                base_oid: Some(head),
+                test_command: Some(vec!["cargo".into(), "test".into()]),
+                lint_command: Some(vec!["cargo".into(), "clippy".into()]),
+                ..Default::default()
+            };
+            wf.tx(|tx| {
+                store::insert(
+                    tx,
+                    &store::NewRun {
+                        run_id: &run_id,
+                        kind: Kind::Coding.as_str(),
+                        workflow_id: "desktop-coding",
+                        engine: "local",
+                        parent_run_id: None,
+                        work_workflow_id: Some(&parent_id),
+                        work_stage: Some("implement"),
+                        project_id: "proj-1",
+                        thread_id: "orc:proj-1",
+                        wire_thread_id: "t-1",
+                        wire_project_id: None,
+                        request_id: None,
+                        origin: "workflow",
+                        request: "fix",
+                        labels: &[],
+                        worktree: Some(&repo_str),
+                        facts: &facts,
+                        now_ms: 1,
+                    },
+                )?;
+                let mut r = store::load(tx, &run_id)?;
+                r.stage = "verify".into();
+                r.step_seq = 1;
+                r.phase = phase::STEP.into();
+                r.status = status::ACTIVE.into();
+                store::save(tx, &r)?;
+                Ok(())
+            })
+            .unwrap();
+            let row = wf.read(|c| store::load(c, &run_id)).unwrap();
+
+            let (tx_done, rx_done) = std::sync::mpsc::channel();
+            let wf_bg = wf.clone();
+            let kind_bg = check_kind.to_owned();
+            let _worker = std::thread::spawn(move || {
+                let res = wf_bg.devrun_verify_gate_step(&row, &[kind_bg]);
+                let _ = tx_done.send(res);
+            });
+
+            // Wait for the computer_only card to open on the parent workflow.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let card_id = loop {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{check_kind}: computer_only card never opened on parent"
+                );
+                let inbox = wf
+                    .task_inbox(json!({"workflow_id": parent_id, "state": "pending"}))
+                    .unwrap();
+                if let Some(t) = inbox["tasks"]
+                    .as_array()
+                    .and_then(|a| a.iter().find(|t| t["subject"]["computer_only"] == true))
+                {
+                    break t["task_id"].as_str().unwrap().to_owned();
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            };
+
+            // Cancel ONLY the child devrun (parent stays in `waiting`).
+            wf.devruns_cancel(json!({"run_id": run_id}), "local:test")
+                .unwrap();
+
+            // The step must unblock promptly (within 3s), NOT hang on the parent's card!
+            let step_res = rx_done
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|_| {
+                    // Clean up the stuck worker so test exit does not hang forever.
+                    let _ = wf.workflow_cancel(json!({"workflow_id": parent_id}), "local:test");
+                    panic!("{check_kind}: cancelled child stayed stuck waiting on parent card");
+                });
+            assert!(
+                matches!(step_res, Ok(None)),
+                "{check_kind}: cancelled child must return Ok(None), got {step_res:?}"
+            );
+            assert!(
+                !spy.0.load(Ordering::Acquire),
+                "{check_kind}: cancelled child must NEVER run check"
+            );
+            let all = wf
+                .task_inbox(json!({"workflow_id": parent_id, "state": "all", "limit": 20}))
+                .unwrap();
+            let card = all["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["task_id"].as_str() == Some(card_id.as_str()))
+                .expect("card must exist in history");
+            assert_eq!(
+                card["state"], "cancelled",
+                "{check_kind}: cancelling child must retire its pending card: {card}"
+            );
+        }
+    }
+
+    /// Re-check HIGH #2: cancelling a base-proof test run mid-command or hitting a real timeout
+    /// must NEVER be reported as `Ok(true)` ("new tests failed on base").
+    #[test]
+    fn base_proof_cancelled_or_timed_out_never_returns_ok_true() {
+        use crate::devruns::worktree_floors::BaseProofError;
+        use std::time::Duration;
+
+        #[derive(Debug)]
+        struct FakeTimeoutRunner;
+        impl crate::ports::CommandRunner for FakeTimeoutRunner {
+            fn is_confined(&self) -> bool {
+                true
+            }
+            fn run(
+                &self,
+                _cwd: &Path,
+                _argv: &[String],
+                _timeout: Duration,
+            ) -> crate::ports::CommandOutcome {
+                crate::ports::CommandOutcome {
+                    exit_code: None,
+                    timed_out: true,
+                    output_tail: "timed out".into(),
+                    full_output: None,
+                    report: None,
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let workspace = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(temp.path().join("ws")))
+                .unwrap(),
+        );
+        let git = workspace.git();
+        let run_git = |args: &[&str]| git.cmd(&repo).args(args.iter().copied()).run().unwrap();
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(repo.join("lib.rs"), "pub fn a() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "init",
+        ]);
+        let head = run_git(&["rev-parse", "HEAD"]).text().trim().to_owned();
+        std::fs::write(
+            repo.join("new_feature.test.js"),
+            "test('x', () => { throw new Error('fail'); });\n",
+        )
+        .unwrap();
+
+        // Part A: real timeout on base must be Unavailable, NEVER Ok(true)!
+        let mut cfg_timeout = crate::WorkflowsConfig::new(
+            temp.path().join("wf-timeout"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        cfg_timeout.ports.runner = Arc::new(FakeTimeoutRunner);
+        cfg_timeout.ports.workspace = Some(workspace.clone());
+        let wf_timeout = crate::Workflows::open(cfg_timeout, crate::events::null_sink()).unwrap();
+        let timeout_res = wf_timeout.prove_new_tests_fail_on_base(
+            &repo,
+            "run-timeout",
+            1,
+            Some(git),
+            &head,
+            &["new_feature.test.js".into()],
+            &["node".into(), "--test".into()],
+        );
+        assert!(
+            matches!(timeout_res, Err(BaseProofError::Unavailable(_))),
+            "real timeout on base must be Unavailable (not proof that tests fail): {timeout_res:?}"
+        );
+
+        // Part B: killing a real ProcessRunner command via devrun cancel must return
+        // Err(BaseProofError::Cancelled), NEVER Ok(true)!
+        #[derive(Debug)]
+        struct ConfinedRealRunner(crate::ports::ProcessRunner);
+        impl crate::ports::CommandRunner for ConfinedRealRunner {
+            fn is_confined(&self) -> bool {
+                true
+            }
+            fn run(
+                &self,
+                cwd: &Path,
+                argv: &[String],
+                timeout: Duration,
+            ) -> crate::ports::CommandOutcome {
+                self.0.run(cwd, argv, timeout)
+            }
+            fn run_cancellable_with(
+                &self,
+                cwd: &Path,
+                argv: &[String],
+                timeout: Duration,
+                cancelled: &(dyn Fn() -> bool + Send + Sync),
+            ) -> crate::ports::CommandOutcome {
+                self.0.run_cancellable_with(cwd, argv, timeout, cancelled)
+            }
+        }
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let mut cfg_cancel =
+            crate::WorkflowsConfig::new(temp.path().join("wf-cancel-base"), pids.clone());
+        cfg_cancel.ports.runner =
+            Arc::new(ConfinedRealRunner(crate::ports::ProcessRunner::new(pids)));
+        cfg_cancel.ports.workspace = Some(workspace.clone());
+        let wf_cancel =
+            Arc::new(crate::Workflows::open(cfg_cancel, crate::events::null_sink()).unwrap());
+        let run_id = "run-cancel-base";
+        let flag = wf_cancel.devrun_test_cancel_flag(run_id);
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let cancel_res = wf_cancel.prove_new_tests_fail_on_base(
+            &repo,
+            run_id,
+            1,
+            Some(git),
+            &head,
+            &["new_feature.test.js".into()],
+            &["/bin/sh".into(), "-c".into(), "sleep 10".into()],
+        );
+        cancel_thread.join().unwrap();
+        assert_eq!(
+            cancel_res,
+            Err(BaseProofError::Cancelled),
+            "cancelling base proof mid-command must return Cancelled, never Ok(true): {cancel_res:?}"
+        );
     }
 }

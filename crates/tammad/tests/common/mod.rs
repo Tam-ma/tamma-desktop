@@ -242,10 +242,7 @@ pub async fn approve_unconfined_checks_when_no_sandbox(
                                 && task["action_key"] == "shell.run.local"
                             {
                                 let tid = task["task_id"].as_str().unwrap_or_default().to_owned();
-                                if !tid.is_empty() && seen.insert(tid.clone()) {
-                                    counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                                }
-                                let _ = bg
+                                if bg
                                     .call(
                                         "task.respond",
                                         json!({
@@ -256,7 +253,13 @@ pub async fn approve_unconfined_checks_when_no_sandbox(
                                             "wait": false,
                                         }),
                                     )
-                                    .await;
+                                    .await
+                                    .is_ok()
+                                    && !tid.is_empty()
+                                    && seen.insert(tid)
+                                {
+                                    counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                }
                             }
                         }
                     }

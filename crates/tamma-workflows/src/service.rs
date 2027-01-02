@@ -1796,11 +1796,11 @@ impl Workflows {
     }
 
     /// Retires pending wait-in-place action cards (`subject.inline_wait == true`) left behind
-    /// when a previous daemon stopped mid-check or mid-preview. Their waiting thread is gone, so
-    /// closing them on startup prevents stale cards from blocking completion and lets the
-    /// resumed run ask cleanly if the check or preview still needs approval.
+    /// by an earlier daemon start (`daemon_start_id != self.instance_id`). Live cards opened by
+    /// this daemon start are left untouched so async startup recovery never races with them.
     fn retire_interrupted_inline_cards(&self) -> Result<usize> {
         let now = self.now();
+        let instance_id = &self.instance_id;
         self.tx(|tx| {
             let ids: Vec<String> = {
                 let mut stmt = tx.prepare(
@@ -1810,9 +1810,11 @@ impl Workflows {
                      WHERE t.state = 'pending'
                        AND b.closed_at IS NULL
                        AND t.kind = 'action'
-                       AND json_extract(t.subject, '$.inline_wait') = 1",
+                       AND json_extract(t.subject, '$.inline_wait') = 1
+                       AND COALESCE(json_extract(t.subject, '$.daemon_start_id'), '') <> ?1",
                 )?;
-                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                let rows =
+                    stmt.query_map(rusqlite::params![instance_id], |r| r.get::<_, String>(0))?;
                 rows.collect::<rusqlite::Result<_>>()?
             };
             let count = ids.len();

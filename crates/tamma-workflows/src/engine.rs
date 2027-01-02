@@ -10341,6 +10341,9 @@ impl Workflows {
                 Decision::Human | Decision::Denied => CloudAnswer::Refused,
             })
         };
+        if cancelled() || self.unless_shutting_down().is_err() {
+            return Ok(CloudAnswer::NotAsked);
+        }
         let Some(wf) = workflow else {
             if force_human || computer_only {
                 return Ok(CloudAnswer::Refused);
@@ -10353,9 +10356,7 @@ impl Workflows {
             }
             return self.read(by_the_rules);
         }
-        if cancelled()
-            || self.unless_shutting_down().is_err()
-            || !self.read(|c| {
+        if !self.read(|c| {
                 let current = load_workflow(c, &wf.workflow_id)?;
                 if current.generation != wf.generation {
                     return Ok(false);
@@ -10381,18 +10382,21 @@ impl Workflows {
             return Ok(CloudAnswer::NotAsked);
         }
         // Locally generated per invocation: an approval cannot authorize a second child or step.
+        // Always tag `inline_wait` + `daemon_start_id` (even when `summary` is None) so startup
+        // recovery retires stale cards from earlier daemon starts without touching live ones.
         let stage_id = new_id();
-        let subject = summary.map(|card| {
-            let mut obj = json!({
-                "kind": "action",
-                "id": stage_id,
-                "action_key": action,
-                "inline_wait": true,
-                crate::tasks::LOCAL_SUMMARY: card.local,
-            });
-            if computer_only {
-                obj["computer_only"] = json!(true);
-            }
+        let mut obj = json!({
+            "kind": "action",
+            "id": stage_id,
+            "action_key": action,
+            "inline_wait": true,
+            "daemon_start_id": self.instance_id,
+        });
+        if computer_only {
+            obj["computer_only"] = json!(true);
+        }
+        if let Some(card) = summary {
+            obj[crate::tasks::LOCAL_SUMMARY] = json!(card.local);
             if let Some(cmd) = card.command_shared.filter(|s| !s.is_empty()) {
                 obj["command"] = json!(cmd);
             }
@@ -10405,8 +10409,8 @@ impl Workflows {
             if card.command_local_truncated > 0 {
                 obj[crate::tasks::LOCAL_COMMAND_TRUNCATED] = json!(card.command_local_truncated);
             }
-            obj
-        });
+        }
+        let subject = Some(obj);
         let gate = self.action_gate_inner(
             wf,
             &stage_id,
@@ -10427,10 +10431,23 @@ impl Workflows {
                     let bookmark = self.read(|c| get_bookmark(c, &bookmark_id))?;
                     match bookmark {
                         Some(b) if b.is_open() => {
-                            if cancelled()
-                                || self.unless_shutting_down().is_err()
-                                || self.is_workflow_cancelled(&wf.workflow_id)
-                            {
+                            if self.unless_shutting_down().is_err() {
+                                return Ok(CloudAnswer::NotAsked);
+                            }
+                            if cancelled() || self.is_workflow_cancelled(&wf.workflow_id) {
+                                // Retire the open card immediately so a cancelled child or run
+                                // never leaves a live approval card on its parent workflow.
+                                let now = self.now();
+                                let _ = self.tx(|tx| {
+                                    crate::tasks::consume_bookmark(
+                                        tx,
+                                        &bookmark_id,
+                                        "superseded",
+                                        &json!({"decision": "superseded"}),
+                                        &now,
+                                    )?;
+                                    crate::tasks::cancel_task_for_bookmark(tx, &bookmark_id, &now)
+                                });
                                 return Ok(CloudAnswer::NotAsked);
                             }
                             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -10438,8 +10455,9 @@ impl Workflows {
                         Some(b) => {
                             let answer = b.response.as_ref().and_then(|r| r["decision"].as_str());
                             return Ok(match answer {
-                                // Closed without an answer (the run ended under it).
-                                None => CloudAnswer::NotAsked,
+                                // Closed without an answer or superseded by cancel/recovery:
+                                // never treat as the person's refusal.
+                                None | Some("superseded") => CloudAnswer::NotAsked,
                                 Some("accept")
                                     if self.read(|c| {
                                         Ok(decide(c)?.decision != Decision::Denied)

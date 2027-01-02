@@ -2848,29 +2848,41 @@ impl ProcessRunner {
         .map(|r| std::thread::spawn(move || read_bounded_stream(r)))
         .collect();
         let deadline = Instant::now() + timeout;
-        let (exit_code, mut timed_out) = loop {
+        let (exit_code, mut timed_out, mut was_cancelled) = loop {
             match child.try_wait() {
-                Ok(Some(status)) => break (status.code(), false),
-                Ok(None) if cancelled() || Instant::now() >= deadline => {
+                Ok(Some(status)) => break (status.code(), false, false),
+                Ok(None) if cancelled() => {
                     if let Some(terminate) = self.terminate_tree {
                         terminate(child.id(), Duration::from_millis(100));
                     }
                     let _ = child.kill();
                     let _ = child.wait();
-                    break (None, true);
+                    break (None, false, true);
+                }
+                Ok(None) if Instant::now() >= deadline => {
+                    if let Some(terminate) = self.terminate_tree {
+                        terminate(child.id(), Duration::from_millis(100));
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break (None, true, false);
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(_) => break (None, false),
+                Err(_) => break (None, false, false),
             }
         };
         let mut combined = Vec::new();
         for r in readers {
-            while !r.is_finished() && !cancelled() && Instant::now() < deadline {
+            while !r.is_finished() && !was_cancelled && Instant::now() < deadline {
+                if cancelled() {
+                    was_cancelled = true;
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             if r.is_finished() {
                 combined.extend(r.join().unwrap_or_default());
-            } else {
+            } else if !was_cancelled {
                 timed_out = true;
             }
         }

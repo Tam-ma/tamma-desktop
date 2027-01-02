@@ -1045,6 +1045,22 @@ fn restart_recovery_retires_interrupted_computer_only_card_and_reasks_cleanly() 
         });
     }));
 
+    // Run `recover()` FIRST so it retires the stale card before any post-restart approver polls.
+    wf2.recover().unwrap();
+    let all_after_recover = wf2
+        .task_inbox(json!({"workflow_id": wid, "state": "all", "limit": 50}))
+        .unwrap();
+    let stale_immediately = all_after_recover["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task_id"].as_str() == Some(stale_task_id.as_str()))
+        .expect("stale card must still exist in history");
+    assert_eq!(
+        stale_immediately["state"], "cancelled",
+        "recover() must retire the stale pre-restart card immediately before resuming: {stale_immediately}"
+    );
+
     // Approve every fresh computer-only card opened after restart; record IDs seen.
     let wf2_bg = wf2.clone();
     let wid_bg2 = wid.clone();
@@ -1082,7 +1098,6 @@ fn restart_recovery_retires_interrupted_computer_only_card_and_reasks_cleanly() 
         fresh_ids
     });
 
-    wf2.recover().unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while std::time::Instant::now() < deadline {
         let st = wf2.workflow_status(json!({"workflow_id": wid})).unwrap();
@@ -1104,24 +1119,122 @@ fn restart_recovery_retires_interrupted_computer_only_card_and_reasks_cleanly() 
         !fresh_ids.is_empty(),
         "resumed run must ask fresh computer_only card(s) after restart"
     );
-    let all = wf2
-        .task_inbox(json!({"workflow_id": wid, "state": "all", "limit": 50}))
-        .unwrap();
-    let stale_row = all["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["task_id"].as_str() == Some(stale_task_id.as_str()))
-        .expect("stale card must still exist in history");
-    assert_eq!(
-        stale_row["state"], "cancelled",
-        "stale pre-restart card must be retired to cancelled: {stale_row}"
-    );
     let pending = wf2
         .task_inbox(json!({"workflow_id": wid, "state": "pending"}))
         .unwrap();
+    let pending_tasks = pending["tasks"].as_array().unwrap();
     assert!(
-        pending["tasks"].as_array().unwrap().is_empty(),
-        "no leftover pending cards may remain after restart recovery: {pending}"
+        pending_tasks.iter().all(|t| t["kind"] != "action"),
+        "no leftover pending action cards may remain after restart recovery: {pending}"
+    );
+    // If the fake-implementer fixture paused at `not_done`, verify no stale open card blocked
+    // completion (`subject.open == {}`).
+    for t in pending_tasks
+        .iter()
+        .filter(|t| t["subject"]["kind"] == "not_done")
+    {
+        assert_eq!(
+            t["subject"]["open"],
+            json!({}),
+            "stale pre-restart card must not show up as an open blocker at completion: {t}"
+        );
+    }
+}
+
+/// Re-check HIGH #3: asynchronous startup `recover()` racing with a live inline card opened by
+/// THIS daemon start must NOT retire the live card or turn it into a refusal.
+#[test]
+fn async_recovery_does_not_retire_live_inline_card_from_same_daemon_start() {
+    use std::time::Duration;
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+        .unwrap();
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wid = started["workflow_id"].as_str().unwrap().to_owned();
+    let row = wf.workflow_row(&wid).unwrap();
+
+    let wf_bg = wf.clone();
+    let wid_bg = wid.clone();
+    let racer = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let task = loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "live inline card never opened"
+            );
+            let inbox = wf_bg
+                .task_inbox(json!({"workflow_id": wid_bg, "state": "pending"}))
+                .unwrap();
+            if let Some(t) = inbox["tasks"].as_array().and_then(|a| a.first()) {
+                break t.clone();
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        };
+
+        // Simulate async daemon startup `recover()` running while the live card is open.
+        wf_bg.recover().unwrap();
+
+        // The live card from THIS daemon start must still be pending!
+        let still_pending = wf_bg
+            .task_inbox(json!({"workflow_id": wid_bg, "state": "pending"}))
+            .unwrap();
+        assert!(
+            still_pending["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["task_id"] == task["task_id"]),
+            "recover() must NOT retire a live inline card from the same daemon start: {still_pending}"
+        );
+
+        // Now approve the live card.
+        wf_bg
+            .task_respond(
+                json!({
+                    "task_id": task["task_id"],
+                    "expected_revision": task["revision"],
+                    "command_id": "approve-live-after-recover",
+                    "response": "accept",
+                    "wait": false,
+                }),
+                "local:test",
+            )
+            .unwrap();
+    });
+
+    let msg = "This check is not locked to the project copy on this computer. Command: cargo test";
+    let ans = wf
+        .authorize_cloud_action_computer_only_answer(
+            Some(&row),
+            "shell.run.local",
+            "Run this project check without the sandbox lock?",
+            CardSummary {
+                shared: msg,
+                local: msg,
+                command_shared: Some("cargo test"),
+                command_shared_truncated: 0,
+                command_local: Some("cargo test"),
+                command_local_truncated: 0,
+            },
+            || false,
+        )
+        .unwrap();
+    racer.join().unwrap();
+    assert_eq!(
+        ans,
+        tamma_workflows::engine::CloudAnswer::Allowed,
+        "live inline card from same daemon start must stay open across recover() and return Allowed"
     );
 }

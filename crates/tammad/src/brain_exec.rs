@@ -1167,7 +1167,11 @@ Return a JSON object with:
                     tamma_workflows::devruns::worktree_floors::BaseProofError,
                 > {
                     use tamma_workflows::devruns::worktree_floors::BaseProofError;
-                    if self.shutdown.is_cancelled() {
+                    if self
+                        .workflows
+                        .upgrade()
+                        .is_some_and(|w| w.unless_shutting_down().is_err())
+                    {
                         return Err(BaseProofError::Stopping);
                     }
                     if ctx.cancel.is_cancelled() {
@@ -1768,12 +1772,29 @@ Return a JSON object with:
         // What an earlier check or a failed delivery said is stale from here, even when these
         // checks do not run: a later reviewer or repairer never reads it as this round's.
         delivery.check_output.clear();
+        if self
+            .workflows
+            .upgrade()
+            .is_some_and(|w| w.unless_shutting_down().is_err())
+        {
+            return CallOutcome::failed(tamma_brain_client::STOPPING);
+        }
+        if ctx.cancel.is_cancelled() {
+            return CallOutcome::failed("verify_gate.cancelled");
+        }
         let confirmed = self.commands();
         if confirmed.is_empty()
             // Each confirmed check is also gated below as what it runs.
             || !self.allowed(ctx, "tool:test_run", "Run the project checks?")
             || !self.ensure_worktree(ctx)
         {
+            if self
+                .workflows
+                .upgrade()
+                .is_some_and(|w| w.unless_shutting_down().is_err())
+            {
+                return CallOutcome::failed(tamma_brain_client::STOPPING);
+            }
             return CallOutcome::blocked("governance.denied");
         }
         let Some(root) = self.worktree.get() else {
@@ -1950,7 +1971,6 @@ Return a JSON object with:
                             .workflows
                             .upgrade()
                             .is_some_and(|w| w.unless_shutting_down().is_err())
-                            || self.shutdown.is_cancelled()
                         {
                             return CallOutcome::failed(tamma_brain_client::STOPPING);
                         }

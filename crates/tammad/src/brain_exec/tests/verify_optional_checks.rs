@@ -117,7 +117,16 @@ async fn verify_in(
                 {
                     if let Some(tasks) = inbox["tasks"].as_array() {
                         for t in tasks {
-                            if t["subject"]["computer_only"] == true {
+                            if t["subject"]["computer_only"] == true
+                                && matches!(
+                                    t["action_key"].as_str(),
+                                    Some(
+                                        "test.run"
+                                            | "test.run.unsandboxed_modified"
+                                            | "shell.run.local"
+                                    )
+                                )
+                            {
                                 if let (Some(tid), Some(rev)) =
                                     (t["task_id"].as_str(), t["revision"].as_i64())
                                 {

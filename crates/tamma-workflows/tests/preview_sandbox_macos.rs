@@ -405,6 +405,25 @@ process.on("SIGTERM", () => { w.close(); srv.close(); process.exit(0); });
             git.cmd(&repo).args(args.iter().copied()).run().unwrap();
         }
         std::fs::write(repo.join("index.html"), "<html><body>base</body></html>").unwrap();
+        std::fs::write(
+            repo.join("serve.py"),
+            r#"import http.server, os, socketserver
+port = int(os.environ["PORT"])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"<html><title>confined-preview-ok</title><body>ok</body></html>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args): pass
+with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
+    print(f"http://127.0.0.1:{port}/confined-proof", flush=True)
+    httpd.serve_forever()
+"#,
+        )
+        .unwrap();
         git.cmd(&repo).args(["add", "-A"]).run().unwrap();
         git.cmd(&repo)
             .args(["-c", "commit.gpgsign=false", "commit", "-qm", "init"])
@@ -472,22 +491,6 @@ process.on("SIGTERM", () => { w.close(); srv.close(); process.exit(0); });
         wf.governance_dial_set(json!({"value": 75, "surface": "settings"}), "local:test")
             .unwrap();
 
-        let server_script = r#"
-import http.server, os, socketserver
-port = int(os.environ["PORT"])
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        body = b"<html><title>confined-preview-ok</title><body>ok</body></html>"
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-    def log_message(self, *args): pass
-with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
-    print(f"http://127.0.0.1:{port}/confined-proof", flush=True)
-    httpd.serve_forever()
-"#;
         let started = wf
             .workflow_start(
                 json!({
@@ -496,7 +499,7 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
                     "project_id": "proj",
                     "repo_path": repo.to_string_lossy(),
                     "test_command": ["cargo", "test"],
-                    "preview_command": ["python3", "-c", server_script],
+                    "preview_command": ["python3", "serve.py"],
                     "visual_verify": {"mode": "enabled", "preview_start_timeout_secs": 15},
                 }),
                 "local:test",
@@ -579,6 +582,25 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
             git.cmd(&repo).args(args.iter().copied()).run().unwrap();
         }
         std::fs::write(repo.join("index.html"), "<html><body>base</body></html>").unwrap();
+        std::fs::write(
+            repo.join("serve.py"),
+            r#"import http.server, os, socketserver
+port = int(os.environ["PORT"])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"<html><title>confined-preview-ok</title><body>ok</body></html>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args): pass
+with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
+    print(f"http://127.0.0.1:{port}/confined-proof", flush=True)
+    httpd.serve_forever()
+"#,
+        )
+        .unwrap();
         git.cmd(&repo).args(["add", "-A"]).run().unwrap();
         git.cmd(&repo)
             .args(["-c", "commit.gpgsign=false", "commit", "-qm", "init"])
@@ -782,11 +804,18 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as httpd:
             "local:test",
         )
         .unwrap();
-        let _ = driver2.join().unwrap().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !wf_approve_marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(
             wf_approve_marker.exists(),
             "approving fallback card on computer must allow preview command to run unconfined"
         );
+        // Cancel `wid2` so any repair-round second preview launch unblocks cleanly.
+        wf.workflow_cancel(json!({"workflow_id": wid2}), "local:test")
+            .unwrap();
+        let _ = driver2.join().unwrap();
         println!(
             "preview_sandbox_macos: broken sandbox computer-only fallback decline + approve: ok"
         );

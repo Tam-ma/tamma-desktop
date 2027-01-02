@@ -6313,6 +6313,24 @@ impl Workflows {
             return self.finish_visual_verify(wf, stage_id, skipped);
         }
 
+        // Check for a missing project folder BEFORE opening any visual_verify or preview approval
+        // card, so a missing directory skips immediately without asking the person.
+        if preview_url.is_none() && static_dir.is_none() && explicit_preview_command.is_some() {
+            let missing_reason = match inspect_root {
+                None => Some("preview_command configured without a project directory.".to_owned()),
+                Some(cwd) if !cwd.is_dir() => Some(format!(
+                    "preview_command project directory does not exist: {}",
+                    cwd.display()
+                )),
+                Some(_) => None,
+            };
+            if let Some(reason) = missing_reason {
+                let skipped =
+                    VisualVerifyResult::skipped_result(&wf.workflow_id, "no_app_to_test", &reason);
+                return self.finish_visual_verify(wf, stage_id, skipped);
+            }
+        }
+
         // Skip cleanly if no compatible Chromium browser is available on this host.
         let broker_handle = self.resolve_headless_broker()?;
         let broker = broker_handle.broker();
@@ -6976,9 +6994,10 @@ impl Workflows {
         )?;
 
         // Starting the app and the browser and checking the screens is one heavy step: the
-        // load gate may hold it first, and its place is held until the app is stopped.
-        let browser_place =
-            self.heavy_permit(Some(&wf.workflow_id), crate::machine::HeavyKind::Browser)?;
+        // load gate may hold it first, and its place is held while the app/browser run — but
+        // released while waiting for a person to answer a computer-only preview card.
+        let mut browser_place =
+            Some(self.heavy_permit(Some(&wf.workflow_id), crate::machine::HeavyKind::Browser)?);
         // Always attempt confined launch first whenever a browser-reachable sandbox is available.
         // Any unconfined launch (no sandbox, local servers disabled, private network, or a runtime
         // sandbox failure) asks a one-time computer-only card right before starting that single
@@ -7019,13 +7038,22 @@ impl Workflows {
                 command_local: Some(&cmd_display),
                 command_local_truncated: 0,
             };
-            self.authorize_cloud_action_computer_only_answer(
+            // Release the browser heavy permit while waiting on the person, and re-acquire it
+            // only if the person approves launching the preview.
+            drop(browser_place.take());
+            let answer = self.authorize_cloud_action_computer_only_answer(
                 Some(wf),
                 ACTION_PREVIEW_COMMAND,
                 title,
                 card,
                 || self.is_workflow_cancelled(&wf_id_cancel),
-            )
+            )?;
+            if answer == crate::engine::CloudAnswer::Allowed {
+                browser_place = Some(
+                    self.heavy_permit(Some(&wf.workflow_id), crate::machine::HeavyKind::Browser)?,
+                );
+            }
+            Ok(answer)
         };
         // Start or locate the app under test in `preview_root` (the exact checkout governed above).
         let (target_url, app_guard) = match resolve_app_under_test_with_gate(
@@ -7041,11 +7069,14 @@ impl Workflows {
         ) {
             Ok(pair) => pair,
             Err(AppResolveError::NoApp(reason)) => {
+                drop(authorize_unconfined);
+                drop(browser_place);
                 let skipped =
                     VisualVerifyResult::skipped_result(&wf.workflow_id, "no_app_to_test", &reason);
                 return self.finish_visual_verify(wf, stage_id, skipped);
             }
             Err(AppResolveError::Declined { skip_code, detail }) => {
+                drop(authorize_unconfined);
                 drop(browser_place);
                 drop(preview_worktree_guard);
                 let skipped =
@@ -7053,17 +7084,21 @@ impl Workflows {
                 return self.finish_visual_verify(wf, stage_id, skipped);
             }
             Err(AppResolveError::NotAsked) => {
+                drop(authorize_unconfined);
                 drop(browser_place);
                 drop(preview_worktree_guard);
                 self.unless_shutting_down()?;
                 return Ok(crate::engine::Step::Stale);
             }
             Err(AppResolveError::Error(err)) => {
+                drop(authorize_unconfined);
                 drop(browser_place);
                 drop(preview_worktree_guard);
                 return Err(err);
             }
             Err(AppResolveError::StartFailed(reason)) => {
+                drop(authorize_unconfined);
+                drop(browser_place);
                 if let Some(limit_reason) = preview_worktree_guard
                     .as_ref()
                     .and_then(|g| g.deps_limit_reason.as_deref())
@@ -7091,6 +7126,7 @@ impl Workflows {
                 return self.finish_visual_verify(wf, stage_id, result);
             }
         };
+        drop(authorize_unconfined);
 
         // Only run the automatic data-changing interactive flow against:
         // - an app Tamma itself started from `preview_command` inside an isolated temp preview
@@ -10518,7 +10554,7 @@ fn resolve_app_under_test_with_gate(
                 "preview_sandbox_unavailable",
                 "This preview command is not locked to the project copy on this computer.",
             ));
-            match authorize_unconfined(&cmd, UnconfinedPreviewReason::PreLaunch { notice })
+            return match authorize_unconfined(&cmd, UnconfinedPreviewReason::PreLaunch { notice })
                 .map_err(AppResolveError::Error)?
             {
                 crate::engine::CloudAnswer::Allowed => start_preview_command_with_timeout(
@@ -10537,7 +10573,7 @@ fn resolve_app_under_test_with_gate(
                     ),
                 }),
                 crate::engine::CloudAnswer::NotAsked => Err(AppResolveError::NotAsked),
-            }
+            };
         }
         PreviewCommands::AutoDetected(candidates) => {
             if let Some(cwd) = inspect_root.filter(|p| p.is_dir()) {
@@ -17050,6 +17086,19 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
             .run()
             .unwrap();
 
+        let fake = tamma_computer_use::browser::FakeBrowserBackend::new(
+            tamma_computer_use::browser::BackendKind::HeadlessChromium,
+        );
+        fake.set_console(vec![]);
+        let mut rt_cfg = tamma_computer_use::RuntimeConfig::new(tmp.path().join("native"));
+        let mut backends = tamma_computer_use::Backends::platform_default();
+        backends.browser = vec![Arc::new(fake)];
+        rt_cfg.backends = backends;
+        rt_cfg.clock = Arc::new(tamma_computer_use::ManualClock::new(0));
+        let rt = Arc::new(
+            tamma_computer_use::NativeRuntime::open(rt_cfg, tamma_computer_use::memory_sink().0)
+                .unwrap(),
+        );
         let ws = Arc::new(
             tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(tmp.path().join("ws")))
                 .unwrap(),
@@ -17060,6 +17109,7 @@ with socketserver.TCPServer(("127.0.0.1", port), Quiet) as httpd:
         );
         cfg.requirements.gate_work = false;
         cfg.fast_path = false;
+        cfg.ports.native = Some(rt);
         cfg.ports.workspace = Some(ws);
         let s = crate::Workflows::open(cfg, crate::null_sink()).unwrap();
         crate::tutorial::testing::seed_finished(&tmp.path().join("wf")).unwrap();
@@ -22364,9 +22414,7 @@ mod probes_r6 {
             json!({"brief": "Add a todo", "repo_path": repo}),
             json!({"implement": {"head": head}}),
         );
-        let _ = s
-            .run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
-            .unwrap();
+        let _ = run_answering_computer_only_preview(&s, &row, "reject");
         assert!(
             !marker.exists(),
             "the checkout's filter driver ran during preview worktree setup"
@@ -23640,10 +23688,8 @@ mod probes_r6 {
             json!({"brief": "Add a todo with the Add button", "repo_path": repo}),
             json!({"implement": {"head": "0123456789012345678901234567890123456789"}}),
         );
-        let res = done(
-            s.run_visual_verify(&row, "visual_verify", "implement", "plan", "test_spec")
-                .unwrap(),
-        );
+        let (step, _) = run_answering_computer_only_preview(&s, &row, "reject");
+        let res = done(step);
         assert!(!res.passed, "an unreadable head must not pass: {res:?}");
         assert!(
             res.summary.contains("isolated preview")

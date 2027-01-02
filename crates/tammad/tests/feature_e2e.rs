@@ -116,7 +116,7 @@ async fn accept(c: &mut Client, task: &Value, command_id: &str) {
         c,
         "task.respond",
         json!({"task_id": task["task_id"], "expected_revision": task["revision"],
-               "command_id": command_id, "response": "accept", "wait": false}),
+               "command_id": command_id, "response": "accept"}),
     )
     .await;
 }
