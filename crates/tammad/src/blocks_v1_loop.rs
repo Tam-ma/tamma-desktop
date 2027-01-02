@@ -1179,30 +1179,31 @@ impl BlocksV1RunLoop {
                 let _ = self
                     .wf
                     .blocks_v1_clear_sent_start(work_key, &req.flow, &req.run_id);
-                let reason = "server fell back to legacy flow form".to_owned();
-                let _ = self.wf.blocks_v1_record_refusal_card(
+                let (reason, _, _) =
+                    tamma_workflows::Workflows::blocks_v1_refusal_card_copy("legacy_fallback");
+                let _ = self.wf.blocks_v1_record_refusal_card_for_code(
                     &req.run_id,
                     &req.computer,
                     &req.flow,
                     "",
-                    &reason,
+                    "legacy_fallback",
                     None,
                 );
                 Ok(LoopTickOutcome::Refused { reason })
             }
             Err(RunsStartCheckedErr::Start(RunsStartOutcome::Refused { code, .. })) => {
-                // X3 / X10: final refusal frees the work slot and preserves the server's refusal
-                // code on the visible refusal card.
+                // X3 / X10: final refusal frees the work slot and maps the server's refusal
+                // code to a plain sentence (keeping the raw code in Details).
                 let _ = self
                     .wf
                     .blocks_v1_clear_sent_start(work_key, &req.flow, &req.run_id);
-                let reason = format!("Server refused start: {code}");
-                let _ = self.wf.blocks_v1_record_refusal_card(
+                let (reason, _, _) = tamma_workflows::Workflows::blocks_v1_refusal_card_copy(&code);
+                let _ = self.wf.blocks_v1_record_refusal_card_for_code(
                     &req.run_id,
                     &req.computer,
                     &req.flow,
                     "",
-                    &reason,
+                    &code,
                     None,
                 );
                 Ok(LoopTickOutcome::Refused { reason })

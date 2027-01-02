@@ -168,6 +168,17 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
             model TEXT NOT NULL,
             excluded_at TEXT NOT NULL,
             PRIMARY KEY (run_id, canonical_step, account_id, model)
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS blocks_v1_end_reports (
+            run_id TEXT PRIMARY KEY,
+            outcome TEXT NOT NULL,
+            detail TEXT,
+            seen_at TEXT,
+            updated_at TEXT NOT NULL
         );",
     )?;
     // Upgrade older databases that created `blocks_v1_open_cards` before PR 9c.
@@ -1959,13 +1970,27 @@ fn persist_open_card_on_conn_inner(
                 version: pt.subject_version,
             })
             .collect();
-    let live_snap = compute_live_work_and_changed_files_snapshot(
-        conn,
-        &spec.run_id,
-        &spec.reads,
-        &spec.tracked_files,
-        private_values,
-    )?;
+    let card_shows_work_files = matches!(
+        spec.card_kind.as_str(),
+        "flow_question" | "points_card" | "late_no"
+    ) || !spec.tracked_files.is_empty();
+    let live_snap = if card_shows_work_files {
+        compute_live_work_and_changed_files_snapshot(
+            conn,
+            &spec.run_id,
+            &spec.reads,
+            &spec.tracked_files,
+            private_values,
+        )?
+    } else {
+        LiveWorkAndFilesSnapshot {
+            version_sum: 0,
+            digest: String::new(),
+            changed_files: Vec::new(),
+            all_showable: true,
+            unshowable_reason: None,
+        }
+    };
     let shown_version = live_snap.version_sum;
     let shown_digest = live_snap.digest;
     let effective_showable =
@@ -2267,6 +2292,7 @@ fn persist_app_card_for_outcome_with_start_finish(
             }
         }
 
+        let humanize_opt = |opt: &str| opt.replace('_', " ");
         let saved_buttons = vec![
             SavedCardButton {
                 id: good_opt.clone(),
@@ -2276,7 +2302,7 @@ fn persist_app_card_for_outcome_with_start_finish(
                 takes_words: "may_stay_empty".to_owned(),
                 next_step: String::new(),
                 app_word: "Yes".to_owned(),
-                label: format!("Yes — {good_opt}"),
+                label: format!("Yes — {}", humanize_opt(&good_opt)),
             },
             SavedCardButton {
                 id: not_good_opt.clone(),
@@ -2286,7 +2312,7 @@ fn persist_app_card_for_outcome_with_start_finish(
                 takes_words: "must_be_filled".to_owned(),
                 next_step: String::new(),
                 app_word: "No".to_owned(),
-                label: format!("No — {not_good_opt}"),
+                label: format!("No — {}", humanize_opt(&not_good_opt)),
             },
         ];
         let buttons_disp: Vec<Value> = saved_buttons
@@ -2708,7 +2734,7 @@ fn persist_app_card_for_outcome_with_start_finish(
                     .map(|b| match b {
                         StartCardButton::AllowOnce => json!({
                             "id": "yes",
-                            "label": "Yes",
+                            "label": "Once",
                             "is_yes": false,
                             "is_no": false,
                             "takes_words": "none",
@@ -3743,6 +3769,18 @@ impl Workflows {
                                     &tx,
                                     &saved_card.run_id,
                                     LocalRunState::Ended,
+                                    &now,
+                                )?;
+                                let end_outcome = match saved_card.card_kind.as_str() {
+                                    "run_refused" => "refused",
+                                    "broken_form_ended" => "broken_off",
+                                    _ => "stopped",
+                                };
+                                upsert_unseen_end_report_in_tx(
+                                    &tx,
+                                    &saved_card.run_id,
+                                    end_outcome,
+                                    None,
                                     &now,
                                 )?;
                                 restart_recovery::clear_sent_start_by_run_id_in_tx(
@@ -4902,6 +4940,11 @@ impl Workflows {
                     )
                     .optional()?;
                 let draft_message = one_move::load_state(conn, &run_id)?.draft_message;
+                let end_report = if st == LocalRunState::Ended && open_card.is_none() {
+                    build_unseen_end_report_json(conn, &run_id)?
+                } else {
+                    None
+                };
                 rows.push(json!({
                     "run_id": run_id,
                     "local_state": st.as_str(),
@@ -4909,6 +4952,7 @@ impl Workflows {
                     "updated_at": updated_at,
                     "project_id": project_id,
                     "open_card": open_card.unwrap_or(Value::Null),
+                    "end_report": end_report.unwrap_or(Value::Null),
                     "last_answer": last_answer,
                     "waiting_reason": waiting_reason,
                     "draft_message": draft_message,
@@ -5257,6 +5301,13 @@ impl Workflows {
                             LocalRunState::Ended,
                             &now,
                         )?;
+                        let end_outcome =
+                            if move_st.stopped_by_person || move_st.late_no_stop_pressed {
+                                "stopped"
+                            } else {
+                                "done"
+                            };
+                        upsert_unseen_end_report_in_tx(&tx, &exp.run_id, end_outcome, None, &now)?;
                         restart_recovery::clear_sent_start_by_run_id_in_tx(&tx, &exp.run_id, &now)?;
                         save_run_expectation_in_tx(&tx, exp, &now)?;
                         tx.commit()?;
@@ -5391,6 +5442,7 @@ impl Workflows {
                 move_st.late_no_stop_pressed = false;
                 one_move::save_state(&tx, &move_st, &now)?;
                 restart_recovery::upsert_local_run_in_tx(&tx, run_id, LocalRunState::Ended, &now)?;
+                upsert_unseen_end_report_in_tx(&tx, run_id, "stopped", None, &now)?;
                 restart_recovery::clear_sent_start_by_run_id_in_tx(&tx, run_id, &now)?;
                 tx.execute(
                     "DELETE FROM blocks_v1_held_ai_results WHERE run_id = ?1",
@@ -5476,49 +5528,75 @@ impl Workflows {
         })
     }
 
-    /// Maps each server refusal code of CONTRACT 628-642 to its person-facing sentence,
+    /// Maps each server refusal code of CONTRACT 628-642 to its plain person-facing sentence
+    /// (zero raw snake_case codes in the main sentence; the code itself is shown under Details),
     /// whether `"Try again"` may be offered, and whether `"End the run"` may close locally if
     /// `/end` cannot reach the run (X12).
     pub fn blocks_v1_refusal_card_copy(code: &str) -> (String, bool, bool) {
         match code {
             "other_computer" => (
-                "This run belongs to another computer (`other_computer`). You can view saved work or end the run here."
+                "This run belongs to another computer. You can view saved work or end the run here."
                     .to_owned(),
                 false,
                 false,
             ),
             "unknown_run" => (
-                "The server does not recognize this run (`unknown_run`). Saved work stays on this computer; you can end the run here."
+                "The server does not recognize this run. Saved work stays on this computer; you can end the run here."
                     .to_owned(),
                 false,
                 true,
             ),
             "no_block_version" => (
-                "The server does not have this version of the flow (`no_block_version`). Saved work stays on this computer."
+                "The server does not have this version of the flow. Saved work stays on this computer."
                     .to_owned(),
                 false,
                 false,
             ),
             "withdrawn" => (
-                "This flow has been withdrawn (`withdrawn`). Saved work stays on this computer."
+                "This flow has been withdrawn. Saved work stays on this computer."
                     .to_owned(),
                 false,
                 false,
             ),
             "other_form_version" => (
-                "This flow uses another form version that this copy of Tamma Desktop cannot run (`other_form_version`). Please update Tamma Desktop."
+                "This flow uses a newer format that this copy of Tamma Desktop cannot run. Please update Tamma Desktop."
                     .to_owned(),
                 false,
                 false,
             ),
             "not_built_yet" => (
-                "This flow uses a part that this copy of Tamma Desktop does not support yet (`not_built_yet`)."
+                "This flow uses a feature that this copy of Tamma Desktop does not support yet."
                     .to_owned(),
                 false,
                 false,
             ),
-            other => (
-                format!("The server refused this step ({other})."),
+            "unknown_field" => (
+                "The server did not understand one of the fields sent for this run."
+                    .to_owned(),
+                false,
+                false,
+            ),
+            "invalid_state" => (
+                "The server could not accept the current state of this run."
+                    .to_owned(),
+                false,
+                false,
+            ),
+            "invalid_result" => (
+                "The server could not accept the result reported for this step."
+                    .to_owned(),
+                false,
+                false,
+            ),
+            "legacy_fallback" => (
+                "The server does not run this flow in the new step format yet."
+                    .to_owned(),
+                false,
+                false,
+            ),
+            _ => (
+                "The server refused this step. Saved work stays on this computer."
+                    .to_owned(),
                 true,
                 false,
             ),
@@ -5565,12 +5643,14 @@ impl Workflows {
                 "is_no": true,
                 "takes_words": "none"
             }));
+            let details_text = format!("Details: {code}");
             let display = json!({
                 "card_kind": "run_refused",
                 "refusal_code": code,
                 "title": "Run refused",
                 "status_line": cleaned_reason,
                 "reason": cleaned_reason,
+                "more": details_text,
                 "end_refused": allow_local_end,
                 "buttons": buttons
             });
@@ -7161,4 +7241,193 @@ impl Workflows {
             }))
         })
     }
+
+    /// Returns this computer's dedicated random UUID for `blocks.v1` (CONTRACT line 671).
+    /// Generated once and stored in `blocks_v1_meta` alongside the run records — never derived
+    /// from machine/account identity and never shared with telemetry `store_id`.
+    pub fn blocks_v1_computer_id(&self) -> Result<String> {
+        self.with_conn_mut(|conn| {
+            if let Some(existing) = conn
+                .query_row(
+                    "SELECT value FROM blocks_v1_meta WHERE key = 'computer_id'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                if uuid::Uuid::parse_str(existing.trim()).is_ok() {
+                    return Ok(existing.trim().to_owned());
+                }
+            }
+            let fresh = uuid::Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO blocks_v1_meta (key, value) VALUES ('computer_id', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![&fresh],
+            )?;
+            Ok(fresh)
+        })
+    }
+
+    /// Marks the end report for `run_id` as seen by the person so it no longer surfaces in
+    /// `blocks_v1.list` across restarts.
+    pub fn blocks_v1_report_seen(&self, raw: Value) -> Result<Value> {
+        let p: ReportParams = serde_json::from_value(raw).map_err(|e| {
+            WorkflowError::invalid(format!("invalid blocks_v1.report_seen params: {e}"))
+        })?;
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            conn.execute(
+                "INSERT INTO blocks_v1_end_reports (run_id, outcome, detail, seen_at, updated_at)
+                 VALUES (?1, 'done', NULL, ?2, ?2)
+                 ON CONFLICT(run_id) DO UPDATE SET seen_at = ?2, updated_at = ?2",
+                params![&p.run_id, &now],
+            )?;
+            Ok(json!({
+                "run_id": p.run_id,
+                "seen": true,
+            }))
+        })
+    }
+
+    /// Marks `run_id` ended with an explicit end-report `outcome` (`done`, `stopped`, `refused`,
+    /// `broken_off`) and records an unseen end report row atomically.
+    pub fn blocks_v1_mark_run_ended_with_outcome(
+        &self,
+        run_id: &str,
+        outcome: &str,
+        detail: Option<&str>,
+    ) -> Result<()> {
+        let now = now_iso();
+        self.with_conn_mut(|conn| {
+            global_run_locks().with_lock(run_id, || {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut move_st = one_move::load_state(&tx, run_id)?;
+                move_st.begun = BegunState::RunAlreadyFinished;
+                move_st.pending_report = None;
+                move_st.report_in_flight = false;
+                move_st.late_no_hold = false;
+                move_st.late_no_stop_pressed = false;
+                one_move::save_state(&tx, &move_st, &now)?;
+                restart_recovery::upsert_local_run_in_tx(&tx, run_id, LocalRunState::Ended, &now)?;
+                upsert_unseen_end_report_in_tx(&tx, run_id, outcome, detail, &now)?;
+                tx.commit()?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Test helper: records a pre-run file baseline for `file_path` under `run_id`.
+    pub fn blocks_v1_record_file_baseline_for_test(
+        &self,
+        run_id: &str,
+        file_path: &Path,
+        baseline_text: Option<&str>,
+    ) -> Result<()> {
+        let now = now_iso();
+        let path_str = file_path.to_string_lossy().into_owned();
+        let existed = i64::from(baseline_text.is_some());
+        let sha = baseline_text.map(|t| safety::sha256_hex(t.as_bytes()));
+        self.with_conn_mut(|conn| {
+            conn.execute(
+                "INSERT INTO blocks_v1_file_baselines
+                 (run_id, file_path, existed, baseline_text, raw_sha256, unshowable, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
+                 ON CONFLICT(run_id, file_path) DO UPDATE SET
+                   existed = excluded.existed,
+                   baseline_text = excluded.baseline_text,
+                   raw_sha256 = excluded.raw_sha256,
+                   recorded_at = excluded.recorded_at",
+                params![run_id, path_str, existed, baseline_text, sha, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Test helper: persists an open card through `persist_open_card_on_conn`.
+    pub fn blocks_v1_persist_open_card_for_test(&self, spec: OpenCardSpec) -> Result<String> {
+        let now = now_iso();
+        let privs = self.daemon_private_values();
+        self.with_conn_mut(|conn| persist_open_card_on_conn(conn, spec, &privs, &now))
+    }
+
+    /// Test helper: evaluates `pre_start::check_and_record_ai_start` against the workflow DB.
+    pub fn blocks_v1_check_pre_start_for_test(
+        &self,
+        input: &pre_start::PreStartInput,
+    ) -> Result<PreStartDecision> {
+        let now = now_iso();
+        let start_id = format!("start-test-{}", uuid::Uuid::new_v4());
+        self.with_conn_mut(|conn| {
+            pre_start::check_and_record_ai_start(conn, input, &start_id, &now)
+        })
+    }
+}
+
+fn upsert_unseen_end_report_in_tx(
+    tx: &Connection,
+    run_id: &str,
+    outcome: &str,
+    detail: Option<&str>,
+    now: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO blocks_v1_end_reports (run_id, outcome, detail, seen_at, updated_at)
+         VALUES (?1, ?2, ?3, NULL, ?4)
+         ON CONFLICT(run_id) DO UPDATE SET
+           outcome = excluded.outcome,
+           detail = COALESCE(excluded.detail, blocks_v1_end_reports.detail),
+           updated_at = excluded.updated_at",
+        params![run_id, outcome, detail, now],
+    )?;
+    Ok(())
+}
+
+fn build_unseen_end_report_json(conn: &Connection, run_id: &str) -> Result<Option<Value>> {
+    let row: Option<(String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT outcome, detail, seen_at FROM blocks_v1_end_reports WHERE run_id = ?1",
+            params![run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (outcome, detail) = match row {
+        Some((_, _, Some(_seen_at))) => return Ok(None),
+        Some((outcome, detail, None)) => (outcome, detail),
+        None => ("ended".to_owned(), None),
+    };
+    let partial_steps: Vec<String> = safety::list_partial_steps(conn, run_id)?
+        .into_iter()
+        .map(|s| s.step_id)
+        .collect();
+    let open_pts: Vec<String> = open_points::list_points(conn, run_id)?
+        .into_iter()
+        .filter(|pt| pt.is_open())
+        .map(|pt| pt.reason)
+        .collect();
+    let outside_changes: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT paths_summary FROM blocks_v1_outside_changes
+             WHERE run_id = ?1
+             ORDER BY recorded_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![run_id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let (checks, checked_by) = who_checks::summarize_run_checks(conn, run_id)?;
+    let draft_message = one_move::load_state(conn, run_id)?.draft_message;
+    Ok(Some(json!({
+        "run_id": run_id,
+        "outcome": outcome,
+        "detail": detail,
+        "partial_steps": partial_steps,
+        "missing_steps": open_pts,
+        "outside_changes": outside_changes,
+        "checked_by": checked_by,
+        "checks": checks,
+        "draft_message": draft_message,
+        "seen": false,
+    })))
 }

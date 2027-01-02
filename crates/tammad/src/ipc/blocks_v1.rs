@@ -205,6 +205,7 @@ pub fn handles(method: &str) -> bool {
             | "blocks_v1.stop"
             | "blocks_v1.list"
             | "blocks_v1.report"
+            | "blocks_v1.report_seen"
             | "blocks_v1.late_no"
             | "blocks_v1.check_text"
             | "blocks_v1.open_card"
@@ -455,14 +456,30 @@ pub async fn dispatch_with_piece(
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::new(ErrorCode::InvalidRequest, "missing `flow`"))?
             .to_owned();
-        let computer = params
+        let computer = match params
             .get("computer")
             .and_then(Value::as_str)
-            .unwrap_or("desktop")
-            .to_owned();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(c) => {
+                uuid::Uuid::parse_str(c).map_err(|_| {
+                    RpcError::new(
+                        ErrorCode::InvalidRequest,
+                        "invalid `computer`: must be a UUID",
+                    )
+                })?;
+                c.to_owned()
+            }
+            None => wf
+                .blocks_v1_computer_id()
+                .map_err(|e| RpcError::new(e.code, e.message))?,
+        };
         let run_id = params
             .get("run_id")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let work_key = params
@@ -657,6 +674,7 @@ pub async fn dispatch_with_piece(
             "blocks_v1.message" => wf.blocks_v1_message(params),
             "blocks_v1.list" => wf.blocks_v1_list(signed_in_account.as_deref()),
             "blocks_v1.report" => wf.blocks_v1_report(params),
+            "blocks_v1.report_seen" => wf.blocks_v1_report_seen(params),
             "blocks_v1.late_no" => wf.blocks_v1_late_no(params),
             "blocks_v1.check_text" => wf.blocks_v1_check_text(params),
             "blocks_v1.open_card" => wf.blocks_v1_get_open_card(params),

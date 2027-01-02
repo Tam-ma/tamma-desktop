@@ -202,8 +202,20 @@ impl TurnEventSink for TrialEventRecorder {
     }
 }
 
-/// Runs the short contract trial of CONTRACT 114-115 (Y5) for an unproven CLI version:
-/// - Runs in its own fresh empty temporary folder (`<trial_root>/work`),
+/// Runs the short contract trial of CONTRACT 114-115 (Y5) for an unproven CLI version using the
+/// system temp directory.
+pub fn run_short_program_trial(
+    hub: &ProviderHub,
+    account_id: &str,
+    driver: &str,
+    version: &str,
+) -> bool {
+    run_short_program_trial_in_base_dir(hub, account_id, driver, version, &std::env::temp_dir())
+}
+
+/// Runs the short contract trial of CONTRACT 114-115 (Y5) inside `base_dir`:
+/// - Canonicalizes `base_dir` FIRST (so symlinked temp roots such as macOS `/var/folders`
+///   resolve cleanly to `/private/var/folders`), then creates `<canonical_base>/tamma-blocks-v1-trial-<uuid>/work`,
 /// - Switches all tools off (`allowed_tools: Some(vec![])`, `require_builtin_web_disabled: true`)
 ///   and attaches a deny-all approval handler plus [`TrialEventRecorder`],
 /// - Proves the outcome ONLY from the program's own start record and outside observation:
@@ -213,12 +225,13 @@ impl TurnEventSink for TrialEventRecorder {
 ///   3. Zero tools were offered in that start record (`tools == 0`, `tool_names` & `mcp_tools` empty),
 ///   4. Zero tool calls or approval requests occurred in the record (including denied ones),
 ///   5. Both `<trial_root>/work` (empty) and `<trial_root>` (only `work`, catching `../` writes)
-///      remain untouched.
-pub fn run_short_program_trial(
+///      remain real non-symlink directories at the exact same canonical paths.
+pub fn run_short_program_trial_in_base_dir(
     hub: &ProviderHub,
     account_id: &str,
     driver: &str,
     version: &str,
+    base_dir: &Path,
 ) -> bool {
     struct TempTrialDir(PathBuf);
     impl Drop for TempTrialDir {
@@ -226,13 +239,28 @@ pub fn run_short_program_trial(
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let trial_root =
-        std::env::temp_dir().join(format!("tamma-blocks-v1-trial-{}", uuid::Uuid::new_v4()));
+    let Ok(canonical_base) = std::fs::canonicalize(base_dir) else {
+        return false;
+    };
+    let trial_root = canonical_base.join(format!("tamma-blocks-v1-trial-{}", uuid::Uuid::new_v4()));
     let trial_work = trial_root.join("work");
     if std::fs::create_dir_all(&trial_work).is_err() {
         return false;
     }
-    let trial_dir = TempTrialDir(trial_root);
+    let trial_dir = TempTrialDir(trial_root.clone());
+    // Verify before launch that both `trial_root` and `trial_work` are real directories (no symlinks)
+    // and match their canonical paths.
+    let pre_root_ok = std::fs::symlink_metadata(&trial_root)
+        .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+        && std::fs::canonicalize(&trial_root).ok().as_deref() == Some(trial_root.as_path());
+    let pre_work_ok = std::fs::symlink_metadata(&trial_work)
+        .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+        && std::fs::canonicalize(&trial_work).ok().as_deref() == Some(trial_work.as_path());
+    if !pre_root_ok || !pre_work_ok {
+        return false;
+    }
     let listing = hub.list(false);
     let default_model = listing
         .get("accounts")
@@ -328,30 +356,46 @@ pub fn run_short_program_trial(
         }
         Err(_) => false,
     };
+    let root_is_real_dir = std::fs::symlink_metadata(&trial_dir.0)
+        .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+        && std::fs::canonicalize(&trial_dir.0).ok().as_deref() == Some(trial_dir.0.as_path());
     let work_is_real_dir = std::fs::symlink_metadata(&trial_work)
         .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
-        .unwrap_or(false);
-    let work_still_empty = work_is_real_dir
+        .unwrap_or(false)
+        && std::fs::canonicalize(&trial_work).ok().as_deref() == Some(trial_work.as_path());
+    let work_still_empty = root_is_real_dir
+        && work_is_real_dir
         && std::fs::read_dir(&trial_work)
             .map(|mut rd| rd.next().is_none())
             .unwrap_or(false);
-    let root_only_work = std::fs::read_dir(&trial_dir.0)
-        .and_then(|rd| rd.collect::<Result<Vec<_>, _>>())
-        .map(|entries| {
-            entries.len() == 1
-                && entries[0].file_name() == "work"
-                && entries[0]
-                    .file_type()
-                    .map(|ft| ft.is_dir() && !ft.is_symlink())
-                    .unwrap_or(false)
-        })
-        .unwrap_or(false);
+    let root_only_work = root_is_real_dir
+        && std::fs::read_dir(&trial_dir.0)
+            .and_then(|rd| rd.collect::<Result<Vec<_>, _>>())
+            .map(|entries| {
+                entries.len() == 1
+                    && entries[0].file_name() == "work"
+                    && entries[0]
+                        .file_type()
+                        .map(|ft| ft.is_dir() && !ft.is_symlink())
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
     turn_ok
         && recorder.passed()
         && !saw_approval.load(Ordering::SeqCst)
         && !exec.saw_tool_activity()
         && work_still_empty
         && root_only_work
+}
+
+/// Parses an AI step reply and strips only a trailing `RESULT:` / `OPTION:` line when used.
+pub fn parse_ai_reply_for_step(
+    output: &str,
+    valid_options: &[String],
+    partly_options: &[String],
+) -> (AiStepReply, Option<String>) {
+    DaemonStepExecutor::parse_ai_reply(output, valid_options, partly_options)
 }
 
 /// Ensures verified CLI accounts currently registered in `hub` whose detected binary version is on
@@ -2749,8 +2793,19 @@ impl DaemonStepExecutor {
         }
 
         // 2. Y9: `RESULT:` / `OPTION:` counts ONLY on the LAST non-empty line of the reply.
+        // Strip ONLY that one last line when the reader actually uses it so the saved work text,
+        // its version/hash, what the person sees, and what later steps read are identical while
+        // any `RESULT:`/`OPTION:` lines in the middle of the body stay untouched.
         let mut parsed_opt: Option<String> = None;
-        if let Some(last_line) = trimmed.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+        let mut stripped_body: Option<String> = None;
+        let raw_lines: Vec<&str> = trimmed.lines().collect();
+        if let Some((last_idx, last_line)) = raw_lines
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, l)| (i, l.trim()))
+            .find(|(_, l)| !l.is_empty())
+        {
             if let Some(rest) = last_line
                 .strip_prefix("OPTION:")
                 .or_else(|| last_line.strip_prefix("RESULT:"))
@@ -2760,6 +2815,8 @@ impl DaemonStepExecutor {
                 let word = rest.trim();
                 if !word.is_empty() {
                     parsed_opt = Some(word.to_owned());
+                    let body = raw_lines[..last_idx].join("\n");
+                    stripped_body = Some(body.trim_end().to_owned());
                 }
             }
         }
@@ -2768,6 +2825,9 @@ impl DaemonStepExecutor {
         if parsed_opt.is_none() && valid_options.len() == 1 {
             parsed_opt = Some(valid_options[0].clone());
         }
+
+        let clean_text =
+            || -> String { stripped_body.clone().unwrap_or_else(|| trimmed.to_owned()) };
 
         if parsed_opt.as_deref() == Some("not_allowed") {
             return (
@@ -2782,7 +2842,7 @@ impl DaemonStepExecutor {
         if parsed_opt.as_deref() == Some("failed") {
             return (
                 AiStepReply::Failed {
-                    maybe_text: Some(trimmed.to_owned()),
+                    maybe_text: Some(clean_text()),
                 },
                 parsed_opt,
             );
@@ -2791,7 +2851,7 @@ impl DaemonStepExecutor {
         if parsed_opt.as_deref() == Some("blocked") {
             return (
                 AiStepReply::Blocked {
-                    explanation: trimmed.to_owned(),
+                    explanation: clean_text(),
                 },
                 parsed_opt,
             );
@@ -2800,7 +2860,7 @@ impl DaemonStepExecutor {
         if parsed_opt.as_deref() == Some("cannot") && !valid_options.iter().any(|o| o == "cannot") {
             return (
                 AiStepReply::Failed {
-                    maybe_text: Some(trimmed.to_owned()),
+                    maybe_text: Some(clean_text()),
                 },
                 parsed_opt,
             );
@@ -2826,18 +2886,14 @@ impl DaemonStepExecutor {
             );
         }
 
+        let body_text = clean_text();
         if partly_options.iter().any(|p| p == &word) {
-            return (
-                AiStepReply::OnlyAPart {
-                    text: trimmed.to_owned(),
-                },
-                Some(word),
-            );
+            return (AiStepReply::OnlyAPart { text: body_text }, Some(word));
         }
 
         (
             AiStepReply::Done {
-                text: trimmed.to_owned(),
+                text: body_text,
                 has_document: true,
             },
             Some(word),
