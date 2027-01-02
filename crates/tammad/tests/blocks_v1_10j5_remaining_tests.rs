@@ -798,9 +798,12 @@ fn y9_y10_y11_and_k2_executor_rules() {
         "gh pr list --repo owner/repo --search made-up-secret-key-999",
     ] {
         let req = ApprovalRequest {
-            call_id: "c1".into(),
+            request_id: "c1".into(),
             tool_name: "Bash".into(),
             input: json!({ "command": cmd }),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
         };
         let dec = validate_blocks_v1_tool_request(
             &resolved,
