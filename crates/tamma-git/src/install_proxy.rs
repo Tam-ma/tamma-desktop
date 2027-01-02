@@ -17,10 +17,11 @@
 //! - Never logs credentials or full URLs/query strings (host, port, reason, and sanitized
 //!   product token only), and terminates immediately when dropped at the end of the install.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,13 +34,15 @@ use tamma_core::tamma_ports::{register_tamma_port, registered_tamma_ports, Tamma
 
 /// Maximum simultaneous client connections handled by one per-install proxy.
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+/// Maximum total upstream connections allowed over the lifetime of one install.
+pub const MAX_TOTAL_UPSTREAM_CONNECTIONS: usize = 2048;
 /// Maximum HTTP request header block size accepted from a client (16 KiB).
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// Timeout for reading the initial proxy request headers from a client.
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for establishing an upstream TCP connection.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Idle read/write timeout on a tunneled connection.
+/// Idle read/write timeout on a tunneled connection (bidirectional).
 pub const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Hard cap on any single tunneled connection's lifetime (matches `SETUP_TIMEOUT`).
 pub const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(600);
@@ -49,6 +52,8 @@ pub const MAX_RECORDED_BLOCKED: usize = 20;
 const MAX_PLAIN_HTTP_BODY: u64 = 64 * 1024 * 1024;
 /// Poll interval while waiting for incoming connections so shutdown wakes promptly.
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Backoff after a transient accept error (e.g. EMFILE/ENFILE) instead of terminating the loop.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// An approved destination for a sandboxed dependency install.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,10 +63,14 @@ pub struct AllowedInstallHost {
     /// Allowed TCP port (`None` defaults to 443).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// True when explicitly added by the person on this computer (allows private/internal
-    /// addresses and plain HTTP on this host/port; default registries stay public HTTPS:443 only).
+    /// True when explicitly added by the person on this computer.
     #[serde(default)]
     pub user_added: bool,
+    /// True ONLY when the person explicitly approved private/internal network addresses for this
+    /// host (e.g. an internal corporate registry). Allowing an ordinary public host keeps this
+    /// `false` so DNS rebinding to LAN/RFC1918 remains blocked.
+    #[serde(default)]
+    pub allow_private: bool,
 }
 
 impl AllowedInstallHost {
@@ -80,8 +89,12 @@ pub enum BlockedReason {
     PortNotAllowed,
     /// Default public registries allow HTTPS CONNECT only, not plain HTTP.
     PlainHttpNotAllowed,
-    /// Host resolved to a private, loopback, or link-local address.
+    /// Host resolved to a private/internal network address (RFC1918, ULA, CGNAT, or explicit
+    /// loopback not yet marked `allow_private`). Can be allowed explicitly by the person.
     PrivateAddress,
+    /// Host resolved to an address that adding the host can never permit (link-local, cloud
+    /// metadata, reserved/unspecified/multicast, or loopback reached via an ordinary hostname).
+    UnallowableAddress,
     /// Target is one of Tamma's own local ports (never allowed).
     TammaPort,
 }
@@ -93,14 +106,15 @@ impl BlockedReason {
             Self::PortNotAllowed => "port_not_allowed",
             Self::PlainHttpNotAllowed => "plain_http_not_allowed",
             Self::PrivateAddress => "private_address",
+            Self::UnallowableAddress => "unallowable_address",
             Self::TammaPort => "tamma_port",
         }
     }
 
-    /// True when a person may explicitly add this host to allow it (Tamma's own ports are never
-    /// allowlistable).
+    /// True when a person may explicitly add this host to allow it (Tamma's own ports and
+    /// unallowable addresses like link-local/metadata/loopback-via-name can never be allowed).
     pub const fn can_user_allow(self) -> bool {
-        !matches!(self, Self::TammaPort)
+        !matches!(self, Self::TammaPort | Self::UnallowableAddress)
     }
 
     pub const fn plain_reason(self) -> &'static str {
@@ -108,7 +122,10 @@ impl BlockedReason {
             Self::HostNotAllowed => "not on the approved package sites list",
             Self::PortNotAllowed => "port is not allowed for this site",
             Self::PlainHttpNotAllowed => "plain HTTP is not allowed for default package sites",
-            Self::PrivateAddress => "resolved to a private or local network address",
+            Self::PrivateAddress => "resolved to a private or internal network address",
+            Self::UnallowableAddress => {
+                "resolved to a blocked local, link-local, metadata, or reserved address"
+            }
             Self::TammaPort => "points to one of Tamma's own local ports",
         }
     }
@@ -153,6 +170,7 @@ pub fn default_allowed_hosts() -> Vec<AllowedInstallHost> {
             host: (*host).to_owned(),
             port: Some(443),
             user_added: false,
+            allow_private: false,
         })
         .collect()
 }
@@ -160,12 +178,14 @@ pub fn default_allowed_hosts() -> Vec<AllowedInstallHost> {
 /// Collects the effective allowlist for one install: built-in [`default_allowed_hosts`] plus
 /// person-added hosts from `provider` (never from repository files or environment variables).
 pub fn collect_allowed_hosts(
+    worktree_id: &str,
+    workflow_id: &str,
     project_root: &Path,
-    provider: Option<&(dyn Fn(&Path) -> Vec<AllowedInstallHost> + Send + Sync)>,
+    provider: Option<&(dyn Fn(&str, &str, &Path) -> Vec<AllowedInstallHost> + Send + Sync)>,
 ) -> Vec<AllowedInstallHost> {
     let mut hosts = default_allowed_hosts();
     if let Some(get_extra) = provider {
-        for mut entry in get_extra(project_root) {
+        for mut entry in get_extra(worktree_id, workflow_id, project_root) {
             if let Some(norm) = normalize_host(&entry.host) {
                 entry.host = norm;
                 entry.user_added = true;
@@ -173,8 +193,8 @@ pub fn collect_allowed_hosts(
                     .iter_mut()
                     .find(|h| h.host == entry.host && h.effective_port() == entry.effective_port())
                 {
-                    // Explicit person entry upgrades a default host (e.g. split-horizon DNS).
                     existing.user_added = true;
+                    existing.allow_private |= entry.allow_private;
                 } else {
                     hosts.push(entry);
                 }
@@ -303,12 +323,18 @@ fn is_explicit_loopback_host(host: &str) -> bool {
 
 /// Checks whether connecting to `(ip, port)` is permitted for `entry`.
 ///
-/// - Canonicalizes IPv4-mapped IPv6 (`::ffff:a.b.c.d`) first so mapped private/loopback IPs
-///   cannot slip past v4 checks.
-/// - Always refuses Tamma's own registered ports and the proxy's own port.
-/// - Always refuses unspecified, multicast, broadcast, and link-local (including cloud metadata).
-/// - Refuses loopback unless `entry.user_added` explicitly names loopback (`127.0.0.1`/`::1`/`localhost`).
-/// - Refuses private/RFC1918/ULA/CGNAT unless `entry.user_added`.
+/// - Canonicalizes IPv4-mapped IPv6 (`::ffff:a.b.c.d`) and decodes IPv4 embedded in NAT64
+///   (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), IPv4-compatible (`::a.b.c.d`), and
+///   Teredo (`2001:0000::/32`) addresses so embedded private/loopback/metadata IPv4 cannot bypass
+///   policy while IPv6-only NAT64 networks reaching public sites keep working.
+/// - Always refuses Tamma's own registered ports and the proxy's own port (`BlockedReason::TammaPort`).
+/// - Always refuses unspecified, multicast, broadcast, `192.0.0.0/24`, link-local, and cloud
+///   metadata (`BlockedReason::UnallowableAddress`, `can_allow = false`).
+/// - Refuses loopback reached via an ordinary hostname (`BlockedReason::UnallowableAddress`,
+///   `can_allow = false`); allows explicit loopback host/IP (`localhost`/`127.0.0.1`/`::1`) only
+///   when `entry.user_added && entry.allow_private` (otherwise `BlockedReason::PrivateAddress`).
+/// - Refuses private/RFC1918/ULA/CGNAT unless `entry.user_added && entry.allow_private`
+///   (`BlockedReason::PrivateAddress`, `can_allow = true`).
 pub fn check_resolved_ip(
     ip: IpAddr,
     port: u16,
@@ -317,25 +343,81 @@ pub fn check_resolved_ip(
     self_proxy_port: Option<u16>,
 ) -> Result<(), BlockedReason> {
     let ip = ip.to_canonical();
+    if let IpAddr::V6(v6) = ip {
+        if let Some(embedded) = extract_embedded_ipv4(v6) {
+            return check_resolved_ip(
+                IpAddr::V4(embedded),
+                port,
+                entry,
+                tamma_ports,
+                self_proxy_port,
+            );
+        }
+    }
     if ip.is_loopback() {
         if tamma_ports.contains(&port) || self_proxy_port == Some(port) {
             return Err(BlockedReason::TammaPort);
         }
-        if entry.user_added && is_explicit_loopback_host(&entry.host) {
-            return Ok(());
+        if is_explicit_loopback_host(&entry.host) {
+            if entry.user_added && entry.allow_private {
+                return Ok(());
+            }
+            return Err(BlockedReason::PrivateAddress);
         }
-        return Err(BlockedReason::PrivateAddress);
+        // Loopback reached through an ordinary hostname can never be fixed by allowing that name.
+        return Err(BlockedReason::UnallowableAddress);
     }
     if is_always_blocked_ip(ip) {
-        return Err(BlockedReason::PrivateAddress);
+        return Err(BlockedReason::UnallowableAddress);
     }
     if is_private_or_internal_ip(ip) {
-        if entry.user_added {
+        if entry.user_added && entry.allow_private {
             return Ok(());
         }
         return Err(BlockedReason::PrivateAddress);
     }
     Ok(())
+}
+
+/// Decodes IPv4 addresses embedded inside IPv6 transition mechanisms:
+/// - NAT64 well-known prefix (`64:ff9b::/96`) and local-use (`64:ff9b:1::/48`)
+/// - 6to4 (`2002::/16`)
+/// - IPv4-compatible (`::a.b.c.d`, excluding `::` and `::1`)
+/// - Teredo (`2001:0000::/32`, XORing the last 32 bits with `0xffff_ffff`)
+fn extract_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    let seg = v6.segments();
+    let v4_from = |hi: u16, lo: u16| {
+        let a = hi.to_be_bytes();
+        let b = lo.to_be_bytes();
+        Ipv4Addr::new(a[0], a[1], b[0], b[1])
+    };
+    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    if seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && ((seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0) || seg[2] == 0x0001)
+    {
+        return Some(v4_from(seg[6], seg[7]));
+    }
+    // 6to4 (2002::/16)
+    if seg[0] == 0x2002 {
+        return Some(v4_from(seg[1], seg[2]));
+    }
+    // Teredo (2001:0000::/32): client IPv4 is obfuscated with bitwise NOT in seg[6..8]
+    if seg[0] == 0x2001 && seg[1] == 0x0000 {
+        return Some(v4_from(!seg[6], !seg[7]));
+    }
+    // Deprecated IPv4-compatible (::a.b.c.d), excluding unspecified (::) and loopback (::1)
+    if seg[0] == 0
+        && seg[1] == 0
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0
+        && !(seg[6] == 0 && seg[7] <= 1)
+    {
+        return Some(v4_from(seg[6], seg[7]));
+    }
+    None
 }
 
 fn is_always_blocked_ip(ip: IpAddr) -> bool {
@@ -348,6 +430,8 @@ fn is_always_blocked_ip(ip: IpAddr) -> bool {
                 || v4.is_link_local()
                 // 0.0.0.0/8 ("this network")
                 || o[0] == 0
+                // 192.0.0.0/24 IETF protocol assignments (RFC 6890)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
                 // 240.0.0.0/4 reserved
                 || o[0] >= 240
         }
@@ -391,6 +475,8 @@ pub struct InstallProxyConfig {
     pub default_requester: Option<String>,
     /// Whether the daemon itself has an outbound proxy configured in its environment.
     pub daemon_has_outbound_proxy: bool,
+    /// Hard cap on total upstream connections established over this install's lifetime.
+    pub max_total_upstreams: usize,
 }
 
 impl InstallProxyConfig {
@@ -401,6 +487,7 @@ impl InstallProxyConfig {
             log_path: None,
             default_requester: None,
             daemon_has_outbound_proxy: daemon_has_outbound_proxy(),
+            max_total_upstreams: MAX_TOTAL_UPSTREAM_CONNECTIONS,
         }
     }
 
@@ -423,6 +510,11 @@ impl InstallProxyConfig {
         self.daemon_has_outbound_proxy = has_proxy;
         self
     }
+
+    pub fn with_max_total_upstreams(mut self, cap: usize) -> Self {
+        self.max_total_upstreams = cap;
+        self
+    }
 }
 
 struct SharedState {
@@ -434,10 +526,13 @@ struct SharedState {
     log_path: Option<PathBuf>,
     default_requester: Option<String>,
     daemon_has_outbound_proxy: bool,
+    max_total_upstreams: usize,
     shutdown: AtomicBool,
     active_conns: AtomicUsize,
+    total_upstreams: AtomicUsize,
+    next_upstream_id: AtomicU64,
     blocked: Mutex<Vec<BlockedInstallHost>>,
-    active_upstreams: Mutex<Vec<TcpStream>>,
+    active_upstreams: Mutex<HashMap<u64, TcpStream>>,
     upstream_connect_failures: AtomicUsize,
     upstream_connect_successes: AtomicUsize,
 }
@@ -452,6 +547,24 @@ impl std::fmt::Debug for SharedState {
     }
 }
 
+/// Removes an upstream socket from `SharedState::active_upstreams` as soon as the connection
+/// finishes, preventing file-descriptor accumulation across long installs.
+struct ActiveUpstreamGuard<'a> {
+    state: &'a SharedState,
+    id: u64,
+}
+
+impl Drop for ActiveUpstreamGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .active_upstreams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.remove(&self.id);
+    }
+}
+
 impl SharedState {
     fn verify_auth(&self, presented: Option<&str>) -> bool {
         let Some(presented) = presented else {
@@ -462,40 +575,49 @@ impl SharedState {
     }
 
     fn record_blocked(&self, entry: BlockedInstallHost) {
-        if let Some(log_path) = &self.log_path {
-            let req_note = entry
-                .requester
-                .as_deref()
-                .map(|r| format!(" (requested by {r})"))
-                .unwrap_or_default();
-            let line = format!(
-                "[tamma] blocked host during dependency install: {}:{} ({}){req_note}\n",
-                entry.host,
-                entry.port,
-                entry.reason.plain_reason()
-            );
-            append_log_best_effort(log_path, &line);
-        }
-        let mut guard = self.blocked.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.len() >= MAX_RECORDED_BLOCKED {
-            return;
-        }
-        if !guard
-            .iter()
-            .any(|b| b.host == entry.host && b.port == entry.port && b.reason == entry.reason)
-        {
-            guard.push(entry);
+        let inserted = {
+            let mut guard = self.blocked.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.len() >= MAX_RECORDED_BLOCKED {
+                false
+            } else if guard
+                .iter()
+                .any(|b| b.host == entry.host && b.port == entry.port && b.reason == entry.reason)
+            {
+                false
+            } else {
+                guard.push(entry.clone());
+                true
+            }
+        };
+        // Log only the first occurrence of each distinct (host, port, reason) up to the cap so a
+        // noisy retry loop cannot flood the setup log.
+        if inserted {
+            if let Some(log_path) = &self.log_path {
+                let req_note = entry
+                    .requester
+                    .as_deref()
+                    .map(|r| format!(" (requested by {r})"))
+                    .unwrap_or_default();
+                let line = format!(
+                    "[tamma] blocked host during dependency install: {}:{} ({}){req_note}\n",
+                    entry.host,
+                    entry.port,
+                    entry.reason.plain_reason()
+                );
+                append_log_best_effort(log_path, &line);
+            }
         }
     }
 
-    fn register_upstream(&self, stream: &TcpStream) {
-        if let Ok(cloned) = stream.try_clone() {
-            let mut guard = self
-                .active_upstreams
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            guard.push(cloned);
-        }
+    fn register_upstream(&self, stream: &TcpStream) -> Option<ActiveUpstreamGuard<'_>> {
+        let cloned = stream.try_clone().ok()?;
+        let id = self.next_upstream_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self
+            .active_upstreams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.insert(id, cloned);
+        Some(ActiveUpstreamGuard { state: self, id })
     }
 
     fn shutdown_all(&self) {
@@ -505,7 +627,7 @@ impl SharedState {
                 .active_upstreams
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            std::mem::take(&mut *guard)
+            guard.drain().map(|(_, s)| s).collect()
         };
         for s in streams {
             let _ = s.shutdown(Shutdown::Both);
@@ -559,10 +681,13 @@ impl InstallProxy {
             log_path: cfg.log_path,
             default_requester: cfg.default_requester,
             daemon_has_outbound_proxy: cfg.daemon_has_outbound_proxy,
+            max_total_upstreams: cfg.max_total_upstreams,
             shutdown: AtomicBool::new(false),
             active_conns: AtomicUsize::new(0),
+            total_upstreams: AtomicUsize::new(0),
+            next_upstream_id: AtomicU64::new(1),
             blocked: Mutex::new(Vec::new()),
-            active_upstreams: Mutex::new(Vec::new()),
+            active_upstreams: Mutex::new(HashMap::new()),
             upstream_connect_failures: AtomicUsize::new(0),
             upstream_connect_successes: AtomicUsize::new(0),
         });
@@ -658,10 +783,13 @@ impl InstallProxy {
             log_path: cfg.log_path,
             default_requester: cfg.default_requester,
             daemon_has_outbound_proxy: cfg.daemon_has_outbound_proxy,
+            max_total_upstreams: cfg.max_total_upstreams,
             shutdown: AtomicBool::new(false),
             active_conns: AtomicUsize::new(0),
+            total_upstreams: AtomicUsize::new(0),
+            next_upstream_id: AtomicU64::new(1),
             blocked: Mutex::new(Vec::new()),
-            active_upstreams: Mutex::new(Vec::new()),
+            active_upstreams: Mutex::new(HashMap::new()),
             upstream_connect_failures: AtomicUsize::new(0),
             upstream_connect_successes: AtomicUsize::new(0),
         });
@@ -709,6 +837,15 @@ impl InstallProxy {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// Number of currently tracked live upstream sockets (used in tests to confirm zero FD leaks).
+    pub fn active_upstream_count(&self) -> usize {
+        self.state
+            .active_upstreams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     /// True when the daemon has an outbound proxy configured AND direct upstream connects failed
@@ -775,7 +912,7 @@ fn accept_tcp_loop(listener: TcpListener, state: Arc<SharedState>) {
                     continue;
                 }
                 let conn_state = Arc::clone(&state);
-                let _ = std::thread::Builder::new()
+                let spawned = std::thread::Builder::new()
                     .name("tamma-install-proxy-conn".into())
                     .spawn(move || {
                         let _ = stream.set_nonblocking(false);
@@ -783,11 +920,16 @@ fn accept_tcp_loop(listener: TcpListener, state: Arc<SharedState>) {
                         handle_client(ClientStream::Tcp(stream), &conn_state);
                         conn_state.active_conns.fetch_sub(1, Ordering::AcqRel);
                     });
+                if spawned.is_err() {
+                    state.active_conns.fetch_sub(1, Ordering::AcqRel);
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(ACCEPT_POLL_INTERVAL);
             }
-            Err(_) => break,
+            Err(_) => {
+                std::thread::sleep(ACCEPT_ERROR_BACKOFF);
+            }
         }
     }
 }
@@ -806,19 +948,81 @@ fn accept_unix_loop(listener: std::os::unix::net::UnixListener, state: Arc<Share
                     continue;
                 }
                 let conn_state = Arc::clone(&state);
-                let _ = std::thread::Builder::new()
+                let spawned = std::thread::Builder::new()
                     .name("tamma-install-proxy-conn".into())
                     .spawn(move || {
                         let _ = stream.set_nonblocking(false);
                         handle_client(ClientStream::Unix(stream), &conn_state);
                         conn_state.active_conns.fetch_sub(1, Ordering::AcqRel);
                     });
+                if spawned.is_err() {
+                    state.active_conns.fetch_sub(1, Ordering::AcqRel);
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(ACCEPT_POLL_INTERVAL);
             }
-            Err(_) => break,
+            Err(_) => {
+                std::thread::sleep(ACCEPT_ERROR_BACKOFF);
+            }
         }
+    }
+}
+
+/// Removes stale `<state_root>/sandbox/p-<16-hex>` socket folders left behind after a daemon
+/// crash. Never follows symlinks and touches only Tamma's own owner-owned `p-*` directories and
+/// their inner `s` socket file.
+pub fn cleanup_stale_proxy_dirs(state_root: &Path) {
+    let sandbox_dir = state_root.join("sandbox");
+    let Ok(sb_meta) = std::fs::symlink_metadata(&sandbox_dir) else {
+        return;
+    };
+    if sb_meta.file_type().is_symlink() || !sb_meta.is_dir() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if sb_meta.uid() != nix::unistd::geteuid().as_raw() {
+            return;
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&sandbox_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(hex_part) = name_str.strip_prefix("p-") else {
+            continue;
+        };
+        if hex_part.len() != 16 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let dir_path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&dir_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if meta.uid() != nix::unistd::geteuid().as_raw() {
+                continue;
+            }
+        }
+        let sock_path = dir_path.join("s");
+        if let Ok(sock_meta) = std::fs::symlink_metadata(&sock_path) {
+            if !sock_meta.file_type().is_symlink() && !sock_meta.is_dir() {
+                let _ = std::fs::remove_file(&sock_path);
+            }
+        }
+        // Only removes the directory if empty (never recurses into anything unexpected).
+        let _ = std::fs::remove_dir(&dir_path);
     }
 }
 
@@ -1141,12 +1345,16 @@ fn find_allowed_entry<'a>(
     Err(BlockedReason::PortNotAllowed)
 }
 
-fn resolve_and_connect(
-    state: &SharedState,
+fn resolve_and_connect<'a>(
+    state: &'a SharedState,
     entry: &AllowedInstallHost,
     host: &str,
     port: u16,
-) -> Result<TcpStream, ConnectFailure> {
+) -> Result<(TcpStream, Option<ActiveUpstreamGuard<'a>>), ConnectFailure> {
+    if state.total_upstreams.fetch_add(1, Ordering::AcqRel) >= state.max_total_upstreams {
+        state.total_upstreams.fetch_sub(1, Ordering::AcqRel);
+        return Err(ConnectFailure::LimitExceeded);
+    }
     let addrs = state
         .resolver
         .resolve(host, port)
@@ -1179,8 +1387,8 @@ fn resolve_and_connect(
                 state
                     .upstream_connect_successes
                     .fetch_add(1, Ordering::Relaxed);
-                state.register_upstream(&stream);
-                return Ok(stream);
+                let guard = state.register_upstream(&stream);
+                return Ok((stream, guard));
             }
             Err(e) => last_err = Some(e),
         }
@@ -1194,6 +1402,7 @@ fn resolve_and_connect(
 
 enum ConnectFailure {
     Blocked(BlockedReason),
+    LimitExceeded,
     UpstreamFailed,
 }
 
@@ -1214,10 +1423,18 @@ fn handle_connect(
             return;
         }
     };
-    let mut upstream = match resolve_and_connect(state, entry, &host, port) {
-        Ok(s) => s,
+    let (mut upstream, _upstream_guard) = match resolve_and_connect(state, entry, &host, port) {
+        Ok(pair) => pair,
         Err(ConnectFailure::Blocked(reason)) => {
             reject_blocked(&mut client, state, host, port, reason, requester);
+            return;
+        }
+        Err(ConnectFailure::LimitExceeded) => {
+            let _ = write_error(
+                &mut client,
+                "503 Service Unavailable",
+                "Install proxy connection limit reached.\n",
+            );
             return;
         }
         Err(ConnectFailure::UpstreamFailed) => {
@@ -1265,10 +1482,18 @@ fn handle_plain_http(
             return;
         }
     };
-    let mut upstream = match resolve_and_connect(state, entry, &host, port) {
-        Ok(s) => s,
+    let (mut upstream, _upstream_guard) = match resolve_and_connect(state, entry, &host, port) {
+        Ok(pair) => pair,
         Err(ConnectFailure::Blocked(reason)) => {
             reject_blocked(&mut client, state, host, port, reason, requester);
+            return;
+        }
+        Err(ConnectFailure::LimitExceeded) => {
+            let _ = write_error(
+                &mut client,
+                "503 Service Unavailable",
+                "Install proxy connection limit reached.\n",
+            );
             return;
         }
         Err(ConnectFailure::UpstreamFailed) => {
@@ -1328,7 +1553,9 @@ fn handle_plain_http(
 }
 
 fn relay_bidirectional(mut client: ClientStream, mut upstream: TcpStream, state: &SharedState) {
-    let deadline = Instant::now() + MAX_CONNECTION_LIFETIME;
+    let start = Instant::now();
+    let deadline = start + MAX_CONNECTION_LIFETIME;
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
     let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = client.set_write_timeout(Some(TUNNEL_IDLE_TIMEOUT));
     let _ = upstream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -1338,12 +1565,14 @@ fn relay_bidirectional(mut client: ClientStream, mut upstream: TcpStream, state:
         return;
     };
     let shutdown_flag = &state.shutdown;
+    let act_c2u = Arc::clone(&last_activity_ms);
+    let act_u2c = Arc::clone(&last_activity_ms);
     std::thread::scope(|scope| {
         let c2u = scope.spawn(move || {
-            let _ = copy_bounded_flag(&mut c_read, &mut u_write, shutdown_flag, deadline);
+            let _ = copy_bounded_shared(&mut c_read, &mut u_write, shutdown_flag, start, &act_c2u, deadline);
             let _ = u_write.shutdown(Shutdown::Write);
         });
-        let _ = copy_bounded_flag(&mut upstream, &mut client, shutdown_flag, deadline);
+        let _ = copy_bounded_shared(&mut upstream, &mut client, shutdown_flag, start, &act_u2c, deadline);
         let _ = client.shutdown(Shutdown::Write);
         let _ = c2u.join();
     });
@@ -1355,17 +1584,21 @@ fn copy_bounded(
     state: &SharedState,
     deadline: Instant,
 ) -> std::io::Result<()> {
-    copy_bounded_flag(src, dst, &state.shutdown, deadline)
+    let start = Instant::now();
+    let last_activity_ms = AtomicU64::new(0);
+    copy_bounded_shared(src, dst, &state.shutdown, start, &last_activity_ms, deadline)
 }
 
-fn copy_bounded_flag(
+fn copy_bounded_shared(
     src: &mut impl Read,
     dst: &mut impl Write,
     shutdown: &AtomicBool,
+    start: Instant,
+    last_activity_ms: &AtomicU64,
     deadline: Instant,
 ) -> std::io::Result<()> {
     let mut buf = [0u8; 16 * 1024];
-    let mut last_activity = Instant::now();
+    let idle_limit_ms = TUNNEL_IDLE_TIMEOUT.as_millis() as u64;
     loop {
         if shutdown.load(Ordering::Relaxed) || Instant::now() >= deadline {
             return Ok(());
@@ -1373,7 +1606,8 @@ fn copy_bounded_flag(
         match src.read(&mut buf) {
             Ok(0) => return Ok(()),
             Ok(n) => {
-                last_activity = Instant::now();
+                let now_ms = start.elapsed().as_millis() as u64;
+                last_activity_ms.fetch_max(now_ms, Ordering::Relaxed);
                 dst.write_all(&buf[..n])?;
             }
             Err(e)
@@ -1382,7 +1616,9 @@ fn copy_bounded_flag(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                if last_activity.elapsed() >= TUNNEL_IDLE_TIMEOUT {
+                let now_ms = start.elapsed().as_millis() as u64;
+                let last_ms = last_activity_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last_ms) >= idle_limit_ms {
                     return Ok(());
                 }
             }

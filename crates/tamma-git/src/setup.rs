@@ -756,8 +756,10 @@ impl Workspace {
             return Ok(DepsRecheck::Unchanged(prev));
         }
 
-        // Stop any in-flight install (and its proxy) for the stale inputs.
-        if let Some(mut entry) = self.running_deps_installs().remove(worktree_id) {
+        // Stop any in-flight install (and its proxy) for the stale inputs. Drop the mutex guard
+        // BEFORE killing the child or joining the proxy listener thread!
+        let stale_install = self.running_deps_installs().remove(worktree_id);
+        if let Some(mut entry) = stale_install {
             kill_tree(&mut entry.child);
             drop(entry.proxy);
             self.notify_deps_done();
@@ -1013,6 +1015,23 @@ impl Workspace {
                     record.mode = plan.mode_after_install;
                     record.outcome = DepsOutcome::Ready;
                     record.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
+                    // Preserve any blocked optional-package sites as a quiet local notice.
+                    if !blocked_hosts.is_empty() {
+                        let names: Vec<String> = blocked_hosts
+                            .iter()
+                            .map(|b| format!("{}:{}", b.host, b.port))
+                            .collect();
+                        let _ = append_log(
+                            &self.setup_log_path(worktree_id),
+                            &format!(
+                                "[tamma] note: install succeeded, but blocked {} optional site(s): {}\n",
+                                names.len(),
+                                names.join(", ")
+                            ),
+                            false,
+                        );
+                        record.blocked_hosts = blocked_hosts;
+                    }
                 } else {
                     record.blocked_hosts = blocked_hosts;
                     record.upstream_proxy_detected = upstream_proxy_detected;
@@ -1187,7 +1206,12 @@ impl Workspace {
                 )
             })?;
             let host_provider = self.install_hosts_provider_snapshot();
-            let allowed_hosts = collect_allowed_hosts(project_root, host_provider.as_deref());
+            let allowed_hosts = collect_allowed_hosts(
+                &rec.worktree_id,
+                &rec.workflow_id,
+                project_root,
+                host_provider.as_deref(),
+            );
             let proxy_cfg = InstallProxyConfig::new(allowed_hosts)
                 .with_log_path(log_path.clone())
                 .with_default_requester(program);
@@ -1516,6 +1540,21 @@ fn watch_deps_install(
         &format!("\n[tamma] deps install {outcome}\n"),
         false,
     );
+    if outcome.ok() && !blocked_hosts.is_empty() {
+        let names: Vec<String> = blocked_hosts
+            .iter()
+            .map(|b| format!("{}:{}", b.host, b.port))
+            .collect();
+        let _ = append_log(
+            &ws.setup_log_path(&id),
+            &format!(
+                "[tamma] note: install succeeded, but blocked {} optional site(s): {}\n",
+                names.len(),
+                names.join(", ")
+            ),
+            false,
+        );
+    }
     if !outcome.ok() && upstream_proxy_detected {
         let _ = append_log(
             &ws.setup_log_path(&id),
@@ -1610,7 +1649,8 @@ fn finalize_deps_install_record(
                 deps.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
                 deps.pending_reason = None;
                 deps.install_gen = None;
-                deps.blocked_hosts.clear();
+                // Keep any blocked optional-package sites as a quiet local notice.
+                deps.blocked_hosts = blocked_hosts.clone();
                 deps.upstream_proxy_detected = false;
             } else {
                 // Inputs drifted during background install: never mark Ready!

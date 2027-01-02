@@ -306,6 +306,9 @@ pub struct DepsEventSummary {
     pub action_level: Option<u8>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub script_packages: usize,
+    /// Number of distinct sites blocked by Tamma's per-install proxy (count only — never hostnames).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub blocked_hosts_count: usize,
 }
 
 /// Durable per-worktree dependency state stored in the local worktree registry (`registry.json`).
@@ -407,6 +410,7 @@ impl DepsRecord {
             action_id: self.action_id.clone(),
             action_level: self.action_level,
             script_packages: self.script_packages,
+            blocked_hosts_count: self.blocked_hosts.len(),
         }
     }
 
@@ -5584,10 +5588,10 @@ pub fn build_install_env(
 /// Callback checking whether `action_id` is automatically allowed under the active policy.
 pub type DepsPolicyAllows = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// Callback returning person-added package install hosts for a project checkout path.
+/// Callback returning person-added package install hosts for `(worktree_id, workflow_id, project_root)`.
 /// Must ONLY read person-managed daemon storage (never repository files or environment variables).
 pub type InstallHostsProvider =
-    Arc<dyn Fn(&Path) -> Vec<crate::install_proxy::AllowedInstallHost> + Send + Sync>;
+    Arc<dyn Fn(&str, &str, &Path) -> Vec<crate::install_proxy::AllowedInstallHost> + Send + Sync>;
 
 /// Configuration hooks for dependency provisioning on a [`crate::Workspace`].
 #[derive(Clone)]
