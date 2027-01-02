@@ -2954,7 +2954,7 @@ impl ProviderDriver for ClaudeDriver {
             if let Some(prepared) = exec.sandbox_controller().take_prepared() {
                 let mut mcp_bypass = None;
                 // The hub's own `tamma` server, or the copy the turn carries with its own
-                // credential (and, for a turn that may ask the Orchestrator, `--tools agent`).
+                // credential (`--tools agent`) or read-only profile (`--tools read_only`).
                 // Any other `tamma` the turn names gets no bypass.
                 let base = ctx.mcp_servers.iter().find(|s| {
                     s.name == "tamma"
@@ -2967,7 +2967,9 @@ impl ProviderDriver for ClaudeDriver {
                         let extra = own.args.get(b.args.len()..).unwrap_or_default();
                         let same = own.command == b.command
                             && own.args.starts_with(&b.args)
-                            && (extra.is_empty() || extra == ["--tools", "agent"]);
+                            && (extra.is_empty()
+                                || extra == ["--tools", "agent"]
+                                || extra == ["--tools", "read_only"]);
                         same.then_some(own)
                     }),
                 };

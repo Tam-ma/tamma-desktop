@@ -1519,6 +1519,11 @@ impl Threads {
             }
             Ok(response)
         })?;
+        if let Some(tid) = out["thread_id"].as_str() {
+            if out["work_state"].as_str().is_some_and(is_terminal) {
+                self.cleanup_shared_scratch_if_terminal(tid);
+            }
+        }
         self.process_wakes()?;
         if let Some(t) = kick {
             self.kick(&t);
@@ -1810,13 +1815,14 @@ impl Threads {
 
     fn drive_inner(&self, thread_id: &str) -> Result<()> {
         for _ in 0..256 {
-            let Some(intent) = self.begin_attempt(thread_id)? else {
+            let Some(mut intent) = self.begin_attempt(thread_id)? else {
+                self.cleanup_shared_scratch_if_terminal(thread_id);
                 return Ok(());
             };
             if self.faults().hit("drive.before_turn") {
                 return Ok(());
             }
-            let _orch = intent.orch.as_ref().map(|(project, repo)| {
+            let orch = intent.orch.as_ref().map(|(project, repo)| {
                 tamma_workflows::orc::workdir::acquire(
                     self.cfg.workspace.as_deref(),
                     project,
@@ -1824,6 +1830,7 @@ impl Threads {
                 )
             });
             let result = (|| {
+                intent.request.scratch_dir = self.prepare_scratch_dir(&intent, orch.as_ref())?;
                 let Some((ws, id)) = self.cfg.workspace.as_ref().zip(intent.worktree_id.as_ref())
                 else {
                     return self.cfg.providers.turn(&intent.request);
@@ -1845,10 +1852,151 @@ impl Threads {
             let stop = self.finish_attempt(&intent, result)?;
             self.process_wakes()?;
             if stop {
+                self.cleanup_shared_scratch_if_terminal(thread_id);
                 return Ok(());
             }
         }
         Ok(())
+    }
+
+    /// Resolves and prepares the turn's private (`0700`) scratch folder so the hub confines the
+    /// turn with the OS command sandbox. Fails closed (`THREAD.WORKSPACE_UNAVAILABLE`) whenever a
+    /// folder-backed mode cannot prepare its scratch folder.
+    fn prepare_scratch_dir(
+        &self,
+        intent: &AttemptIntent,
+        orch: Option<&tamma_workflows::orc::workdir::OrcWorkdir>,
+    ) -> Result<Option<std::path::PathBuf>> {
+        match intent.workspace_mode.as_str() {
+            "worktree" => {
+                let (Some(ws), Some(id)) =
+                    (self.cfg.workspace.as_ref(), intent.worktree_id.as_deref())
+                else {
+                    return Err(scratch_dir_unavailable());
+                };
+                let dir = ws.scratch_dir(id).map_err(|_| scratch_dir_unavailable())?;
+                Ok(Some(
+                    tamma_core::paths::canonicalize(dir).map_err(|_| scratch_dir_unavailable())?,
+                ))
+            }
+            "orch" => {
+                let dir = orch
+                    .filter(|w| w.path.is_some())
+                    .and_then(|w| w.scratch_dir.as_deref())
+                    .ok_or_else(scratch_dir_unavailable)?;
+                Ok(Some(
+                    tamma_core::paths::canonicalize(dir).map_err(|_| scratch_dir_unavailable())?,
+                ))
+            }
+            "shared" => {
+                if let Some(managed_wt_id) = self
+                    .cfg
+                    .workspace
+                    .as_ref()
+                    .and_then(|ws| {
+                        intent
+                            .request
+                            .cwd
+                            .as_deref()
+                            .and_then(|p| ws.worktree_containing(p))
+                    })
+                    .map(|rec| rec.worktree_id)
+                {
+                    let ws = self
+                        .cfg
+                        .workspace
+                        .as_ref()
+                        .ok_or_else(scratch_dir_unavailable)?;
+                    let dir = ws
+                        .scratch_dir(&managed_wt_id)
+                        .map_err(|_| scratch_dir_unavailable())?;
+                    Ok(Some(
+                        tamma_core::paths::canonicalize(dir)
+                            .map_err(|_| scratch_dir_unavailable())?,
+                    ))
+                } else {
+                    Ok(Some(self.shared_scratch_dir(&intent.thread_id)?))
+                }
+            }
+            "scratch" => Ok(None),
+            _ if intent.request.cwd.is_some() => Err(scratch_dir_unavailable()),
+            _ => Ok(None),
+        }
+    }
+
+    /// Per-thread private (`0700`) temp folder under `<threads root>/temp/<thread id>` for
+    /// `shared` threads working in the project folder. Kept separate from `<threads root>/scratch`
+    /// (which holds `scratch`-mode threads' own folders) and removed when the thread ends.
+    fn shared_scratch_dir(&self, thread_id: &str) -> Result<std::path::PathBuf> {
+        tamma_core::private_dir::ensure_private_dir(
+            &self.cfg.root,
+            &[SHARED_SCRATCH_SUBDIR, thread_id],
+        )
+        .and_then(tamma_core::paths::canonicalize)
+        .map_err(|_| scratch_dir_unavailable())
+    }
+
+    /// Removes a `shared` thread's private temp folder without following symlinks.
+    pub(crate) fn remove_shared_scratch(&self, thread_id: &str) {
+        let _ = tamma_core::private_dir::remove_private_dir(
+            &self.cfg.root,
+            &[SHARED_SCRATCH_SUBDIR, thread_id],
+        );
+    }
+
+    /// Removes the `shared` temp folder of `thread_id` once its row is in a terminal state.
+    fn cleanup_shared_scratch_if_terminal(&self, thread_id: &str) {
+        let terminal_shared = self
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT workspace_mode, work_state FROM threads WHERE thread_id = ?1",
+                    [thread_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?)
+            })
+            .ok()
+            .flatten()
+            .is_some_and(|(mode, state)| mode == "shared" && is_terminal(&state));
+        if terminal_shared {
+            self.remove_shared_scratch(thread_id);
+        }
+    }
+
+    /// Startup recovery sweep: removes `<threads root>/temp/<thread id>` folders left behind by
+    /// terminal or deleted threads.
+    pub(crate) fn sweep_terminal_shared_scratches(&self) -> usize {
+        let Ok(names) = tamma_core::private_dir::list_real_child_names(
+            &self.cfg.root,
+            &[SHARED_SCRATCH_SUBDIR],
+        ) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for name in names {
+            let keep = self
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT work_state FROM threads WHERE thread_id = ?1",
+                        [&name],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?)
+                })
+                .ok()
+                .flatten()
+                .is_some_and(|state| !is_terminal(&state));
+            if !keep
+                && tamma_core::private_dir::remove_private_dir(
+                    &self.cfg.root,
+                    &[SHARED_SCRATCH_SUBDIR, &name],
+                )
+                .is_ok()
+            {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     fn record_checkpoint(
@@ -2138,6 +2286,7 @@ impl Threads {
             let orch = orch_of(tx, &row, cwd_now)?;
             Ok(Some(AttemptIntent {
                 orch,
+                workspace_mode: row.workspace_mode.clone(),
                 message_id,
                 attempt_id,
                 ordinal,
@@ -2151,6 +2300,7 @@ impl Threads {
                         "scratch" => None,
                         _ => cwd_now.map(Into::into),
                     },
+                    scratch_dir: None,
                     agent_token,
                     execution,
                     route: row.thread_id.clone(),
@@ -2628,6 +2778,10 @@ impl Threads {
                     ),
                 }
             }
+            "shared" => {
+                self.remove_shared_scratch(&r.thread_id);
+                ("shared_untouched", json!({}))
+            }
             _ => ("shared_untouched", json!({})),
         }
     }
@@ -2777,12 +2931,25 @@ impl Threads {
     }
 }
 
+/// Subfolder under `<threads root>` holding per-thread private (`0700`) temp folders for
+/// `shared` threads working in the project folder. Kept separate from `<threads root>/scratch`
+/// (which holds `scratch`-mode threads' own folders).
+const SHARED_SCRATCH_SUBDIR: &str = "temp";
+
+fn scratch_dir_unavailable() -> ThreadsError {
+    ThreadsError::conflict(
+        codes::WORKSPACE,
+        "this thread's scratch folder could not be made; the turn did not start",
+    )
+}
+
 /// An admitted attempt waiting for its provider turn.
 #[derive(Debug, Clone)]
 struct AttemptIntent {
     /// `(project, project folder)` when the turn runs in the project's orch worktree: it is
     /// held for the whole turn, so it is never refreshed under the turn.
     orch: Option<(String, String)>,
+    workspace_mode: String,
     worktree_id: Option<String>,
     message_id: String,
     attempt_id: String,

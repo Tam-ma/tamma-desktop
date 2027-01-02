@@ -458,6 +458,7 @@ impl Threads {
             Ok((rows.len(), threads))
         })?;
         let checkouts = self.reconcile_pending_checkouts()?;
+        let _ = self.sweep_terminal_shared_scratches();
         let woken = self.process_wakes()?;
         self.flush();
         if self.cfg.auto_drive {
