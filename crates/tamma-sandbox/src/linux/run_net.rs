@@ -281,13 +281,17 @@ pub(crate) fn proxy_bridge_main(args: &[OsString]) -> i32 {
             continue;
         }
         let sock = sock_path.clone();
-        let active = Arc::clone(&active);
-        let _ = std::thread::Builder::new()
+        let active_for_thread = Arc::clone(&active);
+        if std::thread::Builder::new()
             .name("tamma-net-proxy".into())
             .spawn(move || {
                 relay_tcp_to_unix(tcp, &sock);
-                active.fetch_sub(1, Ordering::AcqRel);
-            });
+                active_for_thread.fetch_sub(1, Ordering::AcqRel);
+            })
+            .is_err()
+        {
+            active.fetch_sub(1, Ordering::AcqRel);
+        }
     }
     0
 }
