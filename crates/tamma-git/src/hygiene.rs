@@ -751,6 +751,20 @@ pub fn seed_temp_index(git: &Git, repo: &Path, tmp_index: &Path) -> Result<()> {
     seed_temp_index_at(git, repo, head.as_deref(), tmp_index)
 }
 
+#[cfg(unix)]
+fn same_unix_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+
+#[cfg(not(unix))]
+fn same_unix_file_identity(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
+    true
+}
+
 fn same_index_snapshot(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     if a.len() != b.len() {
         return false;
@@ -758,21 +772,7 @@ fn same_index_snapshot(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     let (Ok(am), Ok(bm)) = (a.modified(), b.modified()) else {
         return false;
     };
-    if am != bm {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if a.dev() != b.dev()
-            || a.ino() != b.ino()
-            || a.ctime() != b.ctime()
-            || a.ctime_nsec() != b.ctime_nsec()
-        {
-            return false;
-        }
-    }
-    true
+    am == bm && same_unix_file_identity(a, b)
 }
 
 /// Copies a Git index file from `src` to `dst` while preserving `src`'s exact modified time.
