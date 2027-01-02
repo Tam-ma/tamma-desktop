@@ -425,7 +425,18 @@ async fn spawn_already_ended_report_server(
                     )
                 } else {
                     report_c.fetch_add(1, Ordering::SeqCst);
-                    ("200 OK", r#"{"ended":"stopped"}"#.to_owned())
+                    (
+                        "200 OK",
+                        json!({
+                            "run_id": rid,
+                            "flow": "demo",
+                            "version": "1",
+                            "number": 1,
+                            "ended": "cancelled",
+                            "state": {}
+                        })
+                        .to_string(),
+                    )
                 };
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
