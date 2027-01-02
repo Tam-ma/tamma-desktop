@@ -115,6 +115,13 @@ pub(crate) struct RunningDepsInstall {
 }
 
 impl RunningDepsInstall {
+    pub(crate) fn unconfined(child: Child) -> Self {
+        Self {
+            child,
+            _mount_lease: None,
+        }
+    }
+
     fn terminate_and_release(mut self) {
         kill_tree(&mut self.child);
         // `_mount_lease` drops right after `kill_tree` has killed and waited on `child`.
@@ -1171,10 +1178,7 @@ impl Workspace {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         // The package manager may have just been installed or updated.
-        cmd.spawn_retrying().map(|child| RunningDepsInstall {
-            child,
-            _mount_lease: None,
-        })
+        cmd.spawn_retrying().map(RunningDepsInstall::unconfined)
     }
 
     /// Records a status and notifies, only while the worktree still exists.

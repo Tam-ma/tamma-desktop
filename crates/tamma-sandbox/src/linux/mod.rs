@@ -213,16 +213,12 @@ impl Backend for LinuxBwrap {
         {
             return Err(Unavailable::PolicyNotExpressible);
         }
-        // A link where a write-denied path should be would make bwrap mount whatever it
-        // points to (a credential over its mask, or `~/.ssh`): refuse it.
-        for d in policy.deny_write() {
-            if is_link(d) {
-                return Err(Unavailable::PolicyNotExpressible);
-            }
-        }
         // Landlock alone cannot take write rights back below an allowed folder (e.g. `.git`)
         // and does not advertise write roots or read-only run roots; refuse before `Plan::new`
         // scans every read root (`/usr`, `/opt`, toolchains) for masks.
+        // Note: symlinked `deny_write` entries at the Full level are handled in `bwrap_args`,
+        // which allows them inside read-only folders and refuses them inside writable folders
+        // with a specific error naming `.claude`, `.mcp.json`, or `.tamma`.
         if self.level == Level::Reduced
             && (policy.write_roots().is_some()
                 || policy.is_read_only_run_root()
@@ -571,7 +567,7 @@ impl Plan {
                     return Err(symlink_deny_write_unavailable(d));
                 }
                 Ok(_) => add(&[s("--ro-bind"), d, d]),
-                Err(_) => append_missing_deny_write_bwrap_args(&mut a, d, &writable),
+                Err(_) => append_missing_deny_write_bwrap_args(&mut add, d, &writable),
             }
         }
         if probe_in_writable {
@@ -589,16 +585,18 @@ impl Plan {
 /// Kept as a single separate function so the missing-path policy for `.git`, `.claude`,
 /// `.mcp.json`, and `.tamma` inside `run_root` and active `write_roots` can be changed in one
 /// place without touching the rest of `bwrap_args`.
-fn append_missing_deny_write_bwrap_args(args: &mut Vec<PathBuf>, path: &Path, writable: &[&Path]) {
+fn append_missing_deny_write_bwrap_args(
+    add: &mut impl FnMut(&[&Path]),
+    path: &Path,
+    writable: &[&Path],
+) {
     // Skip when `path` is not inside any writable bind (e.g. a read-only run folder, where
     // creating the mount point would fail with EROFS and writes are already blocked).
     if !writable.iter().any(|w| path.starts_with(w)) {
         return;
     }
-    args.push(PathBuf::from("--tmpfs"));
-    args.push(path.to_path_buf());
-    args.push(PathBuf::from("--remount-ro"));
-    args.push(path.to_path_buf());
+    let s = Path::new;
+    add(&[s("--tmpfs"), path, s("--remount-ro"), path]);
 }
 
 /// Refuses a symlinked `deny_write` path inside a writable Linux bind mount (Linux `mount(2)`

@@ -38,7 +38,9 @@ pub use backend::{
     platform_backend, platform_backends, Backend, BackendKind, LocalServerReach, ProbeLaunch,
     Unavailable,
 };
-pub use mounts::{cleanup_mount_points, mount_lock_folders, MountLease};
+pub use mounts::{
+    cleanup_mount_points, cleanup_recorded_mount_points, mount_lock_folders, MountLease,
+};
 pub use policy::{Deny, Network, Policy, PolicyBuilder, PolicyError, Proxy, Purpose, RunPaths};
 pub use probe::Check;
 pub use sandbox::{Confined, Sandbox, SandboxConfig, SandboxedCommand, VerifiedChild};

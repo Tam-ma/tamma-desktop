@@ -471,7 +471,7 @@ fn refuse_outside_sparse_cone<'a>(
             stdin.push(0);
         }
         let check = cmd()
-            .args(["sparse-checkout", "check-rules", "--stdin", "-z"])
+            .args(["sparse-checkout", "check-rules", "-z"])
             .stdin(stdin)
             .run_allow_fail()?;
         if !check.success() {

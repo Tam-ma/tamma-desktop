@@ -878,9 +878,10 @@ pub fn seed_temp_index_at(
 }
 
 /// Returns every requested path (sorted, deduplicated) that still differs between `tree` and the
-/// working tree, using a fresh index built from `tree` and refreshed via `update-index -q --refresh`
-/// so stale stat caches can never hide an uncommitted edit, deletion, or non-ignored untracked
-/// file while unchanged tracked files are not falsely flagged.
+/// working tree, using a minimal temporary index populated ONLY with the tree entries matching
+/// `raw_paths` (`ls-tree -r -z` -> `update-index -z --index-info` -> `update-index -q --refresh`),
+/// so stale stat caches cannot hide an uncommitted edit, deletion, or non-ignored untracked file
+/// while unrelated tracked files in the repository are never read or passed through filters.
 pub fn paths_differing_from_tree(
     git: &Git,
     repo: &Path,
@@ -893,41 +894,85 @@ pub fn paths_differing_from_tree(
     }
     let paths = crate::nested::validate_checkout_paths(repo, raw_paths)?;
     let verify_index = work_dir.join(format!("verify-index-{}", uuid::Uuid::now_v7()));
-    cmd(git, repo)
-        .index_file(&verify_index)
-        .args(["read-tree", "--end-of-options", tree])
-        .run()?;
-    // Populate stat info for files whose working-tree content matches `tree`. Exit 1 only means
-    // one or more entries differ from the working tree; any other exit code is a real failure.
-    let refresh = cmd(git, repo)
-        .index_file(&verify_index)
-        .args(["update-index", "-q", "--refresh"])
-        .run_allow_fail()?;
-    if !matches!(refresh.code, Some(0 | 1)) {
-        return Err(GitError::Command {
-            subcommand: "update-index".into(),
-            code: refresh.code,
-            stderr: refresh.stderr,
-        });
-    }
 
-    let mut entries = Vec::new();
+    // Collect only the tree entries covered by `paths` (including subdirectories when a folder is
+    // named) so `update-index --refresh` never reads or filters unrelated tracked files.
+    let mut index_info = Vec::new();
     for chunk in argv_chunks(&paths) {
-        let diff = cmd(git, repo)
-            .index_file(&verify_index)
-            .args([
-                "diff-files",
-                "--raw",
-                "-z",
-                "--no-renames",
-                "--no-abbrev",
-                "--",
-            ])
+        let listed = cmd(git, repo)
+            .args(["ls-tree", "-r", "-z", "--end-of-options", tree, "--"])
             .args(chunk)
             .run()?;
-        parse_raw(&diff.stdout, &mut entries)?;
+        for rec in split_nul(&listed.stdout) {
+            if rec.is_empty() {
+                continue;
+            }
+            let Some(tab) = rec.iter().position(|&b| b == b'\t') else {
+                return Err(GitError::Conflict(
+                    "unexpected git ls-tree record while verifying paths".into(),
+                ));
+            };
+            let meta = &rec[..tab];
+            let path = &rec[tab + 1..];
+            let mut parts = meta.splitn(3, |&b| b == b' ');
+            let (Some(mode), Some(_kind), Some(oid)) = (parts.next(), parts.next(), parts.next())
+            else {
+                return Err(GitError::Conflict(
+                    "malformed git ls-tree header while verifying paths".into(),
+                ));
+            };
+            index_info.extend_from_slice(mode);
+            index_info.push(b' ');
+            index_info.extend_from_slice(oid);
+            index_info.push(b'\t');
+            index_info.extend_from_slice(path);
+            index_info.push(0);
+        }
     }
-    let mut differing: Vec<String> = entries.into_iter().map(|e| e.path).collect();
+
+    let mut differing = Vec::new();
+    if index_info.is_empty() {
+        cmd(git, repo)
+            .index_file(&verify_index)
+            .args(["read-tree", "--empty"])
+            .run()?;
+    } else {
+        cmd(git, repo)
+            .index_file(&verify_index)
+            .args(["update-index", "-z", "--index-info"])
+            .stdin(index_info)
+            .run()?;
+        // Populate stat info ONLY for the named entries whose working-tree content matches `tree`.
+        // Exit 1 only means one or more entries differ from the working tree.
+        let refresh = cmd(git, repo)
+            .index_file(&verify_index)
+            .args(["update-index", "-q", "--refresh"])
+            .run_allow_fail()?;
+        if !matches!(refresh.code, Some(0 | 1)) {
+            return Err(GitError::Command {
+                command: "update-index".into(),
+                code: refresh.code,
+                stderr: refresh.stderr,
+            });
+        }
+        let mut entries = Vec::new();
+        for chunk in argv_chunks(&paths) {
+            let diff = cmd(git, repo)
+                .index_file(&verify_index)
+                .args([
+                    "diff-files",
+                    "--raw",
+                    "-z",
+                    "--no-renames",
+                    "--no-abbrev",
+                    "--",
+                ])
+                .args(chunk)
+                .run()?;
+            parse_raw(&diff.stdout, &mut entries)?;
+        }
+        differing.extend(entries.into_iter().map(|e| e.path));
+    }
 
     for chunk in argv_chunks(&paths) {
         let others = cmd(git, repo)
@@ -2390,6 +2435,12 @@ mod transport_tests {
             .args(["config", "user.name", "Tamma Test"])
             .run()
             .unwrap();
+        // Compare mtime + size only (ignoring ctime) so stamping `keep.txt` back to `t0`
+        // deterministically reproduces the exact same-second racy-clean skip on macOS and Linux.
+        git.cmd(&repo)
+            .args(["config", "core.trustctime", "false"])
+            .run()
+            .unwrap();
 
         std::fs::write(repo.join("keep.txt"), "v1\n").unwrap();
         std::fs::write(repo.join("other.txt"), "o1\n").unwrap();
@@ -2513,5 +2564,81 @@ mod transport_tests {
             .unwrap()
             .text();
         assert_eq!(unstaged, "other.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_differing_from_tree_handles_folders_and_does_not_read_unrelated_tracked_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let work = root.join("work");
+        let hits = work.join("filter.hits");
+        let filter_script = work.join("counter-filter.sh");
+        let global_cfg = work.join("global.gitconfig");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(
+            &filter_script,
+            format!("#!/bin/sh\necho hit >> '{}'\ncat\n", hits.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&filter_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            &global_cfg,
+            format!(
+                "[filter \"counter\"]\n\tclean = {}\n",
+                filter_script.display()
+            ),
+        )
+        .unwrap();
+        let git = Git::system()
+            .unwrap()
+            .with_env("GIT_CONFIG_NOSYSTEM", "1")
+            .with_env("GIT_CONFIG_GLOBAL", &global_cfg);
+
+        let run = |args: &[&str]| {
+            git.cmd(&repo)
+                .checkpoint_identity()
+                .args(args)
+                .run()
+                .unwrap()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join(".gitattributes"), "*.counted filter=counter\n").unwrap();
+        std::fs::write(repo.join("unrelated.counted"), "payload\n").unwrap();
+        std::fs::write(repo.join("keep.txt"), "same\n").unwrap();
+        std::fs::write(repo.join("sub/clean.txt"), "clean\n").unwrap();
+        std::fs::write(repo.join("sub/dirty.txt"), "v1\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "init"]);
+        assert!(
+            hits.exists(),
+            "sanity: global clean filter must run when staging unrelated.counted"
+        );
+        std::fs::remove_file(&hits).unwrap();
+
+        let head_tree = run(&["rev-parse", "HEAD^{tree}"]).text();
+        std::fs::write(repo.join("sub/dirty.txt"), "v2\n").unwrap();
+        std::fs::write(repo.join("sub/new.txt"), "untracked\n").unwrap();
+
+        // Check `keep.txt` and folder `sub`: finds only `sub/dirty.txt` and `sub/new.txt`,
+        // omits unchanged `keep.txt` and `sub/clean.txt`, and NEVER invokes `unrelated.counted`'s
+        // clean filter.
+        let diff = paths_differing_from_tree(
+            &git,
+            &repo,
+            &head_tree,
+            &["keep.txt".into(), "sub".into()],
+            &work,
+        )
+        .unwrap();
+        assert_eq!(diff, vec!["sub/dirty.txt", "sub/new.txt"]);
+        assert!(
+            !hits.exists(),
+            "unrelated tracked file must not be read or filtered"
+        );
     }
 }

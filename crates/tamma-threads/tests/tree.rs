@@ -2867,7 +2867,7 @@ fn strict_project_settings_notice_is_recorded_once_in_thread() {
         ok(&t, "thread.drive", json!({"thread_id": tid}));
     }
 
-    let msgs = ok(&t, "thread.messages", json!({"thread_id": tid}))["items"]
+    let msgs = ok(&t, "thread.messages", json!({"thread_id": tid}))["messages"]
         .as_array()
         .cloned()
         .unwrap_or_default();
@@ -2882,7 +2882,11 @@ fn strict_project_settings_notice_is_recorded_once_in_thread() {
     );
     let body = notices[0]["body"].as_str().unwrap();
     assert!(body.contains(".claude/settings.json"), "{body}");
-    assert!(body.contains("Project skills"), "{body}");
+    assert!(
+        body.contains("All of the project's Claude settings"),
+        "{body}"
+    );
+    assert!(body.contains("skills, agents, and commands"), "{body}");
     assert!(body.contains("CLAUDE.md"), "{body}");
     assert_eq!(notices[0]["sender_kind"], "system");
 }

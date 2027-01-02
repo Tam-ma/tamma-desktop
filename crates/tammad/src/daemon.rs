@@ -821,12 +821,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         );
     }
     #[cfg(target_os = "linux")]
-    spawn_linux_mount_point_cleanup(
-        config.state_root.path().to_path_buf(),
-        server_state.workspace.clone(),
-        server_state.threads.clone(),
-        config.workspace_roots.clone(),
-    );
+    spawn_linux_mount_point_cleanup(config.state_root.path().to_path_buf());
     let consent = match (&server_state.decisions, &server_state.threads) {
         (Some(service), Some(catalog)) => {
             service.attach_catalog(catalog);
@@ -1230,42 +1225,13 @@ async fn close_act_sink(act_sink: Option<tamma_core::act_own::SinkGuard>) {
 }
 
 /// Sweeps any empty Linux bwrap mount-point folders (`.git`, `.claude`, `.mcp.json`, `.tamma`)
-/// left behind in known checkouts after a crash, off the startup path so it never delays daemon
-/// readiness, the approval journal writer, or shutdown.
+/// left behind after a crash, ONLY in folders that already have a verified lock file under
+/// `<state_root>/sandbox-mounts/`. Runs off the startup path so it never delays daemon readiness,
+/// the approval journal writer, or shutdown.
 #[cfg(target_os = "linux")]
-fn spawn_linux_mount_point_cleanup(
-    state_root: PathBuf,
-    workspace: Option<Arc<tamma_git::Workspace>>,
-    threads: Option<Arc<tamma_threads::Threads>>,
-    workspace_roots: Vec<PathBuf>,
-) {
+fn spawn_linux_mount_point_cleanup(state_root: PathBuf) {
     tokio::task::spawn_blocking(move || {
-        let mut folders: Vec<PathBuf> = workspace_roots;
-        if let Some(ws) = &workspace {
-            if let Ok(list) = ws.list(None) {
-                for rec in list {
-                    folders.push(rec.worktree_path);
-                    folders.push(rec.repo_path);
-                }
-            }
-        }
-        if let Some(threads) = &threads {
-            if let Ok(projects) = threads.project_folders() {
-                for (id, _name, folder) in projects {
-                    folders.push(PathBuf::from(folder));
-                    if let Ok(repos) = threads.project_repos(&id) {
-                        for repo in repos {
-                            folders.push(PathBuf::from(repo));
-                        }
-                    }
-                }
-            }
-        }
-        folders.sort();
-        folders.dedup();
-        if !folders.is_empty() {
-            tamma_sandbox::cleanup_mount_points(&state_root, &folders);
-        }
+        tamma_sandbox::cleanup_recorded_mount_points(&state_root);
     });
 }
 

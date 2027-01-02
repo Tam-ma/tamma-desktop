@@ -34,6 +34,8 @@ fn launcher_markers_are_readable_until_drop_and_only_its_own_files_are_removed()
             pgids_dir,
             scratch: scratch.clone(),
             claude_tmpdir,
+            state_root: PathBuf::new(),
+            mount_cleanup_folders: Vec::new(),
             local_servers: LocalServers::Off,
             local_servers_unavailable: None,
             _tamma_ports: None,

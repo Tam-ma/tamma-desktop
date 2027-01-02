@@ -192,10 +192,10 @@ fn write_roots_profile_writes_only_roots_and_scratch() {
             "{line}"
         );
     }
-    // The run's `.git`, `.claude`, `.mcp.json` and `.tamma` stay denied. Every other line is in
-    // the plain profile, but for three: the lookups of the folders above the writable ones, the
-    // run folder read only, and the writable folders. (The folders above this root are already
-    // looked up for the run.)
+    // The run's and write root's `.git`, `.claude`, `.mcp.json` and `.tamma` stay denied. Every
+    // other line is in the plain profile, but for four: the lookups of the folders above the
+    // writable ones, the run folder read only, the writable folders, and the deny-write line
+    // covering both `run_root` and `write_roots`.
     let deny_write_line = profile
         .lines()
         .find(|l| l.starts_with("(deny file-write*"))
@@ -203,7 +203,11 @@ fn write_roots_profile_writes_only_roots_and_scratch() {
     for protected in [".git", ".claude", ".mcp.json", ".tamma"] {
         assert!(
             deny_write_line.contains(&q(&f.run.join(protected))),
-            "{protected} must stay write-denied: {deny_write_line}"
+            "{protected} in run_root must stay write-denied: {deny_write_line}"
+        );
+        assert!(
+            deny_write_line.contains(&q(&out.join(protected))),
+            "{protected} in write_root must stay write-denied: {deny_write_line}"
         );
     }
     let plain = tamma_sandbox::macos::render(&plain, Path::new(PROBE)).unwrap();
@@ -211,5 +215,5 @@ fn write_roots_profile_writes_only_roots_and_scratch() {
         .lines()
         .filter(|l| !plain.lines().any(|p| p == *l))
         .collect();
-    assert_eq!(differ.len(), 3, "{differ:#?}");
+    assert_eq!(differ.len(), 4, "{differ:#?}");
 }

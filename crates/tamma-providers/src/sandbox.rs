@@ -1849,6 +1849,45 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
 
         let mut cmd = sandbox.command(&policy, &program, args)?;
         cmd.current_dir(&cwd);
+        // On Linux, block `SIGTERM` BEFORE starting any helper thread (`relay_stdin`,
+        // `StderrRelay`) so a `SIGTERM` during turn teardown can never kill the launcher
+        // mid-flight and release `MountLease`'s shared lock while `bwrap` is still live.
+        // The `sigwait` thread forwards `SIGKILL` to `bwrap`'s PID once spawned, guaranteeing
+        // `verified.child().wait()` reaps `bwrap` before `MountLease` drops. The sandbox probe
+        // restores an unblocked signal mask right before `exec` so confined commands keep normal
+        // signal delivery.
+        //
+        // Residual `SIGKILL` note: if the launcher itself is hit with uncaught `SIGKILL`, the
+        // kernel releases its shared lock immediately while `bwrap` terminates via
+        // `--die-with-parent`; `LauncherGuard::drop`, daemon startup cleanup, or the next
+        // command sweeps any empty mount-point directories once no other sandbox holds the lock.
+        #[cfg(target_os = "linux")]
+        let (term_received, bwrap_pid) = {
+            use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+            let term_received = Arc::new(AtomicBool::new(false));
+            let bwrap_pid = Arc::new(AtomicI32::new(0));
+            let mut mask = nix::sys::signal::SigSet::empty();
+            mask.add(nix::sys::signal::Signal::SIGTERM);
+            if mask.thread_block().is_ok() {
+                let term_flag = Arc::clone(&term_received);
+                let pid_slot = Arc::clone(&bwrap_pid);
+                let _ = std::thread::Builder::new()
+                    .name("tamma-sandbox-sigterm".into())
+                    .spawn(move || {
+                        if mask.wait().is_ok() {
+                            term_flag.store(true, Ordering::SeqCst);
+                            let pid = pid_slot.load(Ordering::SeqCst);
+                            if pid > 0 {
+                                let _ = nix::sys::signal::kill(
+                                    nix::unistd::Pid::from_raw(pid),
+                                    nix::sys::signal::Signal::SIGKILL,
+                                );
+                            }
+                        }
+                    });
+            }
+            (term_received, bwrap_pid)
+        };
         // A stdin or stderr naming a file the sandbox hides (Claude Code's FIFOs in its private
         // temp folder) is one the command cannot even `fstat`: node aborts on it. Both reach
         // the command as pipes the launcher relays instead (`confined_stdio`).
@@ -1887,41 +1926,23 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         let _wrapper_pgid_guard = register_active_pgid(&cfg.pgids_dir, wrapper_pgid)?;
         cmd.inherit_process_group(true);
 
+        #[cfg(target_os = "linux")]
+        if term_received.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(128 + 15);
+        }
         let mut verified = cmd.spawn()?;
         let _receipt = verified.receipt();
-        // On Linux, catch `SIGTERM` after `bwrap` has spawned (so `bwrap` and its confined
-        // children keep normal unblocked `SIGTERM`) and forward `SIGKILL` to `bwrap`'s PID.
-        // That guarantees `run_confined` always waits for `bwrap` to exit before `verified`
-        // drops its `MountLease` and releases the shared mount-point lock during turn teardown.
         #[cfg(target_os = "linux")]
-        let (term_received, bwrap_pid) = {
-            use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-            let term_received = Arc::new(AtomicBool::new(false));
-            let bwrap_pid = Arc::new(AtomicI32::new(
-                i32::try_from(verified.child().id()).unwrap_or(0),
-            ));
-            let mut mask = nix::sys::signal::SigSet::empty();
-            mask.add(nix::sys::signal::Signal::SIGTERM);
-            if mask.thread_block().is_ok() {
-                let term_flag = Arc::clone(&term_received);
-                let pid_slot = Arc::clone(&bwrap_pid);
-                let _ = std::thread::Builder::new()
-                    .name("tamma-sandbox-sigterm".into())
-                    .spawn(move || {
-                        if mask.wait().is_ok() {
-                            term_flag.store(true, Ordering::SeqCst);
-                            let pid = pid_slot.load(Ordering::SeqCst);
-                            if pid > 0 {
-                                let _ = nix::sys::signal::kill(
-                                    nix::unistd::Pid::from_raw(pid),
-                                    nix::sys::signal::Signal::SIGKILL,
-                                );
-                            }
-                        }
-                    });
+        {
+            let pid = i32::try_from(verified.child().id()).unwrap_or(0);
+            bwrap_pid.store(pid, std::sync::atomic::Ordering::SeqCst);
+            if term_received.load(std::sync::atomic::Ordering::SeqCst) && pid > 0 {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
             }
-            (term_received, bwrap_pid)
-        };
+        }
         // Record the per-turn wrapper-seen handshake into the pre-created `(dev, ino)`-verified
         // marker AFTER `tamma-sandbox` has confirmed confinement. If the handshake channel was
         // tampered with, immediately kill and reap the confined child before failing closed.
@@ -3088,6 +3109,8 @@ mod tests {
             pgids_dir: pgids_dir.clone(),
             scratch: scratch.clone(),
             claude_tmpdir: claude_tmpdir.clone(),
+            state_root: PathBuf::new(),
+            mount_cleanup_folders: Vec::new(),
             local_servers: LocalServers::Off,
             local_servers_unavailable: None,
             _network: None,
@@ -3132,6 +3155,8 @@ mod tests {
             pgids_dir: PathBuf::new(),
             scratch: base.join("scratch"),
             claude_tmpdir: PathBuf::new(),
+            state_root: PathBuf::new(),
+            mount_cleanup_folders: Vec::new(),
             local_servers: LocalServers::Off,
             local_servers_unavailable: None,
             _network: None,

@@ -120,7 +120,8 @@ impl MountLease {
 
         let mut held = Vec::with_capacity(targets.len());
         for (lock_path, folder) in targets {
-            let file = open_lock_file(&lock_path)?;
+            let mut file = open_lock_file(&lock_path)?;
+            record_folder_in_lock_file(&mut file, &folder);
             file.lock_shared().map_err(|_| Unavailable::MountLock)?;
             held.push(HeldMountLock {
                 folder,
@@ -177,6 +178,97 @@ fn cleanup_folders_unix(state_root: &Path, folders: &[PathBuf]) {
     targets.dedup_by(|a, b| a.0 == b.0);
     for (lock_path, folder) in targets {
         try_cleanup_with_lock(&folder, &lock_path);
+    }
+}
+
+/// Sweeps empty mount-point directories ONLY for folders that already have a recorded lock file
+/// under `<state_root>/sandbox-mounts/`. Each lock file's stored path is verified against the
+/// lock file's SHA-256 name and checked to canonicalize to itself before any `rmdir` runs.
+///
+/// Active on Linux only; a no-op on macOS and Windows. Safe to call at daemon startup: folders
+/// without a lock file are untouched, and folders with a live `SHARED` lock are skipped.
+pub fn cleanup_recorded_mount_points(state_root: &Path) {
+    #[cfg(target_os = "linux")]
+    cleanup_recorded_unix(state_root);
+    #[cfg(not(target_os = "linux"))]
+    let _ = state_root;
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn cleanup_recorded_unix(state_root: &Path) {
+    use std::ffi::OsStr;
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const MAX_LOCK_PATH_BYTES: u64 = 8192;
+    let locks_dir = state_root.join(MOUNT_LOCKS_DIR);
+    let Ok(dir_meta) = std::fs::symlink_metadata(&locks_dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&locks_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(expected_hash) = name_str.strip_suffix(".lock") else {
+            continue;
+        };
+        if expected_hash.len() != 64 || !expected_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let lock_path = entry.path();
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+            .open(&lock_path)
+        else {
+            continue;
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        if file.try_lock().is_err() {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        let read_ok = (&file)
+            .take(MAX_LOCK_PATH_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_ok();
+        if read_ok && !bytes.is_empty() && bytes.len() <= MAX_LOCK_PATH_BYTES as usize {
+            let actual_hash = tamma_core::paths::sha256_hex(&bytes);
+            if actual_hash == expected_hash {
+                let recorded = Path::new(OsStr::from_bytes(&bytes));
+                if recorded.is_absolute()
+                    && std::fs::symlink_metadata(recorded)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                    && std::fs::canonicalize(recorded).is_ok_and(|real| real == recorded)
+                {
+                    remove_empty_mount_points(recorded);
+                }
+            }
+        }
+        let _ = file.unlock();
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn record_folder_in_lock_file(file: &mut std::fs::File, real_folder: &Path) {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+
+    if file.metadata().is_ok_and(|m| m.len() == 0) && file.try_lock().is_ok() {
+        if file.metadata().is_ok_and(|m| m.len() == 0) {
+            let _ = file.write_all(real_folder.as_os_str().as_bytes());
+        }
+        let _ = file.unlock();
     }
 }
 
@@ -347,5 +439,63 @@ mod tests {
             MountLease::acquire(&state, std::slice::from_ref(&folder)).unwrap_err(),
             Unavailable::MountLock
         );
+    }
+
+    #[test]
+    fn cleanup_recorded_only_cleans_verified_locked_folders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        let state = root.join("state");
+        let recorded = root.join("recorded");
+        let unrecorded = root.join("unrecorded");
+        let live = root.join("live");
+        for d in [&state, &recorded, &unrecorded, &live] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+
+        // Seed recorded lock file via MountLease, then simulate crash leftovers.
+        let lease = MountLease::acquire(&state, std::slice::from_ref(&recorded)).expect("lease");
+        drop(lease);
+        for name in CLEANUP_NAMES {
+            std::fs::create_dir(recorded.join(name)).expect("mkdir recorded");
+            std::fs::create_dir(unrecorded.join(name)).expect("mkdir unrecorded");
+        }
+
+        // Also seed a tampered lock file pointing to `unrecorded` under a mismatched hash name.
+        let locks_dir = state.join(MOUNT_LOCKS_DIR);
+        let fake_hash = tamma_core::paths::sha256_hex(b"/some/other/path");
+        std::fs::write(
+            locks_dir.join(format!("{fake_hash}.lock")),
+            unrecorded.as_os_str().as_encoded_bytes(),
+        )
+        .expect("write tampered");
+
+        // Hold an active lease on `live` with empty mount dirs.
+        let live_lease = MountLease::acquire(&state, std::slice::from_ref(&live)).expect("live");
+        for name in CLEANUP_NAMES {
+            std::fs::create_dir(live.join(name)).expect("mkdir live");
+        }
+
+        cleanup_recorded_unix(&state);
+
+        // Recorded folder's empty mount points are cleaned.
+        for name in CLEANUP_NAMES {
+            assert!(
+                !recorded.join(name).exists(),
+                "recorded {name} must be cleaned"
+            );
+            // Unrecorded folder (even with a tampered mismatched-hash lock file) is untouched.
+            assert!(
+                unrecorded.join(name).is_dir(),
+                "unrecorded {name} must not be touched"
+            );
+            // Live folder holding a SHARED lock is untouched.
+            assert!(live.join(name).is_dir(), "live {name} must not be touched");
+        }
+
+        drop(live_lease);
+        for name in CLEANUP_NAMES {
+            assert!(!live.join(name).exists());
+        }
     }
 }

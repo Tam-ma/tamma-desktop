@@ -2245,7 +2245,9 @@ fn concurrent_project_check_and_agent_command_share_mount_lock() {
         home: fx.home.clone(),
         state_root: fx.state.clone(),
     };
-    let check_policy = Policy::builder(Purpose::ProjectCheck, paths.clone())
+    // `CommandSandbox::check_policy` builds an `AgentCommand` policy and `LocalRunner::run_confined`
+    // takes ownership via `into_parts()`.
+    let check_policy = Policy::builder(Purpose::AgentCommand, paths.clone())
         .build()
         .unwrap();
     let agent_policy = Policy::builder(Purpose::AgentCommand, paths)

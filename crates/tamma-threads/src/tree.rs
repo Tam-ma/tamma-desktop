@@ -455,7 +455,7 @@ fn record_project_settings_notice(
     files: &[String],
 ) -> Result<()> {
     let already: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND mode = 'notice' AND sender_kind = 'system' AND body LIKE 'Left out project Claude settings%')",
+        "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND mode = 'notice' AND sender_kind = 'system' AND body LIKE '%Claude settings were left out for this thread%')",
         [&row.thread_id],
         |r| Ok(r.get::<_, i64>(0)? != 0),
     )?;
@@ -464,10 +464,9 @@ fn record_project_settings_notice(
     }
     let list = files.join(", ");
     let text = format!(
-        "Left out project Claude settings ({list}) because they define environment variables or \
-         external command helpers that could bypass Tamma's sandbox. Project skills, custom \
-         agents, slash commands, and settings from {list} do not apply in this thread; project \
-         CLAUDE.md and .claude/rules/*.md instructions still load."
+        "All of the project's Claude settings were left out for this thread (because of {list}), \
+         along with its skills, agents, and commands. Only CLAUDE.md in this folder or above and \
+         top-level rules still apply."
     );
     let id = Uuid::now_v7().to_string();
     let ordinal = next_ordinal(tx, &row.thread_id)?;

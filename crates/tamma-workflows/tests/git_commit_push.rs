@@ -2311,19 +2311,30 @@ fn paths_commits_racy_same_size_same_second_edit_regardless_of_os() {
 #[cfg(unix)]
 #[test]
 fn paths_refuses_before_commit_when_requested_file_keeps_differing_from_disk() {
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     let (mut h, repo) = Harness::new().with_git();
     let counter = h.base.join("filter-counter.txt");
     let hook_marker = h.base.join("hook-ran.marker");
+    let filter_script = h.base.join("drift-filter.sh");
     let global_cfg = h.base.join("gitconfig");
     // A per-test global clean filter that emits different content on every read, simulating a
     // file that keeps moving on disk across staging and the single retry.
     std::fs::write(
+        &filter_script,
+        format!(
+            "#!/bin/sh\nprintf x >> '{c}'\nwc -c < '{c}'\n",
+            c = counter.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&filter_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
         &global_cfg,
         format!(
-            "[filter \"drift\"]\n\tclean = sh -c 'printf x >> \"{c}\"; wc -c < \"{c}\"'\n",
-            c = counter.display()
+            "[filter \"drift\"]\n\tclean = {}\n",
+            filter_script.display()
         ),
     )
     .unwrap();
@@ -2359,6 +2370,15 @@ fn paths_refuses_before_commit_when_requested_file_keeps_differing_from_disk() {
         false,
         json!({"hook_baseline": base, "paths": ["moving.drift"]}),
     );
+    let run_id = id(&out);
+    let out = if out["outcome"] == "waiting-approval" {
+        let task = common::pending_task(&wf, &run_id);
+        common::respond(&wf, &task, "accept", json!({}));
+        wf.git_commit_push_status(json!({"workflow_id": run_id}))
+            .unwrap()
+    } else {
+        out
+    };
     assert_eq!(out["outcome"], "failed", "{out}");
     assert_eq!(out["reason"], "changed", "{out}");
     assert_eq!(head(&repo), before, "no commit must be created");
@@ -2465,7 +2485,7 @@ fn paths_commit_succeeds_and_omits_unchanged_named_file_from_newer_files() {
     let out = start_with(
         &wf,
         &repo,
-        "edit with unchanged path named",
+        "agent-commit",
         false,
         json!({"paths": ["edited.txt", "unchanged.txt"]}),
     );

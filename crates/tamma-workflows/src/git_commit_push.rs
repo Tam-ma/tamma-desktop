@@ -1494,7 +1494,7 @@ impl Workflows {
             Some(paths) => match Self::cp_stage_git(co).and_then(|stage_git| {
                 let work_dir = self.cp_temp_index_dir()?;
                 hy::paths_differing_from_tree(&stage_git, &co.repo, &after, paths, work_dir.path())
-                    .map_err(|e| WorkflowError::internal(e.to_string()))
+                    .map_err(|_| "check-failed")
             }) {
                 Ok(files) => {
                     let count = files.len() as u64;
