@@ -144,8 +144,81 @@ impl Home {
         config
     }
 
+    /// Like [`Self::config`], with the real OS sandbox probe enabled on Unix (matching
+    /// production `tammad`, since `default_sandbox_probe()` disables itself in Rust test
+    /// binaries). Put the fixture repo in [`Self::tools`] (beside `state_root`) so
+    /// `worktree_git_read_roots` covers `repo/.git`.
+    pub fn config_with_sandbox(&self) -> DaemonConfig {
+        let config = self.config();
+        #[cfg(unix)]
+        {
+            let probe = option_env!("CARGO_BIN_EXE_tammad")
+                .map(std::path::PathBuf::from)
+                .expect("CARGO_BIN_EXE_tammad must be set in tammad integration tests");
+            config.with_sandbox_probe(Some(probe))
+        }
+        #[cfg(not(unix))]
+        {
+            config
+        }
+    }
+
     pub async fn start(&self) -> RunningDaemon {
         tammad::start(self.config()).await.unwrap()
+    }
+}
+
+/// Drops the background task approving `computer_only` check cards in fixtures that run on
+/// hosts without a working OS sandbox (such as Linux CI runners with disabled user
+/// namespaces). Never enabled on macOS, where a working sandbox must not ask.
+pub struct UnconfinedCheckApprover(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for UnconfinedCheckApprover {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
+pub async fn approve_unconfined_checks_when_no_sandbox(
+    daemon: &RunningDaemon,
+) -> UnconfinedCheckApprover {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = daemon;
+        UnconfinedCheckApprover(None)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut bg = client(daemon).await;
+        let h = tokio::spawn(async move {
+            loop {
+                if let Ok(tasks) = bg.call("task.inbox", json!({"state": "pending"})).await {
+                    if let Some(arr) = tasks["tasks"].as_array() {
+                        for task in arr {
+                            if task["subject"]["computer_only"] == true {
+                                let tid = task["task_id"].as_str().unwrap_or_default();
+                                let _ = bg
+                                    .call(
+                                        "task.respond",
+                                        json!({
+                                            "task_id": tid,
+                                            "expected_revision": task["revision"],
+                                            "command_id": format!("accept-unconfined-check-{tid}"),
+                                            "response": "accept",
+                                            "wait": false,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        UnconfinedCheckApprover(Some(h))
     }
 }
 

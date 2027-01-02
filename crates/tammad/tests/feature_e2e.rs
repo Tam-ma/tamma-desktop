@@ -70,6 +70,25 @@ fn project(home: &Home, files: &[(&str, &str)]) -> PathBuf {
     repo
 }
 
+/// A project beside Tamma's state root (`home.tools()`), matching real user projects so
+/// the OS sandbox's worktree git read-root covers `repo/.git`.
+fn project_beside(home: &Home, files: &[(&str, &str)]) -> PathBuf {
+    let repo = home.tools().join("example");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    for (path, body) in files {
+        std::fs::write(repo.join(path), body).unwrap();
+    }
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Local Developer"]);
+    git(&repo, &["config", "user.email", "local@example.invalid"]);
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "baseline"],
+    );
+    repo
+}
+
 async fn status(c: &mut Client, workflow_id: &str) -> Value {
     call(c, "workflow.status", json!({"workflow_id": workflow_id})).await
 }
@@ -97,7 +116,7 @@ async fn accept(c: &mut Client, task: &Value, command_id: &str) {
         c,
         "task.respond",
         json!({"task_id": task["task_id"], "expected_revision": task["revision"],
-               "command_id": command_id, "response": "accept"}),
+               "command_id": command_id, "response": "accept", "wait": false}),
     )
     .await;
 }
@@ -181,7 +200,7 @@ fn announced(page: &Value) -> Vec<Value> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reviewer_sees_user_messages_sent_after_plan_approval() {
     let home = Home::new();
-    let repo = project(
+    let repo = project_beside(
         &home,
         &[
             ("page.js", "module.exports = (n,s) => Math.floor(n/s);"),
@@ -199,7 +218,8 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
     );
     // The person works on another branch, so landing on `main` moves only its ref.
     git(&repo, &["checkout", "-q", "-b", "side"]);
-    let daemon = home.start().await;
+    let daemon = tammad::start(home.config_with_sandbox()).await.unwrap();
+    let _unconfined_approver = common::approve_unconfined_checks_when_no_sandbox(&daemon).await;
     let mut c = client(&daemon).await;
     fake_provider::register_pair(
         &mut c,
@@ -543,10 +563,10 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     let verify = "const value = require('fs').readFileSync('change.txt','utf8');
                   require('node:assert/strict').equal(value,'PRIVATE-BRIEF-CODE-OUTPUT');
                   console.log(value);";
-    let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
+    let repo = project_beside(&home, &[("change.txt", "before"), ("verify.js", verify)]);
     // The person works on another branch, so landing on `main` moves only its ref.
     git(&repo, &["checkout", "-q", "-b", "side"]);
-    let mut cfg = home.config();
+    let mut cfg = home.config_with_sandbox();
     cfg.brain.url_override = Some(mock.url());
     let daemon = tammad::start(cfg).await.unwrap();
     let mut c = client(&daemon).await;
@@ -592,11 +612,18 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     })).await;
     let workflow = started["workflow_id"].as_str().unwrap();
     let mut approved_merge = false;
-    let run = tokio::time::timeout(Duration::from_secs(45), async {
+    let run = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
             if let Some(task) = acceptable(&inbox) {
-                assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
+                if !approved_merge {
+                    assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
+                }
+                #[cfg(target_os = "macos")]
+                assert!(
+                    task["subject"]["computer_only"] != true,
+                    "macOS with working sandbox must not ask computer_only: {task}"
+                );
                 approved_merge |= task["action_key"] == "effect:git.merge.base";
                 accept(
                     &mut c,

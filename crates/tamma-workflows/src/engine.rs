@@ -10328,7 +10328,10 @@ impl Workflows {
         match gate {
             None => Ok(CloudAnswer::Allowed),
             Some(Step::Waiting { bookmark_id, .. }) => loop {
-                if cancelled() {
+                if cancelled()
+                    || self.unless_shutting_down().is_err()
+                    || self.is_workflow_cancelled(&wf.workflow_id)
+                {
                     return Ok(CloudAnswer::NotAsked);
                 }
                 let bookmark = self.read(|c| get_bookmark(c, &bookmark_id))?;

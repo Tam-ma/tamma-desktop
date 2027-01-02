@@ -1388,7 +1388,7 @@ async fn project_workflow_archives_failure_and_resumes() {
 
 async fn implementation_report(scenario: &str) {
     let home = Home::new();
-    let repo = home.dir.path().join("example");
+    let repo = home.tools().join("example");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "user.name", "Test"]);
@@ -1406,7 +1406,8 @@ async fn implementation_report(scenario: &str) {
     );
     // The person works on another branch, so landing on `main` moves only its ref.
     git(&repo, &["checkout", "-q", "-b", "side"]);
-    let daemon = home.start().await;
+    let daemon = tammad::start(home.config_with_sandbox()).await.unwrap();
+    let _unconfined_approver = common::approve_unconfined_checks_when_no_sandbox(&daemon).await;
     let mut c = client(&daemon).await;
     fake_provider::register(&mut c,home.dir.path(),json!([
         {"match":"Write a failing regression test","files":{"regression.test.js":"require('assert').equal(require('./sum')(3,4),7);"}},
@@ -1602,7 +1603,7 @@ async fn stop_kills_a_step_provider_that_hangs() {
 #[tokio::test]
 async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
     let home = Home::new();
-    let repo = home.dir.path().join("role-models-repo");
+    let repo = home.tools().join("role-models-repo");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "user.name", "Tamma Test"]);
@@ -1619,7 +1620,8 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
         &["-c", "commit.gpgsign=false", "commit", "-qm", "original"],
     );
 
-    let daemon = home.start().await;
+    let daemon = tammad::start(home.config_with_sandbox()).await.unwrap();
+    let _unconfined_approver = common::approve_unconfined_checks_when_no_sandbox(&daemon).await;
     let mut c = client(&daemon).await;
 
     // Deliberately put a decoy default model first so any unconfigured role would pick it
