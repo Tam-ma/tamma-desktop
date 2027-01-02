@@ -246,6 +246,26 @@ impl Sandbox {
         {
             return Err(Unavailable::PolicyNotExpressible);
         }
+        // Recorded canonical directories must still resolve to themselves (no component replaced
+        // by a symlink or deleted since the policy was built), and an active write root must
+        // never contain the sandbox probe binary. (When the run folder itself holds a dev probe
+        // binary with no write roots, the backend keeps the binary read-only and pins its
+        // parent folders instead of refusing.)
+        if !crate::policy::resolves_to_self(policy.run_root())
+            || !crate::policy::resolves_to_self(policy.scratch())
+            || policy
+                .write_roots()
+                .is_some_and(|roots| !roots.iter().all(|r| crate::policy::resolves_to_self(r)))
+        {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        if !policy.is_read_only_run_root()
+            && policy
+                .write_roots()
+                .is_some_and(|roots| roots.iter().any(|r| crate::policy::within(&self.probe, r)))
+        {
+            return Err(Unavailable::ProbeInWriteRoot);
+        }
         let nonce = nonce()?;
         let write_canary = self.dir.join(format!("write-{nonce}"));
         // The checks prove nothing unless, from out here, the canary is readable and the
