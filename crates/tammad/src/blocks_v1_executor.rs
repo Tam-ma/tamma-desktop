@@ -2556,7 +2556,7 @@ impl DaemonStepExecutor {
 
         // CC13: no AI can be used — explain truthfully why and where to change it, using the
         // human-readable role name shown in Settings (never raw backtick-quoted IDs).
-        let role_label = settings_role_display_name(&effective_role);
+        let role_label = settings_role_display_name(effective_role);
         let no_ai_reason = if ranked_entries.is_empty() {
             format!(
                 "No AI model is listed in the ranking for {role_label}. \
