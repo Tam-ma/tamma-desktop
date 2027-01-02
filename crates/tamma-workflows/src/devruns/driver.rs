@@ -17418,7 +17418,7 @@ diff --git a/src/greet.rs b/src/greet.rs
 
         // 1. Wait for the computer_only check card on the parent and APPROVE it.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let card_id = loop {
+        let (card_id, card_rev) = loop {
             assert!(
                 std::time::Instant::now() < deadline,
                 "computer_only card never opened"
@@ -17430,14 +17430,19 @@ diff --git a/src/greet.rs b/src/greet.rs
                 .as_array()
                 .and_then(|a| a.iter().find(|t| t["subject"]["computer_only"] == true))
             {
-                break t["task_id"].as_str().unwrap().to_owned();
+                break (
+                    t["task_id"].as_str().unwrap().to_owned(),
+                    t["revision"].as_u64().unwrap(),
+                );
             }
             std::thread::sleep(Duration::from_millis(15));
         };
         wf.task_respond(
             json!({
                 "task_id": card_id,
-                "decision": "accept",
+                "expected_revision": card_rev,
+                "command_id": "cmd-queued-cancel-accept",
+                "response": "accept",
                 "wait": false,
             }),
             "local:test",

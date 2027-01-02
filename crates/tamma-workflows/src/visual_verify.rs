@@ -7087,16 +7087,12 @@ impl Workflows {
         ) {
             Ok(pair) => pair,
             Err(AppResolveError::NoApp(reason)) => {
-                drop(ensure_browser_permit);
-                drop(authorize_unconfined);
                 drop(browser_place);
                 let skipped =
                     VisualVerifyResult::skipped_result(&wf.workflow_id, "no_app_to_test", &reason);
                 return self.finish_visual_verify(wf, stage_id, skipped);
             }
             Err(AppResolveError::Declined { skip_code, detail }) => {
-                drop(ensure_browser_permit);
-                drop(authorize_unconfined);
                 drop(browser_place);
                 drop(preview_worktree_guard);
                 let skipped =
@@ -7104,23 +7100,17 @@ impl Workflows {
                 return self.finish_visual_verify(wf, stage_id, skipped);
             }
             Err(AppResolveError::NotAsked) => {
-                drop(ensure_browser_permit);
-                drop(authorize_unconfined);
                 drop(browser_place);
                 drop(preview_worktree_guard);
                 self.unless_shutting_down()?;
                 return Ok(crate::engine::Step::Stale);
             }
             Err(AppResolveError::Error(err)) => {
-                drop(ensure_browser_permit);
-                drop(authorize_unconfined);
                 drop(browser_place);
                 drop(preview_worktree_guard);
                 return Err(err);
             }
             Err(AppResolveError::StartFailed(reason)) => {
-                drop(ensure_browser_permit);
-                drop(authorize_unconfined);
                 drop(browser_place);
                 if let Some(limit_reason) = preview_worktree_guard
                     .as_ref()
@@ -7149,8 +7139,6 @@ impl Workflows {
                 return self.finish_visual_verify(wf, stage_id, result);
             }
         };
-        drop(ensure_browser_permit);
-        drop(authorize_unconfined);
 
         // Only run the automatic data-changing interactive flow against:
         // - an app Tamma itself started from `preview_command` inside an isolated temp preview
