@@ -291,6 +291,7 @@ impl Policy {
         }
     }
     /// Outermost writable directories from [`Self::writable_dirs`], preserving order.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn merged_writable_dirs(&self) -> Vec<&Path> {
         let dirs = self.writable_dirs();
         let mut out: Vec<&Path> = Vec::new();
@@ -308,6 +309,7 @@ impl Policy {
     /// `run_root`, `scratch`, or any `deny_write` entry (parent-before-child). Pinning these
     /// prevents a confined command from renaming, removing, or symlink-swapping the run folder,
     /// scratch folder, `.git` parent, or any intermediate ancestor to bypass write limits.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn pinned_dirs(&self) -> Vec<PathBuf> {
         let writable = self.merged_writable_dirs();
         let mut out: Vec<PathBuf> = Vec::new();
@@ -716,7 +718,7 @@ fn is_linux_shared_socket_root(root: &Path) -> bool {
 /// processes' Unix sockets (`ssh-agent`, `tmux`, `docker.sock`, D-Bus), which seccomp's
 /// `AF_UNIX` allowance reaches whenever mounted. Refuse those shared folders themselves (and
 /// ancestors holding them) as write roots; folders below them stay allowed.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn linux_shared_socket_root(root: &Path, xdg_runtime_dir: Option<&Path>) -> bool {
     let mut shared: Vec<PathBuf> = ["/tmp", "/run", "/dev/shm", "/var/run"]
         .into_iter()
@@ -1011,12 +1013,14 @@ mod tests {
             "nested worktree gitdir should merge into outermost shared .git: {:?}",
             policy.deny_write()
         );
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         assert_eq!(
             policy.pinned_dirs(),
             vec![ws.join("repos"), ws.join("repos/main")]
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn linux_shared_socket_dirs_are_refused_while_subfolders_stay_allowed() {
         let xdg = Path::new("/run/user/1000");
