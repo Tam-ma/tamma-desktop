@@ -2235,3 +2235,253 @@ fn merge_back_never_moves_unchecked_out_main_when_repo_is_on_another_branch() {
         "direct merge_back must never advance person's other-branch"
     );
 }
+
+/// Finding 2: cancelling a `shared` thread mid-turn asks active turns to cancel and defers
+/// removing its scratch folder until the paused turn releases it.
+#[test]
+fn cancel_defers_shared_scratch_removal_until_paused_turn_finishes_and_requests_turn_cancel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    #[derive(Debug)]
+    struct PausedProvider {
+        entered: std::sync::Mutex<Option<mpsc::Sender<std::path::PathBuf>>>,
+        release: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+        cancel_called: Arc<AtomicBool>,
+    }
+
+    impl tamma_threads::ProviderPort for PausedProvider {
+        fn inventory(&self) -> tamma_threads::Result<Vec<Value>> {
+            Ok(Vec::new())
+        }
+
+        fn turn(
+            &self,
+            req: &tamma_threads::TurnRequest,
+        ) -> tamma_threads::Result<tamma_threads::TurnResult> {
+            let scratch = req
+                .scratch_dir
+                .clone()
+                .expect("shared turn must receive a scratch dir");
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(scratch);
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            Ok(tamma_threads::TurnResult {
+                status: "completed".into(),
+                output: "done".into(),
+                instance_id: Some("claude-work".into()),
+                model: Some("claude-opus-5-5".into()),
+                requested_model: Some("claude-opus-5-5".into()),
+                reported_model: Some("claude-opus-5-5".into()),
+                handoff: None,
+                attempts: Vec::new(),
+                output_tokens: 1,
+                reason: None,
+            })
+        }
+
+        fn cancel_thread_turns(
+            &self,
+            _project_id: &str,
+            _thread_id: &str,
+            _include_project_orc: bool,
+        ) {
+            self.cancel_called.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let fx = Fx::new();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let cancel_called = Arc::new(AtomicBool::new(false));
+    let mut cfg = fx.config();
+    cfg.providers = Arc::new(PausedProvider {
+        entered: std::sync::Mutex::new(Some(entered_tx)),
+        release: std::sync::Mutex::new(Some(release_rx)),
+        cancel_called: cancel_called.clone(),
+    });
+    let t = Arc::new(tamma_threads::Threads::open(cfg, fx.sink()).unwrap());
+
+    let shared_id = ok(
+        &t,
+        "thread.create",
+        json!({
+            "title": "Shared build",
+            "role": "orc",
+            "project_id": "payments",
+            "repo_path": fx.repo_str(),
+            "workspace_mode": "shared",
+        }),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": shared_id, "text": "Run slow command"}),
+    );
+
+    let driver_t = t.clone();
+    let driver_id = shared_id.clone();
+    let handle = std::thread::spawn(move || driver_t.drive(&driver_id).unwrap());
+
+    // Wait until the provider is mid-turn holding the scratch folder.
+    let scratch = entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("turn entered");
+    assert!(scratch.is_dir(), "scratch folder exists mid-turn");
+
+    // Cancel while the provider turn is paused: active turns are asked to cancel, and the
+    // scratch folder MUST stay intact while the turn is still running.
+    let c = ok(&t, "thread.cancel", json!({"thread_id": shared_id}));
+    assert_eq!(c["outcomes"][0]["outcome"], "shared_untouched");
+    assert!(
+        cancel_called.load(Ordering::SeqCst),
+        "thread_cancel must request cancellation of active provider turns"
+    );
+    assert!(
+        scratch.is_dir(),
+        "scratch folder must not be deleted while provider turn is still running"
+    );
+
+    // Once the paused turn finishes and drops its lease, the deferred deletion runs immediately.
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+    assert!(
+        !scratch.exists(),
+        "deferred scratch removal must run as soon as the last active turn releases the folder"
+    );
+}
+
+/// Finding 3: a one-shot `shared` child that delegates a grandchild and completes via
+/// `process_wakes` / `settle_drained` removes its scratch folder right after the wake commits.
+#[test]
+fn shared_child_completed_via_process_wakes_removes_its_scratch_folder() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let root_id = ok(
+        &t,
+        "thread.create",
+        json!({
+            "title": "Root",
+            "role": "orc",
+            "project_id": "payments",
+            "repo_path": fx.repo_str(),
+            "workspace_mode": "shared",
+        }),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let child = ok(
+        &t,
+        "thread.delegate",
+        json!({
+            "parent_thread_id": root_id,
+            "role": "planner",
+            "task": "Coordinate",
+            "isolation": "shared",
+            "one_shot": true,
+        }),
+    )["thread"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Delegate a grandchild BEFORE driving child, so when child's turn finishes its queue drains
+    // while active_children > 0 and it moves to `waiting_for_children` (not yet completed).
+    let grandchild = ok(
+        &t,
+        "thread.delegate",
+        json!({
+            "parent_thread_id": child,
+            "role": "planner",
+            "task": "Subtask",
+            "isolation": "shared",
+            "one_shot": true,
+        }),
+    )["thread"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Child runs its turn (creates its scratch dir) and parks in `waiting_for_children`.
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute(
+        "UPDATE threads SET work_state = 'working' WHERE thread_id = ?1",
+        [&child],
+    )
+    .unwrap();
+    drop(db);
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(state(&t, &child), "waiting_for_children");
+    let child_scratch = fx.home.join("threads").join("temp").join(&child);
+    assert!(
+        child_scratch.is_dir(),
+        "child scratch stays while waiting for grandchild"
+    );
+
+    // Grandchild finishes -> `process_wakes` calls `settle_drained` on child -> child completes
+    // directly and must remove its scratch folder without waiting for recovery.
+    ok(&t, "thread.drive", json!({"thread_id": grandchild}));
+    assert_eq!(state(&t, &grandchild), "completed");
+    assert_eq!(state(&t, &child), "completed");
+    assert!(
+        !child_scratch.exists(),
+        "child scratch must be removed when process_wakes completes the parent"
+    );
+}
+
+/// Finding 4: a database lookup failure during startup recovery preserves the shared scratch
+/// folder rather than treating the error as a deleted thread.
+#[test]
+fn recovery_preserves_shared_scratch_folder_when_db_lookup_fails() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let live_id = ok(
+        &t,
+        "thread.create",
+        json!({
+            "title": "Live shared",
+            "role": "orc",
+            "project_id": "payments",
+            "repo_path": fx.repo_str(),
+            "workspace_mode": "shared",
+        }),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": live_id, "text": "Work"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": live_id}));
+    let live_scratch = fx.home.join("threads").join("temp").join(&live_id);
+    assert!(live_scratch.is_dir());
+
+    // Simulate a broken `threads` table lookup during sweep: folder MUST be preserved.
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute_batch("ALTER TABLE threads RENAME TO threads_hidden;")
+        .unwrap();
+    drop(db);
+    let _ = t.recover();
+    assert!(
+        live_scratch.is_dir(),
+        "shared scratch folder must be preserved when DB lookup fails during recovery"
+    );
+
+    // Restore table and verify normal recovery still succeeds and keeps the live thread's folder.
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute_batch("ALTER TABLE threads_hidden RENAME TO threads;")
+        .unwrap();
+    drop(db);
+    t.recover().unwrap();
+    assert!(live_scratch.is_dir());
+}

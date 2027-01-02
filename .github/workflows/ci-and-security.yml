@@ -852,6 +852,9 @@ jobs:
       # sandbox as the agent's commands, and never unconfined when it fails. The tests use the
       # tammad binary as the sandbox's probe, so build it first.
       - run: cargo build --locked -p tammad --bin tammad
+      - run: cargo test --locked -p tammad --test thread_turn_sandbox
+        env:
+          TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
       - run: cargo test --locked -p tammad --lib -- brain_exec::tests::sec816_gap
         env:
           TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"

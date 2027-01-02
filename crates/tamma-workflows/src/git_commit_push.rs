@@ -118,6 +118,8 @@ pub const REASONS: &[&str] = &[
     "detached",
     "off-branch",
     "nothing-to-commit",
+    "already-staged",
+    "invalid-paths",
     "secret",
     "declined",
     "hook-failed",
@@ -285,9 +287,10 @@ fn keep_output(workflow_id: &str, text: String) {
 /// Serialises starts: two calls for one checkout never both start a run.
 static STARTING: Mutex<()> = Mutex::new(());
 
-/// The local record of a run (the commit message never leaves it).
+/// The local record of a run (the commit message and paths never leave it).
 struct RunRow {
     message: Option<String>,
+    paths: Option<Vec<String>>,
     approved: Option<String>,
     approved_plan: Option<Value>,
     announced: Option<String>,
@@ -471,7 +474,7 @@ impl Workflows {
             Ok(c.query_row(
                 "SELECT message, approved_fingerprint, approved_plan, announced, original_path,
                         hook_baseline, pre_commit_head, committing, commit_oid, commit_files,
-                        pre_commit_branch, commit_expect
+                        pre_commit_branch, commit_expect, paths
                  FROM git_commit_push_runs WHERE intent_id = ?1",
                 [&intent],
                 |r| {
@@ -481,6 +484,7 @@ impl Workflows {
                     };
                     Ok(RunRow {
                         message: r.get(0)?,
+                        paths: json(12)?.and_then(|v| serde_json::from_value(v).ok()),
                         approved: r.get(1)?,
                         approved_plan: json(2)?,
                         announced: r.get(3)?,
@@ -546,27 +550,76 @@ impl Workflows {
         }
     }
 
-    /// The plan for a commit and/or a push as things are now. `None` when any part of it
+    /// Hardened git for daemon-side staging of agent-supplied paths: runs on top of
+    /// `repo_guard::guard` with all filter drivers, hooks, fsmonitor, lazy fetch, and protocols
+    /// switched off (`repo_guard::for_checks`).
+    fn cp_stage_git(co: &Checkout) -> std::result::Result<tamma_git::Git, &'static str> {
+        tamma_git::repo_guard::for_checks(&co.git, &co.repo, false).map_err(|_| "unsafe-config")
+    }
+
+    /// Maps a [`tamma_git::nested::stage_paths`] error to a closed workflow reason.
+    fn cp_stage_error_reason(err: &tamma_git::GitError) -> &'static str {
+        match err {
+            tamma_git::GitError::RepositoryPrograms(_) => "unsafe-config",
+            tamma_git::GitError::Conflict(_) | tamma_git::GitError::CommandFailed { .. } => {
+                "invalid-paths"
+            }
+            _ => "unavailable",
+        }
+    }
+
+    /// The [`ChangeSet`] that committing this run would record right now.
+    ///
+    /// * Without `paths`, reads the checkout's existing index (`hy::staged`).
+    /// * With `paths`, refuses if the checkout's index already has staged changes
+    ///   (`already-staged`, so nothing a person staged in a shared folder is ever swept in or
+    ///   lost), then previews staging `paths` into a disposable temporary index seeded from
+    ///   `HEAD` without touching the real `.git/index`.
+    fn cp_staged_for(co: &Checkout, row: &RunRow) -> std::result::Result<ChangeSet, &'static str> {
+        let Some(paths) = row.paths.as_deref() else {
+            return hy::staged(&co.git, &co.repo).map_err(|_| "unavailable");
+        };
+        let existing = hy::staged(&co.git, &co.repo).map_err(|_| "unavailable")?;
+        if !existing.is_empty() {
+            return Err("already-staged");
+        }
+        tamma_git::nested::validate_checkout_paths(&co.repo, paths).map_err(|_| "invalid-paths")?;
+        let stage_git = Self::cp_stage_git(co)?;
+        let tmp_dir = tempfile::tempdir().map_err(|_| "unavailable")?;
+        let tmp_index = tmp_dir.path().join("index");
+        hy::seed_temp_index(&stage_git, &co.repo, &tmp_index).map_err(|_| "unavailable")?;
+        tamma_git::nested::stage_paths(&stage_git, &co.repo, Some(&tmp_index), paths)
+            .map_err(|e| Self::cp_stage_error_reason(&e))?;
+        hy::staged_in(&stage_git, &co.repo, Some(&tmp_index)).map_err(|_| "unavailable")
+    }
+
+    /// The plan for a commit and/or a push as things are now. `Err(reason)` when any part of it
     /// can't be worked out (fail closed).
-    fn cp_plan(&self, co: &Checkout, commit: bool, push: bool) -> Result<Option<Plan>> {
+    fn cp_plan(
+        &self,
+        co: &Checkout,
+        row: &RunRow,
+        commit: bool,
+        push: bool,
+    ) -> Result<std::result::Result<Plan, &'static str>> {
         // Errors can name files: they are never logged or stored.
         let staged = match commit {
-            true => match hy::staged(&co.git, &co.repo) {
+            true => match Self::cp_staged_for(co, row) {
                 Ok(s) => Some(s),
-                Err(_) => return Ok(None),
+                Err(reason) => return Ok(Err(reason)),
             },
             false => None,
         };
         let (target, range) = match push {
             true => {
                 let Ok(empty_hooks) = co.ws.empty_hooks_dir() else {
-                    return Ok(None);
+                    return Ok(Err("unavailable"));
                 };
                 let Ok(t) = hy::push_target(&co.git, &co.repo, &empty_hooks) else {
-                    return Ok(None);
+                    return Ok(Err("unavailable"));
                 };
                 let Ok(r) = hy::push_range(&co.git, &co.repo, &t) else {
-                    return Ok(None);
+                    return Ok(Err("unavailable"));
                 };
                 (Some(t), Some(r))
             }
@@ -592,7 +645,7 @@ impl Workflows {
         }
         ranked.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
         let Some(&(_, _, key)) = ranked.first() else {
-            return Ok(None);
+            return Ok(Err("unavailable"));
         };
         let staged_fp = staged
             .as_ref()
@@ -608,7 +661,7 @@ impl Workflows {
             .map(PushRange::fingerprint)
             .unwrap_or_default();
         let fingerprint = sha(&["v2", key, &staged_fp, &identity, &tip, &range_fp]);
-        Ok(Some(Plan {
+        Ok(Ok(Plan {
             key: key.to_owned(),
             staged,
             target,
@@ -632,11 +685,16 @@ impl Workflows {
         if !Self::cp_on_run_branch(&co) {
             return failed("off-branch");
         }
-        Ok(done(match hy::staged(&co.git, &co.repo) {
-            Err(_) => json!({"outcome": "failed"}),
-            Ok(set) if set.is_empty() => json!({"outcome": "nothing-to-commit"}),
-            Ok(set) => json!({"outcome": "staged", "files": set.entries.len()}),
-        }))
+        let Some(row) = self.cp_row(wf)? else {
+            return failed("unavailable");
+        };
+        match Self::cp_staged_for(&co, &row) {
+            Err(reason) => failed(reason),
+            Ok(set) if set.is_empty() => Ok(done(json!({"outcome": "nothing-to-commit"}))),
+            Ok(set) => Ok(done(
+                json!({"outcome": "staged", "files": set.entries.len()}),
+            )),
+        }
     }
 
     fn cp_check(&self, wf: &WorkflowRow) -> Result<Step> {
@@ -656,18 +714,21 @@ impl Workflows {
         let Ok(co) = self.cp_checkout(wf) else {
             return report(Report::failed());
         };
+        let Some(row) = self.cp_row(wf)? else {
+            return report(Report::failed());
+        };
         // A staged secret is reported whether or not the push can be worked out.
         if commit {
-            match self.cp_plan(&co, true, false)? {
-                Some(staged) => {
+            match self.cp_plan(&co, &row, true, false)? {
+                Ok(staged) => {
                     if let Some(blocked) = staged.secret() {
                         return report(blocked);
                     }
                 }
-                None => return report(Report::failed()),
+                Err(_) => return report(Report::failed()),
             }
         }
-        let Some(plan) = self.cp_plan(&co, commit, push_wanted(wf))? else {
+        let Ok(plan) = self.cp_plan(&co, &row, commit, push_wanted(wf))? else {
             return report(Report::failed());
         };
         if let Some(blocked) = plan.secret() {
@@ -977,12 +1038,20 @@ impl Workflows {
         if !commit && !push {
             return Ok(done(json!({"outcome": "not-needed"})));
         }
-        let unavailable = || Ok(done(json!({"outcome": "not-needed", "error": true})));
-        let Ok(co) = self.cp_checkout(wf) else {
-            return unavailable();
+        let unavailable = |reason: &str| {
+            Ok(done(
+                json!({"outcome": "not-needed", "error": true, "reason": reason}),
+            ))
         };
-        let Some(plan) = self.cp_plan(&co, commit, push)? else {
-            return unavailable();
+        let Ok(co) = self.cp_checkout(wf) else {
+            return unavailable("unavailable");
+        };
+        let Some(row) = self.cp_row(wf)? else {
+            return unavailable("unavailable");
+        };
+        let plan = match self.cp_plan(&co, &row, commit, push)? {
+            Ok(plan) => plan,
+            Err(reason) => return unavailable(reason),
         };
         // Changed since the check: a secret now stops it before anyone is asked.
         if let Some(blocked) = plan.secret() {
@@ -1035,8 +1104,9 @@ impl Workflows {
             return failed("unavailable");
         };
         let push = push_wanted(wf);
-        let Some(plan) = self.cp_plan(&co, true, push)? else {
-            return failed("unavailable");
+        let plan = match self.cp_plan(&co, &row, true, push)? {
+            Ok(plan) => plan,
+            Err(reason) => return failed(reason),
         };
         let staged = plan.staged.clone().unwrap_or_default();
         if staged.is_empty() {
@@ -1077,6 +1147,48 @@ impl Workflows {
         let Ok(before) = hy::head_commit(&co.git, &co.repo) else {
             return failed("unavailable");
         };
+        let saved_index = if let Some(paths) = row.paths.as_deref() {
+            let Ok(existing) = hy::staged(&co.git, &co.repo) else {
+                return failed("unavailable");
+            };
+            if !existing.is_empty() {
+                return failed("already-staged");
+            }
+            let Ok(saved) = hy::SavedIndex::read(&co.git, &co.repo) else {
+                return failed("unavailable");
+            };
+            let stage_git = match Self::cp_stage_git(&co) {
+                Ok(g) => g,
+                Err(reason) => return failed(reason),
+            };
+            if let Err(err) = tamma_git::nested::stage_paths(&stage_git, &co.repo, None, paths) {
+                let _ = saved.restore();
+                return failed(Self::cp_stage_error_reason(&err));
+            }
+            let actual = match hy::staged(&stage_git, &co.repo) {
+                Ok(s) => s,
+                Err(_) => {
+                    let _ = saved.restore();
+                    return failed("unavailable");
+                }
+            };
+            let (check_report, _) = actual.check(CheckOutcome::SecretStaged);
+            if check_report.counts.secret > 0 {
+                let _ = saved.restore();
+                return Ok(done(json!({
+                    "outcome": "failed",
+                    "reason": "secret",
+                    "counts": check_report.counts,
+                })));
+            }
+            if actual.fingerprint() != staged.fingerprint() {
+                let _ = saved.restore();
+                return failed("changed");
+            }
+            Some(saved)
+        } else {
+            None
+        };
         let expect = Expect::of(&staged, hooks_run);
         self.cp_update(
             wf,
@@ -1093,14 +1205,29 @@ impl Workflows {
             Hooks::Off { empty_dir: &empty }
         };
         match hy::commit_index(&co.git, &co.repo, &message, hooks) {
-            Ok(Ran::Done(after)) => {
-                self.cp_finish(wf, &co, &empty, &branch, before, after, &expect)
-            }
+            Ok(Ran::Done(after)) => self.cp_finish(
+                wf,
+                &co,
+                &empty,
+                &branch,
+                before,
+                after,
+                &expect,
+                saved_index.as_ref(),
+            ),
             other => {
                 if let Ok(Ran::Failed(text)) = other {
                     keep_output(&wf.workflow_id, text);
                 }
-                self.cp_after_failure(wf, &co, &empty, &branch, before, hooks_run)
+                self.cp_after_failure(
+                    wf,
+                    &co,
+                    &empty,
+                    &branch,
+                    before,
+                    hooks_run,
+                    saved_index.as_ref(),
+                )
             }
         }
     }
@@ -1144,9 +1271,15 @@ impl Workflows {
         branch: &str,
         before: Option<String>,
         hooks_run: bool,
+        saved_index: Option<&hy::SavedIndex>,
     ) -> Result<Step> {
         let reason = if hooks_run { "hook-failed" } else { "git" };
         let clear = || self.cp_update(wf, &[("committing", 0_i64.into())]);
+        let restore = || {
+            if let Some(saved) = saved_index {
+                let _ = saved.restore();
+            }
+        };
         let now = match Self::cp_on_branch(co, branch) {
             Ok(now) => now,
             Err(()) => {
@@ -1156,6 +1289,7 @@ impl Workflows {
             }
         };
         let Some(moved) = now.filter(|now| Some(now) != before.as_ref()) else {
+            restore();
             clear()?;
             return failed(reason);
         };
@@ -1163,6 +1297,7 @@ impl Workflows {
         if hy::undo_commit(&co.git, &co.repo, branch, &moved, before.as_deref(), empty).is_err() {
             tracing::warn!("a failed commit could not be taken back");
         }
+        restore();
         clear()?;
         match report {
             Some(r) if r.counts.secret > 0 => Ok(done(json!({
@@ -1188,6 +1323,7 @@ impl Workflows {
         before: Option<String>,
         after: String,
         expect: &Expect,
+        saved_index: Option<&hy::SavedIndex>,
     ) -> Result<Step> {
         if Self::cp_on_branch(co, branch).ok().flatten().as_ref() != Some(&after) {
             self.cp_update(wf, &[("committing", 0_i64.into())])?;
@@ -1212,6 +1348,9 @@ impl Workflows {
             if hy::undo_commit(&co.git, &co.repo, branch, &after, before.as_deref(), empty).is_err()
             {
                 tracing::warn!("a blocked commit could not be taken back");
+            }
+            if let Some(saved) = saved_index {
+                let _ = saved.restore();
             }
             self.cp_update(wf, &[("committing", 0_i64.into())])?;
             if secret {
@@ -1272,9 +1411,9 @@ impl Workflows {
             return Ok(Some(failed("changed")?));
         };
         let expect = row.commit_expect.clone().unwrap_or_default();
-        Ok(Some(
-            self.cp_finish(wf, co, empty, branch, pre, head, &expect)?,
-        ))
+        Ok(Some(self.cp_finish(
+            wf, co, empty, branch, pre, head, &expect, None,
+        )?))
     }
 
     fn cp_push(&self, wf: &WorkflowRow) -> Result<Step> {
@@ -1302,7 +1441,7 @@ impl Workflows {
         let Some(row) = self.cp_row(wf)? else {
             return failed("unavailable");
         };
-        let Some(plan) = self.cp_plan(&co, false, true)? else {
+        let Ok(plan) = self.cp_plan(&co, &row, false, true)? else {
             return failed("unavailable");
         };
         if let Some(blocked) = plan.secret() {
@@ -1376,7 +1515,7 @@ impl Workflows {
         self.tx(|tx| {
             crate::tasks::cancel_tasks(tx, &wf.workflow_id, &now)?;
             tx.execute(
-                "UPDATE git_commit_push_runs SET message = NULL, hook_files = NULL
+                "UPDATE git_commit_push_runs SET message = NULL, hook_files = NULL, paths = NULL
                  WHERE intent_id = ?1",
                 [&intent],
             )?;
@@ -1424,6 +1563,35 @@ impl Workflows {
             None
         };
         let push = trigger == "agent-push" || raw["push"].as_bool() == Some(true);
+        let paths = match raw.get("paths") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(arr)) if trigger == "agent-commit" => {
+                if arr.is_empty() || arr.len() > tamma_git::nested::MAX_STAGE_PATHS {
+                    return Err(WorkflowError::invalid(
+                        "paths must be a non-empty list of checkout-relative file paths",
+                    ));
+                }
+                let mut list = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str().filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= tamma_git::nested::MAX_STAGE_PATH_BYTES
+                            && !s.contains('\0')
+                    }) else {
+                        return Err(WorkflowError::invalid(
+                            "each entry in paths must be a non-empty string",
+                        ));
+                    };
+                    list.push(s.to_owned());
+                }
+                Some(serde_json::to_string(&list)?)
+            }
+            Some(_) => {
+                return Err(WorkflowError::invalid(
+                    "paths must be a non-empty list of checkout-relative file paths",
+                ));
+            }
+        };
         let original = raw["original_path"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -1447,8 +1615,8 @@ impl Workflows {
             tx.execute(
                 "INSERT INTO git_commit_push_runs
                     (intent_id, workflow_id, project_id, repo_path, original_path, hook_baseline,
-                     message, push, created_at)
-                 VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     message, push, paths, created_at)
+                 VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     intent,
                     project_id,
@@ -1457,6 +1625,7 @@ impl Workflows {
                     baseline,
                     message,
                     i64::from(push),
+                    paths,
                     now
                 ],
             )?;
@@ -1590,7 +1759,7 @@ impl Workflows {
         };
         let counts = run_counts(&wf);
         // Why it stopped, as one of a fixed set of words.
-        let why = ["stage", "commit", "push"]
+        let why = ["stage", "approve", "commit", "push"]
             .iter()
             .find_map(|s| reason(&wf, s))
             .filter(|r| REASONS.contains(r));

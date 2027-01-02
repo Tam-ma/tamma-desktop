@@ -235,11 +235,22 @@ pub const METHODS: &[&str] = &[
 
 pub(crate) type LiveSteer = (String, std::sync::mpsc::Sender<()>);
 
+/// Active turn holds on a `shared` thread's private scratch folder: while `active > 0`,
+/// cancellation/terminal cleanup marks `remove_pending` and defers deletion until the last
+/// active turn releases its guard.
+#[derive(Debug, Default)]
+pub(crate) struct SharedScratchHold {
+    pub active: usize,
+    pub remove_pending: bool,
+    pub worktree_id: Option<String>,
+}
+
 /// The thread runtime.
 pub struct Threads {
     pub(crate) cfg: ThreadsConfig,
     pub(crate) conn: Arc<Mutex<Connection>>,
     pub(crate) steer_channels: Mutex<HashMap<String, std::sync::mpsc::Sender<LiveSteer>>>,
+    pub(crate) shared_scratch_holds: Mutex<HashMap<String, SharedScratchHold>>,
     pub(crate) changed: std::sync::Condvar,
     sink: EventSink,
     flush_lock: Mutex<()>,
@@ -307,6 +318,7 @@ impl Threads {
             cfg,
             conn: Arc::new(Mutex::new(conn)),
             steer_channels: Mutex::default(),
+            shared_scratch_holds: Mutex::default(),
             changed: Default::default(),
             sink,
             flush_lock: Mutex::new(()),

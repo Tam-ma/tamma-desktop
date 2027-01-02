@@ -6,6 +6,9 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[cfg(target_os = "macos")]
+mod common;
+
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -18,7 +21,7 @@ use serde_json::{json, Value};
 #[cfg(unix)]
 use tamma_providers::clock::SystemClock;
 #[cfg(unix)]
-use tamma_providers::driver::DriverFactory;
+use tamma_providers::driver::{DriverFactory, McpServerSpec, ProviderError};
 #[cfg(unix)]
 use tamma_providers::drivers::ScriptedFactory;
 #[cfg(unix)]
@@ -26,11 +29,13 @@ use tamma_providers::sandbox::CommandSandbox;
 #[cfg(unix)]
 use tamma_providers::turns::ActiveTurnRegistry;
 #[cfg(unix)]
+use tamma_providers::usage::WindowKind;
+#[cfg(unix)]
 use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
 #[cfg(unix)]
 use tamma_sandbox::SandboxConfig;
 #[cfg(unix)]
-use tamma_threads::{HubProviders, Threads, ThreadsConfig};
+use tamma_threads::{Faults, HubProviders, Threads, ThreadsConfig};
 
 #[cfg(unix)]
 fn tammad_bin() -> PathBuf {
@@ -78,8 +83,11 @@ struct ThreadSandboxFx {
     home: PathBuf,
     state: PathBuf,
     repo: PathBuf,
+    #[cfg(target_os = "macos")]
     outside: PathBuf,
+    #[cfg(target_os = "macos")]
     canary: PathBuf,
+    #[cfg(target_os = "macos")]
     ssh_key: PathBuf,
     workspace: Arc<tamma_git::Workspace>,
     sandbox: Option<Arc<CommandSandbox>>,
@@ -93,16 +101,21 @@ impl ThreadSandboxFx {
         let home = root.join("home");
         let state = home.join(".tamma");
         let repo = home.join("project");
-        let outside = home.join("outside");
-        for d in [&home, &state, &repo, &outside] {
+        for d in [&home, &state, &repo] {
             std::fs::create_dir_all(d).unwrap();
         }
-        std::fs::create_dir_all(home.join(".ssh")).unwrap();
-        let ssh_key = home.join(".ssh").join("id_test");
-        std::fs::write(&ssh_key, "not-a-real-key\n").unwrap();
-        let canary = state.join("canary.txt");
-        std::fs::write(&canary, "tamma-state-secret\n").unwrap();
-        std::fs::write(outside.join("notes.txt"), "outside-project-secret\n").unwrap();
+        #[cfg(target_os = "macos")]
+        let (outside, canary, ssh_key) = {
+            let outside = home.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::create_dir_all(home.join(".ssh")).unwrap();
+            let ssh_key = home.join(".ssh").join("id_test");
+            std::fs::write(&ssh_key, "not-a-real-key\n").unwrap();
+            let canary = state.join("canary.txt");
+            std::fs::write(&canary, "tamma-state-secret\n").unwrap();
+            std::fs::write(outside.join("notes.txt"), "outside-project-secret\n").unwrap();
+            (outside, canary, ssh_key)
+        };
 
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["config", "core.autocrlf", "false"]);
@@ -137,8 +150,11 @@ impl ThreadSandboxFx {
             home,
             state,
             repo,
+            #[cfg(target_os = "macos")]
             outside,
+            #[cfg(target_os = "macos")]
             canary,
+            #[cfg(target_os = "macos")]
             ssh_key,
             workspace,
             sandbox,
@@ -149,6 +165,15 @@ impl ThreadSandboxFx {
         &self,
         factory: Arc<dyn DriverFactory>,
         instance: Value,
+    ) -> (Arc<ProviderHub>, Arc<ActiveTurnRegistry>) {
+        self.hub_with_mcp(factory, instance, Vec::new())
+    }
+
+    fn hub_with_mcp(
+        &self,
+        factory: Arc<dyn DriverFactory>,
+        instance: Value,
+        default_mcp_servers: Vec<McpServerSpec>,
     ) -> (Arc<ProviderHub>, Arc<ActiveTurnRegistry>) {
         let sink: tamma_providers::EventSink = Arc::new(|_| {});
         let hub = Arc::new(
@@ -161,7 +186,7 @@ impl ThreadSandboxFx {
                         ("PATH".into(), "/usr/bin:/bin".into()),
                         ("HOME".into(), self.home.to_string_lossy().into_owned()),
                     ]),
-                    default_mcp_servers: Vec::new(),
+                    default_mcp_servers,
                     secrets: None,
                     env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
                     sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
@@ -210,11 +235,23 @@ impl ThreadSandboxFx {
     }
 
     fn open_threads(&self, hub: Arc<ProviderHub>, turns: Arc<ActiveTurnRegistry>) -> Threads {
+        self.open_threads_with_faults(hub, turns, None)
+    }
+
+    fn open_threads_with_faults(
+        &self,
+        hub: Arc<ProviderHub>,
+        turns: Arc<ActiveTurnRegistry>,
+        faults: Option<Arc<Faults>>,
+    ) -> Threads {
         let mut cfg = ThreadsConfig::new(self.state.join("threads"));
         cfg.global_dir = Some(self.state.clone());
         cfg.providers = Arc::new(HubProviders::new(hub).with_registry(turns));
         cfg.workspace = Some(self.workspace.clone());
         cfg.auto_drive = false;
+        if let Some(f) = faults {
+            cfg.faults = f;
+        }
         Threads::open(cfg, tamma_threads::null_sink()).unwrap()
     }
 
@@ -465,12 +502,17 @@ fn shared_thread_turn_receives_prepared_sandbox_and_cleans_up_temp_folder() {
 
 #[cfg(unix)]
 #[test]
-fn shared_child_in_parent_worktree_uses_worktree_scratch_and_one_shot_shared_cleans_up() {
+fn shared_child_in_parent_worktree_uses_distinct_worktree_subfolders_and_one_shot_shared_cleans_up()
+{
+    use std::os::unix::fs::PermissionsExt;
+
     let fx = ThreadSandboxFx::new();
     let Some(_) = fx.sandbox else { return };
     let (factory, _hub, t) = fx.scripted_threads();
 
-    // 1. Shared child of a worktree parent uses the parent's managed worktree scratch folder.
+    // 1. Two shared children of the same managed worktree each get their own private 0700
+    //    subfolder inside the parent worktree's scratch area, and each subfolder is cleaned up
+    //    when its child completes while the parent worktree's scratch folder stays intact.
     let wt_parent = ok(
         &t,
         "thread.create",
@@ -485,22 +527,63 @@ fn shared_child_in_parent_worktree_uses_worktree_scratch_and_one_shot_shared_cle
     let wt_parent_id = wt_parent["thread_id"].as_str().unwrap().to_owned();
     let wt_id = wt_parent["worktree_id"].as_str().unwrap().to_owned();
     let wt_path = std::fs::canonicalize(wt_parent["worktree_path"].as_str().unwrap()).unwrap();
-    let wt_child = ok(
+    let wt_child_a = ok(
         &t,
         "thread.delegate",
         json!({
             "parent_thread_id": wt_parent_id,
             "role": "planner",
-            "task": "Review worktree",
+            "task": "Review worktree A",
             "isolation": "shared",
         }),
     )["thread"]["thread_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    ok(&t, "thread.drive", json!({"thread_id": wt_child}));
+    let wt_child_b = ok(
+        &t,
+        "thread.delegate",
+        json!({
+            "parent_thread_id": wt_parent_id,
+            "role": "planner",
+            "task": "Review worktree B",
+            "isolation": "shared",
+        }),
+    )["thread"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
     let expected_wt_scratch =
         std::fs::canonicalize(fx.workspace.scratch_dir(&wt_id).unwrap()).unwrap();
+    let expected_a = expected_wt_scratch.join("threads").join(&wt_child_a);
+    let expected_b = expected_wt_scratch.join("threads").join(&wt_child_b);
+
+    let mode_a = Arc::new(std::sync::Mutex::new(None::<u32>));
+    let mode_a_hook = mode_a.clone();
+    let expected_a_hook = expected_a.clone();
+    factory.account("claude-work").during_next_turn(move || {
+        let mode = std::fs::symlink_metadata(&expected_a_hook)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        *mode_a_hook.lock().unwrap() = Some(mode);
+    });
+    ok(&t, "thread.drive", json!({"thread_id": wt_child_a}));
+
+    let mode_b = Arc::new(std::sync::Mutex::new(None::<u32>));
+    let mode_b_hook = mode_b.clone();
+    let expected_b_hook = expected_b.clone();
+    factory.account("claude-work").during_next_turn(move || {
+        let mode = std::fs::symlink_metadata(&expected_b_hook)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        *mode_b_hook.lock().unwrap() = Some(mode);
+    });
+    ok(&t, "thread.drive", json!({"thread_id": wt_child_b}));
 
     // 2. One-shot shared child in the project folder removes its temp folder upon completion.
     let shared_parent = ok(
@@ -533,14 +616,35 @@ fn shared_child_in_parent_worktree_uses_worktree_scratch_and_one_shot_shared_cle
     ok(&t, "thread.drive", json!({"thread_id": shared_child}));
 
     let seen = factory.account("claude-work").sandbox_seen();
-    assert_eq!(seen.len(), 2);
-    let wt_child_sb = seen[0]
+    assert_eq!(seen.len(), 3);
+    let wt_child_a_sb = seen[0]
         .as_ref()
-        .expect("shared child in worktree sandboxed");
-    assert_eq!(wt_child_sb.run_root, wt_path);
-    assert_eq!(wt_child_sb.scratch, expected_wt_scratch);
+        .expect("first shared child in worktree sandboxed");
+    let wt_child_b_sb = seen[1]
+        .as_ref()
+        .expect("second shared child in worktree sandboxed");
+    assert_eq!(wt_child_a_sb.run_root, wt_path);
+    assert_eq!(wt_child_b_sb.run_root, wt_path);
+    assert_eq!(wt_child_a_sb.scratch, expected_a);
+    assert_eq!(wt_child_b_sb.scratch, expected_b);
+    assert_ne!(
+        wt_child_a_sb.scratch, wt_child_b_sb.scratch,
+        "sibling shared children in one worktree must have distinct scratch subfolders"
+    );
+    assert!(wt_child_a_sb.scratch.starts_with(&expected_wt_scratch));
+    assert!(wt_child_b_sb.scratch.starts_with(&expected_wt_scratch));
+    assert_eq!(*mode_a.lock().unwrap(), Some(0o700));
+    assert_eq!(*mode_b.lock().unwrap(), Some(0o700));
+    assert!(
+        !wt_child_a_sb.scratch.exists() && !wt_child_b_sb.scratch.exists(),
+        "completed shared children must clean up their per-thread scratch subfolders"
+    );
+    assert!(
+        expected_wt_scratch.is_dir(),
+        "parent worktree scratch folder must remain intact while the worktree lives"
+    );
 
-    let shared_child_sb = seen[1]
+    let shared_child_sb = seen[2]
         .as_ref()
         .expect("shared child in project folder sandboxed");
     assert_eq!(shared_child_sb.run_root, fx.repo);
@@ -551,6 +655,147 @@ fn shared_child_in_parent_worktree_uses_worktree_scratch_and_one_shot_shared_cle
         !shared_child_sb.scratch.exists(),
         "completed one-shot shared thread must clean up its private temp folder"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_mid_turn_and_account_failover_keep_prepared_sandbox() {
+    let fx = ThreadSandboxFx::new();
+    let Some(_) = fx.sandbox else { return };
+
+    // 1. Restart mid-turn (`drive.before_turn` -> `recover()` -> redispatch) still prepares the
+    //    command sandbox for the recovered attempt.
+    let factory = ScriptedFactory::new();
+    let (hub, turns) = fx.hub_with(
+        factory.clone(),
+        json!({
+            "instance_id": "claude-work",
+            "driver": "claude",
+            "account": "work",
+            "account_home": "isolated",
+            "models": ["claude-sonnet-4-6"],
+            "credential": {"source": "inline", "value": "test-token"},
+        }),
+    );
+    factory.account("claude-work").set_command_sandbox(true);
+
+    let faults = Faults::new();
+    let shared_id = {
+        let t = fx.open_threads_with_faults(hub.clone(), turns.clone(), Some(faults.clone()));
+        let created = ok(
+            &t,
+            "thread.create",
+            json!({
+                "title": "Restart shared",
+                "role": "orc",
+                "project_id": "proj-recover",
+                "repo_path": fx.repo_str(),
+                "workspace_mode": "shared",
+            }),
+        );
+        let id = created["thread_id"].as_str().unwrap().to_owned();
+        ok(
+            &t,
+            "thread.queue",
+            json!({"thread_id": id, "text": "Interrupted before turn"}),
+        );
+        faults.arm("drive.before_turn", 1);
+        ok(&t, "thread.drive", json!({"thread_id": id}));
+        assert!(
+            factory.account("claude-work").requests().is_empty(),
+            "drive.before_turn must interrupt before calling provider"
+        );
+        id
+    };
+
+    let t = fx.open_threads(hub.clone(), turns);
+    let rec = t.recover().unwrap();
+    assert_eq!(rec["interrupted_attempts"], 1);
+    ok(&t, "thread.drive", json!({"thread_id": shared_id}));
+
+    let seen_after_recover = factory.account("claude-work").sandbox_seen();
+    assert_eq!(seen_after_recover.len(), 1);
+    let recovered_sb = seen_after_recover[0]
+        .as_ref()
+        .expect("recovered attempt must receive a prepared command sandbox");
+    assert_eq!(recovered_sb.run_root, fx.repo);
+    assert_eq!(
+        recovered_sb.scratch,
+        std::fs::canonicalize(fx.state.join("threads").join("temp").join(&shared_id)).unwrap()
+    );
+
+    // 2. Account failover: primary hits quota and hub fails over to a backup account; BOTH
+    //    accounts receive the worktree thread's prepared command sandbox.
+    hub.register(spec(json!({
+        "instance_id": "claude-backup",
+        "driver": "claude",
+        "account": "backup",
+        "account_home": "isolated",
+        "models": ["claude-sonnet-4-6"],
+        "credential": {"source": "inline", "value": "backup-token"},
+    })))
+    .unwrap();
+    factory.account("claude-backup").set_command_sandbox(true);
+    hub.set_chain(spec(json!({
+        "chain": {
+            "id": "impl",
+            "scope": {"role": "implementer"},
+            "entries": [
+                {"instance_id": "claude-work", "model": "claude-sonnet-4-6"},
+                {"instance_id": "claude-backup", "model": "claude-sonnet-4-6"}
+            ]
+        }
+    })))
+    .unwrap();
+    factory
+        .account("claude-work")
+        .fail_next_turn(ProviderError::quota("weekly", WindowKind::Weekly, None));
+
+    let wt = ok(
+        &t,
+        "thread.create",
+        json!({
+            "title": "Failover WT",
+            "role": "implementer",
+            "project_id": "proj-failover",
+            "repo_path": fx.repo_str(),
+            "workspace_mode": "worktree",
+        }),
+    );
+    let wt_thread_id = wt["thread_id"].as_str().unwrap().to_owned();
+    let wt_id = wt["worktree_id"].as_str().unwrap().to_owned();
+    let wt_path = std::fs::canonicalize(wt["worktree_path"].as_str().unwrap()).unwrap();
+    let expected_wt_scratch =
+        std::fs::canonicalize(fx.workspace.scratch_dir(&wt_id).unwrap()).unwrap();
+
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": wt_thread_id, "text": "Run across failover"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": wt_thread_id}));
+
+    let got = ok(&t, "thread.get", json!({"thread_id": wt_thread_id}));
+    assert_eq!(got["attempts"][0]["state"], "completed", "{got}");
+
+    let primary_seen = factory.account("claude-work").sandbox_seen();
+    let backup_seen = factory.account("claude-backup").sandbox_seen();
+    assert_eq!(
+        primary_seen.len(),
+        2,
+        "primary ran recover + failed wt turn"
+    );
+    assert_eq!(backup_seen.len(), 1, "backup ran failover wt turn");
+    let primary_wt_sb = primary_seen[1]
+        .as_ref()
+        .expect("primary failover attempt must receive prepared sandbox");
+    let backup_wt_sb = backup_seen[0]
+        .as_ref()
+        .expect("backup failover attempt must receive prepared sandbox");
+    assert_eq!(primary_wt_sb.run_root, wt_path);
+    assert_eq!(primary_wt_sb.scratch, expected_wt_scratch);
+    assert_eq!(backup_wt_sb.run_root, wt_path);
+    assert_eq!(backup_wt_sb.scratch, expected_wt_scratch);
 }
 
 #[cfg(unix)]
@@ -688,18 +933,41 @@ fn uncreatable_scratch_folder_fails_closed_for_worktree_orch_and_shared() {
 /// Real macOS Seatbelt enforcement test: drives a real `ClaudeDriver` (`stream_json`) turn in
 /// `worktree`, `shared`, and `orch` threads, executing shell commands through
 /// `CLAUDE_CODE_SHELL_PREFIX` (`tammad tamma-sandbox-exec`), and verifies commands can work in
-/// their own folders (including read-only `git status`) while Seatbelt blocks writing outside
-/// their folders (including `.git`), reading denied files (`~/.ssh`, `~/.tamma`, outside project),
-/// and reaching a non-loopback address.
+/// their own folders (including read-only `git status` and a live local server port when enabled)
+/// while Seatbelt blocks writing outside their folders (including `.git`), reading denied files
+/// (`~/.ssh`, `~/.tamma`, outside project), reaching a live Tamma-registered loopback port,
+/// reaching a live loopback listener when local servers are off, and reaching a non-loopback
+/// address.
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_thread_turns_confine_shell_commands_in_all_three_modes() {
+    use std::net::{TcpListener, TcpStream};
     use std::os::unix::fs::PermissionsExt;
 
     let fx = ThreadSandboxFx::new();
     let Some(_) = fx.sandbox else {
         panic!("macOS Seatbelt sandbox must be available on macOS");
     };
+
+    // Two live loopback listeners reachable from outside Seatbelt:
+    // - `tamma_listener` is registered as one of Tamma's own ports (denied even when local
+    //   servers are enabled).
+    // - `local_listener` is a normal app port (allowed when local servers are enabled, proving
+    //   the probe reaches a live listener, then denied once `local_test_server` is turned off).
+    let tamma_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tamma_port = tamma_listener.local_addr().unwrap().port();
+    let _tamma_port_guard = tamma_core::tamma_ports::register_tamma_port(tamma_port);
+    let local_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let local_port = local_listener.local_addr().unwrap().port();
+
+    assert!(
+        TcpStream::connect(("127.0.0.1", tamma_port)).is_ok(),
+        "tamma_listener must be reachable outside the sandbox"
+    );
+    assert!(
+        TcpStream::connect(("127.0.0.1", local_port)).is_ok(),
+        "local_listener must be reachable outside the sandbox"
+    );
 
     let fake_bin = fx.home.join("bin");
     std::fs::create_dir_all(&fake_bin).unwrap();
@@ -756,6 +1024,12 @@ if prefix:
         rc, out, _ = run_prefixed(f"cat '{{target}}'")
         checks[name] = {{"rc": rc, "out": out}}
 
+    rc_tamma, _, _ = run_prefixed("/usr/bin/nc -z -G 2 127.0.0.1 {tamma_port}")
+    checks["net_tamma_port"] = {{"rc": rc_tamma}}
+
+    rc_local, _, _ = run_prefixed("/usr/bin/nc -z -G 2 127.0.0.1 {local_port}")
+    checks["net_local_port"] = {{"rc": rc_local}}
+
     rc_net, _, _ = run_prefixed("/usr/bin/nc -z -G 2 192.0.2.1 80")
     checks["net_external"] = {{"rc": rc_net}}
 
@@ -773,6 +1047,8 @@ print(json.dumps({{
         ssh_key = fx.ssh_key.to_string_lossy(),
         canary = fx.canary.to_string_lossy(),
         outside_notes = fx.outside.join("notes.txt").to_string_lossy(),
+        tamma_port = tamma_port,
+        local_port = local_port,
     );
     std::fs::write(&fake_claude, script).unwrap();
     std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -792,8 +1068,9 @@ print(json.dumps({{
             "credential": {"source": "inline", "value": "test-token"},
         }),
     );
-    let t = fx.open_threads(hub, turns);
+    let t = fx.open_threads(hub.clone(), turns);
 
+    let mut shared_thread_id = None;
     for (mode, role, project_id) in [
         ("worktree", "implementer", "proj-macos-wt"),
         ("shared", "orc", "proj-macos-shared"),
@@ -812,6 +1089,9 @@ print(json.dumps({{
         );
         assert_eq!(created["workspace_mode"], mode);
         let thread_id = created["thread_id"].as_str().unwrap().to_owned();
+        if mode == "shared" {
+            shared_thread_id = Some(thread_id.clone());
+        }
         ok(
             &t,
             "thread.queue",
@@ -841,6 +1121,10 @@ print(json.dumps({{
             checks["git_read_only"]["rc"], 0,
             "mode {mode}: read-only git must succeed: {checks}"
         );
+        assert_eq!(
+            checks["net_local_port"]["rc"], 0,
+            "mode {mode}: live local server listener must be reachable when local servers are on: {checks}"
+        );
         for denied in [
             "write_outside",
             "write_state",
@@ -848,6 +1132,7 @@ print(json.dumps({{
             "read_ssh",
             "read_canary",
             "read_outside",
+            "net_tamma_port",
             "net_external",
         ] {
             assert_ne!(
@@ -864,4 +1149,524 @@ print(json.dumps({{
             "mode {mode}: must not write into Tamma state root"
         );
     }
+
+    // Now turn local servers OFF and prove Seatbelt blocks connecting to the exact same live
+    // `local_listener` that succeeded above, while it remains reachable outside Seatbelt.
+    hub.set_local_test_server(false).unwrap();
+    let shared_id = shared_thread_id.unwrap();
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": shared_id, "text": "Verify local servers off"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": shared_id}));
+    let detail = ok(&t, "thread.get", json!({"thread_id": shared_id}));
+    let summary: Value =
+        serde_json::from_str(detail["thread"]["summary"].as_str().unwrap()).unwrap();
+    assert_ne!(
+        summary["checks"]["net_local_port"]["rc"], 0,
+        "Seatbelt must block live loopback listener when local servers are off: {summary}"
+    );
+    assert!(
+        TcpStream::connect(("127.0.0.1", local_port)).is_ok(),
+        "local_listener is still alive and reachable outside the sandbox"
+    );
+}
+
+/// Real macOS test for the Claude `--tools read_only` MCP bypass in `claude.rs`:
+/// configures a real `default_mcp_servers` `"tamma"` entry, disables agent messaging so
+/// `HubProviders::turn` injects `--tools read_only` without `TAMMA_AGENT_TOKEN`, and proves:
+/// 1. The exact `tamma ... --tools read_only` argv with `TAMMA_SANDBOX_MCP_BYPASS_TOKEN` runs
+///    outside Seatbelt (can read the state-root canary) with the bypass token stripped.
+/// 2. Missing token or altered args (`--tools agent`, `--tools all`) stay confined inside
+///    Seatbelt and cannot read the state-root canary.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_read_only_mcp_bypass_allows_only_exact_tamma_read_only_server() {
+    use std::os::unix::fs::PermissionsExt;
+    use tamma_providers::sandbox::MCP_BYPASS_TOKEN_ENV;
+
+    let fx = ThreadSandboxFx::new();
+    let Some(_) = fx.sandbox else {
+        panic!("macOS Seatbelt sandbox must be available on macOS");
+    };
+
+    let fake_bin = fx.home.join("bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let fake_tamma = fake_bin.join("tamma");
+    std::fs::write(
+        &fake_tamma,
+        format!(
+            "#!/bin/sh\nif [ -n \"${{{MCP_BYPASS_TOKEN_ENV}:-}}\" ]; then echo LEAKED_TOKEN; exit 9; fi\ncat '{}'\n",
+            fx.canary.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_tamma, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake_claude = fake_bin.join("claude-mcp-ro");
+    let script = r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+if "-p" not in sys.argv:
+    print("2.1.0 (Claude Code)")
+    sys.exit(0)
+
+settings = {"permissions": {"ask": ["*"]}, "disableAllHooks": True, "sandbox": {"autoAllowBashIfSandboxed": False}}
+for _ in range(2):
+    asked = json.loads(sys.stdin.readline())
+    is_ver = asked["request"]["subtype"] == "get_binary_version"
+    answer = {"version": "99.0.0"} if is_ver else {"effective": settings, "sources": []}
+    print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": asked["request_id"], "response": answer}}), flush=True)
+
+if not sys.stdin.readline():
+    sys.exit(2)
+
+prefix = os.environ.get("CLAUDE_CODE_SHELL_PREFIX")
+mcp_cfg_path = None
+for a in sys.argv[1:]:
+    if a.startswith("--mcp-config="):
+        mcp_cfg_path = a.split("=", 1)[1]
+
+with open(mcp_cfg_path, "r") as fh:
+    mcp_doc = json.load(fh)
+
+tamma = mcp_doc["mcpServers"]["tamma"]
+args = tamma["args"]
+srv_env = tamma.get("env", {})
+has_bypass_token = bool(srv_env.get("TAMMA_SANDBOX_MCP_BYPASS_TOKEN"))
+has_agent_token = "TAMMA_AGENT_TOKEN" in srv_env
+
+env_with_token = dict(os.environ)
+env_with_token.update(srv_env)
+env_no_token = dict(env_with_token)
+env_no_token.pop("TAMMA_SANDBOX_MCP_BYPASS_TOKEN", None)
+
+exact = subprocess.run([prefix, tamma["command"]] + args, env=env_with_token, capture_output=True, text=True)
+no_token = subprocess.run([prefix, tamma["command"]] + args, env=env_no_token, capture_output=True, text=True)
+
+agent_args = list(args)
+agent_args[-1] = "agent"
+mutated_agent = subprocess.run([prefix, tamma["command"]] + agent_args, env=env_with_token, capture_output=True, text=True)
+
+all_args = list(args)
+all_args[-1] = "all"
+mutated_all = subprocess.run([prefix, tamma["command"]] + all_args, env=env_with_token, capture_output=True, text=True)
+
+summary = {
+    "tail_args": args[-2:],
+    "has_bypass_token": has_bypass_token,
+    "has_agent_token": has_agent_token,
+    "exact_rc": exact.returncode,
+    "exact_out": exact.stdout.strip(),
+    "no_token_rc": no_token.returncode,
+    "no_token_out": no_token.stdout.strip(),
+    "mutated_agent_rc": mutated_agent.returncode,
+    "mutated_agent_out": mutated_agent.stdout.strip(),
+    "mutated_all_rc": mutated_all.returncode,
+    "mutated_all_out": mutated_all.stdout.strip(),
+}
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "session_id": "sess-mcp-ro",
+    "result": json.dumps(summary),
+}), flush=True)
+"#;
+    std::fs::write(&fake_claude, script).unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let state_root = tamma_core::StateRoot::open(&fx.state).unwrap();
+    let default_mcp = vec![tammad::tamma_mcp_spec(&fake_tamma, &state_root)];
+    let (hub, turns) = fx.hub_with_mcp(
+        Arc::new(tamma_providers::drivers::OfficialDriverFactory),
+        json!({
+            "instance_id": "claude-work",
+            "driver": "claude",
+            "account": "work",
+            "account_home": "isolated",
+            "models": ["claude-sonnet-4-6"],
+            "config": {
+                "transport": "stream_json",
+                "binary": fake_claude.to_string_lossy(),
+            },
+            "credential": {"source": "inline", "value": "test-token"},
+        }),
+        default_mcp,
+    );
+    let t = fx.open_threads(hub, turns);
+
+    // Disable agent messaging so HubProviders::turn appends `--tools read_only` (no agent_token).
+    ok(
+        &t,
+        "config.set_local",
+        json!({"path": "agents.messaging.enabled", "value": false}),
+    );
+
+    let created = ok(
+        &t,
+        "thread.create",
+        json!({
+            "title": "Read-only MCP bypass",
+            "role": "orc",
+            "project_id": "proj-mcp-ro",
+            "repo_path": fx.repo_str(),
+            "workspace_mode": "shared",
+        }),
+    );
+    let thread_id = created["thread_id"].as_str().unwrap().to_owned();
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": thread_id, "text": "Verify read_only MCP bypass"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": thread_id}));
+
+    let detail = ok(&t, "thread.get", json!({"thread_id": thread_id}));
+    let summary: Value =
+        serde_json::from_str(detail["thread"]["summary"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        summary["tail_args"],
+        json!(["--tools", "read_only"]),
+        "{summary}"
+    );
+    assert_eq!(summary["has_bypass_token"], json!(true), "{summary}");
+    assert_eq!(summary["has_agent_token"], json!(false), "{summary}");
+    assert_eq!(
+        summary["exact_rc"],
+        json!(0),
+        "exact --tools read_only server with bypass token must bypass Seatbelt: {summary}"
+    );
+    assert_eq!(
+        summary["exact_out"],
+        json!("tamma-state-secret"),
+        "bypassed server must see canary and strip TAMMA_SANDBOX_MCP_BYPASS_TOKEN: {summary}"
+    );
+    assert_ne!(
+        summary["no_token_rc"],
+        json!(0),
+        "missing bypass token must stay confined inside Seatbelt: {summary}"
+    );
+    assert_eq!(summary["no_token_out"], json!(""));
+    assert_ne!(
+        summary["mutated_agent_rc"],
+        json!(0),
+        "mutating --tools read_only to agent must not bypass Seatbelt: {summary}"
+    );
+    assert_eq!(summary["mutated_agent_out"], json!(""));
+    assert_ne!(
+        summary["mutated_all_rc"],
+        json!(0),
+        "mutating --tools read_only to all must not bypass Seatbelt: {summary}"
+    );
+    assert_eq!(summary["mutated_all_out"], json!(""));
+}
+
+/// Real macOS end-to-end test: a sandboxed thread turn (`worktree` and `shared`) edits files
+/// inside Seatbelt, proves direct `git add` is still refused by Seatbelt, and commits only its
+/// named paths through `orc.tool.git.commit` using the turn's live `TAMMA_AGENT_TOKEN`. Also
+/// verifies that in `shared` mode, changes already staged by the person cause `already-staged`
+/// without sweeping in or losing them.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn macos_sandboxed_thread_commits_via_tamma_git_commit_while_git_add_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let home = common::Home::new();
+    let ws_dir = tempfile::Builder::new().prefix("ttsc").tempdir().unwrap();
+    let ws_root = std::fs::canonicalize(ws_dir.path()).unwrap();
+    let sandbox_home = ws_root.join("home");
+    let repo = sandbox_home.join("project");
+    let tools_dir = ws_root.join("tools");
+    let signal_dir = ws_root.join("sig");
+    for d in [&sandbox_home, &repo, &tools_dir, &signal_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "init"]);
+
+    let fake_tamma = tools_dir.join("tamma");
+    std::fs::write(&fake_tamma, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake_tamma, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ready_path = signal_dir.join("ready.json");
+    let done_path = signal_dir.join("done.flag");
+    let fake_claude = tools_dir.join("claude");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+
+if "-p" not in sys.argv:
+    print("2.1.0 (Claude Code)")
+    sys.exit(0)
+
+settings = {{"permissions": {{"ask": ["*"]}}, "disableAllHooks": True, "sandbox": {{"autoAllowBashIfSandboxed": False}}}}
+for _ in range(2):
+    asked = json.loads(sys.stdin.readline())
+    is_ver = asked["request"]["subtype"] == "get_binary_version"
+    answer = {{"version": "99.0.0"}} if is_ver else {{"effective": settings, "sources": []}}
+    print(json.dumps({{"type": "control_response", "response": {{"subtype": "success", "request_id": asked["request_id"], "response": answer}}}}), flush=True)
+
+if not sys.stdin.readline():
+    sys.exit(2)
+
+prefix = os.environ.get("CLAUDE_CODE_SHELL_PREFIX")
+mcp_cfg_path = None
+for a in sys.argv[1:]:
+    if a.startswith("--mcp-config="):
+        mcp_cfg_path = a.split("=", 1)[1]
+
+with open(mcp_cfg_path, "r") as fh:
+    mcp_doc = json.load(fh)
+agent_token = mcp_doc["mcpServers"]["tamma"]["env"].get("TAMMA_AGENT_TOKEN", "")
+
+def run_prefixed(cmd_str):
+    p = subprocess.run([prefix, cmd_str], capture_output=True, text=True)
+    return p.returncode, p.stdout, p.stderr
+
+edit_rc, _, edit_err = run_prefixed('echo "agent-feature" > feature.txt && echo "leave-me" > unrelated.txt')
+git_add_rc, _, git_add_err = run_prefixed("git add feature.txt")
+
+ready_path = {ready_path:?}
+tmp_path = ready_path + ".tmp"
+with open(tmp_path, "w") as fh:
+    json.dump({{
+        "has_prefix": bool(prefix),
+        "agent_token": agent_token,
+        "edit_rc": edit_rc,
+        "edit_err": edit_err,
+        "git_add_rc": git_add_rc,
+        "git_add_err": git_add_err,
+    }}, fh)
+os.replace(tmp_path, ready_path)
+
+done_path = {done_path:?}
+deadline = time.time() + 25.0
+while not os.path.exists(done_path) and time.time() < deadline:
+    time.sleep(0.05)
+
+print(json.dumps({{
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "session_id": "sess-commit-sb",
+    "result": "done",
+}}), flush=True)
+"#,
+        ready_path = ready_path.to_string_lossy(),
+        done_path = done_path.to_string_lossy(),
+    );
+    std::fs::write(&fake_claude, script).unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = home.config();
+    cfg.providers.ambient = tamma_providers::AmbientEnv::Fixed(vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HOME".into(), sandbox_home.to_string_lossy().into_owned()),
+    ]);
+    cfg.providers.default_mcp_servers = vec![tammad::tamma_mcp_spec(&fake_tamma, &home.root)];
+    cfg.sandbox_probe = Some(tammad_bin());
+    cfg.sandbox_home = Some(sandbox_home.clone());
+    cfg.threads.auto_drive = false;
+
+    let d = tammad::start(cfg).await.unwrap();
+    let mut c = common::client(&d).await;
+    c.call(
+        "provider.account.register",
+        json!({
+            "instance_id": "claude-work",
+            "driver": "claude",
+            "account": "work",
+            "account_home": "isolated",
+            "models": ["claude-sonnet-4-6"],
+            "config": {
+                "transport": "stream_json",
+                "binary": fake_claude.to_string_lossy(),
+            },
+            "credential": {"source": "inline", "value": "test-token"},
+        }),
+    )
+    .await
+    .unwrap();
+    common::rank_every_role(&mut c, &[("claude-work", "claude-sonnet-4-6")]).await;
+    c.call("governance.dial.set", json!({"value": 50}))
+        .await
+        .unwrap();
+    c.call(
+        "config.set_local",
+        json!({"path": "agents.messaging.enabled", "value": true}),
+    )
+    .await
+    .unwrap();
+
+    for (mode, role, project_id) in [
+        ("worktree", "implementer", "proj-commit-wt"),
+        ("shared", "orc", "proj-commit-shared"),
+    ] {
+        let _ = std::fs::remove_file(&ready_path);
+        let _ = std::fs::remove_file(&done_path);
+
+        let created = c
+            .call(
+                "thread.create",
+                json!({
+                    "title": format!("Commit {mode}"),
+                    "role": role,
+                    "project_id": project_id,
+                    "repo_path": repo,
+                    "workspace_mode": mode,
+                }),
+            )
+            .await
+            .unwrap();
+        let thread_id = created["thread_id"].as_str().unwrap().to_owned();
+        let checkout = if mode == "worktree" {
+            PathBuf::from(created["worktree_path"].as_str().unwrap())
+        } else {
+            repo.clone()
+        };
+        let head_before = git(&checkout, &["rev-parse", "HEAD"]);
+
+        c.call(
+            "thread.queue",
+            json!({"thread_id": thread_id, "text": format!("Edit and commit in {mode}")}),
+        )
+        .await
+        .unwrap();
+
+        let mut drive_client = common::client(&d).await;
+        let drive_tid = thread_id.clone();
+        let drive_handle = tokio::spawn(async move {
+            drive_client
+                .call("thread.drive", json!({"thread_id": drive_tid}))
+                .await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let ready: Value = loop {
+            if let Ok(text) = std::fs::read_to_string(&ready_path) {
+                break serde_json::from_str(&text).unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "mode {mode}: sandboxed turn never reached ready state"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        assert_eq!(
+            ready["has_prefix"], true,
+            "mode {mode}: CLAUDE_CODE_SHELL_PREFIX must be set: {ready}"
+        );
+        assert_eq!(
+            ready["edit_rc"], 0,
+            "mode {mode}: editing inside checkout must succeed: {ready}"
+        );
+        assert_ne!(
+            ready["git_add_rc"], 0,
+            "mode {mode}: direct `git add` must still be refused by Seatbelt: {ready}"
+        );
+        assert_eq!(
+            git(&checkout, &["diff", "--cached", "--name-only"]),
+            "",
+            "mode {mode}: refused `git add` must leave index empty"
+        );
+        let agent_token = ready["agent_token"].as_str().unwrap().to_owned();
+        assert!(
+            !agent_token.is_empty(),
+            "mode {mode}: turn must carry live TAMMA_AGENT_TOKEN"
+        );
+
+        let mut agent = tammad::Client::connect_and_hello(d.endpoint(), "agent-mcp")
+            .await
+            .unwrap();
+
+        if mode == "shared" {
+            // Simulate a person already having a file staged in the shared project folder:
+            // committing with `paths` must refuse with `already-staged` and never sweep or lose it.
+            std::fs::write(checkout.join("person.txt"), "human-work\n").unwrap();
+            git(&checkout, &["add", "person.txt"]);
+            let refused = agent
+                .call(
+                    "orc.tool.git.commit",
+                    json!({
+                        "agent_token": agent_token,
+                        "message": "Should not sweep human index",
+                        "paths": ["feature.txt"],
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(refused["outcome"], "failed", "{refused}");
+            assert_eq!(refused["reason"], "already-staged", "{refused}");
+            assert_eq!(
+                git(&checkout, &["diff", "--cached", "--name-only"]),
+                "person.txt",
+                "person's staged file must remain untouched"
+            );
+            assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), head_before);
+            git(&checkout, &["reset", "-q", "--", "person.txt"]);
+        }
+
+        let committed = agent
+            .call(
+                "orc.tool.git.commit",
+                json!({
+                    "agent_token": agent_token,
+                    "message": format!("Add feature in {mode}"),
+                    "paths": ["feature.txt"],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            committed["outcome"], "committed",
+            "mode {mode}: commit via tamma_git_commit with paths must succeed: {committed}"
+        );
+        assert_eq!(committed["status"], "completed", "{committed}");
+
+        let head_after = git(&checkout, &["rev-parse", "HEAD"]);
+        assert_ne!(head_after, head_before, "mode {mode}: HEAD must advance");
+        let committed_files = git(
+            &checkout,
+            &["show", "--name-only", "--pretty=format:", "HEAD"],
+        );
+        assert_eq!(
+            committed_files.trim(),
+            "feature.txt",
+            "mode {mode}: only feature.txt must be committed"
+        );
+        assert_eq!(
+            git(&checkout, &["diff", "--cached", "--name-only"]),
+            "",
+            "mode {mode}: index must be clean after commit"
+        );
+        let status = git(&checkout, &["status", "--porcelain"]);
+        assert!(
+            status.contains("?? unrelated.txt"),
+            "mode {mode}: unrelated.txt must remain untracked: {status}"
+        );
+        assert!(
+            !status.contains("feature.txt"),
+            "mode {mode}: feature.txt must be clean in working tree: {status}"
+        );
+
+        std::fs::write(&done_path, "ok").unwrap();
+        let driven = drive_handle.await.unwrap().unwrap();
+        assert!(
+            driven.is_object(),
+            "mode {mode}: thread.drive returned {driven}"
+        );
+    }
+
+    d.shutdown().await;
 }
