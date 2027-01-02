@@ -874,6 +874,23 @@ impl ActionMatrix {
         self.action_index.get(id).map(|&idx| &self.actions[idx])
     }
 
+    /// Action ID whose shipped level is the autonomy floor for unsandboxed shell commands
+    /// (`"shell.run"`, 85 in `action-matrix-v2.toml`).
+    pub const UNSANDBOXED_SHELL_ACTION_ID: &'static str = "shell.run";
+
+    /// Shipped autonomy level of an unsandboxed shell command (`"shell.run"`), if defined in
+    /// this matrix.
+    pub fn unsandboxed_shell_floor(&self) -> Option<u8> {
+        self.action_by_id(Self::UNSANDBOXED_SHELL_ACTION_ID)
+            .map(|a| a.level)
+    }
+
+    /// Shipped autonomy level of an unsandboxed shell command (`"shell.run"`), failing closed
+    /// to [`ALWAYS_HUMAN`] if the action is absent from this matrix.
+    pub fn unsandboxed_shell_level(&self) -> u8 {
+        self.unsandboxed_shell_floor().unwrap_or(ALWAYS_HUMAN)
+    }
+
     /// Looks up a canonical v2 action by either its v2 ID or any v1 alias.
     pub fn resolve_action(&self, id_or_alias: &str) -> Option<&MatrixAction> {
         if let Some(a) = self.action_by_id(id_or_alias) {

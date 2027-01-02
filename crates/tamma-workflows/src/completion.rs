@@ -8074,6 +8074,7 @@ pub(crate) fn user_sources(c: &Connection, wf: &WorkflowRow) -> Result<Vec<Strin
              AND COALESCE(consumed_by, '') NOT LIKE 'orc:%'
              AND gate != 'test_command'
              AND gate != 'asked_drop'
+             AND gate != 'unconfined_check'
              AND NOT (gate='user_escalation' AND subject_id='not_done')
              AND NOT (
                gate IN ('accept','acceptance','user_escalation','action')
@@ -9934,7 +9935,8 @@ impl Workflows {
             self.ensure_deps_ready_for_path(folder)
                 .map_err(|e| e.to_string())?;
             let cancelled = self.workflow_cancel_poll(workflow_id);
-            match self.authorize_unconfined_check(wf_opt.as_ref(), &argv, &cancelled) {
+            match self.authorize_unconfined_check(wf_opt.as_ref(), Some(folder), &argv, &cancelled)
+            {
                 crate::engine::CheckAuth::Allowed => {}
                 crate::engine::CheckAuth::NotAsked => {
                     return Err(format!("The project's {key} was cancelled."));
@@ -10030,7 +10032,7 @@ impl Workflows {
                     report: None,
                 };
             }
-            match self.authorize_unconfined_check(Some(wf), test, &cancelled) {
+            match self.authorize_unconfined_check(Some(wf), Some(v.repo), test, &cancelled) {
                 crate::engine::CheckAuth::Allowed => {}
                 crate::engine::CheckAuth::NotAsked => {
                     return crate::ports::CommandOutcome {
@@ -10231,7 +10233,7 @@ impl Workflows {
         for (i, argv) in cmds.iter().enumerate() {
             self.ensure_deps_ready_for_path(dir)
                 .map_err(|e| e.to_string())?;
-            match self.authorize_unconfined_check(Some(wf), argv, || false) {
+            match self.authorize_unconfined_check(Some(wf), Some(v.repo), argv, || false) {
                 crate::engine::CheckAuth::Allowed => {}
                 crate::engine::CheckAuth::NotAsked => {
                     return Err("Project check was cancelled.".into());
@@ -10278,7 +10280,7 @@ impl Workflows {
             clean()?;
             self.ensure_deps_ready_for_path(dir)
                 .map_err(|e| e.to_string())?;
-            match self.authorize_unconfined_check(Some(wf), &run.argv, || false) {
+            match self.authorize_unconfined_check(Some(wf), Some(v.repo), &run.argv, || false) {
                 crate::engine::CheckAuth::Allowed => {}
                 crate::engine::CheckAuth::NotAsked => {
                     return Err("Project check was cancelled.".into());

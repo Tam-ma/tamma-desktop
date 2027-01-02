@@ -101,6 +101,44 @@ pub(crate) fn get_bookmark(conn: &Connection, id: &str) -> Result<Option<Bookmar
         .optional()?)
 }
 
+/// All bookmarks for `(workflow_id, generation, gate, subject_id)`, newest attempt first.
+pub(crate) fn bookmarks_for_subject(
+    conn: &Connection,
+    workflow_id: &str,
+    generation: i64,
+    gate: &str,
+    subject_id: &str,
+) -> Result<Vec<Bookmark>> {
+    let mut stmt = conn.prepare(&format!(
+        "{SELECT_BOOKMARK} WHERE workflow_id = ?1 AND generation = ?2 AND gate = ?3 AND subject_id = ?4
+         ORDER BY attempt DESC"
+    ))?;
+    let rows = stmt
+        .query_map(
+            params![workflow_id, generation, gate, subject_id],
+            row_to_bookmark,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// All bookmarks for `(workflow_id, gate, subject_id)` across every generation, newest first.
+pub(crate) fn bookmarks_for_subject_all_generations(
+    conn: &Connection,
+    workflow_id: &str,
+    gate: &str,
+    subject_id: &str,
+) -> Result<Vec<Bookmark>> {
+    let mut stmt = conn.prepare(&format!(
+        "{SELECT_BOOKMARK} WHERE workflow_id = ?1 AND gate = ?2 AND subject_id = ?3
+         ORDER BY generation DESC, attempt DESC"
+    ))?;
+    let rows = stmt
+        .query_map(params![workflow_id, gate, subject_id], row_to_bookmark)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// A bookmark the caller's transaction has just written or found. Bookmarks are never deleted
 /// or rekeyed, so a missing row is a database error like any other.
 pub(crate) fn require_bookmark(conn: &Connection, id: &str) -> Result<Bookmark> {

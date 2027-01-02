@@ -3203,7 +3203,12 @@ impl Workflows {
                 || child_cancel.load(std::sync::atomic::Ordering::Acquire)
                 || parent_cancel.as_ref().is_some_and(|f| f())
         };
-        match self.authorize_unconfined_check(work, c, is_cancelled) {
+        let check_scope = work
+            .and_then(|w| w.params["repo_path"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(Path::new)
+            .unwrap_or(root);
+        match self.authorize_unconfined_check(work, Some(check_scope), c, is_cancelled) {
             crate::engine::CheckAuth::Allowed => {}
             crate::engine::CheckAuth::NotAsked => {
                 self.unless_shutting_down()?;
@@ -3308,7 +3313,12 @@ impl Workflows {
                 || child_cancel.load(std::sync::atomic::Ordering::Acquire)
                 || parent_cancel.as_ref().is_some_and(|f| f())
         };
-        match self.authorize_unconfined_check(work, &c, is_cancelled) {
+        let check_scope = work
+            .and_then(|w| w.params["repo_path"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(Path::new)
+            .unwrap_or(root);
+        match self.authorize_unconfined_check(work, Some(check_scope), &c, is_cancelled) {
             crate::engine::CheckAuth::Allowed => {}
             crate::engine::CheckAuth::NotAsked => {
                 self.unless_shutting_down()?;
@@ -3692,7 +3702,18 @@ impl Workflows {
                     || cancel_flag.load(std::sync::atomic::Ordering::Acquire)
                     || parent_cancel.as_ref().is_some_and(|f| f())
             };
-            match self.authorize_unconfined_check(wf_opt.as_ref(), cmd, is_cancelled) {
+            let check_scope = wf_opt
+                .as_ref()
+                .and_then(|w| w.params["repo_path"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(Path::new)
+                .unwrap_or(root);
+            match self.authorize_unconfined_check(
+                wf_opt.as_ref(),
+                Some(check_scope),
+                cmd,
+                is_cancelled,
+            ) {
                 crate::engine::CheckAuth::Allowed => {}
                 crate::engine::CheckAuth::NotAsked => {
                     if self.unless_shutting_down().is_err() {
@@ -4108,9 +4129,18 @@ impl Workflows {
                 let flag = cancel_flag.clone();
                 let wf_opt = self.devrun_workflow_row(run_id);
                 let flag_gate = cancel_flag.clone();
-                match self.authorize_unconfined_check(wf_opt.as_ref(), cmd, move || {
-                    flag_gate.load(std::sync::atomic::Ordering::Acquire)
-                }) {
+                let check_scope = wf_opt
+                    .as_ref()
+                    .and_then(|w| w.params["repo_path"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(Path::new)
+                    .unwrap_or(work_path);
+                match self.authorize_unconfined_check(
+                    wf_opt.as_ref(),
+                    Some(check_scope),
+                    cmd,
+                    move || flag_gate.load(std::sync::atomic::Ordering::Acquire),
+                ) {
                     crate::engine::CheckAuth::Allowed => {}
                     crate::engine::CheckAuth::NotAsked => {
                         if self.unless_shutting_down().is_err() {
@@ -4903,7 +4933,18 @@ impl Workflows {
                                 || child_cancel.load(std::sync::atomic::Ordering::Acquire)
                                 || cancelled.as_ref().is_some_and(|f| f())
                         };
-                        match self.authorize_unconfined_check(work.as_ref(), &cmd, is_cancelled) {
+                        let check_scope = work
+                            .as_ref()
+                            .and_then(|w| w.params["repo_path"].as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(Path::new)
+                            .unwrap_or(&root);
+                        match self.authorize_unconfined_check(
+                            work.as_ref(),
+                            Some(check_scope),
+                            &cmd,
+                            is_cancelled,
+                        ) {
                             crate::engine::CheckAuth::NotAsked => {
                                 self.unless_shutting_down()?;
                                 return Ok(None);
@@ -4979,7 +5020,18 @@ impl Workflows {
                                 || child_cancel.load(std::sync::atomic::Ordering::Acquire)
                                 || cancelled.as_ref().is_some_and(|f| f())
                         };
-                        match self.authorize_unconfined_check(work.as_ref(), &cmd, is_cancelled) {
+                        let check_scope = work
+                            .as_ref()
+                            .and_then(|w| w.params["repo_path"].as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(Path::new)
+                            .unwrap_or(&root);
+                        match self.authorize_unconfined_check(
+                            work.as_ref(),
+                            Some(check_scope),
+                            &cmd,
+                            is_cancelled,
+                        ) {
                             crate::engine::CheckAuth::NotAsked => {
                                 self.unless_shutting_down()?;
                                 return Ok(None);
@@ -16855,7 +16907,8 @@ diff --git a/src/greet.rs b/src/greet.rs
             cfg.ports.workspace = Some(workspace.clone());
             let wf = Arc::new(crate::Workflows::open(cfg, crate::events::null_sink()).unwrap());
             crate::tutorial::testing::seed_finished(&wf_dir).unwrap();
-            wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+            // Dial 84 (< 85) so the unconfined check asks on this computer.
+            wf.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
                 .unwrap();
 
             // Parent workflow sits in `waiting` (as when awaiting a coding child devrun).
@@ -17332,7 +17385,8 @@ diff --git a/src/greet.rs b/src/greet.rs
         cfg.ports.workspace = Some(workspace.clone());
         let wf = Arc::new(crate::Workflows::open(cfg, sink).unwrap());
         crate::tutorial::testing::seed_finished(&wf_dir).unwrap();
-        wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+        // Dial 84 (< 85) so the unconfined check opens a computer_only card.
+        wf.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
             .unwrap();
 
         let stop_def = json!({
@@ -17606,7 +17660,8 @@ diff --git a/src/greet.rs b/src/greet.rs
         // Deliberately NO `set_load_gate` call!
         let wf = Arc::new(crate::Workflows::open(cfg, crate::events::null_sink()).unwrap());
         crate::tutorial::testing::seed_finished(&wf_dir).unwrap();
-        wf.governance_dial_set(json!({"value": 100, "surface": "settings"}), "local:test")
+        // Dial 84 (< 85) so the unconfined check opens a computer_only card.
+        wf.governance_dial_set(json!({"value": 84, "surface": "settings"}), "local:test")
             .unwrap();
 
         let started = wf

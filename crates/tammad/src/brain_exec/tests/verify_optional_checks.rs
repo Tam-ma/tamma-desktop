@@ -404,6 +404,9 @@ async fn a_project_check_the_closing_gate_turned_away_says_tamma_is_stopping() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_with_unanswered_inline_check_card_ends_brain_exec_promptly() {
     let w = world().await;
+    // Dial 84 (< 85) so the unsandboxed check opens a computer-only card and waits.
+    w.wf.governance_dial_set(json!({"value": 84}), "desktop")
+        .unwrap();
     // Deliberately no `set_load_gate` and no auto-approver: the card stays open until shutdown.
     let base = w.executor("acme/gridcalc#10");
     let mut row = base.workflow.clone().unwrap();
@@ -515,4 +518,249 @@ async fn shutdown_with_unanswered_inline_check_card_ends_brain_exec_promptly() {
         !wt.join("check-ran").exists(),
         "unapproved check must never run on shutdown"
     );
+}
+
+/// TAM-180: Brain `verify_gate` on a host with no sandbox routes missing-sandbox checks through
+/// `authorize_unconfined_check` so dial 85 runs tests, lint, and build without cards, dial 84
+/// asks once per exact command for the rest of the run, and deny rules still win.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn brain_exec_verify_gate_unconfined_follows_level_84_and_85_for_tests_lint_and_build() {
+    let make_directive = || StepDirective {
+        step_id: "verify".into(),
+        step_seq: 4,
+        stage_id: "verify".into(),
+        pack_version: "tamma-elsa@1.0.0".into(),
+        workflow_version: "desktop-issue-cycle@5".into(),
+        role: Role::Tester,
+        recommended_tier: ModelTier::Balanced,
+        compiled_brief: String::new(),
+        acceptance_checks: vec![],
+        exact_calls: vec![],
+        max_retries: 1,
+        directive_hash: "0".repeat(64),
+        expires_at_ms: 0,
+        watermark_id: String::new(),
+        review_vote: None,
+        output_schema: None,
+        labels: Vec::new(),
+        step_kind: None,
+        narration: None,
+        timeout_ms: None,
+        poll_interval_ms: None,
+        retry_policy: None,
+        approval_policy: None,
+        reads_stages: Vec::new(),
+        output: None,
+        hash: None,
+        for_each: None,
+        brief_fill: None,
+        after_calls: None,
+        seats: Vec::new(),
+        pass: None,
+        count_targets: None,
+        prompt: None,
+    };
+
+    let all_three_params = json!({
+        "test_command": ["true", "test"],
+        "lint_command": ["true", "lint"],
+        "build_command": ["true", "build"],
+        "confirmed_commands": [
+            ["true", "test"],
+            ["true", "lint"],
+            ["true", "build"],
+        ],
+    });
+
+    // 1. Dial 85 with no sandbox (and no `test.run.unsandboxed_modified` opt-in override):
+    //    tests, lint, and build all run and pass with ZERO approval cards.
+    {
+        let w = world().await;
+        assert!(w.hub.confining_sandbox().is_none());
+        w.wf.governance_dial_set(json!({"value": 85}), "desktop")
+            .unwrap();
+        let base = w.executor("acme/gridcalc#85");
+        let mut row = base.workflow.clone().unwrap();
+        for (key, value) in all_three_params.as_object().unwrap() {
+            row.params[key] = value.clone();
+        }
+        let wid = row.workflow_id.clone();
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(
+            wt.join("package.json"),
+            r#"{"scripts":{"test":"true test","lint":"true lint","build":"true build"}}"#,
+        )
+        .unwrap();
+        let exec = DaemonExecutor::new(
+            Some(w.hub.clone()),
+            Some(wt.clone()),
+            Arc::downgrade(&w.wf),
+            Some(row),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        exec.worktree.set(wt).unwrap();
+        let directive = make_directive();
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-verify-85",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        let call = ExactCall::VerifyGate {
+            gate_id: "verify".into(),
+            required_checks: vec!["test".into(), "lint".into(), "build".into()],
+            checks: vec![],
+        };
+        let outcome = tokio::task::block_in_place(|| exec.execute(&ctx, &call));
+        let report = outcome
+            .artifacts
+            .first()
+            .map(|a| String::from_utf8_lossy(&a.bytes).into_owned())
+            .unwrap_or_default();
+        assert_eq!(outcome.status, CallStatus::Succeeded, "{report}");
+        assert_eq!(outcome.tests_passed, Some(true), "{report}");
+        assert_eq!(outcome.lint_passed, Some(true), "{report}");
+        assert!(report.contains("test: pass"), "{report}");
+        assert!(report.contains("lint: pass"), "{report}");
+        assert!(report.contains("build: pass"), "{report}");
+        let all_tasks =
+            w.wf.task_inbox(json!({"workflow_id": wid, "state": "all"}))
+                .unwrap();
+        assert_eq!(
+            all_tasks["tasks"].as_array().unwrap().len(),
+            0,
+            "dial 85 must run tests, lint, and build without opening any cards: {all_tasks}"
+        );
+    }
+
+    // 2. Dial 84 with no sandbox: first verify_gate opens 3 computer-only cards (one each for
+    //    test, lint, build); second verify_gate in the same run runs all three with 0 new cards.
+    //    A deny rule on `test.run.unsandboxed_modified` then refuses even at dial 85.
+    {
+        let w = world().await;
+        assert!(w.hub.confining_sandbox().is_none());
+        w.wf.governance_dial_set(json!({"value": 84}), "desktop")
+            .unwrap();
+        let base = w.executor("acme/gridcalc#84");
+        let mut row = base.workflow.clone().unwrap();
+        for (key, value) in all_three_params.as_object().unwrap() {
+            row.params[key] = value.clone();
+        }
+        let wid = row.workflow_id.clone();
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(
+            wt.join("package.json"),
+            r#"{"scripts":{"test":"true test","lint":"true lint","build":"true build"}}"#,
+        )
+        .unwrap();
+        let exec = DaemonExecutor::new(
+            Some(w.hub.clone()),
+            Some(wt.clone()),
+            Arc::downgrade(&w.wf),
+            Some(row),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        exec.worktree.set(wt).unwrap();
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let wf_bg = w.wf.clone();
+        let wid_bg = wid.clone();
+        let responder = std::thread::spawn(move || {
+            let mut answered = 0usize;
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(inbox) =
+                    wf_bg.task_inbox(json!({"workflow_id": wid_bg, "state": "pending"}))
+                {
+                    if let Some(tasks) = inbox["tasks"].as_array() {
+                        for t in tasks {
+                            if t["subject"]["computer_only"] == true
+                                && t["subject"]["unconfined_check"] == true
+                            {
+                                if let (Some(tid), Some(rev)) =
+                                    (t["task_id"].as_str(), t["revision"].as_i64())
+                                {
+                                    let _ = wf_bg.task_respond(
+                                        json!({
+                                            "task_id": tid,
+                                            "expected_revision": rev,
+                                            "command_id": format!("acc-84-{tid}"),
+                                            "response": "accept",
+                                            "wait": false,
+                                        }),
+                                        "local:test",
+                                    );
+                                    answered += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            answered
+        });
+
+        let directive = make_directive();
+        let cancel = CancellationToken::new();
+        let ctx = StepContext {
+            run_id: "run-verify-84",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        let call = ExactCall::VerifyGate {
+            gate_id: "verify".into(),
+            required_checks: vec!["test".into(), "lint".into(), "build".into()],
+            checks: vec![],
+        };
+        let outcome1 = tokio::task::block_in_place(|| exec.execute(&ctx, &call));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let answered = responder.join().unwrap();
+
+        let report1 = outcome1
+            .artifacts
+            .first()
+            .map(|a| String::from_utf8_lossy(&a.bytes).into_owned())
+            .unwrap_or_default();
+        assert_eq!(outcome1.status, CallStatus::Succeeded, "{report1}");
+        assert!(report1.contains("test: pass"), "{report1}");
+        assert!(report1.contains("lint: pass"), "{report1}");
+        assert!(report1.contains("build: pass"), "{report1}");
+        assert_eq!(
+            answered, 3,
+            "dial 84 must ask once each for test, lint, and build"
+        );
+
+        // Second verify_gate in the SAME run with NO responder: reuses the 3 approvals!
+        let outcome2 = tokio::task::block_in_place(|| exec.execute(&ctx, &call));
+        let report2 = outcome2
+            .artifacts
+            .first()
+            .map(|a| String::from_utf8_lossy(&a.bytes).into_owned())
+            .unwrap_or_default();
+        assert_eq!(outcome2.status, CallStatus::Succeeded, "{report2}");
+        let all_tasks =
+            w.wf.task_inbox(json!({"workflow_id": wid, "state": "all", "limit": 50}))
+                .unwrap();
+        assert_eq!(
+            all_tasks["tasks"].as_array().unwrap().len(),
+            3,
+            "second verify_gate in the same run must not open any new cards: {all_tasks}"
+        );
+
+        // Deny rule on `shell.run.local` beats prior approval AND dial 85.
+        w.wf.governance_dial_set(json!({"value": 85}), "desktop")
+            .unwrap();
+        w.wf.block_action_for_tests("shell.run.local");
+        let outcome_denied = tokio::task::block_in_place(|| exec.execute(&ctx, &call));
+        assert_eq!(
+            (outcome_denied.status, outcome_denied.note.as_deref()),
+            (CallStatus::Blocked, Some("governance.denied")),
+            "deny rule must beat prior approval and dial 85"
+        );
+    }
 }

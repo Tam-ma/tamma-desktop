@@ -7029,7 +7029,7 @@ fn classify_bash(
 
     // A package install reaches the network and runs install scripts: it is raised to
     // `shell.run` so it never runs without a person at 75.
-    if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
+    if let Some(floor) = matrix.unsandboxed_shell_floor() {
         for p in &mut parts {
             if NETWORK_REACH.contains(&p.action_id.as_str()) && p.level < floor {
                 p.level = floor;
@@ -8234,7 +8234,7 @@ fn hold_line_breaks(
             d.raised_by = Some("line_breaks".to_owned());
         }
     }
-    if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
+    if let Some(floor) = matrix.unsandboxed_shell_floor() {
         if d.level < floor {
             d.level = floor;
             d.raised_by = Some("line_breaks".to_owned());
@@ -16313,7 +16313,7 @@ fn classify_bash_segment_inner(
                     // confirmed, a build that runs build scripts) asks until it runs in a verified
                     // sandbox. The confirmed test command and pinned checks are `test.run`.
                     if !eff_ctx.sandbox_verified && UNSANDBOXED_CODE.contains(&act.id.as_str()) {
-                        if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
+                        if let Some(floor) = matrix.unsandboxed_shell_floor() {
                             cls.level = cls.level.max(floor);
                         }
                     }
@@ -16323,7 +16323,7 @@ fn classify_bash_segment_inner(
                         && runs_git_hooks(&hit.form_id)
                         && git_hooks_present(eff_ctx)
                     {
-                        if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
+                        if let Some(floor) = matrix.unsandboxed_shell_floor() {
                             cls.level = cls.level.max(floor);
                         }
                     }
