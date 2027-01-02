@@ -417,12 +417,13 @@ fn setup_events_for_legacy_worktrees_without_a_dependency_record_have_closed_val
     // Optional blocked hosts report only a count in events, never hostnames.
     let mut rec = tamma_git::DepsRecord::not_needed(tamma_git::Ecosystem::Npm);
     rec.outcome = tamma_git::DepsOutcome::Ready;
-    rec.blocked_hosts.push(tamma_git::install_proxy::BlockedInstallHost {
-        host: "optional-secret.corp.internal".into(),
-        port: 443,
-        reason: tamma_git::install_proxy::BlockedReason::HostNotAllowed,
-        requester: Some("npm".into()),
-    });
+    rec.blocked_hosts
+        .push(tamma_git::install_proxy::BlockedInstallHost {
+            host: "optional-secret.corp.internal".into(),
+            port: 443,
+            reason: tamma_git::install_proxy::BlockedReason::HostNotAllowed,
+            requester: Some("npm".into()),
+        });
     let with_blocked = setup_payload("wt-opt", tamma_git::SetupStatus::NoScript, Some(&rec));
     assert_eq!(with_blocked["blocked_hosts_count"], 1);
     assert!(!with_blocked.to_string().contains("optional-secret"));
@@ -497,13 +498,8 @@ async fn resolve_install_project_id_uses_workflow_project_not_parent_folder() {
     let workflow_id = started["workflow_id"].as_str().unwrap();
 
     // 1. Workflow's own project_id wins over folder matching!
-    let resolved = resolve_install_project_id(
-        wf,
-        Some(threads),
-        "wt-nested",
-        workflow_id,
-        &parent_dir,
-    );
+    let resolved =
+        resolve_install_project_id(wf, Some(threads), "wt-nested", workflow_id, &parent_dir);
     assert_eq!(resolved.as_deref(), Some(child_id.as_str()));
     let hosts = wf.install_hosts_for_project(resolved.as_deref());
     assert!(hosts.iter().any(|h| h.host == "child-only.example"));

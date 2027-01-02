@@ -15,9 +15,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tamma_git::install_proxy::{
-    default_allowed_hosts, parse_user_host_input, AllowedInstallHost,
-};
+use tamma_git::install_proxy::{default_allowed_hosts, parse_user_host_input, AllowedInstallHost};
 
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
@@ -101,8 +99,7 @@ pub(crate) fn add_install_host_tx(
     principal: &str,
     now: &str,
 ) -> Result<(String, String, u16, bool)> {
-    let (host, parsed_port) =
-        parse_user_host_input(raw_host).map_err(WorkflowError::invalid)?;
+    let (host, parsed_port) = parse_user_host_input(raw_host).map_err(WorkflowError::invalid)?;
     if parsed_port.is_some() && explicit_port.is_some() && parsed_port != explicit_port {
         return Err(WorkflowError::invalid(
             "Host port and port parameter do not match.",
@@ -133,7 +130,9 @@ pub(crate) fn add_install_host_tx(
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && s.len() <= 256)
                 .ok_or_else(|| {
-                    WorkflowError::invalid("project_id is required for project-scoped install hosts")
+                    WorkflowError::invalid(
+                        "project_id is required for project-scoped install hosts",
+                    )
                 })?;
             pid.to_owned()
         }
@@ -144,7 +143,12 @@ pub(crate) fn add_install_host_tx(
             "SELECT id, allow_private FROM install_proxy_hosts
              WHERE scope = ?1 AND project_id = ?2 AND host = ?3
                AND IFNULL(port, 443) = ?4 AND revoked_at IS NULL",
-            params![scope.as_str(), stored_project, host, i64::from(effective_port)],
+            params![
+                scope.as_str(),
+                stored_project,
+                host,
+                i64::from(effective_port)
+            ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;

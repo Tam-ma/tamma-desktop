@@ -3937,7 +3937,9 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             let host = host.trim();
             if host.is_empty()
                 || host.len() > 260
-                || host.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                || host
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
             {
                 return Err(bad("host must be 1-260 visible characters"));
             }

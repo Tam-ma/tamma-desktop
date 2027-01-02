@@ -115,7 +115,10 @@ impl RunNetwork {
     /// Starts a private network namespace holder running the TCP-to-Unix proxy bridge to
     /// `unix_sock`, returning the [`RunNetwork`] handle and the loopback port listening inside
     /// the private namespace.
-    pub(crate) fn start_proxy_bridge(probe: &Path, unix_sock: &Path) -> Result<(Self, u16), Unavailable> {
+    pub(crate) fn start_proxy_bridge(
+        probe: &Path,
+        unix_sock: &Path,
+    ) -> Result<(Self, u16), Unavailable> {
         if !unix_sock.is_absolute() {
             return Err(Unavailable::PolicyInvalid);
         }

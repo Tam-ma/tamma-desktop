@@ -148,7 +148,11 @@ fn proxy_policy_sets_all_package_manager_env_vars_and_redacts_auth_in_debug() {
         "PIP_PROXY",
         "CARGO_HTTP_PROXY",
     ] {
-        assert_eq!(env.get(key).map(String::as_str), Some(expected_url.as_str()), "{key}");
+        assert_eq!(
+            env.get(key).map(String::as_str),
+            Some(expected_url.as_str()),
+            "{key}"
+        );
     }
     assert_eq!(env.get("NO_PROXY").map(String::as_str), Some(""));
     assert_eq!(env.get("no_proxy").map(String::as_str), Some(""));
@@ -441,7 +445,9 @@ print("LINUX_PROXY_CONFINED_OK")
     sc.current_dir(&run_root)
         .stdin(Stdio::null())
         .stderr(Stdio::piped());
-    let verified = sc.spawn().expect("sandboxed linux proxy install must spawn");
+    let verified = sc
+        .spawn()
+        .expect("sandboxed linux proxy install must spawn");
     let output = verified.wait_with_output().unwrap();
     drop(proxy_net);
     drop(real_lan);
@@ -452,7 +458,10 @@ print("LINUX_PROXY_CONFINED_OK")
         output.status.success(),
         "linux proxy confinement script failed: stdout={stdout} stderr={stderr}"
     );
-    assert!(stdout.contains("LINUX_PROXY_CONFINED_OK"), "stdout={stdout}");
+    assert!(
+        stdout.contains("LINUX_PROXY_CONFINED_OK"),
+        "stdout={stdout}"
+    );
 }
 
 #[cfg(target_os = "macos")]

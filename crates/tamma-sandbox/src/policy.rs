@@ -250,11 +250,7 @@ pub struct Policy {
 
 impl std::fmt::Debug for Policy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let auth = self
-            .network
-            .proxy
-            .as_ref()
-            .and_then(|p| p.auth.as_deref());
+        let auth = self.network.proxy.as_ref().and_then(|p| p.auth.as_deref());
         let redacted_env: Vec<(&str, String)> = self
             .env
             .iter()

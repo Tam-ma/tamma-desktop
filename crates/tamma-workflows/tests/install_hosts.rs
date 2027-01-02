@@ -7,9 +7,7 @@ use std::sync::Arc;
 use serde_json::json;
 use tamma_core::agent_pids::AgentPidRegistry;
 use tamma_git::install_proxy::{BlockedInstallHost, BlockedReason};
-use tamma_git::{
-    CheckoutMode, CreateRequest, DepsHooks, Workspace, WorkspaceConfig,
-};
+use tamma_git::{CheckoutMode, CreateRequest, DepsHooks, Workspace, WorkspaceConfig};
 use tamma_workflows::deps::{DepsGate, StepClass, GATE_BLOCKED, GATE_UNCONFINED};
 use tamma_workflows::engine::WorkflowRow;
 use tamma_workflows::install_hosts::{InstallHostScope, DEFAULT_INSTALL_HOST_SCOPE};
@@ -69,16 +67,10 @@ fn install_hosts_store_supports_project_and_computer_scopes_with_single_default_
     let for_a = wf.install_hosts_for_project(Some("proj-a"));
     assert_eq!(for_a.len(), 2);
     assert!(for_a.iter().any(|h| {
-        h.host == "npm.corp.internal"
-            && h.port == Some(8443)
-            && h.user_added
-            && !h.allow_private
+        h.host == "npm.corp.internal" && h.port == Some(8443) && h.user_added && !h.allow_private
     }));
     assert!(for_a.iter().any(|h| {
-        h.host == "pypi.corp.internal"
-            && h.port == Some(443)
-            && h.user_added
-            && !h.allow_private
+        h.host == "pypi.corp.internal" && h.port == Some(443) && h.user_added && !h.allow_private
     }));
 
     // Explicitly upgrading an existing host with allow_private = true sets the flag.
@@ -622,7 +614,10 @@ fn removing_site_in_settings_opens_a_fresh_blocked_host_card_if_blocked_again() 
     };
 
     // 1. First blocked card opens and person allows npm.corp.internal:8443.
-    let DepsGate::Wait { task_id: first_task, .. } = wf
+    let DepsGate::Wait {
+        task_id: first_task,
+        ..
+    } = wf
         .before_step_deps_check(&row, &rec.worktree_id, StepClass::TestOrRun)
         .unwrap()
     else {
@@ -656,7 +651,11 @@ fn removing_site_in_settings_opens_a_fresh_blocked_host_card_if_blocked_again() 
     let next = wf
         .before_step_deps_check(&row, &rec.worktree_id, StepClass::TestOrRun)
         .unwrap();
-    let DepsGate::Wait { task_id: second_task, .. } = next else {
+    let DepsGate::Wait {
+        task_id: second_task,
+        ..
+    } = next
+    else {
         panic!("expected a fresh Wait card after removing host in Settings, got {next:?}");
     };
     assert_ne!(second_task, first_task);
@@ -756,7 +755,10 @@ fn removing_site_in_settings_while_card_is_waiting_closes_stale_card() {
         .unwrap();
     let entry_id = added["entry_id"].as_str().unwrap().to_owned();
 
-    let DepsGate::Wait { task_id: first_task, .. } = wf
+    let DepsGate::Wait {
+        task_id: first_task,
+        ..
+    } = wf
         .before_step_deps_check(&row, &rec.worktree_id, StepClass::TestOrRun)
         .unwrap()
     else {
@@ -768,7 +770,10 @@ fn removing_site_in_settings_while_card_is_waiting_closes_stale_card() {
         .unwrap();
 
     // Next step check opens attempt 2 and MUST close first_task so no stale card stays pending.
-    let DepsGate::Wait { task_id: second_task, .. } = wf
+    let DepsGate::Wait {
+        task_id: second_task,
+        ..
+    } = wf
         .before_step_deps_check(&row, &rec.worktree_id, StepClass::TestOrRun)
         .unwrap()
     else {

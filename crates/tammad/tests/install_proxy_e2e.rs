@@ -29,8 +29,8 @@ use tamma_core::agent_pids::AgentPidRegistry;
 use tamma_core::spawn_retry::write_executable;
 use tamma_git::install_proxy::{AllowedInstallHost, BlockedReason};
 use tamma_git::{
-    CheckoutMode, CreateRequest, DepsHooks, DepsInstallRun, DepsOutcome, Git, SetupPlan,
-    Workspace, WorkspaceConfig,
+    CheckoutMode, CreateRequest, DepsHooks, DepsInstallRun, DepsOutcome, Git, SetupPlan, Workspace,
+    WorkspaceConfig,
 };
 use tamma_sandbox::{Sandbox, SandboxConfig};
 use tamma_workflows::deps::{DepsGate, StepClass, GATE_BLOCKED};
@@ -217,7 +217,10 @@ fn make_git_repo(git: &Git, dir: &Path, mode: &str) {
     .unwrap();
     std::fs::write(dir.join("mode.txt"), mode).unwrap();
     git.cmd(dir).args(["add", "-A"]).run().unwrap();
-    git.cmd(dir).args(["commit", "-m", "fixture"]).run().unwrap();
+    git.cmd(dir)
+        .args(["commit", "-m", "fixture"])
+        .run()
+        .unwrap();
 }
 
 fn spawn_fake_registry(requests: usize) -> (u16, std::thread::JoinHandle<()>) {
@@ -325,8 +328,9 @@ fn run_e2e(root: &Path) {
             start_from_origin: false,
         })
         .unwrap();
-    let DepsInstallRun::Completed(done_ok) =
-        ws.run_deps_install_for_plan(&wt_ok.worktree_id, None).unwrap()
+    let DepsInstallRun::Completed(done_ok) = ws
+        .run_deps_install_for_plan(&wt_ok.worktree_id, None)
+        .unwrap()
     else {
         panic!("expected Completed for approved registry install");
     };
@@ -514,9 +518,7 @@ fn run_e2e(root: &Path) {
 fn live_npm_cargo_and_blocked_script_through_proxy() {
     use tamma_git::install_proxy::{default_allowed_hosts, InstallProxy, InstallProxyConfig};
     use tamma_sandbox::{Policy, Purpose, RunPaths};
-    use tamma_workflows::tasks::{
-        LOCAL_BLOCKED_HOSTS, LOCAL_DEFAULT_HOST_SCOPE, LOCAL_SUMMARY,
-    };
+    use tamma_workflows::tasks::{LOCAL_BLOCKED_HOSTS, LOCAL_DEFAULT_HOST_SCOPE, LOCAL_SUMMARY};
 
     let base_root = std::env::var_os("TAMMA_LIVE_DIR")
         .map(PathBuf::from)
@@ -565,7 +567,13 @@ fn live_npm_cargo_and_blocked_script_through_proxy() {
     )
     .unwrap();
     let gen_lock = Command::new("npm")
-        .args(["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .args([
+            "install",
+            "--package-lock-only",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
         .current_dir(&npm_repo)
         .output()
         .expect("run npm --package-lock-only");
@@ -599,7 +607,8 @@ fn live_npm_cargo_and_blocked_script_through_proxy() {
     else {
         panic!("expected Completed for live npm ci");
     };
-    let npm_log = std::fs::read_to_string(ws.setup_log_path(&wt_npm.worktree_id)).unwrap_or_default();
+    let npm_log =
+        std::fs::read_to_string(ws.setup_log_path(&wt_npm.worktree_id)).unwrap_or_default();
     assert_eq!(
         done_npm.outcome,
         DepsOutcome::Ready,
@@ -611,7 +620,10 @@ fn live_npm_cargo_and_blocked_script_through_proxy() {
         done_npm.blocked_hosts
     );
     assert!(
-        wt_npm.worktree_path.join("node_modules/ms/package.json").is_file(),
+        wt_npm
+            .worktree_path
+            .join("node_modules/ms/package.json")
+            .is_file(),
         "ms package must be installed into worktree node_modules"
     );
     println!("[LIVE OK] npm ci succeeded through proxy with default sites only.");
@@ -707,7 +719,10 @@ fn live_npm_cargo_and_blocked_script_through_proxy() {
                     s.starts_with("cfg-if-") && s.ends_with(".crate")
                 })
         });
-    assert!(has_crate, "cfg-if crate must have been freshly fetched into isolated CARGO_HOME");
+    assert!(
+        has_crate,
+        "cfg-if crate must have been freshly fetched into isolated CARGO_HOME"
+    );
     println!("[LIVE OK] cargo fetch --locked succeeded through proxy with default sites only (without crates.io).");
 
     // 3. Real npm postinstall script contacting an unapproved site (`example.com`) -> blocked + card data!
@@ -731,7 +746,13 @@ fn live_npm_cargo_and_blocked_script_through_proxy() {
     )
     .unwrap();
     let gen_evil_lock = Command::new("npm")
-        .args(["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .args([
+            "install",
+            "--package-lock-only",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ])
         .current_dir(&evil_repo)
         .output()
         .expect("run npm --package-lock-only for evil-pkg");
@@ -765,7 +786,8 @@ fn live_npm_cargo_and_blocked_script_through_proxy() {
     else {
         panic!("expected Completed for live blocked script");
     };
-    let evil_log = std::fs::read_to_string(ws.setup_log_path(&wt_evil.worktree_id)).unwrap_or_default();
+    let evil_log =
+        std::fs::read_to_string(ws.setup_log_path(&wt_evil.worktree_id)).unwrap_or_default();
     assert_eq!(
         done_evil.outcome,
         DepsOutcome::Failed,
@@ -775,7 +797,9 @@ fn live_npm_cargo_and_blocked_script_through_proxy() {
         done_evil
             .blocked_hosts
             .iter()
-            .any(|b| b.host == "example.com" && b.port == 443 && b.reason == BlockedReason::HostNotAllowed),
+            .any(|b| b.host == "example.com"
+                && b.port == 443
+                && b.reason == BlockedReason::HostNotAllowed),
         "expected example.com:443 in blocked_hosts, got {:?}\nlog:\n{evil_log}",
         done_evil.blocked_hosts
     );
@@ -836,7 +860,10 @@ fn live_npm_cargo_and_blocked_script_through_proxy() {
         .unwrap();
     assert_eq!(card["subject"]["kind"], GATE_BLOCKED);
     assert_eq!(card["subject"]["computer_only"], true);
-    assert_eq!(card["subject"][LOCAL_BLOCKED_HOSTS][0]["host"], "example.com");
+    assert_eq!(
+        card["subject"][LOCAL_BLOCKED_HOSTS][0]["host"],
+        "example.com"
+    );
     assert_eq!(card["subject"][LOCAL_BLOCKED_HOSTS][0]["port"], 443);
     assert_eq!(card["subject"][LOCAL_BLOCKED_HOSTS][0]["can_allow"], true);
     assert_eq!(card["subject"][LOCAL_DEFAULT_HOST_SCOPE], "project");
@@ -853,7 +880,10 @@ fn live_npm_cargo_and_blocked_script_through_proxy() {
         .find(|t| t["task_id"] == task_id)
         .unwrap();
     assert!(remote_card["subject"].get(LOCAL_BLOCKED_HOSTS).is_none());
-    assert!(!remote_card["summary"].as_str().unwrap().contains("example.com"));
+    assert!(!remote_card["summary"]
+        .as_str()
+        .unwrap()
+        .contains("example.com"));
     println!(
         "[LIVE OK] Blocked postinstall card:\n  title: {}\n  local_blocked_hosts: {}\n  local_summary: {}",
         card["title"], card["subject"][LOCAL_BLOCKED_HOSTS], card["subject"][LOCAL_SUMMARY]

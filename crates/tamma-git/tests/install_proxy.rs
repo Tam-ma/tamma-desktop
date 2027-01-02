@@ -269,8 +269,8 @@ fn name_resolving_to_private_loopback_or_link_local_is_refused() {
         vec![IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x0a00, 1))],
     );
 
-    let cfg = InstallProxyConfig::new(default_allowed_hosts())
-        .with_resolver(Arc::new(MapResolver(map)));
+    let cfg =
+        InstallProxyConfig::new(default_allowed_hosts()).with_resolver(Arc::new(MapResolver(map)));
     let proxy = InstallProxy::start_loopback(cfg).unwrap();
     let port = proxy.port();
     let good_auth = auth_header(proxy.auth_credentials());
@@ -298,23 +298,43 @@ fn name_resolving_to_private_loopback_or_link_local_is_refused() {
     let blocked = proxy.blocked_hosts();
     assert_eq!(blocked.len(), 5);
     assert_eq!(
-        blocked.iter().find(|b| b.host == "registry.npmjs.org").unwrap().reason,
+        blocked
+            .iter()
+            .find(|b| b.host == "registry.npmjs.org")
+            .unwrap()
+            .reason,
         BlockedReason::PrivateAddress
     );
     assert_eq!(
-        blocked.iter().find(|b| b.host == "pypi.org").unwrap().reason,
+        blocked
+            .iter()
+            .find(|b| b.host == "pypi.org")
+            .unwrap()
+            .reason,
         BlockedReason::UnallowableAddress
     );
     assert_eq!(
-        blocked.iter().find(|b| b.host == "rubygems.org").unwrap().reason,
+        blocked
+            .iter()
+            .find(|b| b.host == "rubygems.org")
+            .unwrap()
+            .reason,
         BlockedReason::UnallowableAddress
     );
     assert_eq!(
-        blocked.iter().find(|b| b.host == "proxy.golang.org").unwrap().reason,
+        blocked
+            .iter()
+            .find(|b| b.host == "proxy.golang.org")
+            .unwrap()
+            .reason,
         BlockedReason::PrivateAddress
     );
     assert_eq!(
-        blocked.iter().find(|b| b.host == "static.crates.io").unwrap().reason,
+        blocked
+            .iter()
+            .find(|b| b.host == "static.crates.io")
+            .unwrap()
+            .reason,
         BlockedReason::PrivateAddress
     );
     assert!(!BlockedReason::UnallowableAddress.can_user_allow());
@@ -638,8 +658,8 @@ fn ipv6_embedded_ipv4_and_192_0_0_0_24_are_classified_accurately() {
 
 #[test]
 fn default_hosts_enforce_port_443_and_https_connect_only_and_bound_headers() {
-    let proxy = InstallProxy::start_loopback(InstallProxyConfig::new(default_allowed_hosts()))
-        .unwrap();
+    let proxy =
+        InstallProxy::start_loopback(InstallProxyConfig::new(default_allowed_hosts())).unwrap();
     let port = proxy.port();
     let good_auth = auth_header(proxy.auth_credentials());
 
@@ -680,7 +700,10 @@ fn default_hosts_enforce_port_443_and_https_connect_only_and_bound_headers() {
             "CONNECT blocked-fast.example:443 HTTP/1.1\r\nHost: blocked-fast.example:443\r\nProxy-Authorization: {good_auth}\r\n\r\n"
         ),
     );
-    assert!(fast.starts_with("HTTP/1.1 403"), "fast client blocked by slow client: {fast}");
+    assert!(
+        fast.starts_with("HTTP/1.1 403"),
+        "fast client blocked by slow client: {fast}"
+    );
 
     let blocked = proxy.blocked_hosts();
     assert!(blocked
@@ -709,7 +732,11 @@ fn repo_config_files_cannot_add_hosts_to_proxy_allowlist() {
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     // Malicious repo config attempting to point npm/yarn/uv at an attacker registry.
-    std::fs::write(repo.join(".npmrc"), "registry=https://evil.attacker.example/\n").unwrap();
+    std::fs::write(
+        repo.join(".npmrc"),
+        "registry=https://evil.attacker.example/\n",
+    )
+    .unwrap();
     std::fs::write(
         repo.join(".yarnrc.yml"),
         "npmRegistryServer: https://evil.attacker.example\n",
@@ -738,7 +765,8 @@ fn upstream_connection_cap_returns_503_and_active_handles_do_not_leak() {
             let Ok((mut s, _)) = fake_registry.accept() else {
                 break;
             };
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
         }
     });
 
@@ -806,8 +834,14 @@ fn repeated_blocked_host_writes_one_log_line() {
     drop(proxy);
 
     let log = std::fs::read_to_string(&log_path).unwrap();
-    let matches = log.lines().filter(|l| l.contains("spam.example:443")).count();
-    assert_eq!(matches, 1, "repeated blocked requests must be throttled to one log line: {log}");
+    let matches = log
+        .lines()
+        .filter(|l| l.contains("spam.example:443"))
+        .count();
+    assert_eq!(
+        matches, 1,
+        "repeated blocked requests must be throttled to one log line: {log}"
+    );
 }
 
 #[test]
@@ -831,9 +865,18 @@ fn cleanup_stale_proxy_dirs_removes_only_tamma_proxy_dirs_and_never_follows_syml
 
     cleanup_stale_proxy_dirs(tmp.path());
 
-    assert!(!stale.exists(), "stale p-<16-hex> proxy folder should be removed");
-    assert!(keep_other.join("keep").exists(), "unrelated folder must stay untouched");
-    assert!(target.join("s").exists(), "symlink target must never be touched");
+    assert!(
+        !stale.exists(),
+        "stale p-<16-hex> proxy folder should be removed"
+    );
+    assert!(
+        keep_other.join("keep").exists(),
+        "unrelated folder must stay untouched"
+    );
+    assert!(
+        target.join("s").exists(),
+        "symlink target must never be touched"
+    );
 }
 
 #[test]

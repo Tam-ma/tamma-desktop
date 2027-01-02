@@ -63,9 +63,9 @@ pub use deps::{
     MatchEvaluation, NoMatchReason, RuntimeIdentity, RuntimeProbe, ShareBackend, SharePlan,
     SystemRuntimeProbe, SystemShareBackend,
 };
-pub use install_proxy::{AllowedInstallHost, BlockedInstallHost, BlockedReason, InstallProxy};
 pub use diff::{DiffCursor, DiffPage, DiffRequest, FileDiff, Hunk, RowKind};
 pub use error::{GitError, RestoreRefusal, Result};
+pub use install_proxy::{AllowedInstallHost, BlockedInstallHost, BlockedReason, InstallProxy};
 pub use reconcile::ReconcileReport;
 pub use registry::{CheckoutMode, DirPin, Ownership, WorktreeRecord};
 pub use repo_lock::{RepoIdentity, RepoLocks};

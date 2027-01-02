@@ -19,7 +19,9 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -241,9 +243,13 @@ pub fn parse_user_host_input(raw: &str) -> Result<(String, Option<u16>), &'stati
         || trimmed.contains('*')
         || trimmed.contains('?')
         || trimmed.contains('#')
-        || trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
-        return Err("Enter a host name or host:port only (no scheme, path, wildcard, or credentials).");
+        return Err(
+            "Enter a host name or host:port only (no scheme, path, wildcard, or credentials).",
+        );
     }
 
     let (host_part, port) = if let Some(rest) = trimmed.strip_prefix('[') {
@@ -408,13 +414,7 @@ fn extract_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
         return Some(v4_from(seg[6], seg[7]));
     }
     // RFC 2765 SIIT IPv4-translated (::ffff:0:a.b.c.d)
-    if seg[0] == 0
-        && seg[1] == 0
-        && seg[2] == 0
-        && seg[3] == 0
-        && seg[4] == 0xffff
-        && seg[5] == 0
-    {
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0xffff && seg[5] == 0 {
         return Some(v4_from(seg[6], seg[7]));
     }
     // 6to4 (2002::/16)
@@ -599,9 +599,9 @@ impl SharedState {
         let inserted = {
             let mut guard = self.blocked.lock().unwrap_or_else(|p| p.into_inner());
             if guard.len() >= MAX_RECORDED_BLOCKED
-                || guard
-                    .iter()
-                    .any(|b| b.host == entry.host && b.port == entry.port && b.reason == entry.reason)
+                || guard.iter().any(|b| {
+                    b.host == entry.host && b.port == entry.port && b.reason == entry.reason
+                })
             {
                 false
             } else {
@@ -1184,7 +1184,11 @@ fn read_http_head(stream: &mut ClientStream) -> Result<ParsedRequest, HeaderRead
         }
         let (k, v) = line.split_once(':').ok_or(HeaderReadError::Malformed)?;
         let name = k.trim();
-        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+        if name.is_empty()
+            || name
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
             return Err(HeaderReadError::Malformed);
         }
         headers.push((name.to_owned(), v.trim().to_owned()));
@@ -1229,7 +1233,11 @@ fn handle_client(mut client: ClientStream, state: &SharedState) {
         .map(|(_, v)| v.as_str());
     let presented_auth = auth_values.next();
     if auth_values.next().is_some() {
-        let _ = write_error(&mut client, "400 Bad Request", "Duplicate Proxy-Authorization.\n");
+        let _ = write_error(
+            &mut client,
+            "400 Bad Request",
+            "Duplicate Proxy-Authorization.\n",
+        );
         return;
     }
     let host_count = req
@@ -1284,7 +1292,9 @@ fn parse_connect_authority(target: &str) -> Option<(String, u16)> {
     if target.contains('@')
         || target.contains('/')
         || target.contains('\\')
-        || target.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || target
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
     {
         return None;
     }
@@ -1308,7 +1318,9 @@ fn parse_http_proxy_target(target: &str) -> Option<(String, u16, String)> {
         None => (rest, "/"),
     };
     if authority.contains('@')
-        || authority.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
     {
         return None;
     }
@@ -1317,7 +1329,11 @@ fn parse_http_proxy_target(target: &str) -> Option<(String, u16, String)> {
         let port = if after.is_empty() {
             80
         } else {
-            after.strip_prefix(':')?.parse::<u16>().ok().filter(|&p| p != 0)?
+            after
+                .strip_prefix(':')?
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p != 0)?
         };
         (ip, port)
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
@@ -1545,7 +1561,11 @@ fn handle_plain_http(
         out_head.push_str("\r\n");
     }
     if content_length > MAX_PLAIN_HTTP_BODY {
-        let _ = write_error(&mut client, "413 Payload Too Large", "Request body too large.\n");
+        let _ = write_error(
+            &mut client,
+            "413 Payload Too Large",
+            "Request body too large.\n",
+        );
         return;
     }
     out_head.push_str("Connection: close\r\n\r\n");
@@ -1569,7 +1589,12 @@ fn handle_plain_http(
         }
     }
     let _ = upstream.shutdown(Shutdown::Write);
-    let _ = copy_bounded(&mut upstream, &mut client, state, Instant::now() + MAX_CONNECTION_LIFETIME);
+    let _ = copy_bounded(
+        &mut upstream,
+        &mut client,
+        state,
+        Instant::now() + MAX_CONNECTION_LIFETIME,
+    );
 }
 
 fn relay_bidirectional(mut client: ClientStream, mut upstream: TcpStream, state: &SharedState) {
@@ -1589,10 +1614,24 @@ fn relay_bidirectional(mut client: ClientStream, mut upstream: TcpStream, state:
     let act_u2c = Arc::clone(&last_activity_ms);
     std::thread::scope(|scope| {
         let c2u = scope.spawn(move || {
-            let _ = copy_bounded_shared(&mut c_read, &mut u_write, shutdown_flag, start, &act_c2u, deadline);
+            let _ = copy_bounded_shared(
+                &mut c_read,
+                &mut u_write,
+                shutdown_flag,
+                start,
+                &act_c2u,
+                deadline,
+            );
             let _ = u_write.shutdown(Shutdown::Write);
         });
-        let _ = copy_bounded_shared(&mut upstream, &mut client, shutdown_flag, start, &act_u2c, deadline);
+        let _ = copy_bounded_shared(
+            &mut upstream,
+            &mut client,
+            shutdown_flag,
+            start,
+            &act_u2c,
+            deadline,
+        );
         let _ = client.shutdown(Shutdown::Write);
         let _ = c2u.join();
     });
@@ -1606,7 +1645,14 @@ fn copy_bounded(
 ) -> std::io::Result<()> {
     let start = Instant::now();
     let last_activity_ms = AtomicU64::new(0);
-    copy_bounded_shared(src, dst, &state.shutdown, start, &last_activity_ms, deadline)
+    copy_bounded_shared(
+        src,
+        dst,
+        &state.shutdown,
+        start,
+        &last_activity_ms,
+        deadline,
+    )
 }
 
 fn copy_bounded_shared(
