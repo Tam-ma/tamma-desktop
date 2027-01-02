@@ -27,9 +27,10 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tamma_brain_client::blocks_v1::BlocksV1Client;
 use tamma_brain_client::HttpSettings;
-use tamma_workflows::blocks_v1::approvals::{CardAnswer, ShownCard};
+use tamma_workflows::blocks_v1::approvals::{Answerer, CardAnswer, ShownCard};
 use tamma_workflows::blocks_v1::one_move;
 use tamma_workflows::blocks_v1::pre_start::{PreStartInput, ProgramVerification};
+use tamma_workflows::blocks_v1::restart_recovery::{self, LocalRunState};
 use tamma_workflows::blocks_v1::runner::AiStepReply;
 use tamma_workflows::blocks_v1::service_ipc::{
     OpenCardSpec, PersistedRunExpectation, SavedCardButton,
@@ -65,6 +66,14 @@ fn register_run(wf: &Workflows, run_id: &str, acct: &str) {
     wf.blocks_v1_save_run_local_meta(run_id, Some("proj-1"), None)
         .unwrap();
     wf.blocks_v1_save_run_account(run_id, acct).unwrap();
+    let mut conn = rusqlite::Connection::open(wf.blocks_v1_db_path()).unwrap();
+    restart_recovery::upsert_local_run(
+        &mut conn,
+        run_id,
+        LocalRunState::Open,
+        "2027-01-01T00:00:00Z",
+    )
+    .unwrap();
 }
 
 fn open_flow_card(wf: &Workflows, run_id: &str, card_id: &str, qid: &str, step_id: &str) {
@@ -343,11 +352,15 @@ impl StepExecutor for NoopExecutor {
         )
     }
 
-    fn answer_question(&mut self, _stage: &Value, _card: &ShownCard) -> CardAnswer {
-        CardAnswer::Choice {
-            option_id: "yes_good".to_owned(),
-            words: None,
+    fn answer_question(&mut self, _stage: &Value, card: &ShownCard) -> CardAnswer {
+        CardAnswer {
+            question_id: card.question_id.clone(),
+            choice: "yes_good".to_owned(),
+            is_yes: true,
             tick_checked: false,
+            words: None,
+            answered_by: Answerer::Person,
+            opens_new_point: false,
         }
     }
 
@@ -435,6 +448,10 @@ async fn condition3_inflight_answer_when_run_ends_no_error_card_no_resend_after_
 
     register_run(&wf, run_id, acct);
     open_flow_card(&wf, run_id, "card-c3-1", "q1", "b1/ask1");
+    let ans = wf
+        .blocks_v1_answer(json!({ "card_id": "card-c3-1", "button_id": "yes_good" }))
+        .unwrap();
+    assert_eq!(ans["status"], "accepted");
 
     // Persist a saved expectation AND a pending report (simulating an answer already on its way).
     let exp = PersistedRunExpectation {
